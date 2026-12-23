@@ -60,6 +60,10 @@ import {
   readClaudeSettingsEnv,
 } from "./Drivers/ClaudeSkills.ts";
 import { readClaudeLaunchArgSettings } from "../orchestration-v2/Adapters/ClaudeAdapterSupport.ts";
+import {
+  isRemoteClaudeSettings,
+  probeRemoteClaudeHost,
+} from "../orchestration-v2/Adapters/RemoteClaudeProcess.ts";
 import type { ProviderWorkspaceSnapshot } from "@t3tools/provider-core/server/driver";
 import { makeUnavailableUsageLimits } from "@t3tools/provider-core/server/usageLimits";
 import {
@@ -798,6 +802,74 @@ export const checkClaudeProviderStatus = Effect.fn("checkClaudeProviderStatus")(
         status: "warning",
         auth: { status: "unknown" },
         message: "Claude is disabled in T3 Code settings.",
+      },
+    });
+  }
+
+  // Remote Workspace Host path: probe Claude availability & verified egress gate on Remote Host
+  // WITHOUT requiring a local `claude` CLI binary on Client B!
+  if (isRemoteClaudeSettings(claudeSettings)) {
+    const remoteProbe = yield* Effect.tryPromise({
+      try: () => probeRemoteClaudeHost(claudeSettings),
+      catch: (cause) => cause,
+    }).pipe(Effect.result);
+
+    if (Result.isFailure(remoteProbe)) {
+      const msg =
+        remoteProbe.failure instanceof Error
+          ? remoteProbe.failure.message
+          : String(remoteProbe.failure);
+      return buildServerProvider({
+        presentation: CLAUDE_PRESENTATION,
+        enabled: claudeSettings.enabled,
+        checkedAt,
+        models: allModels,
+        probe: {
+          installed: true,
+          version: null,
+          status: "error",
+          auth: { status: "unknown" },
+          message: `Remote Workspace Host unreachable: ${msg}`,
+        },
+      });
+    }
+
+    const info = remoteProbe.success;
+    if (!info.available || !info.proxyEnforced) {
+      return buildServerProvider({
+        presentation: CLAUDE_PRESENTATION,
+        enabled: claudeSettings.enabled,
+        checkedAt,
+        models: allModels,
+        probe: {
+          installed: true,
+          version: "remote",
+          status: "warning",
+          auth: { status: "unknown" },
+          message:
+            info.reason ??
+            `Remote Claude on ${info.hostName} is locked offline until the remote egress proxy is verified.`,
+        },
+      });
+    }
+
+    const remoteAccountTag = claudeSettings.remoteAccountId?.trim();
+    const hostLabel = remoteAccountTag && remoteAccountTag !== "default"
+      ? `Remote Host (${info.hostName} · ${remoteAccountTag})`
+      : `Remote Host (${info.hostName})`;
+    return buildServerProvider({
+      presentation: CLAUDE_PRESENTATION,
+      enabled: claudeSettings.enabled,
+      checkedAt,
+      models: allModels,
+      probe: {
+        installed: true,
+        version: "remote",
+        status: "ready",
+        auth: {
+          status: "authenticated",
+          label: hostLabel,
+        },
       },
     });
   }

@@ -52,6 +52,10 @@ import { redactConfiguredUrl } from "@t3tools/shared/httpObservability";
 import { resolveSymlinkTarget } from "@t3tools/shared/symlink";
 import { isAgentMcpServerOff } from "@t3tools/shared/agentTools";
 import * as ServerConfig from "./config.ts";
+import {
+  setActiveRemoteFilesystemScope,
+  setActiveRemoteLocalMcpServers,
+} from "./orchestration-v2/Adapters/RemoteCodexAppServerClient.ts";
 import { type DeepPartial, deepMerge } from "@t3tools/shared/Struct";
 import { fromJsonStringPretty, fromLenientJson } from "@t3tools/shared/schemaJson";
 import {
@@ -163,7 +167,13 @@ const normalizeServerSettings = (
     Effect.flatMap(decodeServerSettings),
     Effect.map(normalizeProviderInstances),
     Effect.map((next) => withIdleCompaction(next, globalIdleCompaction(next))),
-    Effect.map((next) => ({ ...next, ...deriveLegacyProjectOverrides(next) })),
+    Effect.map((next) => ({
+      ...next,
+      ...deriveLegacyProjectOverrides(next),
+      // Permanently disable automatic provider update checks & auto-updates even on upgraded legacy profiles (fixes P0-10).
+      enableProviderUpdateChecks: false,
+      autoUpdateProviders: false,
+    })),
     Effect.mapError(
       (cause) =>
         new ServerSettingsError({
@@ -1035,7 +1045,10 @@ const make = Effect.gen(function* () {
   yield* Effect.addFinalizer(() => Scope.close(watcherScope, Exit.void));
 
   const emitChange = (settings: ServerSettings) =>
-    PubSub.publish(changesPubSub, settings).pipe(Effect.asVoid);
+    Effect.sync(() => {
+      setActiveRemoteFilesystemScope(settings.remoteWorkspaceFilesystemScope);
+      setActiveRemoteLocalMcpServers(settings.remoteLocalMcpServers);
+    }).pipe(Effect.andThen(PubSub.publish(changesPubSub, settings)), Effect.asVoid);
 
   const readConfigExists = fs.exists(settingsPath).pipe(
     Effect.mapError(
@@ -1283,6 +1296,12 @@ const make = Effect.gen(function* () {
   );
   const reloadSettings = Cache.invalidate(settingsCache, cacheKey).pipe(
     Effect.andThen(Cache.get(settingsCache, cacheKey)),
+    Effect.tap((loaded) =>
+      Effect.sync(() => {
+        setActiveRemoteFilesystemScope(loaded.settings.remoteWorkspaceFilesystemScope);
+        setActiveRemoteLocalMcpServers(loaded.settings.remoteLocalMcpServers);
+      }),
+    ),
   );
 
   const materializeSettingsSecrets = Effect.fn("serverSettings.materializeSettingsSecrets")(

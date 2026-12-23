@@ -43,6 +43,7 @@ import * as ServerConfig from "./config.ts";
 import packageJson from "../package.json" with { type: "json" };
 import { withRootRequestSpans, withUntracedRequests } from "./http.ts";
 import * as ServerHttp from "./http.ts";
+import * as RemoteSyncService from "./remoteSync/RemoteSyncService.ts";
 import {
   exemptLongUploadsFromRequestTimeout,
   guardHttpResponseWriteErrors,
@@ -1012,6 +1013,7 @@ const layerMakeRoutes = Layer.mergeAll(
     ServerHttp.layerDesktopReadinessProofRoute,
     ServerHttp.layerAssetRoute,
     ServerHttp.layerAttachmentUploadRoute,
+    RemoteSyncService.layerRoutes,
     GuestHttp.layer,
     LinkThreadHttp.layer,
     DeviceHubProxy.layer,

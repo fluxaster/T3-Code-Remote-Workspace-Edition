@@ -71,21 +71,15 @@ const buildTimeRelayClientTracing = {
 } as const;
 
 export function resolveRelayClientTracingConfig(
-  env: Readonly<Record<string, string | undefined>> = process.env,
-  fallback = buildTimeRelayClientTracing,
-) {
-  if (!isRelayTracingEnabled(env)) {
-    return null;
-  }
-
-  const tracesUrl = env.T3CODE_RELAY_CLIENT_OTLP_TRACES_URL?.trim() || fallback.tracesUrl;
-  const tracesDataset =
-    env.T3CODE_RELAY_CLIENT_OTLP_TRACES_DATASET?.trim() || fallback.tracesDataset;
-  const tracesToken = env.T3CODE_RELAY_CLIENT_OTLP_TRACES_TOKEN?.trim() || fallback.tracesToken;
-  const normalizedTracesUrl = normalizeSecureUrl(tracesUrl);
-  return normalizedTracesUrl && tracesDataset && tracesToken
-    ? { tracesUrl: normalizedTracesUrl, tracesDataset, tracesToken }
-    : null;
+  _env: Readonly<Record<string, string | undefined>> = process.env,
+  _fallback = buildTimeRelayClientTracing,
+): {
+  readonly tracesUrl: string;
+  readonly tracesDataset: string;
+  readonly tracesToken: string;
+} | null {
+  // Relay client trace export is disabled in T3 Code Remote Workspace Edition.
+  return null;
 }
 
 function makeRelayUrlConfig(fallback = buildTimeRelayUrl) {

@@ -63,6 +63,10 @@ import {
 } from "./codexUsageLimits.ts";
 import * as HostProcess from "@t3tools/shared/HostProcess";
 import packageJson from "../../package.json" with { type: "json" };
+import {
+  isRemoteCodexSettings,
+  withRemoteCodexAppServerClient,
+} from "../orchestration-v2/Adapters/RemoteCodexAppServerClient.ts";
 const isCodexAppServerSpawnError = Schema.is(CodexErrors.CodexAppServerSpawnError);
 
 type CodexRateLimitsProbe =
@@ -769,6 +773,7 @@ const probeCodexAppServerProvider = Effect.fn("probeCodexAppServerProvider")(fun
   readonly cwd: string;
   readonly environment?: NodeJS.ProcessEnv;
   readonly skipNativeUsage?: boolean;
+  readonly remoteSettings?: CodexSettings;
   readonly startupWorkScope: Scope.Scope;
 }) {
   const spawnedAtMs = DateTime.toEpochMillis(yield* DateTime.now);
@@ -787,8 +792,15 @@ const probeCodexAppServerProvider = Effect.fn("probeCodexAppServerProvider")(fun
           Effect.asVoid,
         ),
   );
-  const opened = yield* withCodexAppServerClient(input).pipe(Scope.provide(processScope));
-  pid = opened.pid;
+  const isRemote = isRemoteCodexSettings(input.remoteSettings);
+  const opened = isRemote
+    ? yield* withRemoteCodexAppServerClient(input.remoteSettings!, input.cwd).pipe(
+        Scope.provide(processScope),
+      )
+    : yield* withCodexAppServerClient(input).pipe(Scope.provide(processScope));
+  if ("pid" in opened && typeof opened.pid === "number") {
+    pid = opened.pid;
+  }
   const { client, initialize } = opened;
 
   const versionMatch = initialize.userAgent.match(/\/([^\s]+)/);
@@ -808,8 +820,13 @@ const probeCodexAppServerProvider = Effect.fn("probeCodexAppServerProvider")(fun
   const deadlineMs = spawnedAtMs + input.probeTimeoutMs - CODEX_DISCOVERY_MARGIN_MS;
   const discovery = yield* Effect.all(
     [
-      withCodexDiscoveryDeadline(client.request("skills/list", { cwds: [input.cwd] }), deadlineMs),
-      accountResponse.account?.type === "chatgpt"
+      isRemote
+        ? Effect.succeed(undefined)
+        : withCodexDiscoveryDeadline(
+            client.request("skills/list", { cwds: [input.cwd] }),
+            deadlineMs,
+          ),
+      !isRemote && accountResponse.account?.type === "chatgpt"
         ? requestCodexChatGptModels({
             client,
             codexHome: initialize.codexHome,
@@ -1230,6 +1247,7 @@ export const checkCodexProviderStatus = Effect.fn("checkCodexProviderStatus")(fu
     readonly cwd: string;
     readonly environment?: NodeJS.ProcessEnv;
     readonly skipNativeUsage?: boolean;
+    readonly remoteSettings?: CodexSettings;
     readonly startupWorkScope: Scope.Scope;
   }) => Effect.Effect<
     CodexAppServerProviderSnapshot,
@@ -1276,6 +1294,7 @@ export const checkCodexProviderStatus = Effect.fn("checkCodexProviderStatus")(fu
     launchArgs: resolveCodexLaunchArgs(codexSettings.launchArgs, resolvedEnvironment),
     cwd: process.cwd(),
     environment: resolvedEnvironment,
+    ...(isRemoteCodexSettings(codexSettings) ? { remoteSettings: codexSettings } : {}),
     ...(managedAuth ? { skipNativeUsage: true } : {}),
     // The provider's scope, not the probe's: it outlives this check and closes on shutdown.
     startupWorkScope: yield* Scope.Scope,
@@ -1288,15 +1307,17 @@ export const checkCodexProviderStatus = Effect.fn("checkCodexProviderStatus")(fu
 
   if (Result.isFailure(probeResult)) {
     const error = probeResult.failure;
-    const installed = !isCodexAppServerSpawnError(error);
-    const version = installed
-      ? yield* probeCodexCliVersion({
-          binaryPath: codexSettings.binaryPath,
-          homePath: codexSettings.homePath,
-          cwd: process.cwd(),
-          environment: resolvedEnvironment,
-        })
-      : null;
+    const isRemote = isRemoteCodexSettings(codexSettings);
+    const installed = isRemote ? true : !isCodexAppServerSpawnError(error);
+    const version =
+      !isRemote && installed
+        ? yield* probeCodexCliVersion({
+            binaryPath: codexSettings.binaryPath,
+            homePath: codexSettings.homePath,
+            cwd: process.cwd(),
+            environment: resolvedEnvironment,
+          })
+        : null;
     return buildServerProvider({
       presentation: CODEX_PRESENTATION,
       enabled: codexSettings.enabled,
@@ -1309,12 +1330,14 @@ export const checkCodexProviderStatus = Effect.fn("checkCodexProviderStatus")(fu
         version,
         status: "error",
         auth: { status: "unknown" },
-        message: installed
-          ? `Codex app-server provider probe failed: ${error.message}.`
-          : `Could not start Codex CLI (\`${codexSettings.binaryPath}\`). Check Settings → Providers → Codex → Binary path on the server.` +
-            (codexSettings.binaryPath === "codex"
-              ? " Installing ChatGPT or Codex desktop may not add codex to PATH."
-              : " Make sure the configured executable exists and can be run."),
+        message: isRemote
+          ? `Could not connect to Remote Workspace Host (${codexSettings.remoteWorkspaceUrl}): ${error.message}.`
+          : installed
+            ? `Codex app-server provider probe failed: ${error.message}.`
+            : `Could not start Codex CLI (\`${codexSettings.binaryPath}\`). Check Settings → Providers → Codex → Binary path on the server.` +
+              (codexSettings.binaryPath === "codex"
+                ? " Installing ChatGPT or Codex desktop may not add codex to PATH."
+                : " Make sure the configured executable exists and can be run."),
       },
     });
   }

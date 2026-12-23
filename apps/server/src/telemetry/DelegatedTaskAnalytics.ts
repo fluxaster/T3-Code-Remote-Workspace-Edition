@@ -82,4 +82,5 @@ const make = Effect.gen(function* () {
   );
 });
 
-export const layer = Layer.effectDiscard(make);
+// Analytics collection is disabled in T3 Code Remote Workspace Edition (avoids unbounded Set growth; fixes P1-12).
+export const layer = Layer.empty;

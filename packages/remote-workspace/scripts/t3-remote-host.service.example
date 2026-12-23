@@ -1,0 +1,47 @@
+[Unit]
+Description=T3 Remote Workspace Host (Codex + Claude + Antigravity Proxy & Workspace Bridge)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+WorkingDirectory=/opt/t3-remote-host
+
+# Option A (Recommended when pinning outbound AI traffic to a verified static/residential proxy):
+#   Pass --egress-proxy and --require-exit-ip, and optionally enable the systemd eBPF IPAddressDeny rules below.
+#
+# Option B (Standalone overseas VPS with direct outbound internet):
+#   Replace `--egress-proxy ... --require-exit-ip ...` with `--allow-direct-egress` and omit IPAddressDeny.
+
+ExecStart=/usr/bin/node /opt/t3-remote-host/dist/host/cli.js serve \
+  --host 127.0.0.1 \
+  --port 18920 \
+  --data-dir /opt/t3-remote-host/data \
+  --codex-auth-dir /opt/t3-remote-host/auth/codex \
+  --codex-exe /opt/t3-remote-host/node_modules/.bin/codex \
+  --claude-exe /opt/t3-remote-host/node_modules/.bin/claude \
+  --claude-config-dir /opt/t3-remote-host/auth/claude \
+  --agy-exe /opt/t3-remote-host/bin/antigravity \
+  --agy-auth-dir /opt/t3-remote-host/auth/agy \
+  --max-per-device 3 \
+  --max-total-sessions 4 \
+  --mcp-bridge /opt/t3-remote-host/dist/mcp/stdioBridge.js \
+  --egress-proxy socks5h://127.0.0.1:1080 \
+  --require-exit-ip 203.0.113.10
+
+Restart=on-failure
+RestartSec=3
+UMask=0077
+MemoryMax=768M
+Environment=NODE_ENV=production
+
+# OS-level kernel eBPF cgroup firewall (enabled by default for Option A so child CLIs can NEVER bypass the proxy).
+# Loopback proxy (socks5h://127.0.0.1:1080) works out of the box with the 3 rules below.
+# If your proxy runs on another WireGuard/LAN host (e.g. 10.209.49.2), also add: IPAddressAllow=10.209.49.2/32
+# For Option B (--allow-direct-egress), comment out these IPAddress* lines.
+IPAddressDeny=any
+IPAddressAllow=127.0.0.0/8
+IPAddressAllow=::1/128
+
+[Install]
+WantedBy=multi-user.target

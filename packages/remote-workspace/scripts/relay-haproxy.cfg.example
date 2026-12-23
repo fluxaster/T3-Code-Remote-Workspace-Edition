@@ -1,0 +1,43 @@
+# Stateless TLS/WSS + Admin + Cloud Sync relay template for T3 Remote Workspace Host (HAProxy 2.4+)
+# All authentication, API Key issuance/revocation, and egress locks stay on t3-remote-host.
+# The relay holds ZERO credentials and ZERO state; only allowlisted routes are forwarded.
+
+global
+    maxconn 512
+    ssl-default-bind-options ssl-min-ver TLSv1.2
+
+defaults
+    mode http
+    option http-keep-alive
+    option http-no-delay
+    timeout connect 10s
+    timeout http-request 15s
+    timeout http-keep-alive 60s
+    timeout client 2h
+    timeout server 2h
+    timeout tunnel 2h
+
+frontend t3_remote_wss
+    bind :52018 ssl crt /path/to/fullchain-and-privkey.pem alpn http/1.1
+    stick-table type ip size 20k expire 2m store http_req_rate(10s),conn_cur
+    http-request track-sc0 src
+    http-request deny deny_status 429 if { sc_http_req_rate(0) gt 60 }
+    http-request deny deny_status 429 if { sc_conn_cur(0) gt 30 }
+
+    # Allow only WebSocket upgrades on /ws, Admin Console (/admin*), and authenticated /api/sync/* endpoints.
+    acl is_ws_path path /ws
+    acl is_ws_upgrade hdr(Upgrade) -i websocket
+    acl is_ws_ok is_ws_path is_ws_upgrade
+    acl is_admin path /admin /admin/ || path_beg /admin/api/
+    acl is_sync_api path_beg /api/sync/
+    http-request deny deny_status 404 if !is_ws_ok !is_admin !is_sync_api
+
+    # Forward real client IP and HTTPS scheme so t3-remote-host enforces IP policy & Secure cookies.
+    http-request set-header X-Forwarded-For %[src]
+    http-request set-header X-Real-IP %[src]
+    http-request set-header X-Forwarded-Proto https
+    default_backend t3_remote_host
+
+backend t3_remote_host
+    # Point to local t3-remote-host (direct TLS) OR loopback tunnel (e.g. TUIC/WireGuard/SSH tunnel -> remote host).
+    server host 127.0.0.1:18920

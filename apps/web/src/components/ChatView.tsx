@@ -4852,6 +4852,70 @@ export default function ChatView(props: ChatViewProps) {
                     model: activeUsageModel,
                     sources: serverConfig?.usageLimitSources ?? EMPTY_USAGE_LIMIT_SOURCES,
                     contextWindow: activeContextWindow,
+                    telemetry: (() => {
+                      const toEpochMs = (v: unknown): number | null => {
+                        if (typeof v === "number" && Number.isFinite(v)) return v;
+                        if (typeof v === "string") {
+                          const parsed = Date.parse(v);
+                          return Number.isFinite(parsed) ? parsed : null;
+                        }
+                        if (v && typeof v === "object" && "epochMillis" in v) {
+                          const ms = (v as { epochMillis?: unknown }).epochMillis;
+                          return typeof ms === "number" && Number.isFinite(ms) ? ms : null;
+                        }
+                        return null;
+                      };
+                      const workStartedAtMs = toEpochMs(activeWorkStartedAt);
+                      const turns = serverProjection?.providerTurns ?? [];
+                      let latestTurn = null as (typeof turns)[number] | null;
+                      let latestMs = 0;
+                      for (const turn of turns) {
+                        if (
+                          activeProviderThread != null &&
+                          turn.providerThreadId !== activeProviderThread.id
+                        ) {
+                          continue;
+                        }
+                        if (turn.tokenUsage === undefined) continue;
+                        // P2-01: While a new turn is actively working, ONLY accept an in-progress turn
+                        // whose usage was updated at/after workStartedAtMs so neither completed turns
+                        // nor orphaned uncompleted prior turns can leak output tokens into live tok/s.
+                        if (isWorking) {
+                          const turnCompletedMs = toEpochMs(turn.completedAt);
+                          if (turnCompletedMs !== null) continue;
+                          const turnUpdatedMs = toEpochMs(turn.tokenUsage.updatedAt);
+                          if (
+                            workStartedAtMs !== null &&
+                            turnUpdatedMs !== null &&
+                            turnUpdatedMs < workStartedAtMs
+                          ) {
+                            continue;
+                          }
+                        }
+                        const ms = Date.parse(turn.tokenUsage.updatedAt);
+                        if (latestTurn === null || ms >= latestMs) {
+                          latestTurn = turn;
+                          latestMs = ms;
+                        }
+                      }
+                      const startMs = toEpochMs(latestTurn?.startedAt) ?? workStartedAtMs;
+                      const endMs =
+                        toEpochMs(latestTurn?.completedAt) ??
+                        toEpochMs(latestTurn?.tokenUsage?.updatedAt);
+                      const durationMs =
+                        startMs !== null && endMs !== null && endMs > startMs
+                          ? endMs - startMs
+                          : null;
+                      return {
+                        isWorking,
+                        workStartedAtMs,
+                        latestTurnId: latestTurn?.id ?? null,
+                        latestTurnOutputTokens:
+                          latestTurn?.tokenUsage?.outputTokens ??
+                          (isWorking ? null : (activeContextWindow?.outputTokens ?? null)),
+                        latestTurnDurationMs: durationMs,
+                      };
+                    })(),
                   }}
                   taskList={detailsTaskList}
                 />

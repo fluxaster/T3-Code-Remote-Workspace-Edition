@@ -73,35 +73,16 @@ export function resolveCloudPublicConfig(): CloudPublicConfig {
   };
 }
 
-let desktopRelayTelemetry: boolean | null = null;
-let serverRelayTelemetry: boolean | null = null;
-
-export function setServerRelayTelemetry(allowed: boolean | null): void {
-  serverRelayTelemetry = allowed;
+export function setServerRelayTelemetry(_allowed: boolean | null): void {
+  // Relay telemetry is disabled in T3 Code Remote Workspace Edition.
 }
 
 export function relayTelemetryEnabled(): boolean | null {
-  if (typeof window === "undefined") return true;
-  if (window.desktopBridge) {
-    desktopRelayTelemetry ??= window.desktopBridge.getRelayTelemetryEnabled();
-    return desktopRelayTelemetry;
-  }
-  return serverRelayTelemetry ?? (isHostedStaticApp() ? true : null);
+  return false;
 }
 
 export function resolveRelayTracingConfig() {
-  // The relay exporter is created during module initialization, so this must be synchronous.
-  if (relayTelemetryEnabled() === false) {
-    return null;
-  }
-  const { relayTracing } = resolveCloudPublicConfig();
-  return relayTracing.tracesUrl && relayTracing.tracesDataset && relayTracing.tracesToken
-    ? {
-        tracesUrl: relayTracing.tracesUrl,
-        tracesDataset: relayTracing.tracesDataset,
-        tracesToken: relayTracing.tracesToken,
-      }
-    : null;
+  return null;
 }
 
 export function hasCloudPublicConfig(config = resolveCloudPublicConfig()): boolean {

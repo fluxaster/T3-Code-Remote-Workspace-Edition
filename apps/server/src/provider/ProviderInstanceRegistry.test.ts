@@ -103,6 +103,11 @@ const makeCodexConfig = (overrides: Partial<CodexSettings>): CodexSettings => ({
   homePath: "",
   shadowHomePath: "",
   launchArgs: "",
+  remoteExecutionMode: "",
+  remoteWorkspaceUrl: "",
+  remoteDeviceId: "",
+  remoteAccountId: "",
+  remotePairingToken: "",
   customModels: [],
   ...overrides,
 });
@@ -115,6 +120,11 @@ const makeClaudeConfig = (overrides: Partial<ClaudeSettings>): ClaudeSettings =>
   launchArgs: "",
   autoCompactWindow: "",
   idleCompaction: "default",
+  remoteExecutionMode: "",
+  remoteWorkspaceUrl: "",
+  remoteDeviceId: "",
+  remoteAccountId: "",
+  remotePairingToken: "",
   ...overrides,
 });
 

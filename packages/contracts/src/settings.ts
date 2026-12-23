@@ -592,7 +592,7 @@ export const ClientSettingsSchema = Schema.Struct({
   ),
   screenReaderWindowTitle: Schema.Boolean.pipe(Schema.withDecodingDefault(Effect.succeed(false))),
   // Retired Labs toggle. Still read as the default for the Usage item in threadDetailsItems.
-  threadDetailsUsageEnabled: Schema.Boolean.pipe(Schema.withDecodingDefault(Effect.succeed(false))),
+  threadDetailsUsageEnabled: Schema.Boolean.pipe(Schema.withDecodingDefault(Effect.succeed(true))),
   // Sparse show/hide overrides for thread details card items. Missing ids use the client's
   // default, so new items appear for everyone and unknown ids survive a downgrade.
   threadDetailsItems: Schema.Record(Schema.String, Schema.Boolean).pipe(
@@ -778,6 +778,138 @@ export function makeProviderSettingsSchema<const Fields extends Schema.Struct.Fi
   );
 }
 
+export const REMOTE_WORKSPACE_FILESYSTEM_SCOPES = [
+  "follow-runtime-mode",
+  "workspace-only",
+] as const;
+export const RemoteWorkspaceFilesystemScope = Schema.Literals(REMOTE_WORKSPACE_FILESYSTEM_SCOPES);
+export type RemoteWorkspaceFilesystemScope = typeof RemoteWorkspaceFilesystemScope.Type;
+
+export const RemoteLocalMcpTransport = Schema.Literals(["http", "stdio"]);
+export type RemoteLocalMcpTransport = typeof RemoteLocalMcpTransport.Type;
+
+export const RemoteLocalMcpEngine = Schema.Literals(["codex", "claudeAgent", "antigravity"]);
+export type RemoteLocalMcpEngine = typeof RemoteLocalMcpEngine.Type;
+
+export const RemoteLocalMcpServerConfig = Schema.Struct({
+  id: TrimmedString,
+  slug: TrimmedString,
+  name: TrimmedString,
+  enabled: Schema.Boolean,
+  transport: RemoteLocalMcpTransport,
+  engines: Schema.Array(RemoteLocalMcpEngine),
+  url: Schema.optionalKey(Schema.String),
+  headers: Schema.optionalKey(Schema.Record(Schema.String, Schema.String)),
+  command: Schema.optionalKey(Schema.String),
+  args: Schema.optionalKey(Schema.Array(Schema.String)),
+  env: Schema.optionalKey(Schema.Record(Schema.String, Schema.String)),
+  cwd: Schema.optionalKey(Schema.String),
+});
+export type RemoteLocalMcpServerConfig = typeof RemoteLocalMcpServerConfig.Type;
+
+export const REMOTE_EXECUTION_MODES = [
+  { value: "local", label: "Local CLI" },
+  { value: "remote", label: "Remote workspace host" },
+] as const satisfies ReadonlyArray<ProviderSettingsFormOption>;
+export const RemoteExecutionMode = Schema.Literals(
+  REMOTE_EXECUTION_MODES.map((mode) => mode.value),
+);
+export type RemoteExecutionMode = typeof RemoteExecutionMode.Type;
+
+export function resolveProviderRemoteExecutionMode(
+  config:
+    | {
+        readonly remoteExecutionMode?: string | undefined;
+        readonly remoteWorkspaceUrl?: string | undefined;
+      }
+    | null
+    | undefined,
+): RemoteExecutionMode {
+  if (config?.remoteExecutionMode === "local") return "local";
+  if (config?.remoteExecutionMode === "remote") return "remote";
+  return typeof config?.remoteWorkspaceUrl === "string" &&
+    config.remoteWorkspaceUrl.trim().length > 0
+    ? "remote"
+    : "local";
+}
+
+const remoteExecutionFieldVisibility = {
+  field: "remoteExecutionMode",
+  values: ["remote"],
+} satisfies ProviderSettingsFormAnnotation["visibleWhen"];
+
+const RemoteExecutionModeField = Schema.Literals(["", "local", "remote"]).pipe(
+  Schema.withDecodingDefault(Effect.succeed("" as const)),
+  Schema.annotateKey({
+    title: "Execution mode",
+    description:
+      "Choose whether this provider runs via the local CLI on this machine or connects to a Remote Workspace Host.",
+    providerSettingsForm: {
+      control: "select",
+      options: REMOTE_EXECUTION_MODES,
+      clearWhenEmpty: "persist",
+    },
+  }),
+);
+
+const RemoteHostUrlField = TrimmedString.pipe(
+  Schema.withDecodingDefault(Effect.succeed("")),
+  Schema.annotateKey({
+    title: "Remote host URL",
+    description:
+      "HTTPS or WSS address of your Remote Workspace Host or TLS relay. You can also manage all engines together in the Remote Workspace Host section above.",
+    providerSettingsForm: {
+      placeholder: "https://your-host.example.com:52018",
+      clearWhenEmpty: "omit",
+      visibleWhen: remoteExecutionFieldVisibility,
+    },
+  }),
+);
+
+const RemoteDeviceIdField = TrimmedString.pipe(
+  Schema.withDecodingDefault(Effect.succeed("")),
+  Schema.annotateKey({
+    title: "Device identifier",
+    description:
+      "Optional. Leave empty to use this machine's auto-generated persistent ID so multiple computers can share one t3sk_ API key simultaneously. Set manually only for a custom label or legacy device binding.",
+    providerSettingsForm: {
+      placeholder: "Auto-generated per device",
+      clearWhenEmpty: "omit",
+      visibleWhen: remoteExecutionFieldVisibility,
+    },
+  }),
+);
+
+const RemoteAccountIdField = TrimmedString.pipe(
+  Schema.withDecodingDefault(Effect.succeed("")),
+  Schema.annotateKey({
+    title: "Remote account ID",
+    description:
+      "Optional account profile on your Remote Workspace Host (e.g. default, work, pro2). Leave empty to use the host's default account for this engine.",
+    providerSettingsForm: {
+      placeholder: "default",
+      clearWhenEmpty: "omit",
+      visibleWhen: remoteExecutionFieldVisibility,
+    },
+  }),
+);
+
+const RemoteAccessKeyField = SettingsSecretValue.pipe(
+  secretSetting,
+  Schema.withDecodingDefault(Effect.succeed("")),
+  Schema.annotateKey({
+    title: "Remote API key",
+    description:
+      "Standard multi-device API key (t3sk_...) issued in the Host Admin Console, or a legacy device key (t3k_...).",
+    providerSettingsForm: {
+      control: "password",
+      placeholder: "t3sk_...",
+      clearWhenEmpty: "omit",
+      visibleWhen: remoteExecutionFieldVisibility,
+    },
+  }),
+);
+
 export const CodexSettings = makeProviderSettingsSchema(
   {
     setupMode: Schema.optionalKey(Schema.Literals(["managed", "existing"])).pipe(
@@ -824,13 +956,28 @@ export const CodexSettings = makeProviderSettingsSchema(
         description: "Additional CLI arguments passed to codex app-server on session start.",
       }),
     ),
+    remoteExecutionMode: RemoteExecutionModeField,
+    remoteWorkspaceUrl: RemoteHostUrlField,
+    remotePairingToken: RemoteAccessKeyField,
+    remoteDeviceId: RemoteDeviceIdField,
+    remoteAccountId: RemoteAccountIdField,
     customModels: Schema.Array(CustomModelSetting).pipe(
       Schema.withDecodingDefault(Effect.succeed([])),
       Schema.annotateKey({ providerSettingsForm: { hidden: true } }),
     ),
   },
   {
-    order: ["binaryPath", "homePath", "shadowHomePath", "launchArgs"],
+    order: [
+      "binaryPath",
+      "homePath",
+      "shadowHomePath",
+      "launchArgs",
+      "remoteExecutionMode",
+      "remoteWorkspaceUrl",
+      "remotePairingToken",
+      "remoteDeviceId",
+      "remoteAccountId",
+    ],
   },
 );
 export type CodexSettings = typeof CodexSettings.Type;
@@ -921,9 +1068,25 @@ export const ClaudeSettings = makeProviderSettingsSchema(
         },
       }),
     ),
+    remoteExecutionMode: RemoteExecutionModeField,
+    remoteWorkspaceUrl: RemoteHostUrlField,
+    remotePairingToken: RemoteAccessKeyField,
+    remoteDeviceId: RemoteDeviceIdField,
+    remoteAccountId: RemoteAccountIdField,
   },
   {
-    order: ["binaryPath", "homePath", "autoCompactWindow", "idleCompaction", "launchArgs"],
+    order: [
+      "binaryPath",
+      "homePath",
+      "autoCompactWindow",
+      "idleCompaction",
+      "launchArgs",
+      "remoteExecutionMode",
+      "remoteWorkspaceUrl",
+      "remotePairingToken",
+      "remoteDeviceId",
+      "remoteAccountId",
+    ],
   },
 );
 export type ClaudeSettings = typeof ClaudeSettings.Type;
@@ -1009,12 +1172,30 @@ export const AntigravitySettings = makeProviderSettingsSchema(
         providerSettingsForm: { placeholder: "Automatic", clearWhenEmpty: "persist" },
       }),
     ),
+    remoteExecutionMode: RemoteExecutionModeField,
+    remoteWorkspaceUrl: RemoteHostUrlField,
+    remotePairingToken: RemoteAccessKeyField,
+    remoteDeviceId: RemoteDeviceIdField,
+    remoteAccountId: RemoteAccountIdField,
     customModels: Schema.Array(CustomModelSetting).pipe(
       Schema.withDecodingDefault(Effect.succeed([])),
       Schema.annotateKey({ providerSettingsForm: { hidden: true } }),
     ),
   },
-  { order: ["authMethod", "apiKey", "gcpProject", "gcpLocation", "binaryPath"] },
+  {
+    order: [
+      "authMethod",
+      "apiKey",
+      "gcpProject",
+      "gcpLocation",
+      "binaryPath",
+      "remoteExecutionMode",
+      "remoteWorkspaceUrl",
+      "remotePairingToken",
+      "remoteDeviceId",
+      "remoteAccountId",
+    ],
+  },
 );
 export type AntigravitySettings = typeof AntigravitySettings.Type;
 
@@ -1505,10 +1686,10 @@ export const ServerSettings = Schema.Struct({
   ),
   agentFeedback: Schema.Struct({
     mode: AgentFeedbackMode.pipe(
-      Schema.withDecodingDefaultKey(Effect.succeed("on-request" as const)),
+      Schema.withDecodingDefaultKey(Effect.succeed("off" as const)),
     ),
   }).pipe(Schema.withDecodingDefault(Effect.succeed({}))),
-  enableProviderUpdateChecks: Schema.Boolean.pipe(Schema.withDecodingDefault(Effect.succeed(true))),
+  enableProviderUpdateChecks: Schema.Boolean.pipe(Schema.withDecodingDefault(Effect.succeed(false))),
   autoUpdateProviders: Schema.Boolean.pipe(Schema.withDecodingDefault(Effect.succeed(false))),
   continueThreadsAfterServerUpdate: Schema.Boolean.pipe(
     Schema.withDecodingDefault(Effect.succeed(true)),
@@ -1521,6 +1702,26 @@ export const ServerSettings = Schema.Struct({
   ),
 
   enableAgentBrowserAccess: Schema.Boolean.pipe(Schema.withDecodingDefault(Effect.succeed(true))),
+  /** Controls whether remote engines follow the thread's permission mode for full-disk access or stay locked inside the project directory. */
+  remoteWorkspaceFilesystemScope: RemoteWorkspaceFilesystemScope.pipe(
+    Schema.withDecodingDefault(Effect.succeed("follow-runtime-mode" as const)),
+  ),
+  /** Per-machine private local MCP servers (HTTP/SSE or Stdio) bridged over the encrypted remote workspace tunnel. */
+  remoteLocalMcpServers: Schema.Array(RemoteLocalMcpServerConfig).pipe(
+    Schema.withDecodingDefault(Effect.succeed([])),
+  ),
+  /** Automatically back up local statev2.sqlite to the configured Remote Workspace Host when database changes are detected. */
+  remoteCloudAutoBackupEnabled: Schema.Boolean.pipe(
+    Schema.withDecodingDefault(Effect.succeed(false)),
+  ),
+  /** Minimum interval in minutes between automatic cloud backups (5 - 1440). */
+  remoteCloudAutoBackupIntervalMinutes: Schema.Int.check(
+    Schema.isBetween({ minimum: 5, maximum: 1440 }),
+  ).pipe(Schema.withDecodingDefault(Effect.succeed(30))),
+  /** Number of automatic cloud backups retained before older [auto] snapshots are pruned (1 - 30). */
+  remoteCloudAutoBackupKeepCount: Schema.Int.check(
+    Schema.isBetween({ minimum: 1, maximum: 30 }),
+  ).pipe(Schema.withDecodingDefault(Effect.succeed(10))),
   /** Lets clients reach this machine's loopback ports over `/api/preview/tunnel`. */
   enablePreviewTunnel: Schema.Boolean.pipe(Schema.withDecodingDefault(Effect.succeed(true))),
   cloudSpeechCredentials: CloudSpeechCredentials.pipe(
@@ -2333,6 +2534,15 @@ export const ServerSettingsPatch = Schema.Struct({
   keepAwakeWhileAgentsWork: Schema.optionalKey(Schema.Boolean),
   requireConnectDeviceApproval: Schema.optionalKey(Schema.Boolean),
   enableAgentBrowserAccess: Schema.optionalKey(Schema.Boolean),
+  remoteWorkspaceFilesystemScope: Schema.optionalKey(RemoteWorkspaceFilesystemScope),
+  remoteLocalMcpServers: Schema.optionalKey(Schema.Array(RemoteLocalMcpServerConfig)),
+  remoteCloudAutoBackupEnabled: Schema.optionalKey(Schema.Boolean),
+  remoteCloudAutoBackupIntervalMinutes: Schema.optionalKey(
+    Schema.Int.check(Schema.isBetween({ minimum: 5, maximum: 1440 })),
+  ),
+  remoteCloudAutoBackupKeepCount: Schema.optionalKey(
+    Schema.Int.check(Schema.isBetween({ minimum: 1, maximum: 30 })),
+  ),
   enablePreviewTunnel: Schema.optionalKey(Schema.Boolean),
   cloudSpeechCredentials: Schema.optionalKey(
     Schema.Struct({

@@ -182,6 +182,8 @@ export interface ClaudeAgentSdkQueryOpenInput {
   readonly options: ClaudeAgentSdkQueryOptions;
   readonly threadId: ThreadId;
   readonly providerSessionId: OrchestrationV2ProviderSession["id"];
+  /** Remote Claude settings when running against a Remote Workspace Host (routes history ops to Host). */
+  readonly remoteClaude?: ClaudeSettings | undefined;
   /** Reports the step the CLI is on before the turn can start, such as `mcp`; `undefined` ends it. */
   readonly onStartupPhase?: (phase: string | undefined) => Effect.Effect<void>;
 }
@@ -277,6 +279,7 @@ export interface ClaudeAgentSdkSessionForkInput {
   readonly environment: NodeJS.ProcessEnv;
   readonly threadId: ThreadId;
   readonly providerSessionId: OrchestrationV2ProviderSession["id"];
+  readonly remoteClaude?: ClaudeSettings | undefined;
 }
 
 export interface ClaudeAgentSdkSubagentLookupInput {
@@ -286,6 +289,7 @@ export interface ClaudeAgentSdkSubagentLookupInput {
   readonly environment: NodeJS.ProcessEnv;
   readonly threadId: ThreadId;
   readonly providerSessionId: OrchestrationV2ProviderSession["id"];
+  readonly remoteClaude?: ClaudeSettings | undefined;
 }
 
 export interface ClaudeAgentSdkQueryRunnerShape {

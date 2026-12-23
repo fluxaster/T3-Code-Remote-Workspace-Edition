@@ -290,6 +290,8 @@ export const lintIgnorePatterns = [
   "apps/mobile/android/**",
   "apps/mobile/ios/**",
   "apps/mobile/uniwind-types.d.ts",
+  // Standalone zero-Effect Node.js runtime package (validated independently via tsc + Vitest).
+  "packages/remote-workspace/**",
   // These re-export nitrogen output, which exists only after a native prepare.
   "apps/mobile-nitro/Modules/**/*.nitro.ts",
 ];

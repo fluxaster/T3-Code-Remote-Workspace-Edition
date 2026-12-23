@@ -1,6 +1,7 @@
 import { useAtomValue } from "@effect/atom-react";
 import {
   AuthProvidersManageScope,
+  resolveProviderRemoteExecutionMode,
   type EnvironmentId,
   type ProviderInstanceId,
   type ServerProvider,
@@ -22,7 +23,10 @@ import { groupBy } from "effect/Array";
 import * as Schema from "effect/Schema";
 import { msg, part, plural, useGT, useMessages } from "gt-react";
 import { ChevronDownIcon, TrendingUpIcon } from "lucide-react";
-import { useRef, useState, type ReactNode, type RefObject } from "react";
+import { useEffect, useRef, useState, type ReactNode, type RefObject } from "react";
+
+import { readDesktopPrimaryBearerToken } from "../../environments/primary/desktopAuth";
+import { resolvePrimaryEnvironmentHttpUrl } from "../../environments/primary/target";
 
 import { useLocalStorage } from "../../hooks/useLocalStorage";
 import { useClientSettings, usePrimarySettings } from "../../hooks/useSettings";
@@ -67,11 +71,69 @@ const PACE_LABEL: Record<LimitPace, string> = {
   under: msg("Under pace"),
 };
 
+export interface ThreadDetailsTelemetry {
+  readonly isWorking: boolean;
+  readonly workStartedAtMs: number | null;
+  readonly latestTurnId?: string | null | undefined;
+  readonly latestTurnOutputTokens: number | null;
+  readonly latestTurnDurationMs: number | null;
+}
+
 export interface ThreadDetailsUsageInput {
   readonly providerInstanceId: ProviderInstanceId | null;
   readonly model: string | null;
   readonly sources: UsageLimitSourceSnapshots;
   readonly contextWindow: ContextWindowSnapshot | null;
+  readonly telemetry?: ThreadDetailsTelemetry | null | undefined;
+}
+
+/** Matches Host `adminStore.getKeyQuotaTelemetry()` / `RemoteQuotaTelemetry` contract exactly (Fixes P0-07!) */
+interface RemoteHostQuotaSnapshot {
+  readonly keyId: string;
+  readonly keyName: string;
+  readonly enforceQuotas: boolean;
+  readonly todayTokens: number;
+  readonly todayRequests: number;
+  readonly monthTokens: number;
+  readonly monthRequests: number;
+  readonly dailyTokenLimit: number;
+  readonly monthlyTokenLimit: number;
+  readonly maxConcurrentSessions: number;
+  readonly activeSessions: number;
+  readonly globalTodayTokens: number;
+  readonly globalMonthTokens: number;
+  readonly globalDailyTokenLimit: number;
+  readonly globalMonthlyTokenLimit: number;
+  readonly avgTokensPerSec: number;
+  readonly lastTurnTps: number;
+  /** Already in 0..100 percentage units from Host! */
+  readonly cacheHitRate: number;
+  readonly lastTurnCacheHitRate: number;
+}
+
+interface RemoteQuotaApiResponse {
+  readonly ok: boolean;
+  readonly configured?: boolean;
+  readonly quota?: RemoteHostQuotaSnapshot | null;
+}
+
+async function fetchLocalRemoteQuota(
+  instanceId: ProviderInstanceId | null,
+): Promise<RemoteHostQuotaSnapshot | null> {
+  const qs = instanceId ? `?instanceId=${encodeURIComponent(String(instanceId))}` : "";
+  const url = resolvePrimaryEnvironmentHttpUrl(`/api/remote-sync/quota${qs}`);
+  const bearer = await readDesktopPrimaryBearerToken().catch(() => null);
+  const headers: Record<string, string> = {};
+  if (bearer) headers.Authorization = `Bearer ${bearer}`;
+  const resp = await fetch(url, {
+    method: "GET",
+    headers,
+    credentials: bearer ? "omit" : "include",
+  });
+  if (!resp.ok) return null;
+  const data = (await resp.json().catch(() => null)) as RemoteQuotaApiResponse | null;
+  if (!data?.ok || !data.configured || !data.quota) return null;
+  return data.quota;
 }
 
 export type UsageTone = "error" | "warning" | null;
@@ -91,6 +153,7 @@ export function ThreadDetailsUsage({
   providerInstanceId,
   model,
   sources,
+  telemetry,
   cwd,
 }: Omit<ThreadDetailsUsageInput, "contextWindow"> & {
   readonly environmentId: EnvironmentId;
@@ -98,10 +161,12 @@ export function ThreadDetailsUsage({
 }) {
   const gt = useGT();
   const m = useMessages();
+  const locale = useFormattingLocale();
   const providers = resolveProvidersForCwd(
     useAtomValue(serverEnvironment.providersValueAtom(environmentId)) ?? EMPTY_SERVER_PROVIDERS,
     cwd,
   );
+  const providerInstances = usePrimarySettings((settings) => settings.providerInstances);
   const showUsed = useClientSettings((settings) => settings.usageLimitsShowUsed);
   const limitsRef = useRef<HTMLDivElement>(null);
   const nowMinute = useNowMinute();
@@ -110,6 +175,70 @@ export function ThreadDetailsUsage({
   const quotas = resolveThreadHttpQuotas(providerInstanceId, sources);
 
   const provider = providers.find((entry) => entry.instanceId === providerInstanceId);
+  const activeInstanceConfig =
+    providerInstanceId && providerInstances
+      ? (providerInstances[providerInstanceId]?.config as
+          | { remoteExecutionMode?: string; remoteWorkspaceUrl?: string }
+          | undefined)
+      : undefined;
+  const isRemoteProvider =
+    resolveProviderRemoteExecutionMode(activeInstanceConfig) === "remote" ||
+    provider?.version === "remote" ||
+    (provider?.auth?.label?.toLowerCase().includes("remote") ?? false);
+  const [remoteQuotaState, setRemoteQuotaState] = useState<{
+    readonly instanceId: ProviderInstanceId | null;
+    readonly quota: RemoteHostQuotaSnapshot;
+    readonly updatedAtMs: number;
+    readonly stale: boolean;
+  } | null>(null);
+  const isWorking = telemetry?.isWorking ?? false;
+
+  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- Fetches live Remote Workspace Host API-key quota telemetry scoped to the active provider instance.
+  useEffect(() => {
+    if (!isRemoteProvider) return;
+    const refreshBucket = `${isWorking ? "live" : "idle"}:${nowMinute}`;
+    let cancelled = false;
+    void fetchLocalRemoteQuota(providerInstanceId)
+      .then((q) => {
+        if (cancelled || !refreshBucket) return;
+        if (q) {
+          setRemoteQuotaState({
+            instanceId: providerInstanceId,
+            quota: q,
+            updatedAtMs: Date.now(),
+            stale: false,
+          });
+        } else {
+          // P2-02: Mark previously cached quota snapshot as stale when a refresh returns empty/failed
+          setRemoteQuotaState((prev) =>
+            prev && prev.instanceId === providerInstanceId ? { ...prev, stale: true } : prev,
+          );
+        }
+      })
+      .catch(() => {
+        if (!cancelled) {
+          setRemoteQuotaState((prev) =>
+            prev && prev.instanceId === providerInstanceId ? { ...prev, stale: true } : prev,
+          );
+        }
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [isRemoteProvider, providerInstanceId, isWorking, nowMinute]);
+
+  const remoteQuotaEntry =
+    isRemoteProvider && remoteQuotaState?.instanceId === providerInstanceId
+      ? remoteQuotaState
+      : null;
+  const remoteQuota = remoteQuotaEntry?.quota ?? null;
+  const remoteQuotaStale = remoteQuotaEntry?.stale === true;
+  const remoteQuotaUpdatedLabel = remoteQuotaEntry
+    ? new Date(remoteQuotaEntry.updatedAtMs).toLocaleTimeString(locale, {
+        hour: "2-digit",
+        minute: "2-digit",
+      })
+    : null;
   const limits = resolved?.kind === "instance" ? resolved.limits : undefined;
   const notice = limits && limitsNotice(limits, m);
   const windows =
@@ -155,7 +284,35 @@ export function ThreadDetailsUsage({
     ]);
   }
   const collapsed = collapsedGroups(saved);
-  if (!resolved && quotas.length === 0) return null;
+  if (!resolved && quotas.length === 0 && !remoteQuota) return null;
+
+  const todayTokens = Number(remoteQuota?.todayTokens ?? 0) || 0;
+  const monthTokens = Number(remoteQuota?.monthTokens ?? 0) || 0;
+  const todayRequests = Number(remoteQuota?.todayRequests ?? 0) || 0;
+  const monthRequests = Number(remoteQuota?.monthRequests ?? 0) || 0;
+  const dailyTokenLimit = Number(remoteQuota?.dailyTokenLimit ?? 0) || 0;
+  const monthlyTokenLimit = Number(remoteQuota?.monthlyTokenLimit ?? 0) || 0;
+  const activeSessions = Number(remoteQuota?.activeSessions ?? 0) || 0;
+  const maxConcurrentSessions = Number(remoteQuota?.maxConcurrentSessions ?? 0) || 0;
+  const hostAvgTps =
+    typeof remoteQuota?.avgTokensPerSec === "number" && remoteQuota.avgTokensPerSec > 0
+      ? remoteQuota.avgTokensPerSec
+      : null;
+  const hostCacheHitPct =
+    typeof remoteQuota?.cacheHitRate === "number" && Number.isFinite(remoteQuota.cacheHitRate)
+      ? Math.max(0, Math.min(100, Math.round(remoteQuota.cacheHitRate)))
+      : null;
+
+  const dailyPct =
+    remoteQuota && dailyTokenLimit > 0
+      ? Math.round(Math.min(100, (todayTokens / dailyTokenLimit) * 100))
+      : null;
+  const monthlyPct =
+    remoteQuota && monthlyTokenLimit > 0
+      ? Math.round(Math.min(100, (monthTokens / monthlyTokenLimit) * 100))
+      : null;
+  const quotaTone = (pct: number | null): UsageTone =>
+    pct === null ? null : pct >= 90 ? "error" : pct >= 80 ? "warning" : null;
 
   return (
     <ThreadDetailsSection
@@ -292,6 +449,76 @@ export function ThreadDetailsUsage({
             </Collapsible>
           );
         })}
+        {remoteQuota ? (
+          <>
+            <UsageRow
+              label={gt`Daily quota`}
+              fill={dailyPct}
+              tone={quotaTone(dailyPct)}
+              muted={dailyPct === null}
+              value={
+                dailyPct !== null
+                  ? `${dailyPct}% · ${formatContextWindowTokens(todayTokens, locale)}/${formatContextWindowTokens(dailyTokenLimit, locale)}`
+                  : `${formatContextWindowTokens(todayTokens, locale)} · ${gt`Unlimited`}`
+              }
+              tooltip={
+                <>
+                  <span className="text-foreground">
+                    {gt`Remote Key: ${{ keyName: remoteQuota.keyName }}`}
+                  </span>
+                  <span className="text-muted-foreground">
+                    {dailyTokenLimit > 0
+                      ? gt`Today: ${{ used: todayTokens.toLocaleString(locale) }} / ${{ limit: dailyTokenLimit.toLocaleString(locale) }} tokens (${{ reqs: todayRequests }} reqs)`
+                      : gt`Today: ${{ used: todayTokens.toLocaleString(locale) }} tokens (${{ reqs: todayRequests }} reqs · Unlimited)`}
+                  </span>
+                  <span className="text-muted-foreground">
+                    {maxConcurrentSessions > 0
+                      ? gt`Concurrency: ${{ active: activeSessions }} / ${{ max: maxConcurrentSessions }}`
+                      : gt`Active sessions: ${{ active: activeSessions }}`}
+                  </span>
+                  {hostAvgTps !== null ? (
+                    <span className="text-muted-foreground">
+                      {gt`Host 24h avg speed: ${{ speed: hostAvgTps.toFixed(1) }} tok/s`}
+                    </span>
+                  ) : null}
+                  {remoteQuotaUpdatedLabel ? (
+                    <span className="text-muted-foreground">
+                      {remoteQuotaStale ? `⚠ ${remoteQuotaUpdatedLabel}` : remoteQuotaUpdatedLabel}
+                    </span>
+                  ) : null}
+                </>
+              }
+            />
+            <UsageRow
+              label={gt`Monthly quota`}
+              fill={monthlyPct}
+              tone={quotaTone(monthlyPct)}
+              muted={monthlyPct === null}
+              value={
+                monthlyPct !== null
+                  ? `${monthlyPct}% · ${formatContextWindowTokens(monthTokens, locale)}/${formatContextWindowTokens(monthlyTokenLimit, locale)}`
+                  : `${formatContextWindowTokens(monthTokens, locale)} · ${gt`Unlimited`}`
+              }
+              tooltip={
+                <>
+                  <span className="text-foreground">
+                    {gt`Remote Key: ${{ keyName: remoteQuota.keyName }}`}
+                  </span>
+                  <span className="text-muted-foreground">
+                    {monthlyTokenLimit > 0
+                      ? gt`This month: ${{ used: monthTokens.toLocaleString(locale) }} / ${{ limit: monthlyTokenLimit.toLocaleString(locale) }} tokens (${{ reqs: monthRequests }} reqs)`
+                      : gt`This month: ${{ used: monthTokens.toLocaleString(locale) }} tokens (${{ reqs: monthRequests }} reqs · Unlimited)`}
+                  </span>
+                  {hostCacheHitPct !== null ? (
+                    <span className="text-muted-foreground">
+                      {gt`Host 24h cache hit: ${{ pct: hostCacheHitPct }}%`}
+                    </span>
+                  ) : null}
+                </>
+              }
+            />
+          </>
+        ) : null}
       </div>
     </ThreadDetailsSection>
   );
@@ -345,8 +572,14 @@ function UsageAccessRow({
   );
 }
 
-/** The thread's context window. The bar fills as context is used; the tick marks auto-compaction. */
-export function ThreadDetailsContext({ usage }: { readonly usage: ContextWindowSnapshot }) {
+/** The thread's context window, cache hit ratio, and live token throughput. */
+export function ThreadDetailsContext({
+  usage,
+  telemetry,
+}: {
+  readonly usage: ContextWindowSnapshot;
+  readonly telemetry?: ThreadDetailsTelemetry | null | undefined;
+}) {
   const maxTokens = usage.maxTokens != null && usage.maxTokens > 0 ? usage.maxTokens : null;
   const used =
     maxTokens !== null && usage.usedPercentage !== null
@@ -362,6 +595,58 @@ export function ThreadDetailsContext({ usage }: { readonly usage: ContextWindowS
   const m = useMessages();
   const locale = useFormattingLocale();
   const usedTokens = formatContextWindowTokens(usage.usedTokens, locale);
+
+  // Cache hit ratio (handles both Codex inclusive inputTokens & Claude additive cached tokens safely)
+  const hasCacheData =
+    (inputTokens !== null && inputTokens > 0) ||
+    (cachedInputTokens !== null && cachedInputTokens > 0);
+  const cacheHitDenom = hasCacheData ? Math.max(inputTokens ?? 0, cachedInputTokens ?? 0) : 0;
+  const cacheHitPct =
+    cacheHitDenom > 0
+      ? Math.round(Math.min(100, ((cachedInputTokens ?? 0) / cacheHitDenom) * 100))
+      : null;
+
+  // Live & settled output token throughput (tok/s), React Compiler safe (no ref reads or Date.now() during render)
+  const isWorking = telemetry?.isWorking ?? false;
+  const workStartedAtMs = telemetry?.workStartedAtMs ?? null;
+  // P2-01: When working, ONLY use latestTurnOutputTokens from the active turn (never fall back to previous turn's contextWindow.outputTokens!)
+  const trackedOutput = isWorking
+    ? (telemetry?.latestTurnOutputTokens ?? null)
+    : (telemetry?.latestTurnOutputTokens ?? outputTokens);
+  const turnKey = `${telemetry?.latestTurnId ?? "none"}:${String(workStartedAtMs ?? usage.updatedAt)}`;
+  const [liveSample, setLiveSample] = useState<{
+    readonly turnKey: string;
+    readonly tokPerSec: number | null;
+  } | null>(null);
+
+  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- Samples live token output rate on a 500ms interval while streaming.
+  useEffect(() => {
+    if (!isWorking || trackedOutput === null || trackedOutput <= 0) return;
+    const sample = () => {
+      const nowMs = Date.now();
+      const startMs = workStartedAtMs !== null && workStartedAtMs < nowMs ? workStartedAtMs : nowMs;
+      const elapsedSec = Math.max(0.5, (nowMs - startMs) / 1000);
+      const rate = Math.min(Math.max(trackedOutput / elapsedSec, 0.1), 5000);
+      setLiveSample({ turnKey, tokPerSec: rate });
+    };
+    const timer = window.setInterval(sample, 500);
+    return () => window.clearInterval(timer);
+  }, [isWorking, trackedOutput, turnKey, workStartedAtMs]);
+
+  const settledDurationMs = telemetry?.latestTurnDurationMs ?? null;
+  const liveTokPerSec: number | null =
+    trackedOutput === null || trackedOutput <= 0
+      ? null
+      : isWorking
+        ? liveSample?.turnKey === turnKey
+          ? liveSample.tokPerSec
+          : null
+        : settledDurationMs !== null && settledDurationMs >= 150
+          ? Math.min(trackedOutput / (settledDurationMs / 1000), 5000)
+          : liveSample?.turnKey === turnKey
+            ? liveSample.tokPerSec
+            : null;
+
   return (
     <ThreadDetailsSection
       headingId="thread-details-context-heading"
@@ -369,7 +654,7 @@ export function ThreadDetailsContext({ usage }: { readonly usage: ContextWindowS
       showHeading={false}
       data-thread-details-compact-rows
     >
-      <div className="grid grid-cols-[auto_minmax(3rem,1fr)_auto] gap-x-3 text-xs">
+      <div className="grid grid-cols-[auto_minmax(3rem,1fr)_auto] gap-x-3 gap-y-0.5 text-xs">
         <UsageRow
           label={gt({ context: "context window row label" })`Context`}
           fill={used}
@@ -377,9 +662,11 @@ export function ThreadDetailsContext({ usage }: { readonly usage: ContextWindowS
           tick={tick}
           muted
           value={
-            maxTokens !== null
-              ? `${usedTokens} / ${formatContextWindowTokens(maxTokens, locale)}`
-              : usedTokens
+            maxTokens !== null && used !== null
+              ? `${used}% · ${usedTokens}/${formatContextWindowTokens(maxTokens, locale)}`
+              : maxTokens !== null
+                ? `${usedTokens} / ${formatContextWindowTokens(maxTokens, locale)}`
+                : usedTokens
           }
           ariaValue={used !== null ? gt`${{ used }}% used` : gt`${{ usedTokens }} tokens used`}
           tooltip={
@@ -414,6 +701,51 @@ export function ThreadDetailsContext({ usage }: { readonly usage: ContextWindowS
             </>
           }
         />
+        {cacheHitPct !== null ? (
+          <UsageRow
+            label={gt`Cache hit`}
+            fill={cacheHitPct}
+            tone={null}
+            muted
+            value={`${cacheHitPct}% · ${formatContextWindowTokens(cachedInputTokens ?? 0, locale)}`}
+            ariaValue={gt`${{ pct: cacheHitPct }}% cache hit`}
+            tooltip={
+              <>
+                <span className="text-foreground">
+                  {gt`Prompt cache hit: ${{ pct: cacheHitPct }}%`}
+                </span>
+                <span className="text-muted-foreground">
+                  {gt`${{ cached: (cachedInputTokens ?? 0).toLocaleString(locale) }} cached of ${{ input: cacheHitDenom.toLocaleString(locale) }} input tokens`}
+                </span>
+              </>
+            }
+          />
+        ) : null}
+        {liveTokPerSec !== null || isWorking ? (
+          <UsageRow
+            label={gt`Token speed`}
+            fill={null}
+            tone={null}
+            muted
+            value={
+              liveTokPerSec !== null
+                ? `${liveTokPerSec >= 100 ? Math.round(liveTokPerSec) : liveTokPerSec.toFixed(1)} tok/s`
+                : gt`Streaming...`
+            }
+            tooltip={
+              <>
+                <span className="text-foreground">
+                  {isWorking ? gt`Live generation speed` : gt`Last turn generation speed`}
+                </span>
+                {trackedOutput !== null ? (
+                  <span className="text-muted-foreground">
+                    {gt`Output: ${{ tokens: trackedOutput.toLocaleString(locale) }} tokens`}
+                  </span>
+                ) : null}
+              </>
+            }
+          />
+        ) : null}
       </div>
     </ThreadDetailsSection>
   );

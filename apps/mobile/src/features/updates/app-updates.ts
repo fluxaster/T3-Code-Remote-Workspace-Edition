@@ -507,25 +507,9 @@ function shouldRecheckAppUpdateOnForeground(
  * from a long stay in the background.
  */
 export function installAppUpdateChecks(
-  client: AppUpdateClient = Updates,
-  deferral: AppUpdateDeferral = appUpdateDeferral,
+  _client: AppUpdateClient = Updates,
+  _deferral: AppUpdateDeferral = appUpdateDeferral,
 ): () => void {
-  if (!isAppUpdateCheckAvailable(client)) return () => undefined;
-  void runAppUpdateCheck({ client, deferral });
-  let backgroundedAtMs: number | null = null;
-  const subscription = AppState.addEventListener("change", (state) => {
-    if (state === "background") {
-      backgroundedAtMs = Date.now();
-      return;
-    }
-    if (state !== "active") return;
-    const shouldCheck = shouldRecheckAppUpdateOnForeground(
-      backgroundedAtMs,
-      Date.now(),
-      deferral.pendingInstall,
-    );
-    backgroundedAtMs = null;
-    if (shouldCheck) void runAppUpdateCheck({ client, deferral });
-  });
-  return () => subscription.remove();
+  // Automatic mobile OTA update checks are disabled in T3 Code Remote Workspace Edition.
+  return () => undefined;
 }

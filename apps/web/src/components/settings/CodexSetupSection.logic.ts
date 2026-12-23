@@ -1,10 +1,23 @@
-import type {
-  ChatGptHandoffState,
-  ProviderAuthState,
-  ProviderInstallState,
+import {
+  resolveProviderRemoteExecutionMode,
+  type ChatGptHandoffState,
+  type ProviderAuthState,
+  type ProviderInstallState,
 } from "@t3tools/contracts";
 
 export function readCodexSetupMode(config: unknown): "managed" | "existing" {
+  if (
+    config !== null &&
+    typeof config === "object" &&
+    resolveProviderRemoteExecutionMode(
+      config as { remoteExecutionMode?: string; remoteWorkspaceUrl?: string },
+    ) === "remote" &&
+    "remoteWorkspaceUrl" in config &&
+    typeof config.remoteWorkspaceUrl === "string" &&
+    config.remoteWorkspaceUrl.trim().length > 0
+  ) {
+    return "existing";
+  }
   return config !== null &&
     typeof config === "object" &&
     "setupMode" in config &&

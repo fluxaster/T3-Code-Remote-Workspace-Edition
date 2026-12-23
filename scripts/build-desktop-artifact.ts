@@ -3373,6 +3373,8 @@ const countPayloadFiles = Effect.fn("desktopArtifact.countPayloadFiles")(functio
       const entryPath = path.join(directory, name);
       const kind = yield* resolveEntryType(fs, entryPath, type);
       if (kind === "Directory") {
+        // V8 prepared bytecode cache (`resources/server-compile-cache`) intentionally contains ~250 small cache shards when built natively on Windows.
+        if (name === "server-compile-cache") continue;
         pendingDirectories.push(entryPath);
       } else if (kind === "File") {
         count += 1;

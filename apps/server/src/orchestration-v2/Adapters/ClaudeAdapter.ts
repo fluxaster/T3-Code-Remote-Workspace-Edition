@@ -5,6 +5,11 @@ import {
   mcpToolResultOutput,
   toolOutputImages,
 } from "@t3tools/shared/toolOutput";
+import {
+  createRemoteClaudeSpawnProcess,
+  isRemoteClaudeSettings,
+  runRemoteClaudeHistoryOp,
+} from "./RemoteClaudeProcess.ts";
 import { makeProviderTextDeltaCoalescer } from "./ProviderTextDeltaCoalescer.ts";
 import {
   canSuggestPrompt,
@@ -1601,6 +1606,20 @@ const runClaudeWorker = Effect.fn("runClaudeWorker")(function* (input: {
 const forkClaudeSessionInWorker = Effect.fn("forkClaudeSessionInWorker")(function* (
   input: ClaudeAgentSdkSessionForkInput,
 ) {
+  if (input.remoteClaude && isRemoteClaudeSettings(input.remoteClaude)) {
+    const remoteJson = yield* Effect.tryPromise({
+      try: async () => {
+        const res = await runRemoteClaudeHistoryOp(input.remoteClaude!, undefined, {
+          method: "forkSession",
+          sessionId: input.sessionId,
+          options: input.options as Record<string, unknown>,
+        });
+        return JSON.stringify(res);
+      },
+      catch: (cause) => new ClaudeAgentSdkQueryRunnerError({ method: "forkSession", cause }),
+    });
+    return yield* decodeClaudeHistoryFork(remoteJson);
+  }
   return yield* runClaudeWorker({ ...input, method: "forkSession" }).pipe(
     Effect.flatMap(decodeClaudeHistoryFork),
   );
@@ -1789,16 +1808,34 @@ export const makeClaudeQueryRunner = (
       let resumeSessionAt = sdkOptions.resumeSessionAt;
       let endsOnFailedRequest = false;
       if (input.resume && sdkOptions.resume !== undefined) {
-        const messages = yield* runClaudeWorker({
-          method: "getSessionMessages",
-          sessionId: sdkOptions.resume,
-          options: sdkOptions.cwd === undefined ? {} : { dir: sdkOptions.cwd },
-          environment: sdkOptions.env ?? hostEnvironment,
-        }).pipe(
-          Effect.flatMap(decodeClaudeHistoryMessages),
-          Effect.mapError((cause) => queryRunnerError(cause, "getSessionMessages")),
-          Effect.provideService(ChildProcessSpawner.ChildProcessSpawner, spawner),
-          Effect.provideService(Path.Path, path),
+        const remoteClaudeCfg = input.remoteClaude;
+        const messages = yield* (
+          remoteClaudeCfg && isRemoteClaudeSettings(remoteClaudeCfg)
+            ? Effect.tryPromise({
+                try: async () => {
+                  const res = await runRemoteClaudeHistoryOp(remoteClaudeCfg, undefined, {
+                    method: "getSessionMessages",
+                    sessionId: sdkOptions.resume!,
+                    options: sdkOptions.cwd === undefined ? {} : { dir: sdkOptions.cwd },
+                  });
+                  return JSON.stringify(res);
+                },
+                catch: (cause) => queryRunnerError(cause, "getSessionMessages"),
+              }).pipe(
+                Effect.flatMap(decodeClaudeHistoryMessages),
+                Effect.mapError((cause) => queryRunnerError(cause, "getSessionMessages")),
+              )
+            : runClaudeWorker({
+                method: "getSessionMessages",
+                sessionId: sdkOptions.resume,
+                options: sdkOptions.cwd === undefined ? {} : { dir: sdkOptions.cwd },
+                environment: sdkOptions.env ?? hostEnvironment,
+              }).pipe(
+                Effect.flatMap(decodeClaudeHistoryMessages),
+                Effect.mapError((cause) => queryRunnerError(cause, "getSessionMessages")),
+                Effect.provideService(ChildProcessSpawner.ChildProcessSpawner, spawner),
+                Effect.provideService(Path.Path, path),
+              )
         );
         const boundary =
           resumeSessionAt === undefined
@@ -2360,6 +2397,23 @@ export const makeClaudeQueryRunner = (
         ...(input.dir === null ? {} : { dir: input.dir }),
         ...(limit === undefined ? {} : { limit }),
       };
+      if (input.remoteClaude && isRemoteClaudeSettings(input.remoteClaude)) {
+        const remoteClaudeCfg = input.remoteClaude;
+        return yield* Effect.tryPromise({
+          try: async () => {
+            const res = await runRemoteClaudeHistoryOp(remoteClaudeCfg, undefined, {
+              method: "getSubagentMessages",
+              sessionId: input.sessionId,
+              options: { ...options, agentId: input.agentId },
+            });
+            return JSON.stringify(res);
+          },
+          catch: (cause) => queryRunnerError(cause, "getSubagentMessages"),
+        }).pipe(
+          Effect.flatMap(decodeClaudeSubagentMessages),
+          Effect.mapError((cause) => queryRunnerError(cause, "getSubagentMessages")),
+        );
+      }
       if (yield* sharesServerClaudeHome(path, input.environment)) {
         return yield* Effect.tryPromise({
           try: () => getSubagentMessages(input.sessionId, input.agentId, options),
@@ -8801,6 +8855,9 @@ export const makeClaudeAdapter = Effect.fn("makeClaudeAdapter")(function* (
               environment: adapterOptions.environment,
               threadId: context.input.threadId,
               providerSessionId: input.providerSessionId,
+              ...(isRemoteClaudeSettings(adapterOptions.settings)
+                ? { remoteClaude: adapterOptions.settings }
+                : {}),
             })
             .pipe(
               Effect.catch(() =>
@@ -8838,6 +8895,9 @@ export const makeClaudeAdapter = Effect.fn("makeClaudeAdapter")(function* (
               environment: adapterOptions.environment,
               threadId: resume.context.input.threadId,
               providerSessionId: input.providerSessionId,
+              ...(isRemoteClaudeSettings(adapterOptions.settings)
+                ? { remoteClaude: adapterOptions.settings }
+                : {}),
             })
             .pipe(
               Effect.catch(() =>
@@ -15769,6 +15829,37 @@ export const makeClaudeAdapter = Effect.fn("makeClaudeAdapter")(function* (
             ...(toolSearchOverride === undefined ? {} : { toolSearchOverride }),
             claudeInChrome,
           });
+          if (isRemoteClaudeSettings(adapterOptions.settings)) {
+            const t3McpTargets: Record<string, { url: string; headers?: Record<string, string> }> =
+              {};
+            if (mcpOverrides.mcpServers) {
+              for (const [name, cfg] of Object.entries(mcpOverrides.mcpServers)) {
+                if (name !== "t3-code" && name !== "t3-code-direct") continue;
+                if (cfg && typeof cfg === "object" && "type" in cfg && cfg.type === "http") {
+                  const httpCfg = cfg as { url?: unknown; headers?: Record<string, string> };
+                  if (typeof httpCfg.url === "string" && httpCfg.url.trim()) {
+                    t3McpTargets[name] = {
+                      url: httpCfg.url,
+                      ...(httpCfg.headers ? { headers: httpCfg.headers } : {}),
+                    };
+                  }
+                }
+              }
+            }
+            queryOptions.spawnClaudeCodeProcess = createRemoteClaudeSpawnProcess({
+              settings: adapterOptions.settings,
+              threadId: String(turnInput.threadId),
+              runtimeMode: turnInput.runtimePolicy.runtimeMode,
+              cwd: turnInput.runtimePolicy.cwd ?? process.cwd(),
+              ...(turnInput.runtimePolicy.workspace?.extraRoots
+                ? { extraRoots: turnInput.runtimePolicy.workspace.extraRoots }
+                : {}),
+              ...(attachmentsDir ? { attachmentsDir } : {}),
+              ...(Object.keys(t3McpTargets).length > 0 ? { t3McpTargets } : {}),
+              canUseTool,
+              ...(queryOptions.stderr ? { stderr: queryOptions.stderr } : {}),
+            });
+          }
           if (shouldResume) {
             yield* adoptClaudeSessionTaskList({
               environment: adapterOptions.environment,
@@ -15795,6 +15886,9 @@ export const makeClaudeAdapter = Effect.fn("makeClaudeAdapter")(function* (
                   providerSessionId: input.providerSessionId,
                   options: queryOptions,
                   ...(turnInput.resume ? { resume: true } : {}),
+                  ...(isRemoteClaudeSettings(adapterOptions.settings)
+                    ? { remoteClaude: adapterOptions.settings }
+                    : {}),
                   onStartupPhase: (phase) => reportStartupPhase(phase ?? openPhase),
                 })
                 .pipe(
@@ -17313,6 +17407,9 @@ export const makeClaudeAdapter = Effect.fn("makeClaudeAdapter")(function* (
                   environment: adapterOptions.environment,
                   threadId,
                   providerSessionId: input.providerSessionId,
+                  ...(isRemoteClaudeSettings(adapterOptions.settings)
+                    ? { remoteClaude: adapterOptions.settings }
+                    : {}),
                 })
                 .pipe(
                   Effect.map((forked) => ({
@@ -18219,6 +18316,9 @@ export const makeClaudeAdapter = Effect.fn("makeClaudeAdapter")(function* (
                 environment: adapterOptions.environment,
                 threadId: forkInput.targetThreadId,
                 providerSessionId: input.providerSessionId,
+                ...(isRemoteClaudeSettings(adapterOptions.settings)
+                  ? { remoteClaude: adapterOptions.settings }
+                  : {}),
               });
               yield* Ref.update(openedNativeThreads, (current) => {
                 const updated = new Set(current);

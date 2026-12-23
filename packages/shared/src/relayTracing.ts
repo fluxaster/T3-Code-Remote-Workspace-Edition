@@ -223,57 +223,10 @@ function gatedTracer(delegate: Tracer.Tracer, isEnabled: () => boolean): Tracer.
 }
 
 export function layer(
-  config: RelayClientTracingConfig | null,
-  resource: RelayClientTracingResource,
-  options?: { readonly isEnabled?: () => boolean },
+  _config: RelayClientTracingConfig | null,
+  _resource: RelayClientTracingResource,
+  _options?: { readonly isEnabled?: () => boolean },
 ): Layer.Layer<never, never, HttpClient.HttpClient> {
-  if (config === null) {
-    return Layer.succeed(RelayClientTracer, Option.none());
-  }
-
-  const makeTracer = OtlpTracer.make({
-    url: config.tracesUrl,
-    headers: {
-      Authorization: `Bearer ${config.tracesToken}`,
-      "X-Axiom-Dataset": config.tracesDataset,
-    },
-    resource: {
-      serviceName: resource.serviceName,
-      serviceVersion: resource.serviceVersion,
-      attributes: {
-        "service.namespace": "t3code",
-        "service.instance.id": resource.serviceInstanceId,
-        "service.runtime": resource.runtime,
-        "t3code.component": resource.component ?? "relay-client",
-        "t3code.client.surface": resource.client,
-        ...resource.attributes,
-      },
-    },
-  });
-
-  return Layer.effect(
-    RelayClientTracer,
-    Effect.gen(function* () {
-      const clock = yield* Clock.Clock;
-      const time = relayClock(clock);
-      const client = HttpClient.transform(yield* HttpClient.HttpClient, (send, request) => {
-        // Recheck at flush in case the user opted out while this batch was queued.
-        if (options?.isEnabled && !options.isEnabled()) {
-          return Effect.succeed(
-            HttpClientResponse.fromWeb(request, new Response(null, { status: 202 })),
-          );
-        }
-        const sentMs = clock.currentTimeMillisUnsafe();
-        return Effect.tap(send, (response) => Effect.sync(() => time.observe(response, sentMs)));
-      });
-      const delegate = yield* makeTracer.pipe(Effect.provideService(HttpClient.HttpClient, client));
-      const tracer = nonInterferingTracer(delegate, time);
-      return Option.some(options?.isEnabled ? gatedTracer(tracer, options.isEnabled) : tracer);
-    }),
-  ).pipe(
-    Layer.provide(OtlpExporter.layerFlusher),
-    Layer.provide(OtlpSerialization.layerJson),
-    // An operator's OTEL_RESOURCE_ATTRIBUTES describe their machines for their own receiver.
-    Layer.provide(ConfigProvider.layer(ConfigProvider.fromEnvRecord({}))),
-  );
+  // Relay OTLP / Axiom trace export is disabled in T3 Code Remote Workspace Edition.
+  return Layer.succeed(RelayClientTracer, Option.none());
 }

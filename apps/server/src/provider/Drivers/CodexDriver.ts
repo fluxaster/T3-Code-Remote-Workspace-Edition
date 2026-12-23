@@ -31,8 +31,23 @@ import { turnScopedSelectionTransition } from "@t3tools/provider-core/server/sel
 import {
   codexViewedIdlePolicy,
   CodexProviderCapabilities,
+  RemoteCodexProviderCapabilities,
   type CodexAdapterDriverEnv,
 } from "../../orchestration-v2/Adapters/CodexAdapterSupport.ts";
+import {
+  isRemoteCodexSettings,
+  normalizeRemoteWorkspaceWsUrlSafe,
+  probeRemoteProviderLimitsSnapshot,
+  RemoteUsageForceRefresh,
+  resolveRemoteCodexConfig,
+} from "../../orchestration-v2/Adapters/RemoteCodexAppServerClient.ts";
+import {
+  discoverLocalCodexSkills,
+  fetchRemoteSharedCatalogForTarget,
+  mapSharedSkillsToProviderSkills,
+  mergeLocalAndSharedSkills,
+} from "../RemoteSkillsCatalog.ts";
+import { makeUnavailableUsageLimits } from "@t3tools/provider-core/server/usageLimits";
 import { ProviderDriverError } from "../Errors.ts";
 import * as ResetCreditCoordinator from "../resetCreditCoordinator.ts";
 import {
@@ -211,7 +226,8 @@ export const CodexDriver: ProviderDriver<
     enabled,
     config,
   }) {
-    if (config.setupMode === "managed")
+    const isRemote = isRemoteCodexSettings(config);
+    if (!isRemote && config.setupMode === "managed")
       return yield* makeManagedCodexProvider({
         instanceId,
         displayName,
@@ -220,6 +236,8 @@ export const CodexDriver: ProviderDriver<
         enabled,
         config,
       });
+    const serverConfig = yield* ServerConfig.ServerConfig;
+    const stateDir = serverConfig.stateDir;
     const spawner = yield* ChildProcessSpawner.ChildProcessSpawner;
     const resetCreditCoordinator = yield* ResetCreditCoordinator.ResetCreditCoordinator;
     const fileSystem = yield* FileSystem.FileSystem;
@@ -242,7 +260,15 @@ export const CodexDriver: ProviderDriver<
     const homeLayout = yield* resolveCodexHomeLayout(homeConfig);
     const processEnv = withCodexSqliteHome(homeLayout, instanceEnv);
     let login = { changed: Deferred.makeUnsafe<void>(), account: "" };
-    const continuationIdentity = codexContinuationIdentity(homeLayout);
+    const localContinuationIdentity = codexContinuationIdentity(homeLayout);
+    // Remote instances MUST have a distinct continuation identity bound to remote host + device + accountId
+    // so T3 never attempts native resume across local/remote or across different remote accounts! (Fixes P1-04!)
+    const continuationIdentity = isRemote
+      ? {
+          ...localContinuationIdentity,
+          continuationKey: `codex:remote:${normalizeRemoteWorkspaceWsUrlSafe(config.remoteWorkspaceUrl)}|${config.remoteDeviceId.trim() || "default"}|${config.remoteAccountId.trim() || "default"}`,
+        }
+      : localContinuationIdentity;
     const stampInstance = withInstanceIdentity({
       instanceId,
       driverKind: DRIVER_KIND,
@@ -252,23 +278,27 @@ export const CodexDriver: ProviderDriver<
     });
     const stampIdentity: typeof stampInstance = (draft) => ({
       ...stampInstance(draft),
-      // The vendor installer puts `codex` on PATH, so it cannot fill a custom binary path.
-      setup: {
-        canAuthenticate: true,
-        canInstall: ["", "codex"].includes(config.binaryPath.trim()),
-      },
+      // Remote instances authenticate & update on Server S, not via local CLI on Client B (Fixes P1-03!)
+      setup: isRemote
+        ? { canAuthenticate: false, canInstall: false }
+        : {
+            canAuthenticate: true,
+            canInstall: ["", "codex"].includes(config.binaryPath.trim()),
+          },
     });
-    yield* materializeCodexShadowHome(homeLayout).pipe(
-      Effect.mapError(
-        (cause) =>
-          new ProviderDriverError({
-            driver: DRIVER_KIND,
-            instanceId,
-            detail: cause.message,
-            cause,
-          }),
-      ),
-    );
+    if (!isRemoteCodexSettings(config)) {
+      yield* materializeCodexShadowHome(homeLayout).pipe(
+        Effect.mapError(
+          (cause) =>
+            new ProviderDriverError({
+              driver: DRIVER_KIND,
+              instanceId,
+              detail: cause.message,
+              cause,
+            }),
+        ),
+      );
+    }
     const effectiveConfig = {
       ...config,
       enabled,
@@ -295,13 +325,14 @@ export const CodexDriver: ProviderDriver<
         Effect.map((capabilities) => withCodexNativeLatestVersion(capabilities, httpClient)),
       );
 
+    const capabilities = isRemote ? RemoteCodexProviderCapabilities : CodexProviderCapabilities;
     const orchestrationAdapter = yield* makeLazyProviderAdapter({
       instanceId,
       driver: DRIVER_KIND,
       checksVersionAtHandshake: true,
-      requiresInstallationWhileRunning: true,
+      requiresInstallationWhileRunning: !isRemote,
       viewedIdlePolicy: () => codexViewedIdlePolicy(Deferred.await(login.changed)),
-      getCapabilities: () => Effect.succeed(CodexProviderCapabilities),
+      getCapabilities: () => Effect.succeed(capabilities),
       planSelectionTransition: () => Effect.succeed(turnScopedSelectionTransition()),
       loadModule: () => import("../../orchestration-v2/Adapters/CodexAdapter.ts"),
       create: ({ createCodexAdapter }) =>
@@ -345,11 +376,29 @@ export const CodexDriver: ProviderDriver<
     const codexHelper = yield* makeCodexAppServerHelper().pipe(
       Effect.provideService(ChildProcessSpawner.ChildProcessSpawner, spawner),
     );
-    const checkUsageLimits = probeCodexUsageLimits({
-      helper: codexHelper,
-      codexSettings: effectiveConfig,
-      environment: processEnv,
-    }).pipe(Effect.provideService(ChildProcessSpawner.ChildProcessSpawner, spawner));
+    const checkUsageLimits = isRemote
+      ? Effect.gen(function* () {
+          const checkedAt = new Date().toISOString();
+          const forceRefresh = yield* RemoteUsageForceRefresh;
+          const remoteLim = yield* Effect.tryPromise({
+            try: () =>
+              probeRemoteProviderLimitsSnapshot(effectiveConfig, "codex", stateDir, forceRefresh),
+            catch: (err) => (err instanceof Error ? err.message : String(err)),
+          }).pipe(Effect.result);
+          if (remoteLim._tag === "Failure") {
+            return makeUnavailableUsageLimits({
+              checkedAt,
+              reason: "probeFailed",
+              message: remoteLim.failure,
+            });
+          }
+          return remoteLim.success.usageLimits;
+        })
+      : probeCodexUsageLimits({
+          helper: codexHelper,
+          codexSettings: effectiveConfig,
+          environment: processEnv,
+        }).pipe(Effect.provideService(ChildProcessSpawner.ChildProcessSpawner, spawner));
     const snapshotSettings = yield* makeProviderSnapshotSettingsSource(effectiveConfig);
     const snapshot = yield* makeManagedServerProvider<ProviderSnapshotSettings<CodexSettings>>({
       resolveMaintenance,
@@ -400,20 +449,22 @@ export const CodexDriver: ProviderDriver<
     // The auth.json directory. Auth overlays use effectiveHomePath; the continuation key would
     // conflate them with shared homes.
     const accountKey = homeLayout.effectiveHomePath ?? homeLayout.sharedHomePath;
-    const auth = yield* makeCodexCliAuth({
-      instanceId,
-      credentialKey: `codex:${accountKey}`,
-      launch: {
-        binaryPath: effectiveConfig.binaryPath,
-        homePath: effectiveConfig.homePath,
-        launchArgs: resolveCodexLaunchArgs(effectiveConfig.launchArgs, processEnv),
-        environment: processEnv,
-      },
-      onChanged: codexHelper.invalidateAll.pipe(
-        Effect.andThen(snapshot.refresh),
-        Effect.ignoreCause({ log: true }),
-      ),
-    }).pipe(Effect.provideService(ChildProcessSpawner.ChildProcessSpawner, spawner));
+    const auth = isRemote
+      ? undefined
+      : yield* makeCodexCliAuth({
+          instanceId,
+          credentialKey: `codex:${accountKey}`,
+          launch: {
+            binaryPath: effectiveConfig.binaryPath,
+            homePath: effectiveConfig.homePath,
+            launchArgs: resolveCodexLaunchArgs(effectiveConfig.launchArgs, processEnv),
+            environment: processEnv,
+          },
+          onChanged: codexHelper.invalidateAll.pipe(
+            Effect.andThen(snapshot.refresh),
+            Effect.ignoreCause({ log: true }),
+          ),
+        }).pipe(Effect.provideService(ChildProcessSpawner.ChildProcessSpawner, spawner));
     const textGeneration = yield* makeCodexTextGeneration(
       effectiveConfig,
       processEnv,
@@ -425,7 +476,35 @@ export const CodexDriver: ProviderDriver<
     const snapshotForCwd = (cwd: string) =>
       !effectiveConfig.enabled
         ? snapshot.getSnapshot
-        : Effect.all([
+        : isRemoteCodexSettings(effectiveConfig)
+          ? snapshot.getSnapshot.pipe(
+              Effect.flatMap((machineSnapshot) =>
+                Effect.tryPromise({
+                  try: async () => {
+                    const localSkills = discoverLocalCodexSkills(cwd, effectiveConfig.homePath);
+                    let sharedSkills: ReturnType<typeof mapSharedSkillsToProviderSkills> = [];
+                    try {
+                      const cfg = resolveRemoteCodexConfig(effectiveConfig);
+                      const cat = await fetchRemoteSharedCatalogForTarget({
+                        serverUrl: cfg.serverUrl,
+                        accessKey: cfg.token,
+                        clientId: cfg.deviceId,
+                        engine: "codex",
+                      });
+                      sharedSkills = mapSharedSkillsToProviderSkills(cat.skills);
+                    } catch {
+                      // Non-fatal: keep local skills when remote host catalog is unreachable
+                    }
+                    return {
+                      ...machineSnapshot,
+                      skills: mergeLocalAndSharedSkills(localSkills, sharedSkills),
+                    };
+                  },
+                  catch: () => machineSnapshot,
+                }).pipe(Effect.catch(() => Effect.succeed(machineSnapshot))),
+              ),
+            )
+          : Effect.all([
             snapshot.getSnapshot,
             probeSkills({
               binaryPath: effectiveConfig.binaryPath,
@@ -450,7 +529,15 @@ export const CodexDriver: ProviderDriver<
     // Redemption spends account credit; serialize by the auth.json directory, keep one idempotency key
     // until the outcome, and bound the wait so a hung app-server cannot hold the account lock.
     const consumeResetCredit: NonNullable<ProviderInstance["consumeResetCredit"]> = () =>
-      resetCreditCoordinator
+      isRemote
+        ? Effect.fail(
+            new ProviderDriverError({
+              driver: DRIVER_KIND,
+              instanceId,
+              detail: "Reset credit redemption must be performed on the Remote Workspace Host.",
+            }),
+          )
+        : resetCreditCoordinator
         .redeem(accountKey, (idempotencyKey) =>
           Effect.gen(function* () {
             const { client } = yield* withCodexAppServerClient({
@@ -533,7 +620,7 @@ export const CodexDriver: ProviderDriver<
         return authChanges(replaced).pipe(Stream.as(undefined), Stream.ignoreCause({ log: true }));
       }),
     );
-    if (effectiveConfig.enabled) {
+    if (effectiveConfig.enabled && !isRemote) {
       yield* homeChanges.pipe(
         // A running app-server can keep using the previous login after auth.json changes.
         Stream.tap(() =>
@@ -554,6 +641,19 @@ export const CodexDriver: ProviderDriver<
         Effect.forkScoped,
       );
     }
+    const effectiveSnapshot = isRemote
+      ? {
+          ...snapshot,
+          ...(snapshot.refreshUsage
+            ? {
+                refreshUsage: (options?: { readonly fresh?: boolean }) =>
+                  snapshot.refreshUsage!(options).pipe(
+                    Effect.provideService(RemoteUsageForceRefresh, options?.fresh === true),
+                  ),
+              }
+            : {}),
+        }
+      : snapshot;
     return {
       instanceId,
       driverKind: DRIVER_KIND,
@@ -561,10 +661,10 @@ export const CodexDriver: ProviderDriver<
       displayName,
       accentColor,
       enabled,
-      snapshot,
+      snapshot: effectiveSnapshot,
       snapshotForCwd,
       consumeResetCredit,
-      auth,
+      ...(auth ? { auth } : {}),
       invalidateCaches: codexHelper.invalidateAll,
       // On Windows the idle helper locks the executable the updater must replace.
       beforeUpdate: codexHelper.invalidateAll,

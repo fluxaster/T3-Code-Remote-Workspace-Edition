@@ -131,6 +131,21 @@ export const CodexProviderCapabilities = {
   },
 } satisfies OrchestrationV2ProviderCapabilities;
 
+/**
+ * Remote Workspace capability profile (Fixes P0-01!):
+ * Disables cross-thread ProviderSession sharing and in-session runtimeMode mutation so every
+ * project/thread owns its own isolated LocalWorkspaceBridge root, approval gate, and checkpoint scope,
+ * while all sessions for the same device still multiplex over a single shared WebSocket connection.
+ */
+export const RemoteCodexProviderCapabilities = {
+  ...CodexProviderCapabilities,
+  sessions: {
+    ...CodexProviderCapabilities.sessions,
+    supportsMultipleProviderThreadsPerSession: false,
+    supportsRuntimeModeSwitchInSession: false,
+  },
+} satisfies OrchestrationV2ProviderCapabilities;
+
 export interface CodexAppServerClientOpenInput {
   readonly instanceId: ProviderInstanceId;
   readonly threadId: ThreadId;

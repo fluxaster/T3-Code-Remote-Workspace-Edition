@@ -5,6 +5,7 @@ import {
   acceptsSecretReference,
   isSecretReference,
   isSecretSetting,
+  resolveProviderRemoteExecutionMode,
   type EnvironmentId,
   type ProviderSettingsFormAnnotation,
   type ProviderSettingsFormControl,
@@ -253,6 +254,37 @@ const PACKAGE_FIELD_TEXT: ReadonlyMap<string, string | Msg> = new Map([
   ["Google account", msg("Google account")],
   ["Gemini API key", msg("Gemini API key")],
   ["Local command", msg("Local command")],
+  ["Execution mode", msg("Execution mode")],
+  ["Local CLI", msg("Local CLI")],
+  ["Remote workspace host", msg("Remote workspace host")],
+  [
+    "Choose whether this provider runs via the local CLI on this machine or connects to a Remote Workspace Host.",
+    msg(
+      "Choose whether this provider runs via the local CLI on this machine or connects to a Remote Workspace Host.",
+    ),
+  ],
+  ["Remote host URL", msg("Remote host URL")],
+  [
+    "HTTPS or WSS address of your Remote Workspace Host or TLS relay. You can also manage all engines together in the Remote Workspace Host section above.",
+    msg(
+      "HTTPS or WSS address of your Remote Workspace Host or TLS relay. You can also manage all engines together in the Remote Workspace Host section above.",
+    ),
+  ],
+  ["Remote API key", msg("Remote API key")],
+  [
+    "Standard multi-device API key (t3sk_...) issued in the Host Admin Console, or a legacy device key (t3k_...).",
+    msg(
+      "Standard multi-device API key (t3sk_...) issued in the Host Admin Console, or a legacy device key (t3k_...).",
+    ),
+  ],
+  ["Device identifier", msg("Device identifier")],
+  [
+    "Optional. Leave empty to use this machine's auto-generated persistent ID so multiple computers can share one t3sk_ API key simultaneously. Set manually only for a custom label or legacy device binding.",
+    msg(
+      "Optional. Leave empty to use this machine's auto-generated persistent ID so multiple computers can share one t3sk_ API key simultaneously. Set manually only for a custom label or legacy device binding.",
+    ),
+  ],
+  ["Auto-generated per device", msg("Auto-generated per device")],
 ]);
 
 function packageFieldText(text: string, resolve: MessageResolver): string {
@@ -260,12 +292,19 @@ function packageFieldText(text: string, resolve: MessageResolver): string {
   return entry === undefined ? text : resolve(entry);
 }
 
-/** An unset select shows, and acts as, its first option. */
+/** An unset select shows, and acts as, its first option (or inferred remote mode for legacy configs). */
 function readSelectValue(
   config: unknown,
   key: string,
   options: ReadonlyArray<ProviderSettingsFormOption> | undefined,
 ): string {
+  if (key === "remoteExecutionMode") {
+    return resolveProviderRemoteExecutionMode(
+      config !== null && typeof config === "object"
+        ? (config as { remoteExecutionMode?: string; remoteWorkspaceUrl?: string })
+        : undefined,
+    );
+  }
   return readProviderConfigString(config, key) || (options?.[0]?.value ?? "");
 }
 
@@ -308,19 +347,21 @@ export function deriveProviderSettingsFields(
       const visibleWhen = formAnnotation.visibleWhen;
       const controller =
         visibleWhen === undefined ? undefined : definition.settingsSchema.fields[visibleWhen.field];
-      if (
-        visibleWhen !== undefined &&
-        value !== undefined &&
-        !hasConfiguredValue(value, key) &&
-        !visibleWhen.values.includes(
-          readSelectValue(
-            value,
-            visibleWhen.field,
-            controller && readProviderSettingsFormAnnotation(controller).options,
-          ),
-        )
-      ) {
-        return [];
+      if (visibleWhen !== undefined && value !== undefined) {
+        const controllerVal = readSelectValue(
+          value,
+          visibleWhen.field,
+          controller && readProviderSettingsFormAnnotation(controller).options,
+        );
+        const matchesController = visibleWhen.values.includes(controllerVal);
+        // For explicit remoteExecutionMode, hide remote-only fields cleanly when switched back to Local CLI
+        // even if previously saved remote URL/key values remain stored for convenient switching back.
+        if (
+          !matchesController &&
+          (visibleWhen.field === "remoteExecutionMode" || !hasConfiguredValue(value, key))
+        ) {
+          return [];
+        }
       }
       if (isLocalAcp && key !== "source" && key !== "commandPath") return [];
 
@@ -663,7 +704,9 @@ function ProviderSettingsSelect({
       value={current}
       onValueChange={(next) => {
         if (typeof next !== "string") return;
-        onChange(nextProviderConfigWithFieldValue(value, field, next === fallback ? "" : next));
+        const storedValue =
+          field.clearWhenEmpty === "persist" ? next : next === fallback ? "" : next;
+        onChange(nextProviderConfigWithFieldValue(value, field, storedValue));
       }}
     >
       <SelectTrigger id={inputId} size={size} className={className} aria-label={field.label}>

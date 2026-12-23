@@ -39,6 +39,10 @@ import {
 } from "../provider/Drivers/ClaudeHome.ts";
 import { readClaudeUserSettings } from "../provider/Drivers/ClaudeSkills.ts";
 import { readClaudeLaunchArgSettings } from "../orchestration-v2/Adapters/ClaudeAdapterSupport.ts";
+import {
+  isRemoteClaudeSettings,
+  runRemoteClaudeTextGeneration,
+} from "../orchestration-v2/Adapters/RemoteClaudeProcess.ts";
 import { resolveAttachmentPath } from "../attachmentStore.ts";
 import * as ServerConfig from "../config.ts";
 
@@ -219,16 +223,19 @@ export const makeClaudeTextGeneration = Effect.fn("makeClaudeTextGeneration")(fu
     TextGenerationError,
     S["DecodingServices"] | Scope.Scope
   > {
+    const isRemoteClaude = isRemoteClaudeSettings(claudeSettings);
     // One fixed folder: Claude Code keeps a ~/.claude/projects entry for every cwd it runs in.
     const titleDirectory = path.join(serverConfig.providerStatusCacheDir, "claude-title");
     const workingDirectory =
       operation === "generateThreadTitle"
-        ? yield* fileSystem.makeDirectory(titleDirectory, { recursive: true }).pipe(
-            Effect.as(titleDirectory),
-            Effect.mapError((cause) =>
-              normalizeCliError("claude", operation, cause, "Failed to create title directory"),
-            ),
-          )
+        ? isRemoteClaude
+          ? cwd
+          : yield* fileSystem.makeDirectory(titleDirectory, { recursive: true }).pipe(
+              Effect.as(titleDirectory),
+              Effect.mapError((cause) =>
+                normalizeCliError("claude", operation, cause, "Failed to create title directory"),
+              ),
+            )
         : cwd;
     const catalog = yield* routeModelCatalog(yield* scopedModelCatalog, workingDirectory);
     const resolvedModelSelection = {
@@ -331,6 +338,55 @@ export const makeClaudeTextGeneration = Effect.fn("makeClaudeTextGeneration")(fu
     ) {
       const streamJson = withImages && imageStdin !== undefined;
       const stdin = streamJson ? imageStdin : prompt;
+      if (isRemoteClaude) {
+        const remoteArgs = [
+          "-p",
+          ...(streamJson
+            ? ["--input-format", "stream-json", "--output-format", "stream-json", "--verbose"]
+            : ["--output-format", "json"]),
+          "--json-schema",
+          jsonSchemaStr,
+          "--model",
+          apiModelId,
+          ...(cliEffort ? ["--effort", cliEffort] : []),
+          "--disable-slash-commands",
+          ...(noSessionPersistence ? [NO_SESSION_PERSISTENCE] : []),
+          "--permission-mode",
+          "dontAsk",
+        ];
+        const ac = new AbortController();
+        const remoteResult = yield* Effect.tryPromise({
+          try: () =>
+            runRemoteClaudeTextGeneration({
+              settings: claudeSettings,
+              cwd: workingDirectory,
+              args: remoteArgs,
+              stdin,
+              allowWorkspaceTools: Boolean(investigate),
+              signal: ac.signal,
+            }),
+          catch: (cause) =>
+            normalizeCliError(
+              "claude",
+              operation,
+              cause,
+              "Failed to run remote Claude text generation",
+            ),
+        }).pipe(
+          Effect.onInterrupt(() =>
+            Effect.sync(() => {
+              ac.abort();
+            }),
+          ),
+        );
+        return {
+          stdout: streamJson
+            ? (remoteResult.stdout.trim().split("\n").at(-1) ?? "")
+            : remoteResult.stdout,
+          stderr: remoteResult.stderr,
+          exitCode: remoteResult.exitCode,
+        };
+      }
       const managedMcpConfig = yield* hasClaudeManagedMcpConfig();
       const spawnCommand = yield* resolveSpawnCommand(
         claudeSettings.binaryPath || "claude",

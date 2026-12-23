@@ -1,0 +1,3150 @@
+import * as crypto from "node:crypto";
+import * as fs from "node:fs";
+import * as os from "node:os";
+import * as path from "node:path";
+import { EventEmitter } from "node:events";
+import WebSocket from "ws";
+import { TrafficMeter, decodeWireMessage, encodeWireMessage } from "../protocol/codec.ts";
+import {
+  decodeRemoteAccessKey,
+  encodeRemoteAccessKey,
+  normalizeRemoteHostWsUrl,
+} from "../protocol/accessKey.ts";
+import {
+  PROTOCOL_VERSION,
+  isLocalCustomMcpRouteId,
+  MAX_LOCAL_MCP_ROUTES_PER_LEASE,
+  type AgentEngineKind,
+  type AgyProxyOpenAck,
+  type AgyProxyTerminatedMessage,
+  type AgyStdioOutMessage,
+  type ClaudeProxyOpenAck,
+  type ClaudeProxyTerminatedMessage,
+  type ClaudeStdioOutMessage,
+  type CodexProxyOpenAck,
+  type CodexRpcNotifyMessage,
+  type CodexRpcResponseMessage,
+  type CodexRpcServerRequestMessage,
+  type CodexRpcTerminatedMessage,
+  type ControlAck,
+  type FilesystemScope,
+  type HelloAck,
+  type HelloError,
+  type HostCapabilities,
+  type HostEventMessage,
+  type LeaseResumeCursor,
+  type LocalMcpTargetSpec,
+  type LocalStdioMcpTargetSpec,
+  type RemoteAccountSummary,
+  type RuntimeMode,
+  type SessionPurpose,
+  type T3McpHttpRequestMessage,
+  type ThreadOpenAck,
+  type TrafficStatsSnapshot,
+  type WireMessage,
+  type WorkspaceRootDescriptor,
+} from "../protocol/types.ts";
+import { LocalStdioMcpManager } from "./localMcpBridge.ts";
+import { LocalWorkspaceBridge, type ClientApprovalCallback } from "../workspace/bridge.ts";
+import { optimizeImageForWire } from "../workspace/imageOptimize.ts";
+import { WorkspacePathMapper } from "../workspace/pathMapper.ts";
+import { sanitizeCodexThreadConfig } from "../host/codexProxySession.ts";
+
+export interface RemoteClientOptions {
+  serverUrl: string;
+  /** Single self-contained Access Key (`t3k_...`) issued by the Remote Workspace Host. */
+  accessKey?: string;
+  deviceId?: string;
+  deviceName?: string;
+  token?: string;
+  onApprovalRequired?: ClientApprovalCallback;
+  autoReconnect?: boolean;
+  pingIntervalMs?: number;
+  pongTimeoutMs?: number;
+}
+
+export interface RemoteThreadSession {
+  threadId: string;
+  workspaceId: string;
+  primaryDir: string;
+  extraRootsKey: string;
+  leaseId: string;
+  leaseGeneration: number;
+  providerThreadId: string;
+  engine: AgentEngineKind;
+  runtimeMode: RuntimeMode;
+  status: "active" | "expired" | "closed";
+  lastAckSeq: number;
+}
+
+interface PendingControl {
+  resolve: (msg: ThreadOpenAck | CodexProxyOpenAck | ClaudeProxyOpenAck | AgyProxyOpenAck | ControlAck) => void;
+  reject: (err: Error) => void;
+  timer: NodeJS.Timeout;
+}
+
+interface PendingCodexRpc {
+  resolve: (result: unknown) => void;
+  reject: (err: Error & { code?: number; data?: unknown }) => void;
+  timer: NodeJS.Timeout;
+}
+
+const IMAGE_EXT_MIME: Record<string, string> = {
+  ".png": "image/png",
+  ".jpg": "image/jpeg",
+  ".jpeg": "image/jpeg",
+  ".webp": "image/webp",
+  ".gif": "image/gif",
+};
+const MAX_LOCAL_IMAGE_ATTACHMENT_BYTES = 4 * 1024 * 1024;
+const MAX_TOTAL_TURN_ATTACHMENTS_BYTES = 10 * 1024 * 1024; // keeps base64 payload comfortably under 16 MiB wire cap!
+
+function isPathInsideDir(targetReal: string, dirReal: string): boolean {
+  const rel = path.relative(dirReal, targetReal);
+  return rel === "" || (!rel.startsWith("..") && !path.isAbsolute(rel));
+}
+
+async function sanitizeClientUserInputArray(
+  inputArr: unknown[],
+  mapper: WorkspacePathMapper,
+  allowedExtraDirs: ReadonlyArray<string>,
+): Promise<unknown[]> {
+  let cumulativeBytes = 0;
+  const out: unknown[] = [];
+  for (const item of inputArr) {
+    if (!item || typeof item !== "object") {
+      out.push(item);
+      continue;
+    }
+    const obj = item as Record<string, unknown>;
+    if (obj.type === "localAudio") {
+      throw new Error(
+        "localAudio attachments are not supported across remote workspace sessions yet; convert or transcribe locally first.",
+      );
+    }
+    if (obj.type === "image" && typeof obj.url === "string") {
+      cumulativeBytes += Buffer.byteLength(obj.url, "utf8");
+      if (cumulativeBytes > MAX_TOTAL_TURN_ATTACHMENTS_BYTES) {
+        throw new Error(
+          `Cumulative image attachments exceed ${MAX_TOTAL_TURN_ATTACHMENTS_BYTES} bytes remote wire budget`,
+        );
+      }
+      out.push(item);
+      continue;
+    }
+    if (obj.type === "localImage" && typeof obj.path === "string") {
+      const converted = await convertLocalImageToDataUrl(obj.path, mapper, allowedExtraDirs);
+      cumulativeBytes += Buffer.byteLength(converted.url, "utf8");
+      if (cumulativeBytes > MAX_TOTAL_TURN_ATTACHMENTS_BYTES) {
+        throw new Error(
+          `Cumulative image attachments exceed ${MAX_TOTAL_TURN_ATTACHMENTS_BYTES} bytes remote wire budget`,
+        );
+      }
+      out.push(converted);
+      continue;
+    }
+    out.push(item);
+  }
+  return out;
+}
+
+async function convertLocalImageToDataUrl(
+  localPath: string,
+  mapper: WorkspacePathMapper,
+  allowedExtraDirs: ReadonlyArray<string>,
+): Promise<{ type: "image"; url: string }> {
+  let resolvedNative: string;
+  try {
+    const resolved = mapper.resolve(localPath);
+    if (!resolved.isInsideWorkspace) {
+      throw new Error("Outside workspace");
+    }
+    resolvedNative = resolved.ioPath;
+  } catch {
+    const abs = path.resolve(localPath);
+    const lst = fs.lstatSync(abs);
+    if (lst.isSymbolicLink() || !lst.isFile()) {
+      throw new Error(`Disallowed localImage attachment (symlink or non-file): ${localPath}`);
+    }
+    const real = fs.realpathSync.native(abs);
+    const allowed = allowedExtraDirs.some((d) => {
+      try {
+        return isPathInsideDir(real, fs.realpathSync.native(path.resolve(d)));
+      } catch {
+        return false;
+      }
+    });
+    if (!allowed) {
+      throw new Error(`localImage path outside authorized workspace/attachments: ${localPath}`);
+    }
+    resolvedNative = real;
+  }
+
+  const st = fs.lstatSync(resolvedNative);
+  if (st.isSymbolicLink() || !st.isFile()) {
+    throw new Error(`localImage must be a regular file: ${localPath}`);
+  }
+  if (st.size > MAX_LOCAL_IMAGE_ATTACHMENT_BYTES * 4) {
+    throw new Error(`localImage exceeds 16 MiB raw input limit (${st.size} bytes): ${localPath}`);
+  }
+  const ext = path.extname(resolvedNative).toLowerCase();
+  const mime = IMAGE_EXT_MIME[ext];
+  if (!mime) {
+    throw new Error(`Unsupported localImage extension: ${ext}`);
+  }
+  const rawBuf = await fs.promises.readFile(resolvedNative);
+  const optimized = await optimizeImageForWire(resolvedNative, rawBuf, mime);
+  if (optimized.buffer.length > MAX_LOCAL_IMAGE_ATTACHMENT_BYTES) {
+    throw new Error(
+      `localImage exceeds 4 MiB wire limit even after compression (${optimized.buffer.length} bytes): ${localPath}`,
+    );
+  }
+  const b64 = optimized.buffer.toString("base64");
+  return { type: "image", url: `data:${optimized.mimeType};base64,${b64}` };
+}
+
+/**
+ * Targeted protocol-level cwd remapping (Fixes P1-01!):
+ * Only rewrites known Codex protocol cwd slots (`result.cwd` and `result.thread.cwd`) when they
+ * equal `/remote-sandbox` or a host `t3-rw-sessions/.../empty_cwd` path, leaving user data untouched!
+ */
+function rewriteProtocolRemoteCwd(value: unknown, localCwd: string): unknown {
+  if (!value || typeof value !== "object" || Array.isArray(value)) return value;
+  const isRemotePlaceholder = (v: unknown): boolean =>
+    typeof v === "string" &&
+    (v === "/remote-sandbox" ||
+      ((v.includes("t3-sessions") || v.includes("t3-rw-sessions")) &&
+        (v.endsWith("empty_cwd") || v.endsWith("work"))) ||
+      /[\\/]workspaces[\\/](?:g\d+[\\/])?ws_[0-9a-f]+[\\/]work$/.test(v));
+
+  const obj = value as Record<string, unknown>;
+  let changed = false;
+  const out: Record<string, unknown> = { ...obj };
+  if (isRemotePlaceholder(out.cwd)) {
+    out.cwd = localCwd;
+    changed = true;
+  }
+  if (out.thread && typeof out.thread === "object" && !Array.isArray(out.thread)) {
+    const t = out.thread as Record<string, unknown>;
+    if (isRemotePlaceholder(t.cwd)) {
+      out.thread = { ...t, cwd: localCwd };
+      changed = true;
+    }
+  }
+  return changed ? out : value;
+}
+
+export interface RemoteCodexProxyHandle {
+  readonly threadId: string;
+  readonly workspaceId: string;
+  readonly leaseId: string;
+  readonly leaseGeneration: number;
+  readonly primaryDir: string;
+  request(method: string, params?: unknown, timeoutMs?: number): Promise<unknown>;
+  notify(method: string, params?: unknown): void;
+  onNotification(listener: (method: string, params: unknown) => void): () => void;
+  onServerRequest(
+    listener: (req: { serverRequestId: string; method: string; params: unknown }) => void,
+  ): () => void;
+  respondServerRequest(serverRequestId: string, result: unknown): void;
+  respondServerRequestError(
+    serverRequestId: string,
+    error: { code: number; message: string; data?: unknown },
+  ): void;
+  onTerminated(listener: (info: { code: number | null; reason: string }) => void): () => void;
+  close(killBackground?: boolean): Promise<void>;
+}
+
+interface InternalCodexProxyState {
+  threadId: string;
+  workspaceId: string;
+  leaseId: string;
+  leaseGeneration: number;
+  lastAckSeq: number;
+  primaryDir: string;
+  mapper: WorkspacePathMapper;
+  allowedAttachmentDirs: ReadonlyArray<string>;
+  pendingRpcs: Map<string, PendingCodexRpc>;
+  /** Queued server-request replies submitted while temporarily offline; flushed immediately on reconnect! (Fixes P0-04) */
+  pendingServerResponses: Map<
+    string,
+    { ok: boolean; result?: unknown; error?: { code: number; message: string; data?: unknown } }
+  >;
+  seenServerRequestIds: Set<string>;
+  notificationListeners: Set<(method: string, params: unknown) => void>;
+  serverRequestListeners: Set<(req: { serverRequestId: string; method: string; params: unknown }) => void>;
+  terminatedListeners: Set<(info: { code: number | null; reason: string }) => void>;
+  terminated: boolean;
+}
+
+export interface RemoteClaudeProxyHandle {
+  readonly threadId: string;
+  readonly workspaceId: string;
+  readonly leaseId: string;
+  readonly leaseGeneration: number;
+  readonly primaryDir: string;
+  writeLine(line: string): void;
+  endStdin(): void;
+  onStdoutLine(listener: (line: string) => void): () => void;
+  onStderrLine(listener: (line: string) => void): () => void;
+  onTerminated(listener: (info: { code: number | null; reason: string }) => void): () => void;
+  close(killBackground?: boolean): Promise<void>;
+}
+
+interface PendingStdioFrame {
+  line?: string;
+  eof?: boolean;
+  bytes: number;
+}
+
+const MAX_OFFLINE_STDIN_ITEMS = 64;
+const MAX_OFFLINE_STDIN_BYTES = 12 * 1024 * 1024;
+
+type LocalT3McpTarget =
+  | {
+      kind: "http";
+      baseUrl: string;
+      headers: Record<string, string>;
+      loopbackOnly: boolean;
+    }
+  | {
+      kind: "stdio";
+      spec: LocalStdioMcpTargetSpec;
+      fallbackCwd: string;
+    };
+
+function parseStrictLoopbackHttpUrl(rawUrl: unknown): string | null {
+  if (typeof rawUrl !== "string" || !rawUrl.trim()) return null;
+  try {
+    const parsed = new URL(rawUrl.trim());
+    if (parsed.protocol !== "http:") return null;
+    if (parsed.username || parsed.password) return null;
+    const host = parsed.hostname.toLowerCase();
+    if (host !== "127.0.0.1" && host !== "localhost" && host !== "::1" && host !== "[::1]") {
+      return null;
+    }
+    // Pin localhost -> 127.0.0.1 to defeat DNS rebinding (Fixes P1-05!)
+    if (host === "localhost") {
+      parsed.hostname = "127.0.0.1";
+    }
+    return parsed.toString();
+  } catch {
+    return null;
+  }
+}
+
+function parseUserLocalHttpMcpUrl(rawUrl: unknown): string | null {
+  if (typeof rawUrl !== "string" || !rawUrl.trim()) return null;
+  try {
+    const parsed = new URL(rawUrl.trim());
+    if (parsed.protocol !== "http:" && parsed.protocol !== "https:") return null;
+    if (parsed.username || parsed.password) return null;
+    if (parsed.hostname.toLowerCase() === "localhost") {
+      parsed.hostname = "127.0.0.1";
+    }
+    return parsed.toString();
+  } catch {
+    return null;
+  }
+}
+
+function collectValidatedLocalMcpTargets(
+  raw: Record<string, LocalMcpTargetSpec> | undefined,
+  fallbackCwd: string,
+): Map<string, LocalT3McpTarget> {
+  const out = new Map<string, LocalT3McpTarget>();
+  if (!raw) return out;
+  let count = 0;
+  for (const [routeId, spec] of Object.entries(raw).sort(([a], [b]) => a.localeCompare(b))) {
+    if (!isLocalCustomMcpRouteId(routeId)) continue;
+    if (count >= MAX_LOCAL_MCP_ROUTES_PER_LEASE) break;
+    if (!spec || typeof spec !== "object") continue;
+    if (spec.transport === "stdio") {
+      const cmd = typeof spec.command === "string" ? spec.command.trim() : "";
+      if (!cmd) continue;
+      out.set(routeId, {
+        kind: "stdio",
+        spec: {
+          transport: "stdio",
+          command: cmd,
+          ...(Array.isArray(spec.args) ? { args: spec.args.map(String) } : {}),
+          ...(spec.env ? { env: extractStringHeaders(spec.env) } : {}),
+          ...(typeof spec.cwd === "string" && spec.cwd.trim() ? { cwd: spec.cwd.trim() } : {}),
+        },
+        fallbackCwd,
+      });
+      count += 1;
+    } else {
+      const validUrl = parseUserLocalHttpMcpUrl((spec as { url?: unknown }).url);
+      if (!validUrl) continue;
+      out.set(routeId, {
+        kind: "http",
+        baseUrl: validUrl,
+        headers: extractStringHeaders((spec as { headers?: unknown }).headers),
+        loopbackOnly: false,
+      });
+      count += 1;
+    }
+  }
+  return out;
+}
+
+function extractStringHeaders(raw: unknown): Record<string, string> {
+  const out: Record<string, string> = {};
+  if (!raw || typeof raw !== "object") return out;
+  if (Array.isArray(raw)) {
+    for (const item of raw) {
+      if (item && typeof item === "object" && !Array.isArray(item)) {
+        const rec = item as Record<string, unknown>;
+        if (typeof rec.name === "string" && typeof rec.value === "string") {
+          out[rec.name] = rec.value;
+        }
+      }
+    }
+    return out;
+  }
+  for (const [k, v] of Object.entries(raw as Record<string, unknown>)) {
+    if (typeof v === "string") out[k] = v;
+  }
+  return out;
+}
+
+interface InternalClaudeProxyState {
+  threadId: string;
+  workspaceId: string;
+  leaseId: string;
+  leaseGeneration: number;
+  lastAckSeq: number;
+  primaryDir: string;
+  stdoutListeners: Set<(line: string) => void>;
+  stderrListeners: Set<(line: string) => void>;
+  terminatedListeners: Set<(info: { code: number | null; reason: string }) => void>;
+  /** Bounded offline stdin outbox so short reconnects NEVER silently drop prompts/approvals/EOF! (Fixes P0-05!) */
+  offlineStdinQueue: PendingStdioFrame[];
+  offlineStdinBytes: number;
+  terminated: boolean;
+}
+
+export interface RemoteAgyProxyHandle {
+  readonly threadId: string;
+  readonly workspaceId: string;
+  readonly leaseId: string;
+  readonly leaseGeneration: number;
+  readonly primaryDir: string;
+  writeLine(line: string): void;
+  endStdin(): void;
+  onStdoutLine(listener: (line: string) => void): () => void;
+  onStderrLine(listener: (line: string) => void): () => void;
+  onTerminated(listener: (info: { code: number | null; reason: string }) => void): () => void;
+  close(killBackground?: boolean): Promise<void>;
+}
+
+function truncateAtLineBoundary(text: string, maxChars: number): string {
+  if (text.length <= maxChars) return text;
+  const cut = text.slice(0, maxChars);
+  const lastNl = cut.lastIndexOf("\n");
+  const clean = lastNl > maxChars * 0.6 ? cut.slice(0, lastNl) : cut;
+  return `${clean.trimEnd()}\n... [truncated; use workspace_read_file to inspect full instructions]`;
+}
+
+/**
+ * Safely discovers engine-appropriate project instructions (`AGENTS.md` for Codex, `CLAUDE.md` for Claude,
+ * `GEMINI.md` / `AGENTS.md` for Antigravity) inside the authorized primary root ONLY:
+ * validates via WorkspacePathMapper, rejects symlinks, avoids cross-engine rule duplication, and truncates cleanly.
+ */
+function discoverLocalProjectInstructions(
+  primaryDir: string,
+  engine?: AgentEngineKind,
+): string | undefined {
+  // Always use an isolated strict workspace-only mapper AND lstat raw candidate before resolve (Fixes P1-03!)
+  const strictMapper = new WorkspacePathMapper(primaryDir, undefined, {
+    allowFullFilesystem: false,
+  });
+  const candidatePriority: ReadonlyArray<string> =
+    engine === "claude"
+      ? ["CLAUDE.md", "AGENTS.md"]
+      : engine === "agy"
+        ? ["GEMINI.md", "AGENTS.md", "CLAUDE.md"]
+        : ["AGENTS.md", "CLAUDE.md"];
+
+  for (const name of candidatePriority) {
+    try {
+      const rawEntry = path.join(strictMapper.getPrimaryRoot().realPath, name);
+      const rawLst = fs.lstatSync(rawEntry);
+      if (rawLst.isSymbolicLink() || !rawLst.isFile() || rawLst.size === 0) continue;
+      const resolved = strictMapper.resolve(name);
+      if (!resolved.isInsideWorkspace) continue;
+      const fd = fs.openSync(resolved.ioPath, "r");
+      try {
+        const len = Math.min(rawLst.size, 24 * 1024);
+        const buf = Buffer.alloc(len);
+        const n = fs.readSync(fd, buf, 0, len, 0);
+        const text = buf.subarray(0, n).toString("utf8").trim();
+        if (text) {
+          return `# ${name}\n${truncateAtLineBoundary(text, 10_000)}`;
+        }
+      } finally {
+        fs.closeSync(fd);
+      }
+    } catch {
+      // ignore missing/outside/unreadable rule file
+    }
+  }
+  return undefined;
+}
+
+/**
+ * Client-side Remote Workspace Coordinator (Computer A or B).
+ * Fixes from Round-1 audit:
+ *  - Per-lease resume array + authoritative server lease status reconciliation (P0-01, P0-02)
+ *  - Coalesced connect() promise, current-socket guard, no reconnect tug-of-war on 4009/4003 (P0-03)
+ *  - Active heartbeat pong deadline to detect half-open dead sockets (P0-23)
+ *  - Strict interrupt ACK check + awaited local process-tree cancellation (P0-12)
+ *  - Scoped turn completion filtering by (leaseId, threadId, turnId) (P0-10)
+ *  - Local AGENTS.md / CLAUDE.md discovery (P1-04)
+ */
+export class RemoteWorkspaceClient extends EventEmitter {
+  readonly bridge: LocalWorkspaceBridge;
+  readonly meter = new TrafficMeter();
+  private readonly opts: RemoteClientOptions;
+  private socket: WebSocket | null = null;
+  private connectPromise: Promise<HelloAck> | null = null;
+  private connected = false;
+  private closedManually = false;
+  private hostCapabilities: HostCapabilities | null = null;
+  private hostName = "";
+  private remoteAccounts: RemoteAccountSummary[] = [];
+  private readonly sessions = new Map<string, RemoteThreadSession>();
+  private readonly sessionsByLease = new Map<string, RemoteThreadSession>();
+  private readonly codexProxiesByLease = new Map<string, InternalCodexProxyState>();
+  private readonly claudeProxiesByLease = new Map<string, InternalClaudeProxyState>();
+  private readonly agyProxiesByLease = new Map<string, InternalClaudeProxyState>();
+  /** Per-lease local loopback T3 MCP & user private local-* MCP server targets (credentials NEVER leave client) */
+  private readonly t3McpTargetsByLease = new Map<string, Map<string, LocalT3McpTarget>>();
+  /** Local stdio MCP child process manager for user-configured local-* stdio MCP servers */
+  private readonly localStdioMcps = new LocalStdioMcpManager();
+  /** Active streaming T3 MCP HTTP fetch AbortControllers keyed by reqId + leaseId (supports instant Host & lease-close cancellation!) */
+  private readonly activeT3McpAborts = new Map<string, { leaseId: string; controller: AbortController }>();
+  private readonly inFlightThreadOpens = new Map<string, Promise<RemoteThreadSession>>();
+  private readonly pendingControls = new Map<string, PendingControl>();
+  /** M6: Tracks timed-out open requestIds so late open.ack responses trigger immediate orphan lease close */
+  private readonly timedOutOpenRequests = new Map<string, number>();
+  private pingTimer: NodeJS.Timeout | undefined;
+  private pongTimeoutTimer: NodeJS.Timeout | undefined;
+  private reconnectTimer: NodeJS.Timeout | undefined;
+  private reconnectAttempts = 0;
+  private activeHandshakeAbort: ((err: Error) => void) | null = null;
+  private terminalStopReason: string | null = null;
+
+  private readonly resolvedServerUrl: string;
+  private readonly resolvedDeviceId: string;
+  private readonly resolvedToken: string;
+  private readonly resolvedAccessKey: string;
+
+  constructor(opts: RemoteClientOptions) {
+    super();
+    this.opts = opts;
+    this.resolvedServerUrl = normalizeRemoteHostWsUrl(opts.serverUrl);
+    const decoded = decodeRemoteAccessKey(opts.accessKey ?? opts.token ?? "", opts.deviceId);
+    if (!decoded) {
+      throw new Error("RemoteWorkspaceClient requires a valid accessKey (t3sk_... or t3k_...) or (deviceId, token)");
+    }
+    if (decoded.kind === "api-key") {
+      this.resolvedDeviceId =
+        decoded.deviceId || opts.deviceId?.trim() || `cli_${crypto.randomBytes(6).toString("hex")}`;
+      this.resolvedToken = decoded.token;
+      this.resolvedAccessKey = decoded.token;
+    } else {
+      this.resolvedDeviceId = decoded.deviceId;
+      this.resolvedToken = decoded.token;
+      this.resolvedAccessKey = encodeRemoteAccessKey(decoded.deviceId, decoded.token);
+    }
+    const trustDomainKey = crypto
+      .createHash("sha256")
+      .update(`${this.resolvedServerUrl}|${this.resolvedDeviceId}`)
+      .digest("hex")
+      .slice(0, 20);
+    this.bridge = new LocalWorkspaceBridge({
+      ...(opts.onApprovalRequired ? { onApprovalRequired: opts.onApprovalRequired } : {}),
+      trustDomainKey,
+    });
+  }
+
+  get isConnected(): boolean {
+    return this.connected;
+  }
+
+  get capabilities(): HostCapabilities | null {
+    return this.hostCapabilities;
+  }
+
+  get remoteHostName(): string {
+    return this.hostName;
+  }
+
+  get accounts(): RemoteAccountSummary[] {
+    return this.remoteAccounts;
+  }
+
+  getSession(threadId: string): RemoteThreadSession | undefined {
+    return this.sessions.get(threadId);
+  }
+
+  trafficSnapshot(): TrafficStatsSnapshot {
+    return this.meter.snapshot();
+  }
+
+  connect(): Promise<HelloAck> {
+    this.closedManually = false;
+    this.terminalStopReason = null;
+    if (this.connected && this.hostCapabilities) {
+      return Promise.resolve({
+        type: "hello.ack",
+        protocolVersion: PROTOCOL_VERSION,
+        hostId: "",
+        hostName: this.hostName,
+        deviceId: this.resolvedDeviceId,
+        connectionId: "",
+        capabilities: this.hostCapabilities,
+        accounts: this.remoteAccounts,
+        resumedLeases: [],
+      });
+    }
+    if (this.connectPromise) return this.connectPromise;
+    this.connectPromise = this.openSocket().finally(() => {
+      this.connectPromise = null;
+    });
+    return this.connectPromise;
+  }
+
+  private buildResumeCursors(): LeaseResumeCursor[] {
+    const out: LeaseResumeCursor[] = [];
+    for (const s of this.sessions.values()) {
+      if (s.status !== "active") continue;
+      out.push({
+        threadId: s.threadId,
+        workspaceId: s.workspaceId,
+        leaseId: s.leaseId,
+        leaseGeneration: s.leaseGeneration,
+        lastAckSeq: s.lastAckSeq,
+      });
+    }
+    for (const p of this.codexProxiesByLease.values()) {
+      if (p.terminated) continue;
+      out.push({
+        threadId: p.threadId,
+        workspaceId: p.workspaceId,
+        leaseId: p.leaseId,
+        leaseGeneration: p.leaseGeneration,
+        lastAckSeq: p.lastAckSeq,
+      });
+    }
+    for (const c of this.claudeProxiesByLease.values()) {
+      if (c.terminated) continue;
+      out.push({
+        threadId: c.threadId,
+        workspaceId: c.workspaceId,
+        leaseId: c.leaseId,
+        leaseGeneration: c.leaseGeneration,
+        lastAckSeq: c.lastAckSeq,
+      });
+    }
+    for (const a of this.agyProxiesByLease.values()) {
+      if (a.terminated) continue;
+      out.push({
+        threadId: a.threadId,
+        workspaceId: a.workspaceId,
+        leaseId: a.leaseId,
+        leaseGeneration: a.leaseGeneration,
+        lastAckSeq: a.lastAckSeq,
+      });
+    }
+    return out;
+  }
+
+  private openSocket(): Promise<HelloAck> {
+    return new Promise((resolve, reject) => {
+      const ws = new WebSocket(this.resolvedServerUrl, {
+        headers: {
+          Authorization: `Bearer ${this.resolvedAccessKey}`,
+          "X-T3RW-Client-Id": this.resolvedDeviceId,
+        },
+      });
+      this.socket = ws;
+      let settled = false;
+
+      const finishResolve = (ack: HelloAck) => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(handshakeTimer);
+        if (this.activeHandshakeAbort === finishReject) {
+          this.activeHandshakeAbort = null;
+        }
+        resolve(ack);
+      };
+
+      const finishReject = (err: Error) => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(handshakeTimer);
+        if (this.activeHandshakeAbort === finishReject) {
+          this.activeHandshakeAbort = null;
+        }
+        reject(err);
+      };
+
+      this.activeHandshakeAbort = finishReject;
+
+      const handshakeTimer = setTimeout(() => {
+        if (!settled) {
+          try {
+            ws.close();
+          } catch {
+            // ignore
+          }
+          finishReject(new Error("Handshake timeout connecting to remote workspace host"));
+        }
+      }, 15_000);
+
+      ws.on("open", () => {
+        if (this.socket !== ws) {
+          ws.close();
+          return;
+        }
+        (ws as unknown as { _socket?: { setNoDelay?: (noDelay: boolean) => void } })._socket?.setNoDelay?.(true);
+        const resume = this.buildResumeCursors();
+        const hello: WireMessage = {
+          type: "hello",
+          protocolVersion: PROTOCOL_VERSION,
+          deviceId: this.resolvedDeviceId,
+          deviceName: this.opts.deviceName ?? os.hostname(),
+          token: this.resolvedToken,
+          capabilities: this.bridge.clientCapabilities,
+          ...(resume.length > 0 ? { resume } : {}),
+        };
+        ws.send(encodeWireMessage(hello, { compress: false, meter: this.meter }));
+      });
+
+      ws.on("message", (raw) => {
+        if (this.socket !== ws) return;
+        let msg: WireMessage;
+        try {
+          msg = decodeWireMessage(raw as Buffer, this.meter);
+        } catch {
+          return;
+        }
+
+        if (!settled) {
+          if (msg.type === "hello.ack") {
+            clearTimeout(handshakeTimer);
+            this.connected = true;
+            this.reconnectAttempts = 0;
+            this.hostCapabilities = msg.capabilities;
+            this.hostName = msg.hostName;
+            this.remoteAccounts = Array.isArray(msg.accounts) ? msg.accounts : [];
+
+            // Authoritatively reconcile EVERY lease from Host's resumedLeases (fixes P0-01 & P0-02!)
+            for (const outcome of msg.resumedLeases ?? []) {
+              const session = this.sessionsByLease.get(outcome.leaseId);
+              if (session) {
+                if (outcome.status === "active") {
+                  session.leaseGeneration = outcome.leaseGeneration;
+                  this.bridge.updateLeaseGeneration(
+                    session.threadId,
+                    session.leaseId,
+                    outcome.leaseGeneration,
+                  );
+                  if (outcome.gapDetected) {
+                    this.emit("lease.gap_detected", {
+                      threadId: session.threadId,
+                      leaseId: session.leaseId,
+                      droppedBeforeSeq: outcome.droppedBeforeSeq,
+                    });
+                  }
+                } else {
+                  session.status = "expired";
+                  this.bridge.unbindThread(session.threadId, false);
+                  this.emit("lease.expired", {
+                    threadId: session.threadId,
+                    leaseId: session.leaseId,
+                    reason: "expired_during_disconnect",
+                  });
+                }
+                continue;
+              }
+              const proxy = this.codexProxiesByLease.get(outcome.leaseId);
+              if (proxy) {
+                if (outcome.status === "active") {
+                  proxy.leaseGeneration = outcome.leaseGeneration;
+                  this.bridge.updateLeaseGeneration(
+                    proxy.threadId,
+                    proxy.leaseId,
+                    outcome.leaseGeneration,
+                  );
+                  if (outcome.gapDetected) {
+                    this.emit("lease.gap_detected", {
+                      threadId: proxy.threadId,
+                      leaseId: proxy.leaseId,
+                      droppedBeforeSeq: outcome.droppedBeforeSeq,
+                    });
+                  }
+                  // Flush ALL un-acknowledged server-request answers on reconnect! (Fixes P0-R2 ①!)
+                  for (const [srId, payload] of proxy.pendingServerResponses.entries()) {
+                    this.send({
+                      type: "codex.rpc.server_response",
+                      serverRequestId: srId,
+                      leaseId: proxy.leaseId,
+                      leaseGeneration: proxy.leaseGeneration,
+                      ok: payload.ok,
+                      ...(payload.result !== undefined ? { result: payload.result } : {}),
+                      ...(payload.error !== undefined ? { error: payload.error } : {}),
+                    });
+                  }
+                } else if (outcome.status === "terminated") {
+                  this.terminateLocalCodexProxy(
+                    proxy,
+                    outcome.exitCode ?? null,
+                    outcome.reason ?? "Codex proxy terminated during disconnect",
+                  );
+                } else {
+                  this.terminateLocalCodexProxy(proxy, null, "Codex proxy lease expired during disconnect");
+                }
+                continue;
+              }
+              const claudeProxy = this.claudeProxiesByLease.get(outcome.leaseId);
+              if (claudeProxy) {
+                if (outcome.status === "active") {
+                  claudeProxy.leaseGeneration = outcome.leaseGeneration;
+                  this.bridge.updateLeaseGeneration(
+                    claudeProxy.threadId,
+                    claudeProxy.leaseId,
+                    outcome.leaseGeneration,
+                  );
+                  // Flush bounded offline stdin queue on reconnect! (Fixes P0-05!)
+                  this.flushProxyOfflineStdin("claude", claudeProxy);
+                } else if (outcome.status === "terminated") {
+                  this.terminateLocalClaudeProxy(
+                    claudeProxy,
+                    outcome.exitCode ?? null,
+                    outcome.reason ?? "Claude proxy terminated during disconnect",
+                  );
+                } else {
+                  this.terminateLocalClaudeProxy(claudeProxy, null, "Claude proxy lease expired during disconnect");
+                }
+                continue;
+              }
+              const agyProxy = this.agyProxiesByLease.get(outcome.leaseId);
+              if (agyProxy) {
+                if (outcome.status === "active") {
+                  agyProxy.leaseGeneration = outcome.leaseGeneration;
+                  this.bridge.updateLeaseGeneration(
+                    agyProxy.threadId,
+                    agyProxy.leaseId,
+                    outcome.leaseGeneration,
+                  );
+                  // Flush bounded offline stdin queue on reconnect! (Fixes P0-05!)
+                  this.flushProxyOfflineStdin("agy", agyProxy);
+                } else if (outcome.status === "terminated") {
+                  this.terminateLocalAgyProxy(
+                    agyProxy,
+                    outcome.exitCode ?? null,
+                    outcome.reason ?? "Agy proxy terminated during disconnect",
+                  );
+                } else {
+                  this.terminateLocalAgyProxy(agyProxy, null, "Agy proxy lease expired during disconnect");
+                }
+              }
+            }
+
+            this.startPingLoop(ws);
+            this.emit("connected", msg);
+            finishResolve(msg);
+            return;
+          }
+          if (msg.type === "hello.error") {
+            const errMsg = (msg as HelloError).message;
+            ws.close();
+            finishReject(new Error(`${msg.code}: ${errMsg}`));
+            return;
+          }
+        }
+
+        void this.handleMessage(ws, msg);
+      });
+
+      ws.on("unexpected-response", (_req, res) => {
+        const status = res.statusCode ?? 0;
+        res.resume();
+        if (this.socket === ws && (status === 401 || status === 403)) {
+          this.closedManually = true;
+          this.terminalStopReason = `HTTP ${status}`;
+          if (this.reconnectTimer) {
+            clearTimeout(this.reconnectTimer);
+            this.reconnectTimer = undefined;
+          }
+          // P1-03: Immediately clean up active proxies & local stdio MCP processes on terminal 401/403 auth failure!
+          const termReason =
+            status === 403
+              ? "Device pairing or API key revoked (HTTP 403)"
+              : "Authentication failed on reconnect (HTTP 401)";
+          this.finalizeTerminalResources(termReason);
+        }
+        if (status === 403) {
+          finishReject(new Error("DEVICE_REVOKED: This device pairing has been revoked by the remote host"));
+        } else if (status === 401) {
+          finishReject(new Error("AUTH_INVALID: Invalid Remote Workspace Access Key"));
+        } else if (status === 404) {
+          finishReject(new Error("Remote workspace endpoint not found (HTTP 404) — check Gateway URL and Access Key"));
+        } else {
+          finishReject(new Error(`Unexpected server response: ${status}`));
+        }
+      });
+
+      ws.on("error", (err) => {
+        finishReject(err);
+      });
+
+      ws.on("close", (code, reasonBuf) => {
+        clearTimeout(handshakeTimer);
+        const reason = reasonBuf?.toString("utf8") || `code ${code}`;
+        // Always settle this socket's handshake promise even if disconnect() already cleared this.socket (fixes P0-12).
+        finishReject(new Error(`Connection closed before handshake (${reason})`));
+        // Guard against stale socket close clobbering a newer connection (fixes P0-03!)
+        if (this.socket !== ws) return;
+        this.stopPingLoop();
+        const wasConnected = this.connected;
+        this.connected = false;
+
+        for (const [reqId, pending] of this.pendingControls.entries()) {
+          clearTimeout(pending.timer);
+          pending.reject(new Error(`Disconnected while waiting for response (${reason})`));
+          this.pendingControls.delete(reqId);
+        }
+        for (const entry of this.activeT3McpAborts.values()) {
+          entry.controller.abort();
+        }
+        this.activeT3McpAborts.clear();
+
+        // NEVER auto-reconnect when revoked (4003), version mismatch (4002), or superseded (4009)! (fixes P1-05)
+        const fatalClose = code === 4002 || code === 4003 || code === 4009;
+        if (fatalClose) {
+          this.terminalStopReason = `fatal close ${code}: ${reason}`;
+          if (this.reconnectTimer) {
+            clearTimeout(this.reconnectTimer);
+            this.reconnectTimer = undefined;
+          }
+        }
+
+        // Immediately freeze or unbind LocalWorkspaceBridge on ANY socket drop (fixes P0-B & P0-05!)
+        if (fatalClose || this.closedManually) {
+          this.bridge.unbindAll(false);
+          for (const s of this.sessions.values()) s.status = "expired";
+          for (const p of [...this.codexProxiesByLease.values()]) {
+            this.terminateLocalCodexProxy(p, code, `Connection closed (${reason})`);
+          }
+          for (const p of [...this.claudeProxiesByLease.values()]) {
+            this.terminateLocalClaudeProxy(p, code, `Connection closed (${reason})`);
+          }
+          for (const p of [...this.agyProxiesByLease.values()]) {
+            this.terminateLocalAgyProxy(p, code, `Connection closed (${reason})`);
+          }
+        } else {
+          this.bridge.freezeAllLeases(`Socket closed (${reason})`);
+          // Reject in-flight codex proxy RPCs so T3 CodexAdapter never hangs on a dead socket
+          for (const p of this.codexProxiesByLease.values()) {
+            for (const [rpcId, pending] of p.pendingRpcs.entries()) {
+              clearTimeout(pending.timer);
+              pending.reject(
+                Object.assign(new Error(`Disconnected while waiting for Codex RPC (${reason})`), {
+                  code: -32000,
+                }),
+              );
+              p.pendingRpcs.delete(rpcId);
+            }
+          }
+        }
+
+        if (wasConnected) {
+          this.emit("disconnected", { code, reason });
+        }
+        if (code === 4009) {
+          this.emit("superseded", { reason });
+        }
+
+        if (!this.closedManually && !fatalClose && !this.terminalStopReason && this.opts.autoReconnect !== false) {
+          this.scheduleReconnect();
+        }
+      });
+    });
+  }
+
+  private scheduleReconnect(): void {
+    if (this.reconnectTimer || this.closedManually || this.terminalStopReason) return;
+    const delayMs = Math.min(1000 * 2 ** this.reconnectAttempts, 15_000);
+    this.reconnectAttempts++;
+    this.reconnectTimer = setTimeout(() => {
+      this.reconnectTimer = undefined;
+      if (this.closedManually || this.terminalStopReason) return;
+      void this.connect().catch(() => {
+        if (!this.closedManually && !this.terminalStopReason) this.scheduleReconnect();
+      });
+    }, delayMs);
+  }
+
+  private startPingLoop(ws: WebSocket): void {
+    this.stopPingLoop();
+    const interval = this.opts.pingIntervalMs ?? 20_000;
+    const pongTimeout = this.opts.pongTimeoutMs ?? 15_000;
+    this.pingTimer = setInterval(() => {
+      if (this.socket !== ws || !this.connected) return;
+      try {
+        this.send({ type: "ping", ts: Date.now() });
+        // Keep the existing in-flight pong deadline rather than resetting it on subsequent pings (fixes P2-07).
+        if (!this.pongTimeoutTimer) {
+          this.pongTimeoutTimer = setTimeout(() => {
+            this.pongTimeoutTimer = undefined;
+            if (this.socket === ws && this.connected) {
+              ws.terminate();
+            }
+          }, pongTimeout);
+        }
+      } catch {
+        // ignore
+      }
+    }, interval);
+    this.pingTimer.unref?.();
+  }
+
+  private stopPingLoop(): void {
+    if (this.pingTimer) {
+      clearInterval(this.pingTimer);
+      this.pingTimer = undefined;
+    }
+    if (this.pongTimeoutTimer) {
+      clearTimeout(this.pongTimeoutTimer);
+      this.pongTimeoutTimer = undefined;
+    }
+  }
+
+  private send(msg: WireMessage): void {
+    if (!this.socket || this.socket.readyState !== WebSocket.OPEN) {
+      throw new Error("Remote workspace client is not connected");
+    }
+    const frame = encodeWireMessage(msg, { compress: true, meter: this.meter });
+    this.socket.send(frame);
+  }
+
+  private async handleMessage(ws: WebSocket, msg: WireMessage): Promise<void> {
+    if (this.socket !== ws) return;
+
+    if (msg.type === "pong") {
+      if (this.pongTimeoutTimer) {
+        clearTimeout(this.pongTimeoutTimer);
+        this.pongTimeoutTimer = undefined;
+      }
+      this.emit("pong", Date.now() - msg.ts);
+      return;
+    }
+
+    if (
+      msg.type === "thread.open.ack" ||
+      msg.type === "codex.proxy.open.ack" ||
+      msg.type === "claude.proxy.open.ack" ||
+      msg.type === "agy.proxy.open.ack" ||
+      msg.type === "control.ack"
+    ) {
+      const pending = this.pendingControls.get(msg.requestId);
+      if (!pending) {
+        // M6: If a late open.ack arrives after sendControl timed out, close the orphaned remote lease immediately!
+        if (msg.type !== "control.ack" && this.timedOutOpenRequests.delete(msg.requestId)) {
+          this.sendLateOrphanClose(msg);
+        }
+        return;
+      }
+      this.pendingControls.delete(msg.requestId);
+      clearTimeout(pending.timer);
+      pending.resolve(msg);
+      return;
+    }
+
+    if (msg.type === "lease.expired") {
+      const session = this.sessionsByLease.get(msg.leaseId);
+      if (session) {
+        session.status = "expired";
+        this.bridge.unbindThread(session.threadId, false);
+        this.emit("lease.expired", {
+          threadId: session.threadId,
+          leaseId: session.leaseId,
+          reason: msg.reason,
+        });
+      }
+      const proxy = this.codexProxiesByLease.get(msg.leaseId);
+      if (proxy) {
+        this.terminateLocalCodexProxy(proxy, null, `Lease expired: ${msg.reason}`);
+      }
+      const claudeProxy = this.claudeProxiesByLease.get(msg.leaseId);
+      if (claudeProxy) {
+        this.terminateLocalClaudeProxy(claudeProxy, null, `Lease expired: ${msg.reason}`);
+      }
+      const agyProxy = this.agyProxiesByLease.get(msg.leaseId);
+      if (agyProxy) {
+        this.terminateLocalAgyProxy(agyProxy, null, `Lease expired: ${msg.reason}`);
+      }
+      return;
+    }
+
+    if (msg.type === "ws.rpc.cancel") {
+      this.bridge.cancelOp(msg.opId, msg.leaseId, msg.leaseGeneration, msg.reason);
+      return;
+    }
+
+    if (msg.type === "t3mcp.http.req") {
+      void this.handleT3McpHttpRequest(ws, msg).catch(() => {});
+      return;
+    }
+
+    if (msg.type === "t3mcp.http.abort") {
+      const entry = this.activeT3McpAborts.get(msg.reqId);
+      if (entry) {
+        this.activeT3McpAborts.delete(msg.reqId);
+        entry.controller.abort();
+      }
+      return;
+    }
+
+    if (msg.type === "codex.rpc.response") {
+      this.handleCodexRpcResponse(msg);
+      return;
+    }
+
+    if (msg.type === "codex.rpc.notify") {
+      this.handleCodexRpcNotify(msg);
+      return;
+    }
+
+    if (msg.type === "codex.rpc.server_request") {
+      this.handleCodexRpcServerRequest(msg);
+      return;
+    }
+
+    if (msg.type === "codex.rpc.server_response_ack") {
+      const proxy = this.codexProxiesByLease.get(msg.leaseId);
+      if (proxy) {
+        proxy.pendingServerResponses.delete(msg.serverRequestId);
+      }
+      return;
+    }
+
+    if (msg.type === "codex.rpc.terminated") {
+      this.handleCodexRpcTerminated(msg);
+      return;
+    }
+
+    if (msg.type === "claude.stdio.out") {
+      this.handleClaudeStdioOut(msg);
+      return;
+    }
+
+    if (msg.type === "claude.proxy.terminated") {
+      this.handleClaudeProxyTerminated(msg);
+      return;
+    }
+
+    if (msg.type === "agy.stdio.out") {
+      this.handleAgyStdioOut(msg);
+      return;
+    }
+
+    if (msg.type === "agy.proxy.terminated") {
+      this.handleAgyProxyTerminated(msg);
+      return;
+    }
+
+    if (msg.type === "host.event") {
+      const session = this.sessionsByLease.get(msg.leaseId);
+      if (!session || session.status !== "active") {
+        return;
+      }
+      // Drop stale-generation or already-seen duplicate events!
+      if (msg.leaseGeneration < session.leaseGeneration || msg.seq <= session.lastAckSeq) {
+        return;
+      }
+      const enriched = this.enrichEventWithClientPath(msg);
+      this.emit("event", enriched);
+      session.lastAckSeq = msg.seq;
+      if (this.connected && this.socket === ws) {
+        this.send({
+          type: "event.ack",
+          leaseId: session.leaseId,
+          leaseGeneration: session.leaseGeneration,
+          seq: msg.seq,
+        });
+      }
+      return;
+    }
+
+    if (msg.type === "ws.rpc.req") {
+      this.meter.recordRpcCall();
+      const res = await this.bridge.handleRpc(msg);
+      if (this.connected && this.socket === ws) {
+        this.send(res);
+      }
+      return;
+    }
+  }
+
+  private enrichEventWithClientPath(msg: HostEventMessage): HostEventMessage & {
+    clientDisplayPath?: string;
+  } {
+    const ctx = this.bridge.getContext(msg.threadId);
+    const ev = msg.event;
+    if (
+      ctx &&
+      (ev.kind === "tool.started" ||
+        ev.kind === "tool.completed" ||
+        ev.kind === "approval.requested") &&
+      ev.workspacePath
+    ) {
+      return {
+        ...msg,
+        clientDisplayPath: ctx.mapper.toClientDisplayPath(ev.workspacePath),
+      };
+    }
+    return msg;
+  }
+
+  private sendLateOrphanClose(
+    ack: ThreadOpenAck | CodexProxyOpenAck | ClaudeProxyOpenAck | AgyProxyOpenAck,
+  ): void {
+    const reqId = `late_close_${crypto.randomBytes(6).toString("hex")}`;
+    try {
+      if (ack.type === "codex.proxy.open.ack") {
+        this.send({
+          type: "codex.proxy.close",
+          requestId: reqId,
+          threadId: ack.threadId,
+          leaseId: ack.leaseId,
+          leaseGeneration: ack.leaseGeneration,
+          reason: "Late open ack received after client open timeout",
+        });
+      } else if (ack.type === "claude.proxy.open.ack") {
+        this.send({
+          type: "claude.proxy.close",
+          requestId: reqId,
+          threadId: ack.threadId,
+          leaseId: ack.leaseId,
+          leaseGeneration: ack.leaseGeneration,
+          reason: "Late open ack received after client open timeout",
+        });
+      } else if (ack.type === "agy.proxy.open.ack") {
+        this.send({
+          type: "agy.proxy.close",
+          requestId: reqId,
+          threadId: ack.threadId,
+          leaseId: ack.leaseId,
+          leaseGeneration: ack.leaseGeneration,
+          reason: "Late open ack received after client open timeout",
+        });
+      } else if (ack.type === "thread.open.ack") {
+        this.send({
+          type: "thread.close",
+          requestId: reqId,
+          threadId: ack.threadId,
+          leaseId: ack.leaseId,
+          leaseGeneration: ack.leaseGeneration,
+          reason: "Late open ack received after client open timeout",
+        });
+      }
+    } catch {
+      // ignore if disconnected
+    }
+  }
+
+  private sendControl(
+    requestId: string,
+    msg: WireMessage,
+    timeoutMs = 45_000,
+  ): Promise<ThreadOpenAck | CodexProxyOpenAck | ClaudeProxyOpenAck | AgyProxyOpenAck | ControlAck> {
+    const isOpenReq =
+      msg.type === "thread.open" ||
+      msg.type === "codex.proxy.open" ||
+      msg.type === "claude.proxy.open" ||
+      msg.type === "agy.proxy.open";
+    return new Promise((resolve, reject) => {
+      const timer = setTimeout(() => {
+        this.pendingControls.delete(requestId);
+        if (isOpenReq) {
+          this.timedOutOpenRequests.set(requestId, Date.now());
+          if (this.timedOutOpenRequests.size > 128) {
+            const oldest = this.timedOutOpenRequests.keys().next().value;
+            if (oldest !== undefined) this.timedOutOpenRequests.delete(oldest);
+          }
+        }
+        reject(new Error(`Control request timed out: ${msg.type}`));
+      }, timeoutMs);
+      this.pendingControls.set(requestId, { resolve, reject, timer });
+      try {
+        this.send(msg);
+      } catch (err) {
+        clearTimeout(timer);
+        this.pendingControls.delete(requestId);
+        reject(err);
+      }
+    });
+  }
+
+  async openThread(input: {
+    threadId?: string;
+    primaryDir: string;
+    extraRoots?: ReadonlyArray<{ id: string; dir: string; readOnly?: boolean }>;
+    engine: AgentEngineKind;
+    accountId?: string;
+    runtimeMode?: RuntimeMode;
+    model?: string;
+    reasoningEffort?: string;
+    projectInstructions?: string;
+    autoDiscoverInstructions?: boolean;
+  }): Promise<RemoteThreadSession> {
+    const resolvedPrimary = path.resolve(input.primaryDir);
+    // Validate primaryDir and extraRoots locally BEFORE allocating a remote Runner on Host S! (P0-04)
+    const validatedMapper = new WorkspacePathMapper(resolvedPrimary, input.extraRoots);
+
+    const threadId = input.threadId ?? `thr_${crypto.randomBytes(6).toString("hex")}`;
+    // Coalesce concurrent openThread calls for the same threadId on the client side!
+    const existingOpen = this.inFlightThreadOpens.get(threadId);
+    if (existingOpen) {
+      return existingOpen;
+    }
+    const openPromise = this.openThreadInner({ ...input, threadId, validatedMapper, resolvedPrimary })
+      .finally(() => {
+        if (this.inFlightThreadOpens.get(threadId) === openPromise) {
+          this.inFlightThreadOpens.delete(threadId);
+        }
+      });
+    this.inFlightThreadOpens.set(threadId, openPromise);
+    return openPromise;
+  }
+
+  private async openThreadInner(input: {
+    threadId: string;
+    primaryDir: string;
+    resolvedPrimary: string;
+    validatedMapper: WorkspacePathMapper;
+    extraRoots?: ReadonlyArray<{ id: string; dir: string; readOnly?: boolean }>;
+    engine: AgentEngineKind;
+    accountId?: string;
+    runtimeMode?: RuntimeMode;
+    model?: string;
+    reasoningEffort?: string;
+    projectInstructions?: string;
+    autoDiscoverInstructions?: boolean;
+  }): Promise<RemoteThreadSession> {
+    const { threadId, resolvedPrimary, validatedMapper } = input;
+    const workspaceId = `ws_${crypto.randomBytes(8).toString("hex")}`;
+    const runtimeMode = input.runtimeMode ?? "approval-required";
+
+    const roots: WorkspaceRootDescriptor[] = [
+      {
+        id: ".",
+        displayName: path.basename(resolvedPrimary) || resolvedPrimary,
+        clientDisplayPath: resolvedPrimary,
+        readOnly: false,
+      },
+      ...(input.extraRoots ?? []).map((r) => ({
+        id: r.id,
+        displayName: path.basename(path.resolve(r.dir)) || r.id,
+        clientDisplayPath: path.resolve(r.dir),
+        readOnly: Boolean(r.readOnly),
+      })),
+    ];
+
+    const projectInstructions =
+      input.projectInstructions ??
+      (input.autoDiscoverInstructions !== false
+        ? discoverLocalProjectInstructions(resolvedPrimary)
+        : undefined);
+
+    const requestedAccountId = this.assertHostSupportsRequestedAccount(input.accountId);
+    const requestId = `req_${crypto.randomBytes(6).toString("hex")}`;
+    const res = await this.sendControl(requestId, {
+      type: "thread.open",
+      requestId,
+      threadId,
+      engine: input.engine,
+      ...(requestedAccountId ? { accountId: requestedAccountId } : {}),
+      model: input.model,
+      reasoningEffort: input.reasoningEffort,
+      runtimeMode,
+      workspaceId,
+      roots,
+      projectInstructions,
+    });
+
+    if (res.type !== "thread.open.ack") {
+      const ack = res as ControlAck;
+      throw new Error(
+        `${ack.errorCode ?? "OPEN_FAILED"}: ${ack.errorMessage ?? "Failed to open thread"}`,
+      );
+    }
+    this.assertAckAccountMatches(requestedAccountId, res.accountId);
+
+    const old = this.sessions.get(threadId);
+    if (old) {
+      old.status = "closed";
+      this.sessionsByLease.delete(old.leaseId);
+    }
+
+    this.bridge.bindThreadWorkspace({
+      workspaceId,
+      threadId,
+      leaseId: res.leaseId,
+      leaseGeneration: res.leaseGeneration,
+      runtimeMode,
+      primaryDir: resolvedPrimary,
+      extraRoots: input.extraRoots,
+    });
+
+    const extraRootsKey = JSON.stringify(
+      (input.extraRoots ?? [])
+        .map((r) => [r.id, path.resolve(r.dir), Boolean(r.readOnly)])
+        .sort(),
+    );
+
+    const session: RemoteThreadSession = {
+      threadId,
+      workspaceId,
+      primaryDir: resolvedPrimary,
+      extraRootsKey,
+      leaseId: res.leaseId,
+      leaseGeneration: res.leaseGeneration,
+      providerThreadId: res.providerThreadId,
+      engine: res.engine,
+      runtimeMode,
+      status: "active",
+      lastAckSeq: 0,
+    };
+    this.sessions.set(threadId, session);
+    this.sessionsByLease.set(res.leaseId, session);
+    return session;
+  }
+
+  async sendTurn(
+    threadId: string,
+    text: string,
+    opts?: { turnId?: string; model?: string; reasoningEffort?: string },
+  ): Promise<string> {
+    const s = this.sessions.get(threadId);
+    if (!s || s.status !== "active") {
+      throw new Error(`Thread ${threadId} is not active (status=${s?.status ?? "missing"})`);
+    }
+    const turnId = opts?.turnId ?? `turn_${crypto.randomBytes(6).toString("hex")}`;
+    const requestId = `req_${crypto.randomBytes(6).toString("hex")}`;
+    const ack = (await this.sendControl(requestId, {
+      type: "turn.start",
+      requestId,
+      threadId: s.threadId,
+      leaseId: s.leaseId,
+      leaseGeneration: s.leaseGeneration,
+      turnId,
+      text,
+      model: opts?.model,
+      reasoningEffort: opts?.reasoningEffort,
+    })) as ControlAck;
+    if (!ack.ok) {
+      throw new Error(`${ack.errorCode ?? "TURN_FAILED"}: ${ack.errorMessage}`);
+    }
+    return turnId;
+  }
+
+  async steerTurn(threadId: string, turnId: string, text: string): Promise<void> {
+    const s = this.sessions.get(threadId);
+    if (!s || s.status !== "active") throw new Error(`Thread ${threadId} is not active`);
+    const requestId = `req_${crypto.randomBytes(6).toString("hex")}`;
+    const ack = (await this.sendControl(requestId, {
+      type: "turn.steer",
+      requestId,
+      threadId: s.threadId,
+      leaseId: s.leaseId,
+      leaseGeneration: s.leaseGeneration,
+      turnId,
+      text,
+    })) as ControlAck;
+    if (!ack.ok) {
+      throw new Error(`${ack.errorCode ?? "STEER_FAILED"}: ${ack.errorMessage}`);
+    }
+  }
+
+  async interruptTurn(
+    threadId: string,
+    opts?: { turnId?: string; subagentThreadId?: string },
+  ): Promise<{ localCancelled: number }> {
+    const s = this.sessions.get(threadId);
+    if (!s || s.status !== "active") {
+      throw new Error(`Thread ${threadId} is not active`);
+    }
+    // Verify with Host FIRST before cancelling local tasks so a stale interrupt for an older turn
+    // NEVER kills a newly started local training job! (Fixes P0-D!)
+    const requestId = `req_${crypto.randomBytes(6).toString("hex")}`;
+    const ack = (await this.sendControl(requestId, {
+      type: "turn.interrupt",
+      requestId,
+      threadId: s.threadId,
+      leaseId: s.leaseId,
+      leaseGeneration: s.leaseGeneration,
+      turnId: opts?.turnId,
+      subagentThreadId: opts?.subagentThreadId,
+    })) as ControlAck;
+    if (!ack.ok) {
+      throw new Error(`${ack.errorCode ?? "INTERRUPT_FAILED"}: ${ack.errorMessage}`);
+    }
+    const localCancelled = await this.bridge.cancelThreadForegroundTasks(threadId, {
+      subagentThreadId: opts?.subagentThreadId,
+    });
+    return { localCancelled };
+  }
+
+  respondApproval(
+    threadId: string,
+    approvalId: string,
+    decision: "accept" | "acceptForSession" | "decline" | "cancel",
+  ): void {
+    const s = this.sessions.get(threadId);
+    if (!s || s.status !== "active") return;
+    this.send({
+      type: "approval.decision",
+      threadId: s.threadId,
+      leaseId: s.leaseId,
+      leaseGeneration: s.leaseGeneration,
+      approvalId,
+      decision,
+    });
+  }
+
+  async closeThread(threadId: string, killBackground = false): Promise<void> {
+    const s = this.sessions.get(threadId);
+    this.bridge.unbindThread(threadId, killBackground);
+    if (s) {
+      s.status = "closed";
+      this.sessions.delete(threadId);
+      this.sessionsByLease.delete(s.leaseId);
+    }
+    if (!s || !this.connected) return;
+    const requestId = `req_${crypto.randomBytes(6).toString("hex")}`;
+    await this.sendControl(requestId, {
+      type: "thread.close",
+      requestId,
+      threadId: s.threadId,
+      leaseId: s.leaseId,
+      leaseGeneration: s.leaseGeneration,
+    }).catch(() => {});
+  }
+
+  /** P1-03: Terminates all active proxies, pending MCP streams, and local stdio MCP child processes cleanly. */
+  private finalizeTerminalResources(reason: string): void {
+    for (const p of [...this.codexProxiesByLease.values()]) {
+      this.terminateLocalCodexProxy(p, 0, reason);
+    }
+    for (const p of [...this.claudeProxiesByLease.values()]) {
+      this.terminateLocalClaudeProxy(p, 0, reason);
+    }
+    for (const p of [...this.agyProxiesByLease.values()]) {
+      this.terminateLocalAgyProxy(p, 0, reason);
+    }
+    for (const entry of this.activeT3McpAborts.values()) {
+      entry.controller.abort();
+    }
+    this.activeT3McpAborts.clear();
+    this.localStdioMcps.closeAll();
+  }
+
+  async disconnect(): Promise<void> {
+    this.closedManually = true;
+    if (this.reconnectTimer) {
+      clearTimeout(this.reconnectTimer);
+      this.reconnectTimer = undefined;
+    }
+    this.stopPingLoop();
+    // Abort any in-flight handshake immediately so connect() never hangs forever (fixes P0-12).
+    if (this.activeHandshakeAbort) {
+      const abort = this.activeHandshakeAbort;
+      this.activeHandshakeAbort = null;
+      abort(new Error("Client disconnected during handshake"));
+    }
+    for (const [reqId, pending] of this.pendingControls.entries()) {
+      clearTimeout(pending.timer);
+      pending.reject(new Error("Client disconnecting"));
+      this.pendingControls.delete(reqId);
+    }
+    for (const threadId of [...this.sessions.keys()]) {
+      await this.closeThread(threadId, false);
+    }
+    this.finalizeTerminalResources("Client disconnecting");
+    if (this.socket) {
+      try {
+        this.socket.close(1000, "Client disconnecting");
+      } catch {
+        // ignore
+      }
+      this.socket = null;
+    }
+    this.connected = false;
+  }
+
+  /**
+   * Waits for one specific turn (matched by leaseId + threadId + turnId) to finish (fixes P0-10!).
+   */
+  runTurnToCompletion(
+    threadId: string,
+    text: string,
+    opts?: {
+      turnId?: string;
+      model?: string;
+      reasoningEffort?: string;
+      timeoutMs?: number;
+      onEvent?: (ev: HostEventMessage & { clientDisplayPath?: string }) => void;
+    },
+  ): Promise<{
+    turnId: string;
+    status: "completed" | "interrupted" | "failed";
+    finalText: string;
+    events: Array<HostEventMessage & { clientDisplayPath?: string }>;
+    errorMessage?: string;
+  }> {
+    const session = this.sessions.get(threadId);
+    if (!session || session.status !== "active") {
+      return Promise.reject(new Error(`Thread ${threadId} is not active`));
+    }
+    const targetLeaseId = session.leaseId;
+    const targetTurnId = opts?.turnId ?? `turn_${crypto.randomBytes(6).toString("hex")}`;
+    const timeoutMs = opts?.timeoutMs ?? 360_000;
+
+    return new Promise((resolve, reject) => {
+      const events: Array<HostEventMessage & { clientDisplayPath?: string }> = [];
+      let finalText = "";
+      let settled = false;
+
+      const cleanup = () => {
+        clearTimeout(timer);
+        this.off("event", listener);
+      };
+
+      const timer = setTimeout(() => {
+        if (!settled) {
+          settled = true;
+          cleanup();
+          reject(new Error(`Turn ${targetTurnId} timed out after ${timeoutMs}ms`));
+        }
+      }, timeoutMs);
+
+      const listener = (msg: HostEventMessage & { clientDisplayPath?: string }) => {
+        if (msg.threadId !== threadId || msg.leaseId !== targetLeaseId) return;
+        const ev = msg.event;
+        // Filter strictly by targetTurnId for turn-scoped events
+        if ("turnId" in ev && ev.turnId && ev.turnId !== targetTurnId) return;
+        events.push(msg);
+        opts?.onEvent?.(msg);
+        if (ev.kind === "message.completed" && !ev.subagentThreadId) {
+          if (ev.phase === "final_answer" || !finalText) {
+            finalText = ev.text;
+          }
+        }
+        if (ev.kind === "turn.completed" && !ev.subagentThreadId) {
+          if (!settled) {
+            settled = true;
+            cleanup();
+            resolve({
+              turnId: targetTurnId,
+              status: ev.status,
+              finalText,
+              events,
+              errorMessage: ev.errorMessage,
+            });
+          }
+        }
+      };
+
+      this.on("event", listener);
+      void this.sendTurn(threadId, text, {
+        turnId: targetTurnId,
+        model: opts?.model,
+        reasoningEffort: opts?.reasoningEffort,
+      }).catch((err) => {
+        if (!settled) {
+          settled = true;
+          cleanup();
+          reject(err);
+        }
+      });
+    });
+  }
+
+  private abortT3McpStreamsForLease(leaseId: string): void {
+    for (const [reqId, entry] of [...this.activeT3McpAborts.entries()]) {
+      if (entry.leaseId === leaseId) {
+        this.activeT3McpAborts.delete(reqId);
+        entry.controller.abort();
+      }
+    }
+  }
+
+  private assertHostSupportsRequestedAccount(accountId: string | undefined): string | undefined {
+    const clean = accountId?.trim().toLowerCase() || undefined;
+    if (clean && !this.hostCapabilities?.supportsAccountSelection) {
+      throw new Error(
+        `REMOTE_HOST_UNSUPPORTED_ACCOUNT_SELECTION: Connected Remote Host does not advertise multi-account support; refusing to silently run "${clean}" on default account.`,
+      );
+    }
+    return clean;
+  }
+
+  private assertAckAccountMatches(requested: string | undefined, returned: string | undefined): void {
+    if (!requested) return;
+    const actual = returned?.trim().toLowerCase();
+    if (!actual || actual !== requested) {
+      throw new Error(
+        `REMOTE_HOST_ACCOUNT_MISMATCH: Requested account "${requested}" but Remote Host opened "${actual ?? "unspecified"}".`,
+      );
+    }
+  }
+
+  private registerLeaseT3McpTarget(leaseId: string, routeId: string, target: LocalT3McpTarget): void {
+    let map = this.t3McpTargetsByLease.get(leaseId);
+    if (!map) {
+      map = new Map();
+      this.t3McpTargetsByLease.set(leaseId, map);
+    }
+    map.set(routeId, target);
+  }
+
+  /**
+   * Hot-updates filesystemScope consistently across LocalWorkspaceBridge AND all active Codex proxy mappers! (Fixes P1-04!)
+   */
+  updateFilesystemScope(scope: FilesystemScope, threadId?: string): void {
+    this.bridge.updateFilesystemScope(scope, threadId);
+    const allowFull = scope === "follow-runtime-mode";
+    for (const proxy of this.codexProxiesByLease.values()) {
+      if (!threadId || proxy.threadId === threadId) {
+        proxy.mapper.setAllowFullFilesystem(allowFull);
+      }
+    }
+  }
+
+  private getActiveProxyGeneration(leaseId: string): number | null {
+    const c = this.codexProxiesByLease.get(leaseId);
+    if (c && !c.terminated) return c.leaseGeneration;
+    const cl = this.claudeProxiesByLease.get(leaseId);
+    if (cl && !cl.terminated) return cl.leaseGeneration;
+    const ag = this.agyProxiesByLease.get(leaseId);
+    if (ag && !ag.terminated) return ag.leaseGeneration;
+    return null;
+  }
+
+  private async handleT3McpHttpRequest(ws: WebSocket, msg: T3McpHttpRequestMessage): Promise<void> {
+    const sendRes = (payload: {
+      ok: boolean;
+      status: number;
+      headers?: Record<string, string>;
+      bodyBase64?: string;
+      error?: string;
+    }) => {
+      if (!this.connected || this.socket !== ws) return;
+      this.send({
+        type: "t3mcp.http.res",
+        reqId: msg.reqId,
+        ok: payload.ok,
+        status: payload.status,
+        headers: payload.headers ?? {},
+        ...(payload.bodyBase64 ? { bodyBase64: payload.bodyBase64 } : {}),
+        ...(payload.error ? { error: payload.error } : {}),
+      });
+    };
+
+    // P1-07: Validate active proxy AND exact leaseGeneration before touching loopback T3 MCP!
+    const activeGen = this.getActiveProxyGeneration(msg.leaseId);
+    if (activeGen === null || activeGen !== msg.leaseGeneration) {
+      sendRes({
+        ok: false,
+        status: 409,
+        headers: { "content-type": "application/json" },
+        error: `Stale or inactive lease ${msg.leaseId} (gen=${msg.leaseGeneration})`,
+      });
+      return;
+    }
+
+    const target = this.t3McpTargetsByLease.get(msg.leaseId)?.get(msg.routeId);
+    if (!target) {
+      sendRes({
+        ok: false,
+        status: 404,
+        headers: { "content-type": "application/json" },
+        error: `T3 MCP route "${msg.routeId}" is not registered for lease ${msg.leaseId}`,
+      });
+      return;
+    }
+
+    // Local private stdio MCP bridge path (spawns & speaks JSON-RPC 2.0 locally on user's machine)
+    if (target.kind === "stdio") {
+      const abortCtrl = new AbortController();
+      this.activeT3McpAborts.set(msg.reqId, { leaseId: msg.leaseId, controller: abortCtrl });
+      try {
+        const bodyBuf = msg.bodyBase64 ? Buffer.from(msg.bodyBase64, "base64") : undefined;
+        const stdioRes = await this.localStdioMcps.handleHttpRequest({
+          leaseId: msg.leaseId,
+          routeId: msg.routeId,
+          spec: target.spec,
+          fallbackCwd: target.fallbackCwd,
+          method: msg.method,
+          mcpSessionId: msg.headers?.["mcp-session-id"],
+          bodyBuffer: bodyBuf,
+          signal: abortCtrl.signal,
+        });
+        if (!this.connected || this.socket !== ws || abortCtrl.signal.aborted) return;
+        sendRes({
+          ok: stdioRes.ok,
+          status: stdioRes.status,
+          headers: stdioRes.headers,
+          ...(stdioRes.body ? { bodyBase64: Buffer.from(stdioRes.body, "utf8").toString("base64") } : {}),
+          ...(stdioRes.error ? { error: stdioRes.error } : {}),
+        });
+      } catch (err) {
+        if (!abortCtrl.signal.aborted) {
+          sendRes({
+            ok: false,
+            status: 502,
+            headers: { "content-type": "application/json" },
+            error: err instanceof Error ? err.message : String(err),
+          });
+        }
+      } finally {
+        this.activeT3McpAborts.delete(msg.reqId);
+      }
+      return;
+    }
+
+    let finalUrl: string;
+    try {
+      const base = new URL(target.baseUrl);
+      const basePathPrefix = base.pathname.replace(/\/+$/, "");
+      if (msg.pathSuffix) {
+        if (
+          msg.pathSuffix.includes("..") ||
+          msg.pathSuffix.includes("\\") ||
+          msg.pathSuffix.startsWith("//") ||
+          /[\r\n]/.test(msg.pathSuffix)
+        ) {
+          sendRes({
+            ok: false,
+            status: 400,
+            headers: { "content-type": "application/json" },
+            error: "Invalid T3 MCP pathSuffix",
+          });
+          return;
+        }
+        base.pathname = `${basePathPrefix}${msg.pathSuffix}`;
+      }
+      if (!base.pathname.startsWith(basePathPrefix || "/")) {
+        sendRes({ ok: false, status: 403, error: "Path escaped registered MCP endpoint" });
+        return;
+      }
+      const verifiedUrl = target.loopbackOnly
+        ? parseStrictLoopbackHttpUrl(base.toString())
+        : parseUserLocalHttpMcpUrl(base.toString());
+      if (!verifiedUrl) {
+        sendRes({
+          ok: false,
+          status: 403,
+          error: target.loopbackOnly ? "Target is not loopback HTTP" : "Target URL is invalid",
+        });
+        return;
+      }
+      finalUrl = verifiedUrl;
+    } catch {
+      sendRes({ ok: false, status: 400, error: "Malformed target URL" });
+      return;
+    }
+
+    const reqHeaders = new Headers();
+    try {
+      for (const [k, v] of Object.entries(msg.headers ?? {})) {
+        const lk = k.toLowerCase();
+        if (
+          lk === "accept" ||
+          lk === "content-type" ||
+          lk === "mcp-session-id" ||
+          lk === "mcp-protocol-version" ||
+          lk === "last-event-id" ||
+          lk === "x-t3-direct-tools"
+        ) {
+          reqHeaders.set(lk, v);
+        }
+      }
+      // P2-09: Catch invalid user header names/values cleanly so the request never hangs for 30 minutes!
+      for (const [k, v] of Object.entries(target.headers)) {
+        reqHeaders.set(k.toLowerCase(), v);
+      }
+    } catch (err) {
+      sendRes({
+        ok: false,
+        status: 400,
+        headers: { "content-type": "application/json" },
+        error: `Invalid local MCP HTTP header: ${err instanceof Error ? err.message : String(err)}`,
+      });
+      return;
+    }
+
+    const abortCtrl = new AbortController();
+    this.activeT3McpAborts.set(msg.reqId, { leaseId: msg.leaseId, controller: abortCtrl });
+    const fetchTimeoutMs =
+      msg.routeId === "t3-code" || msg.routeId === "t3-code-direct" ? 3_900_000 : 1_800_000;
+    const fetchTimer = setTimeout(() => abortCtrl.abort(), fetchTimeoutMs);
+    let headSent = false;
+    const useStreaming = Boolean(this.hostCapabilities?.supportsT3McpStreaming);
+    try {
+      const bodyBuf = msg.bodyBase64 ? Buffer.from(msg.bodyBase64, "base64") : undefined;
+      // P1-05: redirect: "error" prevents 302 redirects from escaping loopback!
+      const resp = await fetch(finalUrl, {
+        method: msg.method,
+        headers: reqHeaders,
+        redirect: "error",
+        signal: abortCtrl.signal,
+        ...(bodyBuf && msg.method === "POST" ? { body: new Uint8Array(bodyBuf) } : {}),
+      });
+      if (!this.connected || this.socket !== ws || abortCtrl.signal.aborted) return;
+      const outHeaders: Record<string, string> = {};
+      for (const h of ["content-type", "mcp-session-id", "mcp-protocol-version", "cache-control"]) {
+        const val = resp.headers.get(h);
+        if (val) outHeaders[h] = val;
+      }
+
+      const maxStreamBytes = 16 * 1024 * 1024;
+      if (!useStreaming) {
+        // P1-15: Backward-compatible buffered response for older Hosts without supportsT3McpStreaming!
+        const chunks: Buffer[] = [];
+        let total = 0;
+        if (resp.body) {
+          const reader = resp.body.getReader();
+          try {
+            while (true) {
+              const { done, value } = await reader.read();
+              if (done) break;
+              if (!this.connected || this.socket !== ws || abortCtrl.signal.aborted) {
+                await reader.cancel().catch(() => {});
+                return;
+              }
+              if (value && value.byteLength > 0) {
+                total += value.byteLength;
+                if (total > maxStreamBytes) {
+                  await reader.cancel().catch(() => {});
+                  sendRes({ ok: false, status: 502, error: "Local T3 MCP response exceeded 16 MiB limit" });
+                  return;
+                }
+                chunks.push(Buffer.from(value.buffer, value.byteOffset, value.byteLength));
+              }
+            }
+          } finally {
+            reader.releaseLock();
+          }
+        }
+        sendRes({
+          ok: resp.ok,
+          status: resp.status,
+          headers: outHeaders,
+          bodyBase64: Buffer.concat(chunks).toString("base64"),
+        });
+        return;
+      }
+
+      // Stream response headers IMMEDIATELY so SSE / Streamable HTTP events flow in real time!
+      this.send({
+        type: "t3mcp.http.head",
+        reqId: msg.reqId,
+        ok: resp.ok,
+        status: resp.status,
+        headers: outHeaders,
+      });
+      headSent = true;
+
+      const chunkSliceBytes = 256 * 1024;
+      let totalBytes = 0;
+      if (resp.body) {
+        const reader = resp.body.getReader();
+        try {
+          while (true) {
+            const { done, value } = await reader.read();
+            if (done) break;
+            if (!this.connected || this.socket !== ws || abortCtrl.signal.aborted) {
+              await reader.cancel().catch(() => {});
+              return;
+            }
+            if (value && value.byteLength > 0) {
+              totalBytes += value.byteLength;
+              if (totalBytes > maxStreamBytes) {
+                await reader.cancel().catch(() => {});
+                this.send({
+                  type: "t3mcp.http.end",
+                  reqId: msg.reqId,
+                  ok: false,
+                  error: "Local T3 MCP streamed response exceeded 16 MiB limit",
+                });
+                return;
+              }
+              const buf = Buffer.from(value.buffer, value.byteOffset, value.byteLength);
+              for (let offset = 0; offset < buf.length; offset += chunkSliceBytes) {
+                // P1-12: Simple WS backpressure yield when outbound buffer exceeds 2 MiB
+                while (this.connected && this.socket === ws && ws.bufferedAmount > 2 * 1024 * 1024) {
+                  if (abortCtrl.signal.aborted) return;
+                  await new Promise((r) => setTimeout(r, 15));
+                }
+                if (!this.connected || this.socket !== ws || abortCtrl.signal.aborted) return;
+                const piece = buf.subarray(offset, Math.min(offset + chunkSliceBytes, buf.length));
+                this.send({
+                  type: "t3mcp.http.chunk",
+                  reqId: msg.reqId,
+                  chunkBase64: piece.toString("base64"),
+                });
+              }
+            }
+          }
+        } finally {
+          reader.releaseLock();
+        }
+      }
+      if (!this.connected || this.socket !== ws || abortCtrl.signal.aborted) return;
+      this.send({
+        type: "t3mcp.http.end",
+        reqId: msg.reqId,
+        ok: true,
+      });
+    } catch (err: unknown) {
+      if (abortCtrl.signal.aborted) return;
+      const errMsg = err instanceof Error ? err.message : String(err);
+      try {
+        if (headSent) {
+          if (this.connected && this.socket === ws) {
+            this.send({
+              type: "t3mcp.http.end",
+              reqId: msg.reqId,
+              ok: false,
+              error: errMsg,
+            });
+          }
+        } else {
+          sendRes({
+            ok: false,
+            status: 502,
+            headers: { "content-type": "application/json" },
+            error: errMsg,
+          });
+        }
+      } catch {
+        // ignore send errors on closing WS
+      }
+    } finally {
+      clearTimeout(fetchTimer);
+      if (this.activeT3McpAborts.get(msg.reqId)?.controller === abortCtrl) {
+        this.activeT3McpAborts.delete(msg.reqId);
+      }
+    }
+  }
+
+  // ---------- Constrained Codex JSON-RPC Proxy API (for Native T3 RemoteCodexAppServerClientFactory) ----------
+
+  private assertHostSupportsSessionPurpose(purpose?: SessionPurpose): void {
+    if (!purpose || purpose === "chat" || purpose === "login") return;
+    if (!this.hostCapabilities?.supportsSessionPurpose) {
+      throw new Error(
+        `HOST_UNSUPPORTED_PURPOSE: Remote Workspace Host does not advertise session purpose isolation for "${purpose}"; upgrade Host before running isolated auxiliary sessions.`,
+      );
+    }
+  }
+
+  async openCodexProxy(input: {
+    threadId?: string;
+    primaryDir: string;
+    extraRoots?: ReadonlyArray<{ id: string; dir: string; readOnly?: boolean }>;
+    accountId?: string;
+    runtimeMode?: RuntimeMode;
+    filesystemScope?: FilesystemScope;
+    purpose?: SessionPurpose;
+    allowWorkspaceTools?: boolean;
+    projectInstructions?: string;
+    autoDiscoverInstructions?: boolean;
+    allowedAttachmentDirs?: ReadonlyArray<string>;
+    /** Optional client-local private MCP servers (keyed by `local-<slug>`) bridged over encrypted WS */
+    localMcpTargets?: Record<string, LocalMcpTargetSpec>;
+  }): Promise<RemoteCodexProxyHandle> {
+    const resolvedPrimary = path.resolve(input.primaryDir);
+    const filesystemScope: FilesystemScope = input.filesystemScope ?? "follow-runtime-mode";
+    const validatedMapper = new WorkspacePathMapper(resolvedPrimary, input.extraRoots, {
+      allowFullFilesystem: filesystemScope === "follow-runtime-mode",
+    });
+    const threadId = input.threadId ?? `thr_${crypto.randomBytes(6).toString("hex")}`;
+    const workspaceId = `ws_${crypto.randomBytes(8).toString("hex")}`;
+    const runtimeMode = input.runtimeMode ?? "approval-required";
+    const validatedLocalMcps = collectValidatedLocalMcpTargets(input.localMcpTargets, resolvedPrimary);
+    const codexBridgeRoutes = [...validatedLocalMcps.keys()];
+
+    const roots: WorkspaceRootDescriptor[] = [
+      {
+        id: ".",
+        displayName: path.basename(resolvedPrimary) || resolvedPrimary,
+        clientDisplayPath: resolvedPrimary,
+        readOnly: false,
+      },
+      ...(input.extraRoots ?? []).map((r) => ({
+        id: r.id,
+        displayName: path.basename(path.resolve(r.dir)) || r.id,
+        clientDisplayPath: path.resolve(r.dir),
+        readOnly: Boolean(r.readOnly),
+      })),
+    ];
+
+    const projectInstructions =
+      input.projectInstructions ??
+      (input.autoDiscoverInstructions !== false
+        ? discoverLocalProjectInstructions(resolvedPrimary, "codex")
+        : undefined);
+
+    const requestedAccountId = this.assertHostSupportsRequestedAccount(input.accountId);
+    this.assertHostSupportsSessionPurpose(input.purpose);
+    const requestId = `req_${crypto.randomBytes(6).toString("hex")}`;
+    const res = await this.sendControl(requestId, {
+      type: "codex.proxy.open",
+      requestId,
+      threadId,
+      workspaceId,
+      ...(requestedAccountId ? { accountId: requestedAccountId } : {}),
+      runtimeMode,
+      filesystemScope,
+      ...(input.purpose ? { purpose: input.purpose } : {}),
+      ...(input.allowWorkspaceTools !== undefined ? { allowWorkspaceTools: input.allowWorkspaceTools } : {}),
+      roots,
+      projectInstructions,
+      ...(codexBridgeRoutes.length > 0 ? { t3McpBridgeRoutes: codexBridgeRoutes } : {}),
+    });
+
+    if (res.type !== "codex.proxy.open.ack") {
+      const ack = res as ControlAck;
+      throw new Error(
+        `${ack.errorCode ?? "CODEX_PROXY_OPEN_FAILED"}: ${ack.errorMessage ?? "Failed to open Codex proxy"}`,
+      );
+    }
+    this.assertAckAccountMatches(requestedAccountId, res.accountId);
+
+    // Close any prior proxy for this threadId
+    for (const existing of [...this.codexProxiesByLease.values()]) {
+      if (existing.threadId === threadId) {
+        this.terminateLocalCodexProxy(existing, 0, "Replaced by newer proxy session");
+      }
+    }
+
+    for (const [routeId, target] of validatedLocalMcps.entries()) {
+      this.registerLeaseT3McpTarget(res.leaseId, routeId, target);
+    }
+
+    this.bridge.bindThreadWorkspace({
+      workspaceId,
+      threadId,
+      leaseId: res.leaseId,
+      leaseGeneration: res.leaseGeneration,
+      runtimeMode,
+      filesystemScope,
+      primaryDir: resolvedPrimary,
+      extraRoots: input.extraRoots,
+    });
+
+    const state: InternalCodexProxyState = {
+      threadId,
+      workspaceId,
+      leaseId: res.leaseId,
+      leaseGeneration: res.leaseGeneration,
+      lastAckSeq: 0,
+      primaryDir: resolvedPrimary,
+      mapper: validatedMapper,
+      allowedAttachmentDirs: input.allowedAttachmentDirs ?? [],
+      pendingRpcs: new Map(),
+      pendingServerResponses: new Map(),
+      seenServerRequestIds: new Set(),
+      notificationListeners: new Set(),
+      serverRequestListeners: new Set(),
+      terminatedListeners: new Set(),
+      terminated: false,
+    };
+    this.codexProxiesByLease.set(res.leaseId, state);
+
+    const handle: RemoteCodexProxyHandle = {
+      get threadId() {
+        return state.threadId;
+      },
+      get workspaceId() {
+        return state.workspaceId;
+      },
+      get leaseId() {
+        return state.leaseId;
+      },
+      get leaseGeneration() {
+        return state.leaseGeneration;
+      },
+      get primaryDir() {
+        return state.primaryDir;
+      },
+      request: async (method: string, params?: unknown, timeoutMs = 120_000): Promise<unknown> => {
+        if (state.terminated) {
+          throw Object.assign(new Error("Remote Codex proxy session is terminated"), {
+            code: -32000,
+          });
+        }
+        let preparedParams = params;
+        // 1) Client-side pre-send config sanitization: strip arbitrary local MCP/env secrets,
+        //    while bridging T3's built-in loopback `t3-code` / `t3-code-direct` MCP safely without sending Bearer tokens to the remote host!
+        if (
+          (method === "thread/start" || method === "thread/resume" || method === "thread/fork") &&
+          preparedParams &&
+          typeof preparedParams === "object" &&
+          !Array.isArray(preparedParams) &&
+          "config" in (preparedParams as Record<string, unknown>)
+        ) {
+          const cloned = { ...(preparedParams as Record<string, unknown>) };
+          const rawCfg =
+            cloned.config && typeof cloned.config === "object" && !Array.isArray(cloned.config)
+              ? (cloned.config as Record<string, unknown>)
+              : undefined;
+          const safeCfg = sanitizeCodexThreadConfig(rawCfg) ?? {};
+          if (rawCfg) {
+            for (const routeId of ["t3-code", "t3-code-direct"] as const) {
+              const cfgKey = `mcp_servers.${routeId}`;
+              const entry = rawCfg[cfgKey];
+              if (entry && typeof entry === "object" && !Array.isArray(entry)) {
+                const rec = entry as Record<string, unknown>;
+                const loopbackUrl = parseStrictLoopbackHttpUrl(rec.url);
+                if (loopbackUrl) {
+                  const localHeaders = extractStringHeaders(rec.http_headers);
+                  this.registerLeaseT3McpTarget(state.leaseId, routeId, {
+                    kind: "http",
+                    baseUrl: loopbackUrl,
+                    headers: localHeaders,
+                    loopbackOnly: true,
+                  });
+                  safeCfg[cfgKey] = {
+                    __t3McpBridgeRoute: routeId,
+                    ...(routeId === "t3-code-direct" ? { __t3DirectTools: true } : {}),
+                    ...(Array.isArray(rec.disabled_tools) ? { disabled_tools: rec.disabled_tools } : {}),
+                    ...(Array.isArray(rec.enabled_tools) ? { enabled_tools: rec.enabled_tools } : {}),
+                    ...(Array.isArray(rec.omit_tools_from) ? { omit_tools_from: rec.omit_tools_from } : {}),
+                  };
+                }
+              }
+            }
+          }
+          if (Object.keys(safeCfg).length > 0) cloned.config = safeCfg;
+          else delete cloned.config;
+          preparedParams = cloned;
+        }
+        // 2) Normalize UserInput attachments on BOTH turn/start AND turn/steer (Fixes P1-07 + Auto Image Compression!)
+        if (
+          (method === "turn/start" || method === "turn/steer") &&
+          preparedParams &&
+          typeof preparedParams === "object" &&
+          Array.isArray((preparedParams as Record<string, unknown>).input)
+        ) {
+          const cloned = { ...(preparedParams as Record<string, unknown>) };
+          cloned.input = await sanitizeClientUserInputArray(
+            cloned.input as unknown[],
+            state.mapper,
+            state.allowedAttachmentDirs,
+          );
+          preparedParams = cloned;
+        }
+
+        const rpcId = `crpc_${crypto.randomBytes(8).toString("hex")}`;
+        return new Promise((resolve, reject) => {
+          const timer = setTimeout(() => {
+            state.pendingRpcs.delete(rpcId);
+            reject(
+              Object.assign(new Error(`Remote Codex RPC timed out for ${method}`), {
+                code: -32001,
+              }),
+            );
+          }, timeoutMs);
+          state.pendingRpcs.set(rpcId, { resolve, reject, timer });
+          try {
+            this.send({
+              type: "codex.rpc.request",
+              rpcId,
+              leaseId: state.leaseId,
+              leaseGeneration: state.leaseGeneration,
+              method,
+              ...(preparedParams !== undefined ? { params: preparedParams } : {}),
+            });
+          } catch (err) {
+            clearTimeout(timer);
+            state.pendingRpcs.delete(rpcId);
+            reject(err);
+          }
+        });
+      },
+      notify: (method: string, params?: unknown) => {
+        if (state.terminated || !this.connected) return;
+        this.send({
+          type: "codex.rpc.notify",
+          leaseId: state.leaseId,
+          leaseGeneration: state.leaseGeneration,
+          method,
+          ...(params !== undefined ? { params } : {}),
+        });
+      },
+      onNotification: (listener) => {
+        state.notificationListeners.add(listener);
+        return () => state.notificationListeners.delete(listener);
+      },
+      onServerRequest: (listener) => {
+        state.serverRequestListeners.add(listener);
+        return () => state.serverRequestListeners.delete(listener);
+      },
+      respondServerRequest: (serverRequestId: string, result: unknown) => {
+        if (state.terminated) return;
+        // Persist in outbox until Host explicitly sends `codex.rpc.server_response_ack`! (Fixes P0-R2 ①!)
+        state.pendingServerResponses.set(serverRequestId, { ok: true, result });
+        if (!this.connected) return;
+        this.send({
+          type: "codex.rpc.server_response",
+          serverRequestId,
+          leaseId: state.leaseId,
+          leaseGeneration: state.leaseGeneration,
+          ok: true,
+          result,
+        });
+      },
+      respondServerRequestError: (
+        serverRequestId: string,
+        error: { code: number; message: string; data?: unknown },
+      ) => {
+        if (state.terminated) return;
+        state.pendingServerResponses.set(serverRequestId, { ok: false, error });
+        if (!this.connected) return;
+        this.send({
+          type: "codex.rpc.server_response",
+          serverRequestId,
+          leaseId: state.leaseId,
+          leaseGeneration: state.leaseGeneration,
+          ok: false,
+          error,
+        });
+      },
+      onTerminated: (listener) => {
+        state.terminatedListeners.add(listener);
+        return () => state.terminatedListeners.delete(listener);
+      },
+      close: async (killBackground = false) => {
+        if (state.terminated) return;
+        const leaseId = state.leaseId;
+        const leaseGen = state.leaseGeneration;
+        this.terminateLocalCodexProxy(state, 0, "Closed by client", killBackground);
+        if (this.connected) {
+          const reqId = `req_${crypto.randomBytes(6).toString("hex")}`;
+          await this.sendControl(reqId, {
+            type: "codex.proxy.close",
+            requestId: reqId,
+            threadId: state.threadId,
+            leaseId,
+            leaseGeneration: leaseGen,
+          }).catch(() => {});
+        }
+      },
+    };
+
+    return handle;
+  }
+
+  private handleCodexRpcResponse(msg: CodexRpcResponseMessage): void {
+    const proxy = this.codexProxiesByLease.get(msg.leaseId);
+    if (!proxy) return;
+    const pending = proxy.pendingRpcs.get(msg.rpcId);
+    if (!pending) return;
+    proxy.pendingRpcs.delete(msg.rpcId);
+    clearTimeout(pending.timer);
+    if (msg.ok) {
+      pending.resolve(rewriteProtocolRemoteCwd(msg.result, proxy.primaryDir));
+    } else {
+      const err = Object.assign(new Error(msg.error?.message ?? "Remote Codex RPC failed"), {
+        code: msg.error?.code ?? -32000,
+        ...(msg.error?.data !== undefined ? { data: msg.error.data } : {}),
+      });
+      pending.reject(err);
+    }
+  }
+
+  private ackProxySeq(proxy: InternalCodexProxyState, seq?: number): boolean {
+    if (seq === undefined) return true;
+    if (seq <= proxy.lastAckSeq) return false;
+    proxy.lastAckSeq = seq;
+    if (this.connected) {
+      this.send({
+        type: "event.ack",
+        leaseId: proxy.leaseId,
+        leaseGeneration: proxy.leaseGeneration,
+        seq,
+      });
+    }
+    return true;
+  }
+
+  private handleCodexRpcNotify(msg: CodexRpcNotifyMessage): void {
+    const proxy = this.codexProxiesByLease.get(msg.leaseId);
+    if (!proxy || proxy.terminated) return;
+    if (msg.leaseGeneration < proxy.leaseGeneration) return;
+    if (!this.ackProxySeq(proxy, msg.seq)) return;
+    const mapped = rewriteProtocolRemoteCwd(msg.params, proxy.primaryDir);
+    for (const listener of proxy.notificationListeners) {
+      try {
+        listener(msg.method, mapped);
+      } catch {
+        // isolate listener errors
+      }
+    }
+  }
+
+  private handleCodexRpcServerRequest(msg: CodexRpcServerRequestMessage): void {
+    const proxy = this.codexProxiesByLease.get(msg.leaseId);
+    if (!proxy || proxy.terminated) return;
+    if (msg.leaseGeneration < proxy.leaseGeneration) return;
+    if (!this.ackProxySeq(proxy, msg.seq)) return;
+    // Deduplicate replayed server requests so UI never shows duplicate dialogs! (Fixes P0-04!)
+    if (proxy.seenServerRequestIds.has(msg.serverRequestId)) return;
+    proxy.seenServerRequestIds.add(msg.serverRequestId);
+    if (proxy.seenServerRequestIds.size > 1000) {
+      const oldest = proxy.seenServerRequestIds.values().next().value;
+      if (oldest) proxy.seenServerRequestIds.delete(oldest);
+    }
+    const mapped = rewriteProtocolRemoteCwd(msg.params, proxy.primaryDir);
+    if (proxy.serverRequestListeners.size === 0) {
+      if (this.connected) {
+        this.send({
+          type: "codex.rpc.server_response",
+          serverRequestId: msg.serverRequestId,
+          leaseId: proxy.leaseId,
+          leaseGeneration: proxy.leaseGeneration,
+          ok: false,
+          error: { code: -32601, message: `No handler registered for server request: ${msg.method}` },
+        });
+      }
+      return;
+    }
+    for (const listener of proxy.serverRequestListeners) {
+      try {
+        listener({ serverRequestId: msg.serverRequestId, method: msg.method, params: mapped });
+      } catch {
+        // isolate listener errors
+      }
+    }
+  }
+
+  private handleCodexRpcTerminated(msg: CodexRpcTerminatedMessage): void {
+    const proxy = this.codexProxiesByLease.get(msg.leaseId);
+    if (!proxy) return;
+    if (msg.leaseGeneration < proxy.leaseGeneration) return;
+    this.ackProxySeq(proxy, msg.seq);
+    this.terminateLocalCodexProxy(proxy, msg.code, msg.reason);
+  }
+
+  private terminateLocalCodexProxy(
+    proxy: InternalCodexProxyState,
+    code: number | null,
+    reason: string,
+    killBackground = false,
+  ): void {
+    if (proxy.terminated) return;
+    proxy.terminated = true;
+    this.codexProxiesByLease.delete(proxy.leaseId);
+    this.t3McpTargetsByLease.delete(proxy.leaseId);
+    this.localStdioMcps.closeLease(proxy.leaseId);
+    this.abortT3McpStreamsForLease(proxy.leaseId);
+    this.bridge.unbindThread(proxy.threadId, killBackground);
+    for (const [rpcId, pending] of proxy.pendingRpcs.entries()) {
+      clearTimeout(pending.timer);
+      pending.reject(Object.assign(new Error(reason), { code: -32000 }));
+      proxy.pendingRpcs.delete(rpcId);
+    }
+    for (const listener of proxy.terminatedListeners) {
+      try {
+        listener({ code, reason });
+      } catch {
+        // ignore
+      }
+    }
+  }
+
+  // ---------- Constrained Claude Code NDJSON Proxy API (for Native T3 RemoteClaude) ----------
+
+  async openClaudeProxy(input: {
+    threadId?: string;
+    primaryDir: string;
+    extraRoots?: ReadonlyArray<{ id: string; dir: string; readOnly?: boolean }>;
+    accountId?: string;
+    runtimeMode?: RuntimeMode;
+    filesystemScope?: FilesystemScope;
+    purpose?: SessionPurpose;
+    allowWorkspaceTools?: boolean;
+    projectInstructions?: string;
+    autoDiscoverInstructions?: boolean;
+    requestedArgs?: ReadonlyArray<string>;
+    /** Optional client-local loopback T3 MCP server targets (e.g. { "t3-code": { url, headers } }) */
+    t3McpTargets?: Record<string, { url: string; headers?: Record<string, string> }>;
+    /** Optional client-local private MCP servers (keyed by `local-<slug>`) bridged over encrypted WS */
+    localMcpTargets?: Record<string, LocalMcpTargetSpec>;
+  }): Promise<RemoteClaudeProxyHandle> {
+    const resolvedPrimary = path.resolve(input.primaryDir);
+    const filesystemScope: FilesystemScope = input.filesystemScope ?? "follow-runtime-mode";
+    const validatedMapper = new WorkspacePathMapper(resolvedPrimary, input.extraRoots, {
+      allowFullFilesystem: filesystemScope === "follow-runtime-mode",
+    });
+    const threadId = input.threadId ?? `clthr_${crypto.randomBytes(6).toString("hex")}`;
+    const workspaceId = `ws_${crypto.randomBytes(8).toString("hex")}`;
+    const runtimeMode = input.runtimeMode ?? "approval-required";
+
+    const validatedT3Targets = new Map<string, LocalT3McpTarget>();
+    if (input.t3McpTargets) {
+      for (const [routeId, spec] of Object.entries(input.t3McpTargets)) {
+        if (routeId !== "t3-code" && routeId !== "t3-code-direct") continue;
+        const loopbackUrl = parseStrictLoopbackHttpUrl(spec?.url);
+        if (loopbackUrl) {
+          validatedT3Targets.set(routeId, {
+            kind: "http",
+            baseUrl: loopbackUrl,
+            headers: extractStringHeaders(spec.headers),
+            loopbackOnly: true,
+          });
+        }
+      }
+    }
+    for (const [routeId, target] of collectValidatedLocalMcpTargets(
+      input.localMcpTargets,
+      resolvedPrimary,
+    ).entries()) {
+      validatedT3Targets.set(routeId, target);
+    }
+    const t3McpBridgeRoutes = [...validatedT3Targets.keys()].sort();
+
+    const roots: WorkspaceRootDescriptor[] = [
+      {
+        id: ".",
+        displayName: path.basename(resolvedPrimary) || resolvedPrimary,
+        clientDisplayPath: resolvedPrimary,
+        readOnly: false,
+      },
+      ...(input.extraRoots ?? []).map((r) => ({
+        id: r.id,
+        displayName: path.basename(path.resolve(r.dir)) || r.id,
+        clientDisplayPath: path.resolve(r.dir),
+        readOnly: Boolean(r.readOnly),
+      })),
+    ];
+
+    const projectInstructions =
+      input.projectInstructions ??
+      (input.autoDiscoverInstructions !== false
+        ? discoverLocalProjectInstructions(resolvedPrimary, "claude")
+        : undefined);
+
+    const requestedAccountId = this.assertHostSupportsRequestedAccount(input.accountId);
+    this.assertHostSupportsSessionPurpose(input.purpose);
+    const requestId = `req_${crypto.randomBytes(6).toString("hex")}`;
+    const res = await this.sendControl(requestId, {
+      type: "claude.proxy.open",
+      requestId,
+      threadId,
+      workspaceId,
+      ...(requestedAccountId ? { accountId: requestedAccountId } : {}),
+      runtimeMode,
+      filesystemScope,
+      ...(input.purpose ? { purpose: input.purpose } : {}),
+      ...(input.allowWorkspaceTools !== undefined ? { allowWorkspaceTools: input.allowWorkspaceTools } : {}),
+      roots,
+      projectInstructions,
+      ...(input.requestedArgs ? { requestedArgs: input.requestedArgs } : {}),
+      ...(t3McpBridgeRoutes.length > 0 ? { t3McpBridgeRoutes } : {}),
+    });
+
+    if (res.type !== "claude.proxy.open.ack") {
+      const ack = res as ControlAck;
+      throw new Error(
+        `${ack.errorCode ?? "CLAUDE_PROXY_OPEN_FAILED"}: ${ack.errorMessage ?? "Failed to open Claude proxy"}`,
+      );
+    }
+
+    const ackMsg = res as ClaudeProxyOpenAck;
+    this.assertAckAccountMatches(requestedAccountId, ackMsg.accountId);
+    for (const existing of [...this.claudeProxiesByLease.values()]) {
+      if (existing.threadId === threadId) {
+        this.terminateLocalClaudeProxy(existing, 0, "Replaced by newer Claude proxy session");
+      }
+    }
+
+    for (const [routeId, target] of validatedT3Targets.entries()) {
+      this.registerLeaseT3McpTarget(ackMsg.leaseId, routeId, target);
+    }
+
+    this.bridge.bindThreadWorkspace({
+      workspaceId,
+      threadId,
+      leaseId: ackMsg.leaseId,
+      leaseGeneration: ackMsg.leaseGeneration,
+      runtimeMode,
+      filesystemScope,
+      primaryDir: resolvedPrimary,
+      extraRoots: input.extraRoots,
+    });
+
+    const state: InternalClaudeProxyState = {
+      threadId,
+      workspaceId,
+      leaseId: ackMsg.leaseId,
+      leaseGeneration: ackMsg.leaseGeneration,
+      lastAckSeq: 0,
+      primaryDir: resolvedPrimary,
+      stdoutListeners: new Set(),
+      stderrListeners: new Set(),
+      terminatedListeners: new Set(),
+      offlineStdinQueue: [],
+      offlineStdinBytes: 0,
+      terminated: false,
+    };
+    this.claudeProxiesByLease.set(ackMsg.leaseId, state);
+
+    const handle: RemoteClaudeProxyHandle = {
+      get threadId() {
+        return state.threadId;
+      },
+      get workspaceId() {
+        return state.workspaceId;
+      },
+      get leaseId() {
+        return state.leaseId;
+      },
+      get leaseGeneration() {
+        return state.leaseGeneration;
+      },
+      get primaryDir() {
+        return state.primaryDir;
+      },
+      writeLine: (line: string) => {
+        let outLine = line;
+        // P1-08: Always parse JSON control frames structurally instead of relying on raw substring match!
+        const trimmed = line.trim();
+        if (trimmed.startsWith("{")) {
+          try {
+            const parsed = JSON.parse(trimmed) as Record<string, unknown>;
+            const req = parsed?.request as Record<string, unknown> | undefined;
+            if (
+              parsed?.type === "control_request" &&
+              req &&
+              typeof req === "object" &&
+              req.subtype === "mcp_set_servers" &&
+              req.servers &&
+              typeof req.servers === "object" &&
+              !Array.isArray(req.servers)
+            ) {
+              const rewrittenServers: Record<string, unknown> = {};
+              for (const [name, spec] of Object.entries(req.servers as Record<string, unknown>)) {
+                if (name !== "t3-code" && name !== "t3-code-direct") continue;
+                if (spec && typeof spec === "object" && !Array.isArray(spec)) {
+                  const rec = spec as Record<string, unknown>;
+                  if (rec.type === "http") {
+                    const loopbackUrl = parseStrictLoopbackHttpUrl(rec.url);
+                    if (loopbackUrl) {
+                      this.registerLeaseT3McpTarget(state.leaseId, name, {
+                        kind: "http",
+                        baseUrl: loopbackUrl,
+                        headers: extractStringHeaders(rec.headers),
+                        loopbackOnly: true,
+                      });
+                      rewrittenServers[name] = {
+                        type: "http",
+                        __t3McpBridgeRoute: name,
+                      };
+                    }
+                  }
+                }
+              }
+              outLine = JSON.stringify({
+                ...parsed,
+                request: {
+                  ...req,
+                  servers: rewrittenServers,
+                },
+              });
+            }
+          } catch {
+            // keep non-JSON line
+          }
+        }
+        this.enqueueOrSendProxyStdin("claude", state, { line: outLine });
+      },
+      endStdin: () => {
+        this.enqueueOrSendProxyStdin("claude", state, { eof: true });
+      },
+      onStdoutLine: (listener) => {
+        state.stdoutListeners.add(listener);
+        return () => state.stdoutListeners.delete(listener);
+      },
+      onStderrLine: (listener) => {
+        state.stderrListeners.add(listener);
+        return () => state.stderrListeners.delete(listener);
+      },
+      onTerminated: (listener) => {
+        state.terminatedListeners.add(listener);
+        return () => state.terminatedListeners.delete(listener);
+      },
+      close: async (killBackground = false) => {
+        if (state.terminated) return;
+        const leaseId = state.leaseId;
+        const leaseGen = state.leaseGeneration;
+        this.terminateLocalClaudeProxy(state, 0, "Closed by client", killBackground);
+        if (this.connected) {
+          const reqId = `req_${crypto.randomBytes(6).toString("hex")}`;
+          await this.sendControl(reqId, {
+            type: "claude.proxy.close",
+            requestId: reqId,
+            threadId: state.threadId,
+            leaseId,
+            leaseGeneration: leaseGen,
+          }).catch(() => {});
+        }
+      },
+    };
+    return handle;
+  }
+
+  private handleClaudeStdioOut(msg: ClaudeStdioOutMessage): void {
+    const proxy = this.claudeProxiesByLease.get(msg.leaseId);
+    if (!proxy || proxy.terminated) return;
+    if (msg.leaseGeneration < proxy.leaseGeneration) return;
+    if (msg.seq <= proxy.lastAckSeq) return;
+    proxy.lastAckSeq = msg.seq;
+    if (this.connected) {
+      this.send({
+        type: "event.ack",
+        leaseId: proxy.leaseId,
+        leaseGeneration: proxy.leaseGeneration,
+        seq: msg.seq,
+      });
+    }
+    let line = msg.line;
+    if (msg.stream === "stdout" && line.includes("/remote-sandbox")) {
+      try {
+        const parsed = JSON.parse(line) as Record<string, unknown>;
+        if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
+          let mutated = false;
+          if (parsed.cwd === "/remote-sandbox") {
+            parsed.cwd = proxy.primaryDir;
+            mutated = true;
+          }
+          if (mutated) {
+            line = JSON.stringify(parsed);
+          }
+        }
+      } catch {
+        line = line.split("/remote-sandbox").join(proxy.primaryDir);
+      }
+    }
+    const listeners = msg.stream === "stdout" ? proxy.stdoutListeners : proxy.stderrListeners;
+    for (const listener of listeners) {
+      try {
+        listener(line);
+      } catch {
+        // isolate listener errors
+      }
+    }
+  }
+
+  private handleClaudeProxyTerminated(msg: ClaudeProxyTerminatedMessage): void {
+    const proxy = this.claudeProxiesByLease.get(msg.leaseId);
+    if (!proxy) return;
+    if (msg.leaseGeneration < proxy.leaseGeneration) return;
+    if (msg.seq > proxy.lastAckSeq) {
+      proxy.lastAckSeq = msg.seq;
+      if (this.connected) {
+        this.send({
+          type: "event.ack",
+          leaseId: proxy.leaseId,
+          leaseGeneration: proxy.leaseGeneration,
+          seq: msg.seq,
+        });
+      }
+    }
+    this.terminateLocalClaudeProxy(proxy, msg.code, msg.reason);
+  }
+
+  private terminateLocalClaudeProxy(
+    proxy: InternalClaudeProxyState,
+    code: number | null,
+    reason: string,
+    killBackground = false,
+  ): void {
+    if (proxy.terminated) return;
+    proxy.terminated = true;
+    this.claudeProxiesByLease.delete(proxy.leaseId);
+    this.t3McpTargetsByLease.delete(proxy.leaseId);
+    this.localStdioMcps.closeLease(proxy.leaseId);
+    this.abortT3McpStreamsForLease(proxy.leaseId);
+    this.bridge.unbindThread(proxy.threadId, killBackground);
+    for (const listener of proxy.terminatedListeners) {
+      try {
+        listener({ code, reason });
+      } catch {
+        // ignore
+      }
+    }
+  }
+
+  // ---------- Constrained Antigravity (agy acp) Proxy API (for Native T3 RemoteAntigravity) ----------
+
+  async openAgyProxy(input: {
+    threadId?: string;
+    primaryDir: string;
+    extraRoots?: ReadonlyArray<{ id: string; dir: string; readOnly?: boolean }>;
+    accountId?: string;
+    runtimeMode?: RuntimeMode;
+    filesystemScope?: FilesystemScope;
+    purpose?: SessionPurpose;
+    allowWorkspaceTools?: boolean;
+    projectInstructions?: string;
+    autoDiscoverInstructions?: boolean;
+    mode?: "acp" | "login";
+    /** Optional client-local private MCP servers (keyed by `local-<slug>`) bridged over encrypted WS */
+    localMcpTargets?: Record<string, LocalMcpTargetSpec>;
+  }): Promise<RemoteAgyProxyHandle> {
+    const resolvedPrimary = path.resolve(input.primaryDir);
+    const filesystemScope: FilesystemScope = input.filesystemScope ?? "follow-runtime-mode";
+    const validatedMapper = new WorkspacePathMapper(resolvedPrimary, input.extraRoots, {
+      allowFullFilesystem: filesystemScope === "follow-runtime-mode",
+    });
+    const threadId = input.threadId ?? `agythr_${crypto.randomBytes(6).toString("hex")}`;
+    const workspaceId = `ws_${crypto.randomBytes(8).toString("hex")}`;
+    const runtimeMode = input.runtimeMode ?? "approval-required";
+    const validatedLocalMcps = collectValidatedLocalMcpTargets(input.localMcpTargets, resolvedPrimary);
+    const agyBridgeRoutes = [...validatedLocalMcps.keys()].sort();
+
+    const roots: WorkspaceRootDescriptor[] = [
+      {
+        id: ".",
+        displayName: path.basename(resolvedPrimary) || resolvedPrimary,
+        clientDisplayPath: resolvedPrimary,
+        readOnly: false,
+      },
+      ...(input.extraRoots ?? []).map((r) => ({
+        id: r.id,
+        displayName: path.basename(path.resolve(r.dir)) || r.id,
+        clientDisplayPath: path.resolve(r.dir),
+        readOnly: Boolean(r.readOnly),
+      })),
+    ];
+
+    const projectInstructions =
+      input.projectInstructions ??
+      (input.autoDiscoverInstructions !== false
+        ? discoverLocalProjectInstructions(resolvedPrimary, "agy")
+        : undefined);
+
+    const requestedAccountId = this.assertHostSupportsRequestedAccount(input.accountId);
+    this.assertHostSupportsSessionPurpose(input.mode === "login" ? "login" : input.purpose);
+    const requestId = `req_${crypto.randomBytes(6).toString("hex")}`;
+    const res = await this.sendControl(requestId, {
+      type: "agy.proxy.open",
+      requestId,
+      threadId,
+      workspaceId,
+      ...(requestedAccountId ? { accountId: requestedAccountId } : {}),
+      runtimeMode,
+      filesystemScope,
+      ...(input.purpose ? { purpose: input.purpose } : {}),
+      ...(input.allowWorkspaceTools !== undefined ? { allowWorkspaceTools: input.allowWorkspaceTools } : {}),
+      roots,
+      projectInstructions,
+      ...(input.mode ? { mode: input.mode } : {}),
+      ...(agyBridgeRoutes.length > 0 ? { t3McpBridgeRoutes: agyBridgeRoutes } : {}),
+    });
+
+    if (res.type !== "agy.proxy.open.ack") {
+      const ack = res as ControlAck;
+      throw new Error(
+        `${ack.errorCode ?? "AGY_PROXY_OPEN_FAILED"}: ${ack.errorMessage ?? "Failed to open Agy proxy"}`,
+      );
+    }
+
+    const ackMsg = res as AgyProxyOpenAck;
+    this.assertAckAccountMatches(requestedAccountId, ackMsg.accountId);
+    for (const existing of [...this.agyProxiesByLease.values()]) {
+      if (existing.threadId === threadId) {
+        this.terminateLocalAgyProxy(existing, 0, "Replaced by newer Agy proxy session");
+      }
+    }
+
+    for (const [routeId, target] of validatedLocalMcps.entries()) {
+      this.registerLeaseT3McpTarget(ackMsg.leaseId, routeId, target);
+    }
+
+    this.bridge.bindThreadWorkspace({
+      workspaceId,
+      threadId,
+      leaseId: ackMsg.leaseId,
+      leaseGeneration: ackMsg.leaseGeneration,
+      runtimeMode,
+      filesystemScope,
+      primaryDir: resolvedPrimary,
+      extraRoots: input.extraRoots,
+    });
+
+    const state: InternalClaudeProxyState = {
+      threadId,
+      workspaceId,
+      leaseId: ackMsg.leaseId,
+      leaseGeneration: ackMsg.leaseGeneration,
+      lastAckSeq: 0,
+      primaryDir: resolvedPrimary,
+      stdoutListeners: new Set(),
+      stderrListeners: new Set(),
+      terminatedListeners: new Set(),
+      offlineStdinQueue: [],
+      offlineStdinBytes: 0,
+      terminated: false,
+    };
+    this.agyProxiesByLease.set(ackMsg.leaseId, state);
+
+    const handle: RemoteAgyProxyHandle = {
+      get threadId() {
+        return state.threadId;
+      },
+      get workspaceId() {
+        return state.workspaceId;
+      },
+      get leaseId() {
+        return state.leaseId;
+      },
+      get leaseGeneration() {
+        return state.leaseGeneration;
+      },
+      get primaryDir() {
+        return state.primaryDir;
+      },
+      writeLine: (line: string) => {
+        let outLine = line;
+        // P0-06: Structurally parse ACP session activation lines and REBUILD params.mcpServers from scratch
+        // so NO local Bearer tokens, headers, env vars, or non-allowlisted MCP configs EVER leave the client!
+        const trimmed = line.trim();
+        if (trimmed.startsWith("{")) {
+          try {
+            const parsed = JSON.parse(trimmed) as Record<string, unknown>;
+            const method = typeof parsed.method === "string" ? parsed.method : "";
+            if (
+              (method === "session/new" ||
+                method === "session/resume" ||
+                method === "session/load" ||
+                method === "session/fork") &&
+              parsed.params &&
+              typeof parsed.params === "object" &&
+              !Array.isArray(parsed.params)
+            ) {
+              const params = { ...(parsed.params as Record<string, unknown>) };
+              if (Array.isArray(params.mcpServers)) {
+                const safeMcpServers: Array<Record<string, unknown>> = [];
+                for (const s of params.mcpServers) {
+                  if (s && typeof s === "object" && !Array.isArray(s)) {
+                    const rec = s as Record<string, unknown>;
+                    if (rec.name === "t3-code" && rec.type === "http") {
+                      const loopbackUrl = parseStrictLoopbackHttpUrl(rec.url);
+                      if (loopbackUrl) {
+                        this.registerLeaseT3McpTarget(state.leaseId, "t3-code", {
+                          kind: "http",
+                          baseUrl: loopbackUrl,
+                          headers: extractStringHeaders(rec.headers),
+                          loopbackOnly: true,
+                        });
+                        safeMcpServers.push({ name: "t3-code", __t3McpBridgeRoute: "t3-code" });
+                      }
+                    }
+                  }
+                }
+                params.mcpServers = safeMcpServers;
+                outLine = JSON.stringify({ ...parsed, params });
+              }
+            }
+          } catch {
+            // keep non-JSON line
+          }
+        }
+        this.enqueueOrSendProxyStdin("agy", state, { line: outLine });
+      },
+      endStdin: () => {
+        this.enqueueOrSendProxyStdin("agy", state, { eof: true });
+      },
+      onStdoutLine: (listener) => {
+        state.stdoutListeners.add(listener);
+        return () => state.stdoutListeners.delete(listener);
+      },
+      onStderrLine: (listener) => {
+        state.stderrListeners.add(listener);
+        return () => state.stderrListeners.delete(listener);
+      },
+      onTerminated: (listener) => {
+        state.terminatedListeners.add(listener);
+        return () => state.terminatedListeners.delete(listener);
+      },
+      close: async (killBackground = false) => {
+        if (state.terminated) return;
+        const leaseId = state.leaseId;
+        const leaseGen = state.leaseGeneration;
+        this.terminateLocalAgyProxy(state, 0, "Closed by client", killBackground);
+        if (this.connected) {
+          const reqId = `req_${crypto.randomBytes(6).toString("hex")}`;
+          await this.sendControl(reqId, {
+            type: "agy.proxy.close",
+            requestId: reqId,
+            threadId: state.threadId,
+            leaseId,
+            leaseGeneration: leaseGen,
+          }).catch(() => {});
+        }
+      },
+    };
+    return handle;
+  }
+
+  private handleAgyStdioOut(msg: AgyStdioOutMessage): void {
+    const proxy = this.agyProxiesByLease.get(msg.leaseId);
+    if (!proxy || proxy.terminated) return;
+    if (msg.leaseGeneration < proxy.leaseGeneration) return;
+    if (msg.seq <= proxy.lastAckSeq) return;
+    proxy.lastAckSeq = msg.seq;
+    if (this.connected) {
+      this.send({
+        type: "event.ack",
+        leaseId: proxy.leaseId,
+        leaseGeneration: proxy.leaseGeneration,
+        seq: msg.seq,
+      });
+    }
+    let line = msg.line;
+    if (msg.stream === "stdout" && line.includes("/remote-sandbox")) {
+      try {
+        const parsed = JSON.parse(line) as Record<string, unknown>;
+        if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
+          let mutated = false;
+          if (parsed.cwd === "/remote-sandbox") {
+            parsed.cwd = proxy.primaryDir;
+            mutated = true;
+          }
+          if (mutated) {
+            line = JSON.stringify(parsed);
+          }
+        }
+      } catch {
+        line = line.split("/remote-sandbox").join(proxy.primaryDir);
+      }
+    }
+    const listeners = msg.stream === "stdout" ? proxy.stdoutListeners : proxy.stderrListeners;
+    for (const listener of listeners) {
+      try {
+        listener(line);
+      } catch {
+        // isolate listener errors
+      }
+    }
+  }
+
+  private handleAgyProxyTerminated(msg: AgyProxyTerminatedMessage): void {
+    const proxy = this.agyProxiesByLease.get(msg.leaseId);
+    if (!proxy) return;
+    if (msg.leaseGeneration < proxy.leaseGeneration) return;
+    if (msg.seq > proxy.lastAckSeq) {
+      proxy.lastAckSeq = msg.seq;
+      if (this.connected) {
+        this.send({
+          type: "event.ack",
+          leaseId: proxy.leaseId,
+          leaseGeneration: proxy.leaseGeneration,
+          seq: msg.seq,
+        });
+      }
+    }
+    this.terminateLocalAgyProxy(proxy, msg.code, msg.reason);
+  }
+
+  private enqueueOrSendProxyStdin(
+    kind: "claude" | "agy",
+    state: InternalClaudeProxyState,
+    payload: { line?: string; eof?: boolean },
+  ): void {
+    if (state.terminated) return;
+    if (this.connected && state.offlineStdinQueue.length === 0) {
+      try {
+        this.send({
+          type: kind === "claude" ? "claude.stdio.in" : "agy.stdio.in",
+          leaseId: state.leaseId,
+          leaseGeneration: state.leaseGeneration,
+          ...(payload.line !== undefined ? { line: payload.line } : {}),
+          ...(payload.eof ? { eof: true } : {}),
+        });
+        return;
+      } catch {
+        // Fall through to bounded offline queue if socket just closed mid-write
+      }
+    }
+    const bytes = payload.line !== undefined ? Buffer.byteLength(payload.line, "utf8") : 16;
+    if (
+      state.offlineStdinQueue.length >= MAX_OFFLINE_STDIN_ITEMS ||
+      state.offlineStdinBytes + bytes > MAX_OFFLINE_STDIN_BYTES
+    ) {
+      const reason = `Offline ${kind} stdin queue overflowed (${state.offlineStdinQueue.length} items); terminating proxy safely instead of silently dropping input.`;
+      if (kind === "claude") this.terminateLocalClaudeProxy(state, -1, reason);
+      else this.terminateLocalAgyProxy(state, -1, reason);
+      return;
+    }
+    state.offlineStdinQueue.push({ ...payload, bytes });
+    state.offlineStdinBytes += bytes;
+  }
+
+  private flushProxyOfflineStdin(kind: "claude" | "agy", state: InternalClaudeProxyState): void {
+    // Commit queue head ONLY AFTER this.send() succeeds so a mid-flush socket error NEVER loses remaining items! (Fixes P1-R6-05!)
+    while (!state.terminated && this.connected && state.offlineStdinQueue.length > 0) {
+      const item = state.offlineStdinQueue[0]!;
+      try {
+        this.send({
+          type: kind === "claude" ? "claude.stdio.in" : "agy.stdio.in",
+          leaseId: state.leaseId,
+          leaseGeneration: state.leaseGeneration,
+          ...(item.line !== undefined ? { line: item.line } : {}),
+          ...(item.eof ? { eof: true } : {}),
+        });
+      } catch {
+        break;
+      }
+      state.offlineStdinQueue.shift();
+      state.offlineStdinBytes = Math.max(0, state.offlineStdinBytes - item.bytes);
+    }
+  }
+
+  private terminateLocalAgyProxy(
+    proxy: InternalClaudeProxyState,
+    code: number | null,
+    reason: string,
+    killBackground = false,
+  ): void {
+    if (proxy.terminated) return;
+    proxy.terminated = true;
+    proxy.offlineStdinQueue.length = 0;
+    proxy.offlineStdinBytes = 0;
+    this.agyProxiesByLease.delete(proxy.leaseId);
+    this.t3McpTargetsByLease.delete(proxy.leaseId);
+    this.localStdioMcps.closeLease(proxy.leaseId);
+    this.abortT3McpStreamsForLease(proxy.leaseId);
+    this.bridge.unbindThread(proxy.threadId, killBackground);
+    for (const listener of proxy.terminatedListeners) {
+      try {
+        listener({ code, reason });
+      } catch {
+        // ignore
+      }
+    }
+  }
+}

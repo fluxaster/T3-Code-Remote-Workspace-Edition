@@ -1,5 +1,9 @@
 import * as CodexSampleUsage from "../../usage/CodexSampleUsage.ts";
 import {
+  isRemoteCodexSettings,
+  openRemoteCodexAppServerClient,
+} from "./RemoteCodexAppServerClient.ts";
+import {
   recordCodexSteers,
   type CodexSteerState,
   type CodexSteerUpdate,
@@ -218,6 +222,7 @@ import {
   CodexAppServerClientFactory,
   codexViewedIdlePolicy,
   CodexProviderCapabilities,
+  RemoteCodexProviderCapabilities,
   type CodexAppServerClientFactoryShape,
   type CodexAppServerClientOpenInput,
 } from "./CodexAdapterSupport.ts";
@@ -1081,6 +1086,7 @@ function providerSession(input: {
   readonly providerInstanceId: ProviderInstanceId;
   readonly cwd: string | null;
   readonly model: string;
+  readonly capabilities?: OrchestrationV2ProviderSession["capabilities"];
   readonly now: DateTime.Utc;
 }): OrchestrationV2ProviderSession {
   return {
@@ -1090,7 +1096,7 @@ function providerSession(input: {
     status: "ready",
     cwd: input.cwd ?? process.cwd(),
     model: input.model,
-    capabilities: CodexProviderCapabilities,
+    capabilities: input.capabilities ?? CodexProviderCapabilities,
     createdAt: input.now,
     updatedAt: input.now,
     lastError: null,
@@ -2236,6 +2242,9 @@ export const openCodexAppServerClient: (
   | PortScanner.PortDiscovery
   | ProviderEventLoggers.ProviderEventLoggers
 > = Effect.fn("CodexAdapter.open")(function* (input: CodexAppServerClientOpenInput) {
+  if (isRemoteCodexSettings(input.settings)) {
+    return yield* openRemoteCodexAppServerClient(input);
+  }
   const spawner = yield* ChildProcessSpawner.ChildProcessSpawner;
   const { native: nativeEventLogger } = yield* ProviderEventLoggers.ProviderEventLoggers;
   const agentScope = yield* AgentScope;
@@ -2336,17 +2345,19 @@ export const createCodexAdapter = Effect.fn("CodexAdapter.createCodexAdapter")(f
   const serverConfig = yield* ServerConfig;
   const homeLayout = yield* resolveCodexHomeLayout(config);
 
-  yield* materializeCodexShadowHome(homeLayout).pipe(
-    Effect.mapError(
-      (cause) =>
-        new ProviderAdapterDriverCreateError({
-          driver: CODEX_DRIVER_KIND,
-          instanceId,
-          detail: "Failed to materialize the Codex shadow home.",
-          cause,
-        }),
-    ),
-  );
+  if (!isRemoteCodexSettings(config)) {
+    yield* materializeCodexShadowHome(homeLayout).pipe(
+      Effect.mapError(
+        (cause) =>
+          new ProviderAdapterDriverCreateError({
+            driver: CODEX_DRIVER_KIND,
+            instanceId,
+            detail: "Failed to materialize the Codex shadow home.",
+            cause,
+          }),
+      ),
+    );
+  }
 
   const settings = {
     ...config,
@@ -2431,6 +2442,9 @@ export const makeCodexAdapter = Effect.fn("makeCodexAdapter")(function* (
     threadId === null ? Effect.undefined : mcpSessions.read(threadId);
   const { clientFactory, digest, fileSystem, idAllocator, serverConfig } = adapterOptions;
   const continuationRequests = adapterOptions.continuationRequests;
+  const effectiveCapabilities = isRemoteCodexSettings(adapterOptions.settings)
+    ? RemoteCodexProviderCapabilities
+    : CodexProviderCapabilities;
   return ProviderAdapter.ProviderAdapter.of({
     instanceId: adapterOptions.instanceId,
     driver: CODEX_PROVIDER,
@@ -2438,7 +2452,7 @@ export const makeCodexAdapter = Effect.fn("makeCodexAdapter")(function* (
     requiresInstallationWhileRunning: true,
     viewedIdlePolicy: adapterOptions.viewedIdlePolicy ?? codexViewedIdlePolicy,
     getCapabilities: Effect.fn("CodexAdapter.getCapabilities")(function () {
-      return Effect.succeed(CodexProviderCapabilities);
+      return Effect.succeed(effectiveCapabilities);
     }),
     planSelectionTransition: Effect.fn("CodexAdapter.planSelectionTransition")(function () {
       return Effect.succeed(turnScopedSelectionTransition());
@@ -2667,6 +2681,7 @@ export const makeCodexAdapter = Effect.fn("makeCodexAdapter")(function* (
           providerInstanceId: adapterOptions.instanceId,
           cwd: input.runtimePolicy.cwd,
           model: input.modelSelection.model,
+          capabilities: effectiveCapabilities,
           now,
         });
         const rateLimitSnapshot = yield* Ref.make<CodexRateLimitSnapshot | undefined>(undefined);
@@ -7130,8 +7145,11 @@ export const makeCodexAdapter = Effect.fn("makeCodexAdapter")(function* (
                 decision: "accept",
               } satisfies CodexSchema.CommandExecutionRequestApprovalResponse;
             }
+            const isRemoteBridgeApproval = payload.itemId.startsWith("local_appr_");
             const allowance = sessionAllowance(payload.threadId, context);
-            if (allowance.has("command")) {
+            // Remote bridge enforces authoritative per-tool / per-subagent approval; never auto-grant via
+            // CodexAdapter's coarse "command" session cache! (Fixes P0-06!)
+            if (!isRemoteBridgeApproval && allowance.has("command")) {
               return {
                 decision: "acceptForSession",
               } satisfies CodexSchema.CommandExecutionRequestApprovalResponse;
@@ -7182,7 +7200,7 @@ export const makeCodexAdapter = Effect.fn("makeCodexAdapter")(function* (
                 }),
               ),
             );
-            if (resolved === "acceptForSession" || resolved === "acceptAlways") {
+            if (!isRemoteBridgeApproval && (resolved === "acceptForSession" || resolved === "acceptAlways")) {
               allowance.add("command");
             }
             return {
@@ -7200,8 +7218,11 @@ export const makeCodexAdapter = Effect.fn("makeCodexAdapter")(function* (
                 payload,
               );
             }
+            const isRemoteBridgeApproval = payload.itemId.startsWith("local_appr_");
             const allowance = sessionAllowance(payload.threadId, context);
-            if (allowance.has("file-change")) {
+            // Remote bridge distinguishes write/edit/delete/move per tool; never auto-grant destructive
+            // deletes from a prior file-edit acceptForSession! (Fixes P0-06!)
+            if (!isRemoteBridgeApproval && allowance.has("file-change")) {
               return {
                 decision: "acceptForSession",
               } satisfies CodexSchema.FileChangeRequestApprovalResponse;
@@ -7255,7 +7276,7 @@ export const makeCodexAdapter = Effect.fn("makeCodexAdapter")(function* (
                 }),
               ),
             );
-            if (resolved === "acceptForSession" || resolved === "acceptAlways") {
+            if (!isRemoteBridgeApproval && (resolved === "acceptForSession" || resolved === "acceptAlways")) {
               allowance.add("file-change");
             }
             return {

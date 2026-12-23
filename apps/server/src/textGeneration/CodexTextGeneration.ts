@@ -1,3 +1,4 @@
+import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
 import * as Option from "effect/Option";
@@ -25,6 +26,10 @@ import {
   resolveCodexLaunchArgs,
 } from "../provider/codexLaunchArgs.ts";
 import { codexAppServerEnvironment, probeCodexCliVersion } from "../provider/CodexProvider.ts";
+import {
+  isRemoteCodexSettings,
+  withRemoteCodexAppServerClient,
+} from "../orchestration-v2/Adapters/RemoteCodexAppServerClient.ts";
 import * as TextGenerationOperations from "@t3tools/provider-core/server/textGenerationOperations";
 import {
   normalizeCliError,
@@ -274,6 +279,197 @@ export const makeCodexTextGeneration = Effect.fn("makeCodexTextGeneration")(func
     S["DecodingServices"]
   > {
     const imagePaths = yield* materializeImageAttachments(attachments);
+
+    // Remote Workspace Host path: run structured text generation over the remote Codex App-Server
+    // without requiring a local `codex` CLI binary on Client B! (Fixes P1-03!)
+    if (isRemoteCodexSettings(codexConfig)) {
+      const decodeOutput = Schema.decodeEffect(Schema.fromJsonString(outputSchemaJson));
+      const rawJson = yield* Effect.gen(function* () {
+        const snapshot = yield* getSnapshot;
+        const models = snapshot.models;
+        const requestedModel = modelSelection.model;
+        const listed = models.filter((candidate) => !candidate.isCustom);
+        const requestedFamily = codexModelFamily(requestedModel);
+        const matchedModel =
+          models.find((candidate) => candidate.slug === requestedModel)?.slug ??
+          readCustomModelEntries(codexConfig.customModels).find(
+            (entry) => entry.slug === requestedModel,
+          )?.slug ??
+          listed.find((candidate) => codexModelFamily(candidate.slug) === requestedFamily)?.slug;
+        const model =
+          matchedModel ??
+          listed.find((candidate) => candidate.isDefault)?.slug ??
+          listed.find((candidate) => !candidate.isLegacy)?.slug ??
+          listed[0]?.slug ??
+          requestedModel;
+        const fellBack = matchedModel === undefined && model !== requestedModel;
+        const reasoningEffort =
+          (fellBack
+            ? undefined
+            : getModelSelectionStringOptionValue(modelSelection, "reasoningEffort")) ??
+          DEFAULT_TEXT_GENERATION_REASONING_EFFORT;
+        const serviceTier = fellBack ? undefined : getCodexServiceTierOptionValue(modelSelection);
+
+        const isolatedDir = investigate
+          ? cwd
+          : yield* fileSystem
+              .makeTempDirectoryScoped({ prefix: "t3code-remote-textgen-" })
+              .pipe(
+                Effect.mapError(
+                  (cause) =>
+                    new TextGenerationError({
+                      operation,
+                      detail: "Failed to prepare isolated directory for remote text generation.",
+                      cause,
+                    }),
+                ),
+              );
+
+        const { client } = yield* withRemoteCodexAppServerClient(codexConfig, isolatedDir, {
+          allowedAttachmentDirs: [serverConfig.attachmentsDir],
+          purpose: "text-generation",
+          allowWorkspaceTools: Boolean(investigate),
+        }).pipe(
+          Effect.mapError(
+            (cause) =>
+              new TextGenerationError({
+                operation,
+                detail: `Remote Codex connection failed: ${cause.message ?? String(cause)}`,
+                cause,
+              }),
+          ),
+        );
+
+        let startedThreadId: string | null = null;
+        let finalText = "";
+        let deltaText = "";
+        const turnDone = yield* Deferred.make<string, TextGenerationError>();
+
+        yield* client.handleServerNotification("item/agentMessage/delta", (payload) =>
+          Effect.sync(() => {
+            if (!startedThreadId || payload.threadId !== startedThreadId) return;
+            deltaText += payload.delta;
+          }),
+        );
+        yield* client.handleServerNotification("item/completed", (payload) =>
+          Effect.sync(() => {
+            if (!startedThreadId || payload.threadId !== startedThreadId) return;
+            if (payload.item.type === "agentMessage" && payload.item.text.trim().length > 0) {
+              finalText = payload.item.text;
+            }
+          }),
+        );
+        yield* client.handleServerNotification("turn/completed", (payload) =>
+          Effect.gen(function* () {
+            if (!startedThreadId || payload.threadId !== startedThreadId) return;
+            if (payload.turn.status !== "completed") {
+              const msg =
+                payload.turn.error?.message ??
+                `Remote Codex text generation ended with status "${payload.turn.status}".`;
+              yield* Deferred.fail(
+                turnDone,
+                new TextGenerationError({ operation, detail: msg }),
+              );
+              return;
+            }
+            const candidate = (finalText || deltaText).trim();
+            yield* Deferred.succeed(turnDone, candidate);
+          }),
+        );
+
+        const started = yield* client
+          .request("thread/start", {
+            model,
+            cwd: isolatedDir,
+            approvalPolicy: "never",
+            sandbox: "read-only",
+            ephemeral: true,
+            ...(serviceTier ? { serviceTier } : {}),
+            config: {
+              model_reasoning_effort: reasoningEffort,
+            },
+          })
+          .pipe(
+            Effect.mapError(
+              (cause) =>
+                new TextGenerationError({
+                  operation,
+                  detail: `Remote Codex thread/start failed: ${cause.message ?? String(cause)}`,
+                  cause,
+                }),
+            ),
+          );
+        startedThreadId = started.thread.id;
+
+        yield* client
+          .request("turn/start", {
+            threadId: startedThreadId,
+            model,
+            effort: reasoningEffort,
+            outputSchema: toJsonSchemaObject(outputSchemaJson) as Schema.Json,
+            input: [
+              { type: "text", text: prompt, text_elements: [] },
+              ...imagePaths.map((imagePath) => ({
+                type: "localImage" as const,
+                path: imagePath,
+              })),
+            ],
+          })
+          .pipe(
+            Effect.mapError(
+              (cause) =>
+                new TextGenerationError({
+                  operation,
+                  detail: `Remote Codex turn/start failed: ${cause.message ?? String(cause)}`,
+                  cause,
+                }),
+            ),
+          );
+
+        return yield* Effect.raceFirst(
+          Deferred.await(turnDone),
+          client.awaitTermination.pipe(
+            Effect.mapError(
+              (cause) =>
+                new TextGenerationError({
+                  operation,
+                  detail: `Remote Codex terminated during text generation: ${cause.message ?? String(cause)}`,
+                  cause,
+                }),
+            ),
+          ),
+        );
+      }).pipe(
+        Effect.scoped,
+        Effect.timeoutOption(investigate?.timeoutMs ?? CODEX_TIMEOUT_MS),
+        Effect.flatMap(
+          Option.match({
+            onNone: () =>
+              Effect.fail(
+                new TextGenerationError({
+                  operation,
+                  detail: "Remote Codex text generation request timed out.",
+                }),
+              ),
+            onSome: Effect.succeed,
+          }),
+        ),
+      );
+
+      return yield* decodeOutput(rawJson).pipe(
+        Effect.catchTags({
+          SchemaError: (cause) =>
+            Effect.fail(
+              new TextGenerationError({
+                operation,
+                detail: "Remote Codex returned invalid structured output.",
+                cause,
+              }),
+            ),
+        }),
+      );
+    }
+
     const schemaJson = yield* encodeJsonForOperation(
       operation,
       toJsonSchemaObject(outputSchemaJson),

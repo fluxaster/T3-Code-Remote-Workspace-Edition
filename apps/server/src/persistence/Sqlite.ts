@@ -20,6 +20,7 @@ import { missingDatabaseError } from "./databaseMigrationHead.ts";
 import { initializeV2Database } from "./initializeV2Database.ts";
 import * as ServerConfig from "../config.ts";
 import * as ServerOwnership from "../serverOwnership.ts";
+import { applyPendingRemoteRestoreIfPresent } from "../remoteSync/RemoteSyncService.ts";
 
 const WAL_SIZE_LIMIT_BYTES = 128 * 1024 * 1024;
 
@@ -120,6 +121,10 @@ const makeLayerFromPath = <E, R>(makeSetup: (dbPath: string) => Layer.Layer<neve
     const path = yield* Path.Path;
     const sqliteClientLayer = yield* SqliteClientLayer;
     yield* fs.makeDirectory(path.dirname(dbPath), { recursive: true });
+    // If the user staged a cloud backup restore before restarting, swap it atomically before opening SQLite.
+    yield* Effect.sync(() => {
+      applyPendingRemoteRestoreIfPresent(dbPath);
+    });
 
     const openError = <A>(error: A) =>
       SqlError.isSqlError(error) && isDamagedDatabase(error)

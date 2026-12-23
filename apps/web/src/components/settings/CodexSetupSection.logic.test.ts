@@ -1,7 +1,11 @@
 import type { ProviderAuthState, ProviderInstallState } from "@t3tools/contracts";
 import { describe, expect, it } from "vite-plus/test";
 
-import { settleAuthorizationPage, settleProviderInstall } from "./CodexSetupSection.logic";
+import {
+  readCodexSetupMode,
+  settleAuthorizationPage,
+  settleProviderInstall,
+} from "./CodexSetupSection.logic";
 
 const install = (overrides: Partial<ProviderInstallState>) =>
   ({
@@ -80,5 +84,18 @@ describe("settleAuthorizationPage", () => {
         "flow-1",
       ),
     ).toBe("https://b");
+  });
+});
+
+describe("readCodexSetupMode", () => {
+  it("forces existing mode when remoteWorkspaceUrl is configured", () => {
+    expect(readCodexSetupMode({ setupMode: "managed" })).toBe("managed");
+    expect(
+      readCodexSetupMode({
+        setupMode: "managed",
+        remoteWorkspaceUrl: "ws://127.0.0.1:18920/ws",
+      }),
+    ).toBe("existing");
+    expect(readCodexSetupMode({ setupMode: "managed", remoteWorkspaceUrl: "   " })).toBe("managed");
   });
 });

@@ -274,36 +274,7 @@ async function starRepository(environmentId: EnvironmentId) {
  * idle. Never asks once the prompt was dismissed in local storage, client settings, or any server,
  * or once the environment's GitHub account starred the repo.
  */
-export async function recordPromptSent(environmentId: EnvironmentId): Promise<void> {
-  if (shownThisSession || promptCheckInFlight || isDismissedAnywhere()) return;
-  try {
-    const sent = (getLocalStorageItem(SENT_KEY, Schema.Number) ?? 0) + 1;
-    setLocalStorageItem(SENT_KEY, sent, Schema.Number);
-    if (!asksAfterPrompts(sent)) return;
-  } catch {
-    // Storage that cannot be read or written cannot track prompt counts reliably, so never ask.
-    return;
-  }
-  promptCheckInFlight = true;
-  try {
-    const canAsk = () =>
-      !isDismissedAnywhere() &&
-      !isWaitingForServerSettings(appAtomRegistry.get(starPromptServersAtom));
-    const hydrated = await ensureClientSettingsHydrated().then(
-      () => true,
-      () => false,
-    );
-    if (!hydrated || !canAsk()) return;
-    const starred = await alreadyStarred(environmentId);
-    if (starred === undefined) return;
-    if (starred) return dismiss();
-    await waitForIdle();
-    const m = await getMessages();
-    // Another tab or server can dismiss while the check or the idle wait runs.
-    if (!canAsk()) return;
-    shownThisSession = true;
-    showStarPrompt(environmentId, m);
-  } finally {
-    promptCheckInFlight = false;
-  }
+export async function recordPromptSent(_environmentId: EnvironmentId): Promise<void> {
+  // Upstream GitHub star prompt counting and repository star queries are disabled in Remote Workspace Edition (fixes P1-11).
+  return;
 }

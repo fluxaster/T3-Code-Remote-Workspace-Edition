@@ -31,6 +31,7 @@ import {
   resolveEnvironmentMachineKind,
   resolveProjectProviderInstanceEnabled,
   resolveProviderInstanceEnabled,
+  resolveProviderRemoteExecutionMode,
 } from "@t3tools/contracts";
 import { DEFAULT_UNIFIED_SETTINGS, type UnifiedSettings } from "@t3tools/contracts/settings";
 import {
@@ -104,6 +105,7 @@ import { useManagedPolicy } from "~/state/managedPolicy";
 import { ExpandableText } from "./ExpandableText";
 import { IntervalSecondsField } from "./IntervalSecondsField";
 import { ProviderInstanceCard } from "./ProviderInstanceCard";
+import { RemoteWorkspaceHostSection } from "./RemoteWorkspaceHostSection";
 import { useSecretSources } from "./SecretSourceInput";
 import { TextGeneratorsSettings } from "./TextGeneratorsSettings";
 import { UsageProviderSettings } from "./UsageProviderSettings";
@@ -1044,6 +1046,27 @@ export function EnvironmentProviderSettings({
 
   return (
     <>
+      <RemoteWorkspaceHostSection
+        providerInstances={settings.providerInstances}
+        serverProviders={serverProviders}
+        filesystemScope={settings.remoteWorkspaceFilesystemScope}
+        localMcpServers={settings.remoteLocalMcpServers}
+        autoBackupEnabled={settings.remoteCloudAutoBackupEnabled}
+        autoBackupIntervalMinutes={settings.remoteCloudAutoBackupIntervalMinutes}
+        autoBackupKeepCount={settings.remoteCloudAutoBackupKeepCount}
+        readOnly={readOnly}
+        canManageProviders={canManageProviders}
+        onPersistInstance={(instanceId, next) => persistInstance(instanceId, next)}
+        onUpdateFilesystemScope={(scope) =>
+          updateSettings({ remoteWorkspaceFilesystemScope: scope })
+        }
+        onUpdateLocalMcpServers={(servers) =>
+          updateSettings({ remoteLocalMcpServers: servers })
+        }
+        onUpdateAutoBackup={(patch) => updateSettings(patch)}
+        onRefreshProviders={refreshProviders}
+      />
+
       <SettingsSection
         {...searchableSetting("providers")}
         variant="plain"
@@ -1429,7 +1452,13 @@ function ProviderInstanceRow({
       }
       canWriteSettings={canWriteSettings}
       setup={
-        mode === "editor" && driver === "antigravity" ? (
+        mode === "editor" &&
+        driver === "antigravity" &&
+        resolveProviderRemoteExecutionMode(
+          instance.config as
+            | { remoteExecutionMode?: string; remoteWorkspaceUrl?: string }
+            | undefined,
+        ) !== "remote" ? (
           <ProviderSetupSection
             environmentId={environmentId}
             environmentLabel={environmentLabel}
