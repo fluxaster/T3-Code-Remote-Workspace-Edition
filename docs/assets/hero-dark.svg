@@ -1,0 +1,66 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1200 280" width="1200" height="280" role="img" aria-label="T3 Code · Remote Workspace Edition">
+  <defs>
+    <linearGradient id="bg-dark" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#0b1120"/>
+      <stop offset="50%" stop-color="#0f172a"/>
+      <stop offset="100%" stop-color="#111827"/>
+    </linearGradient>
+    <linearGradient id="accent-dark" x1="0%" y1="0%" x2="100%" y2="0%">
+      <stop offset="0%" stop-color="#38bdf8"/>
+      <stop offset="55%" stop-color="#818cf8"/>
+      <stop offset="100%" stop-color="#c084fc"/>
+    </linearGradient>
+    <radialGradient id="dglow1" cx="18%" cy="22%" r="44%">
+      <stop offset="0%" stop-color="#38bdf8" stop-opacity="0.22"/>
+      <stop offset="100%" stop-color="#38bdf8" stop-opacity="0"/>
+    </radialGradient>
+    <radialGradient id="dglow2" cx="85%" cy="78%" r="42%">
+      <stop offset="0%" stop-color="#a855f7" stop-opacity="0.20"/>
+      <stop offset="100%" stop-color="#a855f7" stop-opacity="0"/>
+    </radialGradient>
+    <pattern id="grid-dark" width="32" height="32" patternUnits="userSpaceOnUse">
+      <path d="M 32 0 L 0 0 0 32" fill="none" stroke="#1e293b" stroke-width="0.9" stroke-opacity="0.8"/>
+    </pattern>
+  </defs>
+  <rect width="1200" height="280" rx="20" fill="url(#bg-dark)" stroke="#1e293b" stroke-width="1.5"/>
+  <rect width="1200" height="280" rx="20" fill="url(#grid-dark)"/>
+  <rect width="1200" height="280" rx="20" fill="url(#dglow1)"/>
+  <rect width="1200" height="280" rx="20" fill="url(#dglow2)"/>
+
+  <!-- Left geometric emblem -->
+  <g transform="translate(88, 72)">
+    <rect width="136" height="136" rx="30" fill="#111827" stroke="#334155" stroke-width="1.5"/>
+    <rect x="4" y="4" width="128" height="128" rx="26" fill="none" stroke="#38bdf8" stroke-opacity="0.35" stroke-width="1.5"/>
+    <text x="68" y="84" text-anchor="middle" fill="#f8fafc" font-family="ui-sans-serif, -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="54" font-weight="800" letter-spacing="-2">T3</text>
+    <circle cx="108" cy="30" r="8" fill="#38bdf8"/>
+    <circle cx="108" cy="30" r="14" fill="none" stroke="#38bdf8" stroke-opacity="0.4" stroke-width="2"/>
+  </g>
+
+  <!-- Title & subtitle -->
+  <g transform="translate(260, 108)">
+    <text x="0" y="0" fill="#f8fafc" font-family="ui-sans-serif, -apple-system, BlinkMacSystemFont, 'Segoe UI', 'PingFang SC', 'Microsoft YaHei', sans-serif" font-size="44" font-weight="800" letter-spacing="-1">
+      T3 Code <tspan fill="url(#accent-dark)">· Remote Workspace</tspan>
+    </text>
+    <text x="2" y="40" fill="#94a3b8" font-family="ui-sans-serif, -apple-system, BlinkMacSystemFont, 'Segoe UI', 'PingFang SC', 'Microsoft YaHei', sans-serif" font-size="20" font-weight="500">
+      远端宿主机托管三引擎与账号凭证 · 本地工作区直连代码、终端与私有 MCP
+    </text>
+
+    <!-- Feature pills -->
+    <g transform="translate(0, 68)" font-family="ui-sans-serif, -apple-system, BlinkMacSystemFont, 'Segoe UI', 'PingFang SC', 'Microsoft YaHei', sans-serif" font-size="13.5" font-weight="600">
+      <rect x="0" y="0" width="138" height="32" rx="16" fill="#0c2440" stroke="#1d4ed8"/>
+      <text x="69" y="21" text-anchor="middle" fill="#7dd3fc">Claude · Codex · Agy</text>
+
+      <rect x="150" y="0" width="142" height="32" rx="16" fill="#1e1538" stroke="#6d28d9"/>
+      <text x="221" y="21" text-anchor="middle" fill="#c4b5fd">单 Key 多端共享</text>
+
+      <rect x="304" y="0" width="146" height="32" rx="16" fill="#06281e" stroke="#047857"/>
+      <text x="377" y="21" text-anchor="middle" fill="#6ee7b7">Fail-Closed 出口锁</text>
+
+      <rect x="462" y="0" width="150" height="32" rx="16" fill="#2c1608" stroke="#c2410c"/>
+      <text x="537" y="21" text-anchor="middle" fill="#fdba74">24h 闲置零轮询</text>
+
+      <rect x="624" y="0" width="132" height="32" rx="16" fill="#1e293b" stroke="#475569"/>
+      <text x="690" y="21" text-anchor="middle" fill="#e2e8f0">v0.1.17-remote.19</text>
+    </g>
+  </g>
+</svg>

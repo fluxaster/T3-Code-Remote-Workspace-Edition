@@ -1,0 +1,71 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1120 340" width="1120" height="340" role="img" aria-label="T3 Code Remote Workspace Architecture">
+  <defs>
+    <marker id="arrow-l" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+      <path d="M 0 1.5 L 8.5 5 L 0 8.5 z" fill="#2563eb"/>
+    </marker>
+  </defs>
+  <rect width="1120" height="340" rx="18" fill="#f8fafc" stroke="#e2e8f0" stroke-width="1.5"/>
+
+  <!-- Column 1: Local Device -->
+  <g transform="translate(32, 34)">
+    <rect width="310" height="272" rx="14" fill="#ffffff" stroke="#cbd5e1" stroke-width="1.5"/>
+    <rect width="310" height="44" rx="14" fill="#eff6ff"/>
+    <rect y="30" width="310" height="14" fill="#eff6ff"/>
+    <text x="20" y="28" fill="#1e40af" font-family="ui-sans-serif, -apple-system, 'Segoe UI', 'PingFang SC', 'Microsoft YaHei', sans-serif" font-size="16" font-weight="700">本地电脑（桌面客户端）</text>
+    <g transform="translate(20, 68)" font-family="ui-sans-serif, -apple-system, 'Segoe UI', 'PingFang SC', 'Microsoft YaHei', sans-serif" font-size="13.5" fill="#334155">
+      <text y="0">• 代码仓库与文件读写（并发冲突保护）</text>
+      <text y="28">• ripgrep 检索 · Git · 本地终端</text>
+      <text y="56">• 人工审批流 · 安全回收站</text>
+      <text y="84">• 本机私有 MCP（HTTP / SSE / Stdio）</text>
+      <text y="112">• 零 RCE 本地 Hooks 桥接</text>
+      <text y="140">• 语音转写 &amp; 豆包 TTS 3.0 朗读</text>
+      <rect x="0" y="160" width="270" height="32" rx="8" fill="#f1f5f9"/>
+      <text x="135" y="181" text-anchor="middle" fill="#475569" font-size="12.5" font-weight="600">无需安装官方 CLI · 不存官方凭证</text>
+    </g>
+  </g>
+
+  <!-- Arrow 1 <-> 2 -->
+  <g>
+    <line x1="348" y1="150" x2="404" y2="150" stroke="#2563eb" stroke-width="2.2" marker-end="url(#arrow-l)" marker-start="url(#arrow-l)"/>
+    <text x="376" y="136" text-anchor="middle" fill="#2563eb" font-family="ui-sans-serif, 'Segoe UI', sans-serif" font-size="11.5" font-weight="700">WSS</text>
+    <text x="376" y="172" text-anchor="middle" fill="#64748b" font-family="ui-sans-serif, 'Segoe UI', sans-serif" font-size="11">t3sk_...</text>
+  </g>
+
+  <!-- Column 2: Optional Stateless Relay -->
+  <g transform="translate(410, 82)">
+    <rect width="196" height="176" rx="14" fill="#ffffff" stroke="#cbd5e1" stroke-width="1.5" stroke-dasharray="6 4"/>
+    <text x="98" y="34" text-anchor="middle" fill="#0f172a" font-family="ui-sans-serif, -apple-system, 'Segoe UI', 'PingFang SC', 'Microsoft YaHei', sans-serif" font-size="15" font-weight="700">TLS 反向代理</text>
+    <text x="98" y="54" text-anchor="middle" fill="#64748b" font-family="ui-sans-serif, 'Segoe UI', sans-serif" font-size="12">可选 · 无状态中转</text>
+    <g transform="translate(18, 84)" font-family="ui-sans-serif, 'Segoe UI', 'PingFang SC', sans-serif" font-size="12.5" fill="#475569">
+      <text y="0">• HAProxy / Nginx</text>
+      <text y="24">• 仅转发 /ws /admin</text>
+      <text y="48">• 不存密钥与状态</text>
+      <text y="72">• 或走 SSH 隧道</text>
+    </g>
+  </g>
+
+  <!-- Arrow 2 <-> 3 -->
+  <g>
+    <line x1="612" y1="150" x2="668" y2="150" stroke="#2563eb" stroke-width="2.2" marker-end="url(#arrow-l)" marker-start="url(#arrow-l)"/>
+    <text x="640" y="136" text-anchor="middle" fill="#2563eb" font-family="ui-sans-serif, 'Segoe UI', sans-serif" font-size="11.5" font-weight="700">MCP</text>
+    <text x="640" y="172" text-anchor="middle" fill="#64748b" font-family="ui-sans-serif, 'Segoe UI', sans-serif" font-size="11">回调工具</text>
+  </g>
+
+  <!-- Column 3: Linux Remote Host -->
+  <g transform="translate(674, 34)">
+    <rect width="414" height="272" rx="14" fill="#ffffff" stroke="#93c5fd" stroke-width="1.8"/>
+    <rect width="414" height="44" rx="14" fill="#0f172a"/>
+    <rect y="30" width="414" height="14" fill="#0f172a"/>
+    <text x="20" y="28" fill="#ffffff" font-family="ui-sans-serif, -apple-system, 'Segoe UI', 'PingFang SC', 'Microsoft YaHei', sans-serif" font-size="16" font-weight="700">Linux 远程宿主机（t3-remote-host）</text>
+    <g transform="translate(20, 68)" font-family="ui-sans-serif, -apple-system, 'Segoe UI', 'PingFang SC', 'Microsoft YaHei', sans-serif" font-size="13.5" fill="#334155">
+      <text y="0">• 三引擎原生无头运行：Claude Code · Codex · Antigravity</text>
+      <text y="28">• 官方多账号凭证隔离 + 5h/7d 订阅额度探针</text>
+      <text y="56">• 内置 /admin Web 管理台：密钥 · 额度 · 审计 · 快照</text>
+      <text y="84">• 团队共享 Skills 与 HTTP/SSE MCP 集中托管</text>
+      <text y="112">• 核心工具热加载 · MCP Tasks · 压缩后 5 文件重注</text>
+      <rect x="0" y="136" width="374" height="56" rx="10" fill="#ecfdf5" stroke="#a7f3d0"/>
+      <text x="16" y="159" fill="#065f46" font-size="13" font-weight="700">Fail-Closed 出口安全锁</text>
+      <text x="16" y="180" fill="#047857" font-size="12.5">默认锁定固定代理出口 IP（可配 eBPF 禁直连），或显式 --allow-direct-egress</text>
+    </g>
+  </g>
+</svg>
