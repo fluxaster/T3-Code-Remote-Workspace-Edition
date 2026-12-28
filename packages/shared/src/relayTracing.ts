@@ -1,6 +1,5 @@
 import * as Cause from "effect/Cause";
 import * as Clock from "effect/Clock";
-import * as ConfigProvider from "effect/ConfigProvider";
 import * as Context from "effect/Context";
 import * as Effect from "effect/Effect";
 import * as Exit from "effect/Exit";
@@ -8,7 +7,6 @@ import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
 import * as Tracer from "effect/Tracer";
 import { HttpClient, HttpClientResponse } from "effect/http";
-import { OtlpExporter, OtlpSerialization, OtlpTracer } from "effect/observability";
 
 export interface RelayClientTracingConfig {
   readonly tracesUrl: string;
@@ -212,14 +210,6 @@ function relayClock(clock: Clock.Clock) {
       };
     },
   };
-}
-
-/** Spans started while `isEnabled` says no stay local instead of being exported. */
-function gatedTracer(delegate: Tracer.Tracer, isEnabled: () => boolean): Tracer.Tracer {
-  return Tracer.make({
-    span: (options) => (isEnabled() ? delegate.span(options) : Tracer.nativeTracer.span(options)),
-    ...(delegate.context ? { context: delegate.context } : {}),
-  });
 }
 
 export function layer(

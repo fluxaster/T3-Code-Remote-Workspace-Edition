@@ -18,6 +18,7 @@ import {
   instanceHubs,
   sortUsageWindows,
   planUsageWindows,
+  providerLimitsFromReport,
   remainingPercent,
   windowLimitsModel,
   usageLimitsAt,
@@ -107,14 +108,13 @@ export function resolveThreadDetailsLimits(
   const provider = providers.find((entry) => entry.instanceId === providerInstanceId);
   if (!provider) return null;
   const report = collectProviderUsageLimits(provider.instanceId, providers, sources, now, model);
-  // Only this instance's data: the report keeps one instance per login, and any other entry may be
-  // a different login or workspace, so fall back to the instance's own snapshot.
+  // The report can select a fresher instance of this same login.
   const fallbackOwn = provider.usageLimits && usageLimitsAt(provider.usageLimits, now);
   const fallbackWindows = fallbackOwn
     ? sortUsageWindows(provider.driver, fallbackOwn.windows)
     : undefined;
   const own =
-    report?.accounts.find((entry) => entry.instanceId === provider.instanceId)?.limits ??
+    (report && providerLimitsFromReport(report, provider, providers, sources)) ??
     (fallbackOwn && fallbackWindows !== fallbackOwn.windows
       ? { ...fallbackOwn, windows: fallbackWindows! }
       : fallbackOwn);
@@ -314,6 +314,28 @@ export interface ProviderLimitSummary {
   readonly state: "ready" | "expired" | "access" | "missing" | "failed";
 }
 
+type SummaryWindow = ServerProviderUsageWindow | LimitPoolWindow;
+
+function appliesToModel(window: SummaryWindow, provider: ServerProvider, model: string | null) {
+  if (model === null) return true;
+  const source = "members" in window ? window.members[0]?.window : window;
+  return windowLimitsModel(source ?? window, model, provider);
+}
+
+export function collapsedLimitSummary<
+  T extends { reading: { window: SummaryWindow; left: number } },
+>(limits: readonly T[], provider: ServerProvider, model: string | null) {
+  const applicable = limits.filter(({ reading }) =>
+    appliesToModel(reading.window, provider, model),
+  );
+  const weeks = applicable.filter(({ reading }) => reading.window.kind === "weekly");
+  const weekly = model
+    ? weeks.sort((left, right) => left.reading.left - right.reading.left)[0]
+    : (weeks.find(({ reading }) => windowLimitsModel(reading.window, null)) ?? weeks[0]);
+  const summary = weekly ? [weekly] : applicable.length > 3 ? applicable.slice(0, 2) : applicable;
+  return { weekly, summary, overflow: (weekly ? weeks : applicable).length - summary.length };
+}
+
 function summarizeWindows(
   provider: ServerProvider,
   resolved: ThreadDetailsLimits | null,
@@ -328,13 +350,7 @@ function summarizeWindows(
   const rows: Array<LimitWindowSummary & { kind: ServerProviderUsageWindow["kind"] }> = [];
   for (const window of windows) {
     const source = "members" in window ? window.members[0]?.window : window;
-    if (
-      model !== null &&
-      (!windowLimitsModel(window, model) ||
-        (source?.modelIds && !source.modelIds.includes(model)) ||
-        (source?.providerIds && !source.providerIds.includes(model.split("/")[0]!)))
-    )
-      continue;
+    if (!appliesToModel(window, provider, model)) continue;
     const duration = source?.windowDurationMins;
     const kind =
       duration === 300
@@ -360,8 +376,7 @@ function summarizeWindows(
   function select(kind: "weekly" | "session") {
     const matching = rows.filter((window) => window.kind === kind);
     if (!matching.length) return null;
-    if (!model)
-      return matching.find((window) => !window.id.startsWith("seven_day_")) ?? matching[0]!;
+    if (!model) return matching.find((window) => windowLimitsModel(window, null)) ?? matching[0]!;
     return matching.reduce((a, b) => (a.remaining <= b.remaining ? a : b));
   }
   const session = select("session");

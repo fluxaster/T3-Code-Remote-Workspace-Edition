@@ -11,10 +11,10 @@ export function UsageLimitsFocusRefreshCoordinator() {
   const { policy, dispatch, environments } = useUsageLimitsRefreshPolicy();
   const popouts = useThreadPopoutStore((state) => state.popouts);
   const activity = useSyncExternalStore(policy.subscribe, policy.activity);
-  function observe(focused: boolean) {
-    const entering = focused && policy.foreground() === 0;
-    if (entering) usageLimitsClock.refresh();
-    policy.setFocused(focused);
+  function observe(focused: boolean, resumed = false) {
+    const entering = focused && (resumed || policy.foreground() === 0);
+    if (entering || resumed) usageLimitsClock.refresh();
+    policy.setFocused(focused, resumed);
     const retries = policy.settle(environments);
     if (!focused) return;
     for (const target of retries) {
@@ -37,6 +37,10 @@ export function UsageLimitsFocusRefreshCoordinator() {
     return () => window.clearTimeout(timer);
   }, [observe, popouts, activity]);
 
+  const onResume = useEffectEvent(() => {
+    observe(isAnyAppWindowFocused(useThreadPopoutStore.getState().popouts), true);
+  });
+
   const onBlur = useEffectEvent(() => {
     // Switching between the main window and a pop-out is one continuous foreground.
     queueMicrotask(() => {
@@ -46,10 +50,12 @@ export function UsageLimitsFocusRefreshCoordinator() {
 
   // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- Observe the app's real visibility and focus transitions.
   useEffect(() => {
+    const unsubscribe = window.desktopBridge?.onSystemResume?.(onResume);
     window.addEventListener("blur", onBlur);
     window.addEventListener("focus", syncFocus);
     document.addEventListener("visibilitychange", syncFocus);
     return () => {
+      unsubscribe?.();
       window.removeEventListener("blur", onBlur);
       window.removeEventListener("focus", syncFocus);
       document.removeEventListener("visibilitychange", syncFocus);

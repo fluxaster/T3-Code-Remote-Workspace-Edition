@@ -804,7 +804,7 @@ describe("Regressions: Steering & Stop Safety", () => {
 
       // Stop is already committed (interrupt in flight); steering the stopped run must be refused.
       Story.when(Thread.steer(t1, "too late")),
-      Story.rejected("OrchestratorDispatchError", /is stopping and cannot be steered/),
+      Story.rejected("OrchestratorCommandRejectedError", /is stopping and cannot be steered/),
 
       Story.succeed(Provider.interruptTurn),
       Story.emit(Provider.turnInterrupted(t1)),
@@ -904,6 +904,23 @@ describe("Regressions: Steering & Stop Safety", () => {
       );
     },
   );
+
+  it.effect("keeps a steer recorded just before completion out of the next run", () => {
+    const thread = Thread.ref("terminal-steer-receipt");
+    return story(
+      Story.runningTurn(thread, "first"),
+      Story.when(Thread.steer(thread, "redirect")),
+      Story.call(Provider.steerTurn, { threadId: thread, text: "redirect" }),
+      Story.emit(Provider.steerUpdated(thread, { status: "pending" })),
+      Story.succeed(Provider.steerTurn),
+      Story.when(Thread.queue(thread, "next")),
+      Story.emit(Provider.steerUpdated(thread, { status: "completed", atPromptStart: true })),
+      Story.emit(Provider.turnCompleted(thread)),
+      Story.turnStarts(thread, "next"),
+      Story.emit(Provider.turnCompleted(thread)),
+      Story.runs(thread, ["completed", "completed"]),
+    );
+  });
 
   it.effect(
     "requeues an unread steer between older and newer queued messages, preserving its model even when promoted again",

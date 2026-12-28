@@ -24,6 +24,7 @@ import * as McpAppModelContext from "../mcpApps/McpAppModelContext.ts";
 import * as EventSink from "./EventSink.ts";
 import { isLaunchCompletion, withMessageReferences } from "./NotificationMailbox.ts";
 import * as ProjectionStore from "./ProjectionStore.ts";
+import { outcomeUnconfirmed } from "../remote/codexStartCoordinator.ts";
 import * as ProviderSessionManager from "./ProviderSessionManager.ts";
 
 const INTERRUPT_CONFIRMATION_TIMEOUT = "2 seconds";
@@ -38,6 +39,7 @@ export class ProviderTurnControlError extends Schema.TaggedError<ProviderTurnCon
     steerDeclined: Schema.optional(Schema.Boolean),
     /** The provider never confirmed the stop; Force stop is the way out. */
     unresponsive: Schema.optional(Schema.Boolean),
+    outcomeUnconfirmed: Schema.optional(Schema.Boolean),
     cause: Schema.optional(Schema.Defect()),
   },
 ) {}
@@ -483,6 +485,15 @@ export const layer: Layer.Layer<
               Effect.catch((cause) =>
                 Effect.gen(function* () {
                   if (isProviderTurnControlError(cause)) return yield* cause;
+                  if (outcomeUnconfirmed(cause)) {
+                    return yield* new ProviderTurnControlError({
+                      threadId: input.threadId,
+                      operation: "steer",
+                      providerTurnId: input.providerTurnId,
+                      outcomeUnconfirmed: true,
+                      cause,
+                    });
+                  }
                   const current = yield* projections.getProviderControlContext(
                     input.threadId,
                     input,

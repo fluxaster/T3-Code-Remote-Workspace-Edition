@@ -368,7 +368,7 @@ export const makeFakeCodexClient = Effect.fn("CodexFakeClient.make")(function* (
         turn: {
           id: input.turnId,
           items: input.items ?? [],
-          itemsView: input.items === undefined ? "notLoaded" : "loaded",
+          itemsView: input.items === undefined ? "notLoaded" : "full",
           status: input.status ?? "completed",
           error: input.error ?? null,
           startedAt: 1_782_622_440,

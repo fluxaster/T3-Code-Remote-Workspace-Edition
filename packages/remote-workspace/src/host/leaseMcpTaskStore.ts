@@ -21,6 +21,7 @@ export interface LeaseMcpTaskRecord {
   finishedAtMs?: number;
   consecutiveTransientErrors: number;
   firstTransientErrorAtMs?: number;
+  pollPausedAtMs?: number;
   logicalCancelled: boolean;
   processStopConfirmed?: boolean;
   result: McpToolCallResult | null;
@@ -108,15 +109,28 @@ function toTaskSummary(rec: LeaseMcpTaskRecord): LeaseMcpTaskSummary {
   };
 }
 
-/**
- * Lease-scoped authoritative controller for MCP Tasks & background `workspace_exec` spawn receipts.
- * Survives MCP stdio bridge restarts and coordinates multiple concurrent bridges on the same lease:
- * - Atomic pre-spawn capacity reservation per `(lease, opId)` (P1-R3-01);
- * - Automatic task registration on spawn commit (including late receipts) (P1-R3-01 / P1-R3-02);
- * - Single-flight lease-wide cancellation arbitration & irreversible terminal settlement (P1-R3-03);
- * - Single lease-wide background poller advancing working tasks even when bridges disconnect (P1-R3-04);
- * - Lightweight summaries for `list` queries without shipping 256 KiB output payloads (P2-R3-04).
- */
+function cancellationDetails(rec: LeaseMcpTaskRecord, confirmed: boolean, detail: string) {
+  const statusMessage = confirmed
+    ? `Task cancelled and client process stopped (${rec.commandSummary})`
+    : `Task cancelled logically; client process stop was NOT confirmed (${detail || "unknown error"})`;
+  const result: McpToolCallResult = {
+    isError: true,
+    content: [
+      {
+        type: "text",
+        text: JSON.stringify({
+          errorCode: "EXEC_CANCELLED",
+          errorMessage: statusMessage,
+          taskId: rec.taskId,
+          processStopConfirmed: confirmed,
+        }),
+      },
+    ],
+  };
+  return { statusMessage, processStopConfirmed: confirmed, result };
+}
+
+/** Lease-scoped MCP task coordination shared by all stdio bridges, including after a bridge restart. */
 export class LeaseMcpTaskStore {
   readonly leaseId: string;
   private readonly maxActiveTasks: number;
@@ -129,6 +143,14 @@ export class LeaseMcpTaskStore {
   private readonly dispatchedExecSpawns = new Map<string, LeaseExecSpawnRecord>();
   private readonly committedExecSpawns = new Map<string, LeaseCommittedExecSpawn>();
   private readonly cancelInFlight = new Map<string, Promise<LeaseMcpCancelOutcome>>();
+  private readonly pendingProcessStops = new Map<
+    string,
+    {
+      generation?: number;
+      retryAtMs: number;
+      delayMs: number;
+    }
+  >();
   private readonly taskPollInFlight = new Map<string, Promise<void>>();
   private pollTimer: NodeJS.Timeout | null = null;
   private pollInFlight: Promise<void> | null = null;
@@ -158,7 +180,7 @@ export class LeaseMcpTaskStore {
 
   pruneExpired(nowMs = Date.now()): void {
     for (const [id, rec] of this.tasks) {
-      if (this.isExpired(rec, nowMs)) {
+      if (!this.pendingProcessStops.has(id) && this.isExpired(rec, nowMs)) {
         this.tasks.delete(id);
       }
     }
@@ -261,7 +283,70 @@ export class LeaseMcpTaskStore {
   }
 
   hasWorkingOrReservedTasks(nowMs = Date.now()): boolean {
-    return this.hasWorkingTasks() || this.hasReservedSpawns(nowMs);
+    return this.needsPoll() || this.hasReservedSpawns(nowMs);
+  }
+
+  private needsPoll(): boolean {
+    return this.hasWorkingTasks() || this.hasPendingStops();
+  }
+
+  hasPendingStops(): boolean {
+    return this.pendingProcessStops.size > 0;
+  }
+
+  async reconcileProcessStops(
+    generation: number,
+    runKill: (taskId: string) => Promise<{ confirmed: boolean; detail?: string }>,
+  ): Promise<void> {
+    await Promise.all(
+      [...this.pendingProcessStops].map(([taskId, pending]) => {
+        if (pending.generation === generation && Date.now() < pending.retryAtMs) return;
+        return this.retryProcessStop(taskId, () => runKill(taskId), generation);
+      }),
+    );
+  }
+
+  private retryProcessStop(
+    taskId: string,
+    kill: () => Promise<{ confirmed: boolean; detail?: string }>,
+    generation?: number,
+  ): Promise<void> {
+    return this.runTaskPoll(taskId, async () => {
+      const pending = this.pendingProcessStops.get(taskId);
+      if (!pending) return;
+      let outcome;
+      try {
+        outcome = await kill();
+      } catch (error) {
+        outcome = {
+          confirmed: false,
+          detail: error instanceof Error ? error.message : String(error),
+        };
+      }
+      if (this.closed || this.pendingProcessStops.get(taskId) !== pending) return;
+      const { confirmed, detail } = outcome;
+      if (confirmed) {
+        this.pendingProcessStops.delete(taskId);
+      } else {
+        if (generation !== undefined && generation !== pending.generation) {
+          pending.generation = generation;
+          pending.delayMs = 0;
+        }
+        pending.delayMs = Math.min(30_000, Math.max(1000, pending.delayMs * 2));
+        pending.retryAtMs = Date.now() + pending.delayMs;
+      }
+      const rec = this.tasks.get(taskId);
+      if (rec?.status === "cancelled") {
+        const details = cancellationDetails(rec, confirmed, detail ?? "");
+        if (details.statusMessage !== rec.statusMessage || confirmed) {
+          Object.assign(rec, details, {
+            result: attachRelatedTaskMeta(details.result, taskId),
+            lastUpdatedAtMs: Math.max(Date.now(), rec.lastUpdatedAtMs + 1),
+          });
+        }
+      }
+      if (!this.needsPoll()) this.stopPoller();
+    });
   }
 
   /** P1-R4-01: Per-task single-flight poll guard shared across get, list, capacity checks, and background timer. */
@@ -269,16 +354,15 @@ export class LeaseMcpTaskStore {
     if (this.closed) return Promise.resolve();
     const existing = this.taskPollInFlight.get(taskId);
     if (existing) return existing;
-    let promise!: Promise<void>;
-    promise = (async () => {
-      try {
-        await pollFn();
-      } finally {
-        if (this.taskPollInFlight.get(taskId) === promise) {
-          this.taskPollInFlight.delete(taskId);
-        }
-      }
-    })();
+    // Install the guard before invoking any callback, including a synchronous
+    // throw or a transport that immediately calls back into the store.
+    const promise = Promise.resolve()
+      .then(() => {
+        if (!this.closed) return pollFn();
+      })
+      .finally(() => {
+        if (this.taskPollInFlight.get(taskId) === promise) this.taskPollInFlight.delete(taskId);
+      });
     this.taskPollInFlight.set(taskId, promise);
     return promise;
   }
@@ -288,6 +372,7 @@ export class LeaseMcpTaskStore {
     if (!rec || isTerminalStatus(rec.status) || rec.logicalCancelled) return;
     rec.consecutiveTransientErrors = 0;
     delete rec.firstTransientErrorAtMs;
+    delete rec.pollPausedAtMs;
     rec.lastUpdatedAtMs = nowMs;
   }
 
@@ -301,6 +386,18 @@ export class LeaseMcpTaskStore {
     const rec = this.tasks.get(taskId);
     if (!rec || isTerminalStatus(rec.status) || rec.logicalCancelled) {
       return { exhausted: false, task: rec ?? null };
+    }
+    // The lease lifecycle owns disconnect expiry. Neither retries nor elapsed
+    // time while waiting for its live binding count as task failures.
+    if (code === "CLIENT_DISCONNECTED") {
+      rec.pollPausedAtMs ??= nowMs;
+      return { exhausted: false, task: rec };
+    }
+    if (rec.pollPausedAtMs !== undefined) {
+      if (rec.firstTransientErrorAtMs !== undefined) {
+        rec.firstTransientErrorAtMs += Math.max(0, nowMs - rec.pollPausedAtMs);
+      }
+      delete rec.pollPausedAtMs;
     }
     rec.consecutiveTransientErrors += 1;
     if (rec.firstTransientErrorAtMs === undefined) {
@@ -437,7 +534,7 @@ export class LeaseMcpTaskStore {
     if (patch.errorPayload !== undefined) {
       rec.errorPayload = patch.errorPayload;
     }
-    if (!this.hasWorkingTasks()) {
+    if (!this.needsPoll()) {
       this.stopPoller();
     }
     return rec;
@@ -464,6 +561,12 @@ export class LeaseMcpTaskStore {
         errorCode: "NOT_FOUND",
         errorMessage: `Unknown taskId: ${taskId}`,
       });
+    }
+    if (this.pendingProcessStops.has(taskId)) {
+      return this.retryProcessStop(taskId, () => runKill(rec)).then(() => ({
+        ok: true,
+        task: rec,
+      }));
     }
     if (isTerminalStatus(rec.status) || rec.logicalCancelled) {
       return Promise.resolve({
@@ -497,31 +600,15 @@ export class LeaseMcpTaskStore {
         }
 
         const now = Date.now();
-        const statusMsg = confirmed
-          ? `Task cancelled and client process stopped (${rec.commandSummary})`
-          : `Task cancelled logically; client process stop was NOT confirmed (${detail || "unknown error"})`;
+        if (!confirmed && !this.closed)
+          this.pendingProcessStops.set(taskId, { retryAtMs: 0, delayMs: 0 });
         const updated =
           this.updateTask(taskId, {
+            ...cancellationDetails(rec, confirmed, detail),
             status: "cancelled",
-            statusMessage: statusMsg,
+            logicalCancelled: true,
             lastUpdatedAtMs: now,
             finishedAtMs: now,
-            logicalCancelled: true,
-            processStopConfirmed: confirmed,
-            result: {
-              isError: true,
-              content: [
-                {
-                  type: "text",
-                  text: JSON.stringify({
-                    errorCode: "EXEC_CANCELLED",
-                    errorMessage: statusMsg,
-                    taskId,
-                    processStopConfirmed: confirmed,
-                  }),
-                },
-              ],
-            },
             errorPayload: null,
           }) ?? rec;
         return { ok: true, task: updated };
@@ -650,7 +737,7 @@ export class LeaseMcpTaskStore {
 
   /** P1-R3-04: Single-flight lease-wide background poller so working tasks converge even when bridges disconnect. */
   ensurePoller(pollOnce: () => Promise<void>, intervalMs = 2_000): void {
-    if (this.closed || !this.hasWorkingTasks()) {
+    if (this.closed || !this.needsPoll()) {
       this.stopPoller();
       return;
     }
@@ -659,7 +746,7 @@ export class LeaseMcpTaskStore {
       () => {
         this.pollTimer = null;
         void this.runPollerOnce(pollOnce).finally(() => {
-          if (!this.closed && this.hasWorkingTasks()) {
+          if (!this.closed && this.needsPoll()) {
             this.ensurePoller(pollOnce, intervalMs);
           }
         });
@@ -670,7 +757,7 @@ export class LeaseMcpTaskStore {
   }
 
   async runPollerOnce(pollOnce: () => Promise<void>, minGapMs = 0): Promise<void> {
-    if (this.closed || !this.hasWorkingTasks()) return;
+    if (this.closed || !this.needsPoll()) return;
     if (this.pollInFlight) {
       await this.pollInFlight;
       return;
@@ -684,7 +771,7 @@ export class LeaseMcpTaskStore {
         await pollOnce();
       } finally {
         this.pollInFlight = null;
-        if (!this.hasWorkingTasks()) {
+        if (!this.needsPoll()) {
           this.stopPoller();
         }
       }
@@ -702,6 +789,7 @@ export class LeaseMcpTaskStore {
 
   close(): void {
     this.closed = true;
+    this.pendingProcessStops.clear();
     this.stopPoller();
   }
 }

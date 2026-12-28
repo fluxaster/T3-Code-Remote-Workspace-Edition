@@ -11,7 +11,6 @@ import {
   type ProviderDriverKind,
   ProviderInstanceId,
   defaultInstanceIdForDriver,
-  settingsSecretLiteral,
   type ProviderInstanceConfig,
   type ServerSettings,
 } from "@t3tools/contracts";
@@ -45,8 +44,6 @@ import {
 } from "../auth/http.ts";
 import * as ServerConfig from "../config.ts";
 import { discoverLocalCliMcpConfigs } from "../provider/RemoteSkillsCatalog.ts";
-import { decodeRemoteAccessKeyInput } from "../remote/remoteWorkspaceConfig.ts";
-import { isRemoteExecution } from "../remote/remoteExecutionPolicy.ts";
 import * as ServerSettingsModule from "../serverSettings.ts";
 
 export interface RemoteSyncSnapshotSummary {
@@ -81,12 +78,6 @@ function writeOctal(buf: Buffer, offset: number, length: number, value: number):
     .padStart(length - 1, "0");
   buf.write(oct.slice(-(length - 1)), offset, length - 1, "ascii");
   buf[offset + length - 1] = 0;
-}
-
-export function packTarGz(
-  entries: ReadonlyArray<{ readonly name: string; readonly content: Buffer }>,
-): Buffer {
-  return NodeZlib.gzipSync(buildTarBuffer(entries), { level: 6 });
 }
 
 function buildTarBuffer(
@@ -483,93 +474,45 @@ export function synthesizeSyncedAccountInstance(input: {
   };
 }
 
+function toSyncTarget(
+  result: ReturnType<typeof ServerSettingsModule.resolveAutoBackupTarget>,
+): ResolvedRemoteSyncTarget | null {
+  if (result.status !== "ready" || !result.credentials) return null;
+  const { wsUrl, rawSecret, rawDeviceId, decoded } = result.credentials;
+  return {
+    httpBaseUrl: deriveHttpBase(wsUrl),
+    wsUrl,
+    bearerToken:
+      decoded.kind === "api-key"
+        ? decoded.token
+        : encodeLegacyAccessKey(decoded.deviceId, decoded.token),
+    clientId: decoded.deviceId,
+    deviceName: NodeOS.hostname(),
+    rawSecret,
+    rawDeviceId,
+  };
+}
+
 export function resolveRemoteSyncTarget(
   settings: ServerSettings,
   stateDir: string,
   preferredInstanceId?: string,
 ): ResolvedRemoteSyncTarget | null {
-  const entries = Object.entries(settings.providerInstances ?? {});
-  // P1-04: When a caller explicitly targets an instanceId, NEVER silently fall back to a different Host!
-  // Only fall back across enabled remote instances when no preferredInstanceId was specified.
-  const cleanPreferred = preferredInstanceId?.trim() || undefined;
-  const ordered = cleanPreferred ? entries.filter(([id]) => id === cleanPreferred) : entries;
-  for (const [, inst] of ordered) {
-    // P0-07: Never pick an explicitly disabled provider instance for remote sync or background backups!
-    if (inst?.enabled === false) continue;
-    const cfg = inst?.config as Record<string, unknown> | undefined;
-    if (!isRemoteExecution(cfg)) {
-      continue;
-    }
-    const rawUrl = typeof cfg?.remoteWorkspaceUrl === "string" ? cfg.remoteWorkspaceUrl.trim() : "";
-    if (!rawUrl) continue;
-    const wsUrl = tryNormalizeRemoteWorkspaceWsUrl(rawUrl);
-    if (!wsUrl) continue;
-    const rawSecret = settingsSecretLiteral(cfg?.remotePairingToken as never).trim();
-    if (!rawSecret) continue;
-    const rawDevId = typeof cfg?.remoteDeviceId === "string" ? cfg.remoteDeviceId.trim() : "";
-    const decoded = decodeRemoteAccessKeyInput(rawSecret, rawDevId, stateDir);
-    if (!decoded) continue;
-
-    const bearerToken =
-      decoded.kind === "api-key"
-        ? decoded.token
-        : encodeLegacyAccessKey(decoded.deviceId, decoded.token);
-    return {
-      httpBaseUrl: deriveHttpBase(wsUrl),
-      wsUrl,
-      bearerToken,
-      clientId: decoded.deviceId,
-      deviceName: NodeOS.hostname(),
-      rawSecret,
-      rawDeviceId: rawDevId,
-    };
+  const preferred = preferredInstanceId?.trim();
+  for (const id of preferred ? [preferred] : Object.keys(settings.providerInstances)) {
+    const target = toSyncTarget(
+      ServerSettingsModule.resolveRemoteSyncInstance(settings, id, stateDir),
+    );
+    if (target) return target;
   }
   return null;
 }
 
-/** Resolves the bound auto-backup target, or returns null on incomplete binding, invalid URL, host mismatch, or ambiguity. */
 export function resolveAutoBackupRemoteSyncTarget(
   settings: ServerSettings,
   stateDir: string,
 ): ResolvedRemoteSyncTarget | null {
-  const boundInstanceId = settings.remoteCloudAutoBackupTargetInstanceId.trim();
-  const boundHostRaw = settings.remoteCloudAutoBackupTargetHostUrl.trim();
-  const hasBoundInstance = boundInstanceId.length > 0;
-  const hasBoundHost = boundHostRaw.length > 0;
-
-  // R25-P2-01: Reject incomplete binding (instanceId without hostUrl or vice versa).
-  if (hasBoundInstance !== hasBoundHost) {
-    return null;
-  }
-
-  if (hasBoundInstance && hasBoundHost) {
-    const boundHostWs = tryNormalizeRemoteWorkspaceWsUrl(boundHostRaw);
-    if (!boundHostWs) return null;
-    const resolved = resolveRemoteSyncTarget(settings, stateDir, boundInstanceId);
-    if (!resolved || resolved.wsUrl !== boundHostWs) {
-      return null;
-    }
-    return resolved;
-  }
-
-  // Legacy completely unbound settings: EVERY device-enabled remote instance MUST have a non-empty valid URL
-  // and all of them must unanimously point to ONE normalized Host WS URL (R24-P0-01 / R25-P1-03 / R26-P0-01).
-  const distinctHosts = new Set<string>();
-  for (const [, inst] of Object.entries(settings.providerInstances ?? {})) {
-    if (inst?.enabled === false) continue;
-    const cfg = inst?.config as Record<string, unknown> | undefined;
-    if (!isRemoteExecution(cfg)) {
-      continue;
-    }
-    const rawUrl = typeof cfg?.remoteWorkspaceUrl === "string" ? cfg.remoteWorkspaceUrl.trim() : "";
-    const normalizedWs = tryNormalizeRemoteWorkspaceWsUrl(rawUrl);
-    if (!normalizedWs) return null;
-    distinctHosts.add(normalizedWs);
-  }
-  if (distinctHosts.size !== 1) {
-    return null;
-  }
-  return resolveRemoteSyncTarget(settings, stateDir);
+  return toSyncTarget(ServerSettingsModule.resolveAutoBackupTarget(settings, stateDir));
 }
 
 function buildSyncHeaders(target: ResolvedRemoteSyncTarget): Record<string, string> {
@@ -1581,7 +1524,6 @@ const layerAutoBackupDaemon = Layer.effectDiscard(
 
     const tick = Effect.gen(function* () {
       const settings = yield* settingsSvc.getSettings.pipe(Effect.orDie);
-      if (!settings.remoteCloudAutoBackupEnabled) return;
       const now = Date.now();
       if (nextRetryAtMs > now) return;
 

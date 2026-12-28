@@ -13,6 +13,7 @@ import type * as Scope from "effect/Scope";
 import {
   type AgentEngineKind,
   type RemoteProviderLimitsSnapshot,
+  type RemoteAccountSummary,
   type LocalHookCommandSpec,
   type LocalHookDescriptor,
   type LocalSkillPayload,
@@ -20,7 +21,6 @@ import {
 } from "@t3tools/remote-workspace/client";
 import {
   ServerProviderSlashCommand,
-  settingsSecretLiteral,
   type CodexSettings,
   type RemoteLocalMcpEngine,
   type RemoteLocalMcpServerConfig,
@@ -69,6 +69,9 @@ export type RemoteApprovalHandler = (
 ) => Promise<"accept" | "acceptForSession" | "decline">;
 
 export interface RemoteCodexProxyHandleLike {
+  readonly resolvedAccountId?: string | undefined;
+  readonly accountId?: string | undefined;
+  readonly resolvedAccountEmail?: string | undefined;
   readonly threadId: string;
   readonly workspaceId: string;
   readonly leaseId: string;
@@ -296,13 +299,52 @@ function remoteAccountAuth(accountId: string | undefined, email: string | undefi
   };
 }
 
-export function claudeSessionAccount(
+export function remoteSessionAccount(
   handle: Pick<RemoteClaudeProxyHandleLike, "resolvedAccountId" | "resolvedAccountEmail">,
 ): UsageAccount | undefined {
   const account = remoteAccountAuth(handle.resolvedAccountId, handle.resolvedAccountEmail);
   return account.remoteAccountFingerprint
     ? { ...account, remoteAccountFingerprint: account.remoteAccountFingerprint }
     : undefined;
+}
+
+export const claudeSessionAccount = remoteSessionAccount;
+
+// Both the limits read and a legacy Host's follow-up default lookup share one deadline.
+function usageDeadline(signal?: AbortSignal) {
+  const timeout = AbortSignal.timeout(15_000);
+  return signal ? AbortSignal.any([signal, timeout]) : timeout;
+}
+
+async function readUsageEndpoint(
+  cfg: ResolvedRemoteWorkspaceConfig,
+  endpoint: string,
+  signal: AbortSignal,
+) {
+  const { deriveRemoteHostHttpBase, encodeRemoteAccessKey } =
+    await import("@t3tools/remote-workspace/client");
+  const bearer = cfg.token.startsWith(REMOTE_API_KEY_PREFIX)
+    ? cfg.token
+    : encodeRemoteAccessKey(cfg.deviceId, cfg.token);
+  // oxlint-disable-next-line effecttsgo/global-fetch -- plain async runtime helper outside Effect HttpClient
+  const response = await fetch(`${deriveRemoteHostHttpBase(cfg.serverUrl)}/api/sync/${endpoint}`, {
+    signal,
+    headers: {
+      Authorization: `Bearer ${bearer}`,
+      "X-T3RW-Client-Id": cfg.deviceId,
+      "X-T3RW-Device-Name": encodeURIComponent(NodeOS.hostname()),
+    },
+  });
+  const data = (await response.json()) as {
+    ok?: boolean;
+    error?: string;
+    accounts?: RemoteAccountSummary[];
+    limits?: RemoteProviderLimitsSnapshot[];
+    snapshot?: RemoteProviderLimitsSnapshot;
+  };
+  if (!response.ok || !data.ok)
+    throw new Error(data.error || `Remote usage request failed (HTTP ${response.status})`);
+  return data;
 }
 
 async function fetchRemoteAccount(
@@ -314,22 +356,20 @@ async function fetchRemoteAccount(
   },
   engine: AgentEngineKind,
   stateDir?: string,
+  signal = usageDeadline(),
 ): Promise<{ readonly accountId: string; readonly email?: string } | undefined> {
   const cfg = resolveRemoteWorkspaceConfig(settings, engine, stateDir);
-  const accessKey = settingsSecretLiteral(settings.remotePairingToken).trim();
   const explicitAccountId = settings.remoteAccountId?.trim().toLowerCase() || undefined;
-  const { fetchRemoteAccounts } = await import("@t3tools/remote-workspace/client");
-  const res = await fetchRemoteAccounts({
-    serverUrl: cfg.serverUrl,
-    accessKey,
-    clientId: cfg.deviceId,
-    deviceName: NodeOS.hostname(),
-  });
+  const res = await readUsageEndpoint(cfg, "accounts", signal);
+  if (!Array.isArray(res.accounts)) throw new Error("Missing remote accounts");
   const matching = res.accounts.filter((a) => a.engine === engine && a.enabled);
-  const picked = explicitAccountId
-    ? matching.find((a) => a.accountId.trim().toLowerCase() === explicitAccountId)
-    : matching.find((a) => a.isDefault === true);
-  if (!picked) return undefined;
+  const selected = matching.filter((item) =>
+    explicitAccountId
+      ? item.accountId.trim().toLowerCase() === explicitAccountId
+      : item.isDefault === true,
+  );
+  const [picked] = selected;
+  if (selected.length !== 1 || !picked?.accountId.trim()) return undefined;
   return { accountId: picked.accountId, ...(picked.email ? { email: picked.email } : {}) };
 }
 
@@ -344,6 +384,7 @@ export async function probeRemoteProviderLimitsSnapshot(
   stateDir?: string,
   refresh = false,
   recoverFromFailedAt?: string,
+  signal = usageDeadline(),
 ): Promise<{
   readonly usageLimits: ServerProviderUsageLimits;
   readonly accountId?: string;
@@ -351,25 +392,20 @@ export async function probeRemoteProviderLimitsSnapshot(
   readonly planLabel?: string;
 }> {
   const cfg = resolveRemoteWorkspaceConfig(settings, engine, stateDir);
-  const accessKey = settingsSecretLiteral(settings.remotePairingToken).trim();
   const explicitAccountId = settings.remoteAccountId?.trim().toLowerCase() || undefined;
-  const { fetchRemoteProviderLimits } = await import("@t3tools/remote-workspace/client");
-  const res = await fetchRemoteProviderLimits(
-    {
-      serverUrl: cfg.serverUrl,
-      accessKey,
-      clientId: cfg.deviceId,
-      deviceName: NodeOS.hostname(),
-    },
-    {
-      engine,
-      ...(explicitAccountId ? { accountId: explicitAccountId } : { resolveDefault: true }),
-      refresh,
-      ...(refresh && recoverFromFailedAt ? { recoverFromFailedAt } : {}),
-    },
-  );
-  return resolveRemoteLimitsResponse(res, engine, explicitAccountId, () =>
-    fetchRemoteAccount(settings, engine, stateDir),
+  const query = new URLSearchParams({ engine });
+  if (explicitAccountId) query.set("accountId", explicitAccountId);
+  else query.set("resolveDefault", "1");
+  if (refresh) {
+    query.set("refresh", "1");
+    if (recoverFromFailedAt) query.set("recoverFromFailedAt", recoverFromFailedAt);
+  }
+  const res = await readUsageEndpoint(cfg, `provider-limits?${query}`, signal);
+  return resolveRemoteLimitsResponse(
+    { ...res, limits: res.limits ?? [] },
+    engine,
+    explicitAccountId,
+    () => fetchRemoteAccount(settings, engine, stateDir, signal),
   );
 }
 
@@ -388,9 +424,8 @@ export async function resolveRemoteLimitsResponse(
   if (res.snapshot && matches(res.snapshot)) return remoteLimitsFromSnapshot(res.snapshot);
   const candidates = res.limits.filter(matches);
   // A list-only Host may have just one cached reading, belonging to yesterday's default.
-  const needsDefault = engine === "claude" && !explicitAccountId;
-  const account = needsDefault && candidates.length ? await lookupDefault() : undefined;
-  const eligible = needsDefault
+  const account = explicitAccountId ? undefined : await lookupDefault();
+  const eligible = !explicitAccountId
     ? candidates.filter(
         (item) =>
           account &&
@@ -754,28 +789,28 @@ export function makeRemoteWorkspaceRuntime(
       }
       if (clientPool.get(key) !== slot) throw new Error("Remote workspace connection expired.");
     } catch (error) {
-      if (clientPool.get(key) === slot) {
+      release();
+      if (clientPool.get(key) === slot && entry.refCount === 0) {
         clientPool.delete(key);
+        if (entry.idleTimer) clearTimeout(entry.idleTimer);
         await entry.client.disconnect().catch((error) => reportClientFailure("disconnect", error));
       }
-      release();
       throw error;
     }
     signal?.throwIfAborted();
     return { entry, release, registerApproval };
   }
 
-  const accountIdentity = (
+  const resolveAccount = (
     settings: Parameters<typeof fetchRemoteAccount>[0],
     engine: AgentEngineKind,
   ) =>
     Effect.tryPromise({
-      try: () => lookupAccount(settings, engine, stateDir),
+      try: (signal) => lookupAccount(settings, engine, stateDir, usageDeadline(signal)),
       catch: (error) => (error instanceof Error ? error.name : "UnknownError"),
     }).pipe(
       Effect.tapError((name) => Effect.logDebug("Remote account lookup failed", { name })),
       Effect.orElseSucceed(() => undefined),
-      Effect.map((account) => remoteAccountAuth(account?.accountId, account?.email)),
     );
 
   type LimitSettings = Parameters<typeof probeRemoteProviderLimitsSnapshot>[0];
@@ -800,7 +835,15 @@ export function makeRemoteWorkspaceRuntime(
         ? { ...settings, remoteAccountId: failed.accountId }
         : settings;
     const outcome = yield* Effect.tryPromise({
-      try: () => readSnapshot(target, engine, stateDir, options.fresh === true, recovery),
+      try: (signal) =>
+        readSnapshot(
+          target,
+          engine,
+          stateDir,
+          options.fresh === true,
+          recovery,
+          usageDeadline(signal),
+        ),
       catch: (error) => (error instanceof Error ? error.message : String(error)),
     }).pipe(Effect.result);
     failedDefaults.delete(settings);
@@ -826,7 +869,7 @@ export function makeRemoteWorkspaceRuntime(
         checkedAt: usageLimits.unavailable.failure.checkedAt,
       });
     }
-    const account = remoteAccountAuth(engine === "claude" ? accountId : undefined, email);
+    const account = remoteAccountAuth(accountId, email);
     return {
       usageLimits,
       ...(account.remoteAccountFingerprint || account.email || planLabel
@@ -868,7 +911,15 @@ export function makeRemoteWorkspaceRuntime(
     acquire,
     acquireScoped,
     readLimits,
-    accountIdentity,
+    resolveAccount,
+    accountIdentity: (
+      settings: Parameters<typeof fetchRemoteAccount>[0],
+      engine: AgentEngineKind,
+    ) =>
+      resolveAccount(settings, engine).pipe(
+        Effect.map((account) => remoteAccountAuth(account?.accountId, account?.email)),
+      ),
+    resolveCodexAccount: (settings: CodexSettings) => resolveAccount(settings, "codex"),
     close,
     getActiveLocalMcpTargetsForDriver,
     getActiveRemoteFilesystemScope,

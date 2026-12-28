@@ -1,4 +1,6 @@
 import * as crypto from "node:crypto";
+import * as os from "node:os";
+import { setTimeout as delay } from "node:timers/promises";
 import * as fs from "node:fs";
 import * as path from "node:path";
 import type { AgentEngineKind, SessionPurpose } from "../protocol/types.ts";
@@ -113,6 +115,70 @@ export function releaseAccountLogin(
   }
 }
 
+// Login publishes through withAccountAuthLock too. Use the same account key across
+// processes even when the caller has no authDir (e.g. staged OAuth login).
+async function acquireClaudeLock(key: string): Promise<() => void> {
+  const root = path.join(os.tmpdir(), "t3-claude-locks-" + (process.getuid?.() ?? "user"));
+  fs.mkdirSync(root, { recursive: true, mode: 0o700 });
+  const lock = path.join(root, sha256Buf(Buffer.from(key)) + ".lock");
+  const started = Date.now();
+  const owner = `${process.pid}.${started}.${crypto.randomUUID()}`;
+  const staged = fs.mkdtempSync(lock + ".");
+  // Publish the exclusive file inside a nonempty directory. Reclamation unlinks
+  // only the dead owner's unique file, never a successor at the same lock path.
+  const release = (dir: string, name: string) => {
+    fs.unlinkSync(path.join(dir, name));
+    try {
+      fs.rmdirSync(dir);
+    } catch (err) {
+      // Between unlink and rmdir a contender can remove the empty directory
+      // or install its own nonempty generation. Never remove its contents.
+      const code = (err as NodeJS.ErrnoException).code;
+      if (code !== "ENOENT" && code !== "ENOTEMPTY") throw err;
+    }
+  };
+  let acquired = false;
+  try {
+    fs.writeFileSync(path.join(staged, owner), JSON.stringify({ pid: process.pid, started }), {
+      flag: "wx",
+      mode: 0o600,
+    });
+    for (;;) {
+      try {
+        fs.renameSync(staged, lock);
+        acquired = true;
+        return () => release(lock, owner);
+      } catch (err) {
+        const code = (err as NodeJS.ErrnoException).code;
+        if (code !== "EEXIST" && code !== "ENOTEMPTY" && code !== "EPERM" && code !== "EACCES")
+          throw err;
+      }
+      if (Date.now() - started > 15_000) throw new Error("Claude auth publication lock timeout");
+      try {
+        const [file] = fs.readdirSync(lock);
+        const match = file?.match(/^(\d+)\.(\d+)\.[a-f0-9-]+$/);
+        if (!file) fs.rmdirSync(lock);
+        else if (match && Date.now() - Number(match[2]) > 1000) {
+          try {
+            process.kill(Number(match[1]), 0);
+          } catch (error) {
+            const code = (error as NodeJS.ErrnoException).code;
+            if (code === "ESRCH") release(lock, file);
+            else if (code !== "EPERM") throw error;
+          }
+        }
+      } catch (err) {
+        // Another contender may already have reclaimed this exact generation.
+        const code = (err as NodeJS.ErrnoException).code;
+        if (code !== "ENOENT" && code !== "ENOTEMPTY") throw err;
+      }
+      await delay(20 + Math.random() * 25);
+    }
+  } finally {
+    if (!acquired) fs.rmSync(staged, { recursive: true });
+  }
+}
+
 export async function withAccountAuthLock<T>(
   engine: AgentEngineKind,
   accountId: string,
@@ -128,7 +194,12 @@ export async function withAccountAuthLock<T>(
   accountAuthLocks.set(key, chained);
   await prev;
   try {
-    return await fn();
+    const unlock = engine === "claude" ? await acquireClaudeLock(key) : undefined;
+    try {
+      return await fn();
+    } finally {
+      unlock?.();
+    }
   } finally {
     release();
     if (accountAuthLocks.get(key) === chained) {
@@ -142,7 +213,10 @@ export interface AuthFileSnapshotEntry {
   readonly srcSha256: string;
   readonly srcIdentityDigest?: string;
   readonly srcMtimeMs: number;
+  readonly claudeBase?: { version: string; fields: Record<string, unknown> };
   readonly existedAtStart: boolean;
+  /** Identity checks also cover originals too large to seed the CLI's working copy. */
+  readonly copiedToShadow: boolean;
 }
 
 export interface AuthSyncSnapshot {
@@ -153,6 +227,8 @@ export interface AuthSyncSnapshot {
   readonly shadowDir: string;
   /** Recorded Claude mode at snapshot start so setup-token mode NEVER writes back standard OAuth files (Fixes P1-03). */
   readonly claudeAuthMode?: "setup-token" | "oauth" | "none";
+  readonly agyActive?: ActiveAgyCredential;
+  readonly agyCli?: boolean;
   readonly entries: Map<string, AuthFileSnapshotEntry>;
 }
 
@@ -413,7 +489,11 @@ export async function writeClaudeSetupToken(input: {
         }
         const claudeJsonPath = path.join(input.authDir, ".claude.json");
         if (isRegularNonSymlinkFile(claudeJsonPath)) {
+          const stat = fs.lstatSync(claudeJsonPath);
+          if (stat.size > maxAllowedSyncFileBytes(claudeJsonPath))
+            throw new Error("Claude metadata exceeds limit");
           const origClaudeJsonBuf = fs.readFileSync(claudeJsonPath);
+          const version = fileVersion(stat, origClaudeJsonBuf);
           let parsed: Record<string, unknown> | null = null;
           try {
             const p = JSON.parse(origClaudeJsonBuf.toString("utf8")) as unknown;
@@ -425,18 +505,17 @@ export async function writeClaudeSetupToken(input: {
             parsed = null;
           }
           if (parsed && "oauthAccount" in parsed) {
-            // P1-R3-02: Back up .claude.json BEFORE mutating and DO NOT swallow write/rename errors —
-            // any I/O failure MUST trigger outer rollback so stale oauthAccount email never survives!
-            removedBackups.push({ filePath: claudeJsonPath, buf: origClaudeJsonBuf });
             delete parsed.oauthAccount;
-            const cTmp = `${claudeJsonPath}.tmp.${crypto.randomBytes(6).toString("hex")}`;
+            const cTmp = claudeJsonPath + ".tmp." + crypto.randomUUID();
             let cRen = false;
             try {
-              fs.writeFileSync(cTmp, JSON.stringify(parsed, null, 2), {
-                encoding: "utf8",
+              fs.writeFileSync(cTmp, JSON.stringify(parsed), {
                 mode: 0o600,
                 flag: "wx",
+                flush: true,
               });
+              if (currentVersion(claudeJsonPath) !== version)
+                throw new Error("Claude metadata publication conflict");
               fs.renameSync(cTmp, claudeJsonPath);
               cRen = true;
             } finally {
@@ -495,6 +574,15 @@ export async function clearClaudeSetupToken(
   });
 }
 
+const AGY_UNIFIED_TOKEN = "antigravity-oauth-token-unified";
+export const AGY_UNIFIED_MARKER = `${AGY_UNIFIED_TOKEN}-session`;
+
+export function agyTokenPriority(unified: boolean): readonly string[] {
+  const legacy = "antigravity-oauth-token";
+  const fallback = "unified-oauth-token";
+  return unified ? [AGY_UNIFIED_TOKEN, legacy, fallback] : [legacy, AGY_UNIFIED_TOKEN, fallback];
+}
+
 export interface ActiveAgyCredential {
   srcTokenPath: string;
   tokenName: string;
@@ -511,75 +599,183 @@ export interface ActiveAgyCredential {
 export function resolveActiveAgyCredential(authDir: string): ActiveAgyCredential | null {
   if (!authDir || !fs.existsSync(authDir)) return null;
   const acpSrcDir = path.join(authDir, "antigravity-acp");
-  const unified = "antigravity-oauth-token-unified";
-  const unifiedMarker = `${unified}-session`;
-  const legacy = "antigravity-oauth-token";
-  const altUnified = "unified-oauth-token";
   for (const dir of [acpSrcDir, authDir]) {
     if (!fs.existsSync(dir)) continue;
-    const markerPath = path.join(dir, unifiedMarker);
-    const hasSourceUnifiedMarker = isRegularNonSymlinkFile(markerPath);
-    const unifiedPath = path.join(dir, unified);
-    if (hasSourceUnifiedMarker && isRegularNonSymlinkFile(unifiedPath)) {
-      return {
-        srcTokenPath: unifiedPath,
-        tokenName: unified,
-        hasSourceUnifiedMarker: true,
-        needsShadowUnifiedMarker: true,
-      };
-    }
-    const legacyPath = path.join(dir, legacy);
-    if (isRegularNonSymlinkFile(legacyPath)) {
-      return {
-        srcTokenPath: legacyPath,
-        tokenName: legacy,
-        hasSourceUnifiedMarker,
-        needsShadowUnifiedMarker: false,
-      };
-    }
-    if (isRegularNonSymlinkFile(unifiedPath)) {
-      return {
-        srcTokenPath: unifiedPath,
-        tokenName: unified,
-        hasSourceUnifiedMarker,
-        needsShadowUnifiedMarker: true,
-      };
-    }
-    const altUnifiedPath = path.join(dir, altUnified);
-    if (isRegularNonSymlinkFile(altUnifiedPath)) {
-      return {
-        srcTokenPath: altUnifiedPath,
-        tokenName: altUnified,
-        hasSourceUnifiedMarker,
-        needsShadowUnifiedMarker: false,
-      };
+    const hasSourceUnifiedMarker = isRegularNonSymlinkFile(path.join(dir, AGY_UNIFIED_MARKER));
+    for (const tokenName of agyTokenPriority(hasSourceUnifiedMarker)) {
+      const srcTokenPath = path.join(dir, tokenName);
+      if (isRegularNonSymlinkFile(srcTokenPath)) {
+        return {
+          srcTokenPath,
+          tokenName,
+          hasSourceUnifiedMarker,
+          needsShadowUnifiedMarker: tokenName === AGY_UNIFIED_TOKEN,
+        };
+      }
     }
   }
   return null;
 }
 
-export function isValidAgyCredentialPayload(parsed: unknown): boolean {
-  if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return false;
-  const rec = parsed as Record<string, unknown>;
-  const tokenKeys = [
-    "access_token",
-    "refresh_token",
-    "id_token",
-    "accessToken",
-    "refreshToken",
-    "idToken",
-    "token",
-  ] as const;
-  const hasNonEmpty = (obj: Record<string, unknown>) =>
-    tokenKeys.some((k) => typeof obj[k] === "string" && (obj[k] as string).trim().length > 0);
-  if (hasNonEmpty(rec)) return true;
-  for (const nestedKey of ["token", "tokens", "oauth", "credentials"] as const) {
-    const nested = rec[nestedKey];
-    if (nested && typeof nested === "object" && !Array.isArray(nested)) {
-      if (hasNonEmpty(nested as Record<string, unknown>)) return true;
-    }
+const parseExpiryMs = (raw: unknown): number | null => {
+  if (typeof raw === "number" && Number.isFinite(raw)) {
+    return raw > 1e12 ? raw : raw * 1000;
   }
-  return false;
+  if (typeof raw === "string" && raw.trim()) {
+    const n = Number(raw);
+    if (Number.isFinite(n)) return n > 1e12 ? n : n * 1000;
+    const d = Date.parse(raw);
+    if (Number.isFinite(d)) return d;
+  }
+  return null;
+};
+const parseJwtExpMs = (jwt: unknown): number | null => {
+  if (typeof jwt !== "string") return null;
+  const parts = jwt.split(".");
+  if (parts.length !== 3) return null;
+  try {
+    const payload = JSON.parse(Buffer.from(parts[1]!, "base64url").toString("utf8")) as Record<
+      string,
+      unknown
+    >;
+    return typeof payload.exp === "number" && Number.isFinite(payload.exp)
+      ? payload.exp * 1000
+      : null;
+  } catch {
+    return null;
+  }
+};
+
+/** Resolve aliases and nested OAuth envelopes identically for login, refresh and publication. */
+export function parseAgyCredential(value: unknown, nowMs = Date.now()) {
+  const containers: Record<string, unknown>[] = [];
+  const seen = new Set<object>();
+  function enqueue(item: unknown) {
+    if (!item || typeof item !== "object" || Array.isArray(item) || seen.has(item)) return;
+    seen.add(item);
+    containers.push(item as Record<string, unknown>);
+  }
+  enqueue(value);
+  let expiresAt: number | null = null;
+  for (const item of containers) {
+    for (const key of ["token", "tokens", "oauth", "credentials"]) enqueue(item[key]);
+    expiresAt ??= parseExpiryMs(
+      item.expiry ?? item.expires_at ?? item.expiresAt ?? item.expiry_date ?? item.expiryDate,
+    );
+  }
+  function field(...keys: string[]): string {
+    for (const item of containers) {
+      for (const key of keys) {
+        const raw = item[key];
+        if (typeof raw === "string" && raw.trim()) return raw.trim();
+      }
+    }
+    return "";
+  }
+  const access = field("access_token", "accessToken", "token");
+  const refresh = field("refresh_token", "refreshToken");
+  const id = field("id_token", "idToken");
+  expiresAt ??= parseJwtExpMs(access) ?? parseJwtExpMs(id);
+  const expired = expiresAt !== null && expiresAt <= nowMs;
+  return {
+    email: field("id_token_email", "email"),
+    subject: field("sub", "account_id", "accountId", "user_id", "userId"),
+    access,
+    refresh,
+    id,
+    expiresAt,
+    expired,
+    valid: Boolean(refresh || ((access || id) && !expired)),
+  };
+}
+
+export function isValidAgyCredentialPayload(parsed: unknown): boolean {
+  return parseAgyCredential(parsed).valid;
+}
+
+/** A cache follows the account. A write still requires the exact file version. */
+export function agyAccountFingerprint(active: ActiveAgyCredential, buf: Buffer): string {
+  const prefix = `agy:${active.srcTokenPath}|m=${Number(active.hasSourceUnifiedMarker)}|`;
+  try {
+    const payload: unknown = JSON.parse(buf.toString("utf8"));
+    const { email, subject, refresh, access, id } = parseAgyCredential(payload);
+    const normalizedEmail = email.toLowerCase();
+    if (access || refresh || id) {
+      const identity =
+        normalizedEmail || subject
+          ? { email: normalizedEmail, subject }
+          : refresh
+            ? { refresh }
+            : { access, id };
+      return prefix + sha256Buf(Buffer.from(JSON.stringify(identity)));
+    }
+  } catch (error) {
+    if (!(error instanceof SyntaxError)) throw error;
+  }
+  return prefix + "invalid:" + sha256Buf(buf);
+}
+
+function validAgyReplacement(source: unknown, candidate: unknown): boolean {
+  const now = Date.now();
+  const after = parseAgyCredential(candidate, now);
+  if (!after.valid) return false;
+  const before = parseAgyCredential(source, now);
+  // A refreshable account may log in, but a rotation must not downgrade a live access token.
+  if (after.expired && before.access && !before.expired) return false;
+  if (!before.access && !before.refresh && !before.id) return true;
+  return (
+    (!before.email || before.email.toLowerCase() === after.email.toLowerCase()) &&
+    (!before.subject || before.subject === after.subject) &&
+    (!before.access || !!after.access) &&
+    (!before.refresh || !!after.refresh)
+  );
+}
+
+function agyRelativePath(sourceDir: string, active: ActiveAgyCredential): string {
+  return path.relative(sourceDir, active.srcTokenPath).split(path.sep).join("/");
+}
+
+/** The usage CLI reads antigravity-cli. Only its original ACP source can receive a rotation. */
+export function prepareAgyCliSnapshot(
+  accountId: string,
+  sourceDir: string,
+  geminiDir: string,
+  active: ActiveAgyCredential,
+): AuthSyncSnapshot {
+  const shadowDir = path.join(geminiDir, "antigravity-cli");
+  fs.mkdirSync(shadowDir, { recursive: true, mode: 0o700 });
+  const source = fs.readFileSync(active.srcTokenPath);
+  fs.writeFileSync(path.join(shadowDir, active.tokenName), source, { mode: 0o600 });
+  if (active.needsShadowUnifiedMarker) {
+    fs.writeFileSync(path.join(shadowDir, AGY_UNIFIED_MARKER), "", { mode: 0o600 });
+  }
+  const installation = path.join(sourceDir, "installation_id");
+  if (isRegularNonSymlinkFile(installation) && fs.statSync(installation).size <= 256) {
+    fs.copyFileSync(installation, path.join(geminiDir, "installation_id"));
+  }
+  const rel = agyRelativePath(sourceDir, active);
+  return {
+    engine: "agy",
+    accountId,
+    sourceDir,
+    shadowDir,
+    agyActive: active,
+    agyCli: true,
+    authEpoch: getAccountAuthEpoch("agy", accountId),
+    entries: new Map([
+      [
+        rel,
+        {
+          relPath: rel,
+          srcSha256: sha256Buf(source),
+          srcIdentityDigest: agyAccountFingerprint(active, source),
+          srcMtimeMs: fs.statSync(active.srcTokenPath).mtimeMs,
+          existedAtStart: true,
+          copiedToShadow: true,
+        },
+      ],
+    ]),
+  };
 }
 
 const CODEX_IDENTITY_FILES = ["auth.json"] as const;
@@ -693,8 +889,144 @@ function sha256Buf(buf: Buffer): string {
   return crypto.createHash("sha256").update(buf).digest("hex");
 }
 
+function fileVersion(st: fs.Stats, bytes: Buffer): string {
+  return [st.dev, st.ino, st.mtimeMs, st.size, sha256Buf(bytes)].join("/");
+}
+
+function currentVersion(file: string): string | undefined {
+  const st = fs.lstatSync(file, { throwIfNoEntry: false });
+  if (!st) return undefined;
+  if (!st.isFile() || st.size > maxAllowedSyncFileBytes(file)) return "invalid";
+  return fileVersion(st, fs.readFileSync(file));
+}
+
+const claudeCounters = ["counter", "numStartups", "numSessions", "sessionCount"] as const;
+const claudeSessionKeys = ["lastSessionId", "lastSessionTimestamp"] as const;
+
+function claudeRuntimeFields(buf: Buffer): Record<string, unknown> {
+  let obj: unknown;
+  try {
+    obj = JSON.parse(buf.toString("utf8"));
+  } catch (err) {
+    if (err instanceof SyntaxError) return {};
+    throw err;
+  }
+  if (!obj || typeof obj !== "object" || Array.isArray(obj)) return {};
+  return Object.fromEntries(
+    [...claudeCounters, ...claudeSessionKeys].map((key) => [
+      key,
+      (obj as Record<string, unknown>)[key],
+    ]),
+  );
+}
+
+function publishClaudeMetadata(
+  file: string,
+  initial: AuthFileSnapshotEntry | undefined,
+  shadow: Buffer,
+  verifyIdentity: () => boolean,
+): "unchanged" | "conflict" | "updated" {
+  const stat = fs.lstatSync(file, { throwIfNoEntry: false });
+  const limit = maxAllowedSyncFileBytes(file);
+  if (Boolean(stat) !== Boolean(initial) || (stat && (!stat.isFile() || stat.size > limit)))
+    return "conflict";
+  const bytes = stat ? fs.readFileSync(file) : undefined;
+  if (
+    bytes &&
+    (bytes.length > limit ||
+      computeClaudeJsonIdentityDigest(bytes) !== initial?.srcIdentityDigest ||
+      computeClaudeJsonIdentityDigest(shadow) !== initial?.srcIdentityDigest)
+  )
+    return "conflict";
+  const version = stat && bytes ? fileVersion(stat, bytes) : undefined;
+  // Only rebase on a version published by a cooperating chat. An interrupted
+  // publication leaves a mismatching receipt and subsequent writers fail closed.
+  const receipt = file + ".t3-version";
+  if (
+    version !== initial?.claudeBase?.version &&
+    (!isRegularNonSymlinkFile(receipt) || fs.readFileSync(receipt, "utf8") !== version)
+  )
+    return "conflict";
+  const disk = bytes ? (JSON.parse(bytes.toString("utf8")) as Record<string, unknown>) : {};
+  if (!disk || typeof disk !== "object" || Array.isArray(disk)) return "conflict";
+  const base = initial?.claudeBase?.fields ?? {};
+  const next = claudeRuntimeFields(shadow);
+  let changed = false;
+  for (const key of claudeCounters) {
+    const value = next[key];
+    if (value === undefined || value === base[key]) continue;
+    const before = base[key] ?? 0;
+    const current = disk[key] ?? 0;
+    if (
+      typeof value !== "number" ||
+      typeof before !== "number" ||
+      typeof current !== "number" ||
+      ![value, before, current].every(Number.isSafeInteger) ||
+      value < before ||
+      current < before ||
+      !Number.isSafeInteger(current + (value - before))
+    )
+      return "conflict";
+    disk[key] = current + (value - before);
+    changed = true;
+  }
+  for (const key of claudeSessionKeys) {
+    const value = next[key];
+    if (value === undefined || value === base[key] || value === disk[key]) continue;
+    if (
+      disk[key] !== base[key] ||
+      !(
+        (typeof value === "string" && value.length <= 128) ||
+        (key === "lastSessionTimestamp" && Number.isSafeInteger(value))
+      )
+    )
+      return "conflict";
+    disk[key] = value;
+    changed = true;
+  }
+  if (!changed) return "unchanged";
+  const payload = Buffer.from(JSON.stringify(disk));
+  if (payload.length > limit) return "conflict";
+  const tmp = file + ".sync." + crypto.randomUUID() + ".tmp";
+  const marker = tmp + ".version";
+  try {
+    fs.writeFileSync(tmp, payload, { flag: "wx", mode: 0o600, flush: true });
+    fs.writeFileSync(marker, fileVersion(fs.statSync(tmp), payload), {
+      flag: "wx",
+      mode: 0o600,
+      flush: true,
+    });
+    if (!verifyIdentity() || currentVersion(file) !== version) return "conflict";
+    if (version) fs.renameSync(tmp, file);
+    else {
+      try {
+        fs.linkSync(tmp, file);
+      } catch (err) {
+        if ((err as NodeJS.ErrnoException).code === "EEXIST") return "conflict";
+        throw err;
+      }
+    }
+    fs.renameSync(marker, receipt);
+    return "updated";
+  } finally {
+    fs.rmSync(tmp, { force: true });
+    fs.rmSync(marker, { force: true });
+  }
+}
+
+export async function commitClaudeChat(snapshot: AuthSyncSnapshot | null): Promise<void> {
+  // Chat sessions must never overwrite shared `.claude.json` (which external Claude CLIs may mutate
+  // concurrently without holding our lock); only commit refreshed OAuth credential files.
+  const result = await commitUpdatedAuthSnapshot(snapshot, {
+    requireAuthIdentityUnchanged: true,
+    onlyIdentityCredentials: true,
+  });
+  if (result.skippedConflicts.length) console.warn("Claude sync conflict", result.skippedConflicts);
+  if (result.writeErrors.length) throw new Error(redactSecrets(result.writeErrors.join("; ")));
+}
+
 function isZeroByteMarkerFile(relPath: string): boolean {
-  return path.basename(relPath).toLowerCase() === "antigravity-oauth-token-unified-session";
+  return path.basename(relPath).toLowerCase() === AGY_UNIFIED_MARKER;
 }
 
 function maxAllowedSyncFileBytes(relPath: string): number {
@@ -819,6 +1151,10 @@ export function prepareAuthSnapshotSync(input: {
       claudeAuthMode = "none";
     }
   }
+  const agyActive =
+    input.engine === "agy" && input.sourceDir
+      ? resolveActiveAgyCredential(path.resolve(input.sourceDir))
+      : null;
   if (input.sourceDir && fs.existsSync(input.sourceDir)) {
     const relPaths = listAllowedAuthRelPaths(input.engine, input.sourceDir, strict).filter(
       (rel) => {
@@ -837,21 +1173,35 @@ export function prepareAuthSnapshotSync(input: {
       const dstPath = path.join(input.shadowDir, rel);
       try {
         const st = fs.lstatSync(srcPath);
-        if (st.isSymbolicLink() || !st.isFile() || st.size > maxAllowedSyncFileBytes(rel)) continue;
+        if (st.isSymbolicLink() || !st.isFile()) continue;
+        const limit = maxAllowedSyncFileBytes(rel);
+        if (st.size > limit && !(input.engine === "claude" && rel === ".claude.json")) continue;
         const buf = fs.readFileSync(srcPath);
-        fs.mkdirSync(path.dirname(dstPath), { recursive: true, mode: 0o700 });
-        fs.writeFileSync(dstPath, buf, { mode: 0o600 });
-        try {
-          fs.chmodSync(dstPath, 0o600);
-        } catch {
-          // best-effort on Windows
+        const copiedToShadow = buf.length <= limit;
+        if (copiedToShadow) {
+          fs.mkdirSync(path.dirname(dstPath), { recursive: true, mode: 0o700 });
+          fs.writeFileSync(dstPath, buf, { mode: 0o600 });
+          try {
+            fs.chmodSync(dstPath, 0o600);
+          } catch {
+            // best-effort on Windows
+          }
         }
         entries.set(rel, {
           relPath: rel,
           srcSha256: sha256Buf(buf),
-          srcIdentityDigest: computeIdentityFileDigest(input.engine, rel, buf),
+          srcIdentityDigest:
+            agyActive?.srcTokenPath === path.resolve(srcPath)
+              ? agyAccountFingerprint(agyActive, buf)
+              : computeIdentityFileDigest(input.engine, rel, buf),
+          ...(rel === ".claude.json" && copiedToShadow
+            ? {
+                claudeBase: { version: fileVersion(st, buf), fields: claudeRuntimeFields(buf) },
+              }
+            : {}),
           srcMtimeMs: st.mtimeMs,
           existedAtStart: true,
+          copiedToShadow,
         });
       } catch (err) {
         if (input.strictIdentityFiles && isIdentityCredentialFile(input.engine, rel)) {
@@ -862,6 +1212,7 @@ export function prepareAuthSnapshotSync(input: {
     }
   }
   return {
+    ...(agyActive ? { agyActive } : {}),
     engine: input.engine,
     accountId,
     authEpoch,
@@ -899,7 +1250,8 @@ export interface CommitAuthSnapshotResult {
  * - Aborts immediately INSIDE the lock if `signal.aborted`, `authEpoch` changed, or a login is active.
  * - Verifies ALL core credential files match their starting snapshot before writing any file (preventing
  *   non-credential config/cache updates from masking concurrent account switches).
- * - For files that existed at start: commits ONLY if source file still exists AND its SHA-256 still matches `srcSha256`.
+ * - Whole-file replacements require the original SHA-256. Claude runtime deltas
+ *   may also merge on a verified, same-account publication by another chat.
  * - For newly created files (absent at start): commits ONLY if source file STILL does not exist!
  * - NEVER relies on `mtime` heuristics (which can let an older session clobber a newer login).
  */
@@ -986,7 +1338,10 @@ export async function commitUpdatedAuthSnapshot(
         : snapshot.engine === "claude"
           ? CLAUDE_IDENTITY_FILES
           : [];
-    if (options?.requireAuthIdentityUnchanged && identityFilesToVerify.length > 0) {
+    if (
+      (options?.requireAuthIdentityUnchanged || snapshot.engine === "claude") &&
+      identityFilesToVerify.length > 0
+    ) {
       for (const rel of identityFilesToVerify) {
         const initial = snapshot.entries.get(rel);
         const srcPath = path.join(snapshot.sourceDir, rel);
@@ -1030,12 +1385,60 @@ export async function commitUpdatedAuthSnapshot(
       }
     }
 
-    const candidateRelPaths = new Set<string>(snapshot.entries.keys());
-    for (const rel of listAllowedAuthRelPaths(snapshot.engine, snapshot.shadowDir)) {
-      candidateRelPaths.add(rel);
+    const active = snapshot.agyActive;
+    const singleAgy =
+      snapshot.engine === "agy" && (snapshot.agyCli || options?.onlyIdentityCredentials);
+    const candidateRelPaths = new Set<string>();
+    if (singleAgy) {
+      const current = resolveActiveAgyCredential(snapshot.sourceDir);
+      const initial = active && snapshot.entries.get(agyRelativePath(snapshot.sourceDir, active));
+      if (
+        !active ||
+        !initial ||
+        !current ||
+        current.srcTokenPath !== active.srcTokenPath ||
+        current.hasSourceUnifiedMarker !== active.hasSourceUnifiedMarker
+      ) {
+        return {
+          updatedFiles,
+          updatedAuthFiles,
+          skippedConflicts: ["agy_active_changed"],
+          writeErrors,
+          aborted: false,
+          authIdentityValid: false,
+        };
+      }
+      const bytes = fs.readFileSync(current.srcTokenPath);
+      if (sha256Buf(bytes) !== initial.srcSha256) {
+        // A concurrent same-account refresh wins. Never overwrite it with the older shadow.
+        const sameAccount = initial.srcIdentityDigest === agyAccountFingerprint(current, bytes);
+        return {
+          updatedFiles,
+          updatedAuthFiles,
+          skippedConflicts: sameAccount ? [] : [initial.relPath],
+          writeErrors,
+          aborted: false,
+          authIdentityValid: sameAccount,
+        };
+      }
+      candidateRelPaths.add(initial.relPath);
+    } else {
+      for (const rel of snapshot.entries.keys()) candidateRelPaths.add(rel);
+      for (const rel of listAllowedAuthRelPaths(snapshot.engine, snapshot.shadowDir))
+        candidateRelPaths.add(rel);
     }
 
     for (const rel of candidateRelPaths) {
+      const initial = snapshot.entries.get(rel);
+      if (initial && !initial.copiedToShadow) {
+        if (
+          !options?.onlyIdentityCredentials &&
+          rel === ".claude.json" &&
+          isRegularNonSymlinkFile(path.join(snapshot.shadowDir, rel))
+        )
+          skippedConflicts.push(rel);
+        continue;
+      }
       if (options?.onlyIdentityCredentials && !isIdentityCredentialFile(snapshot.engine, rel)) {
         continue;
       }
@@ -1047,33 +1450,73 @@ export async function commitUpdatedAuthSnapshot(
       ) {
         continue;
       }
-      const shadowPath = path.join(snapshot.shadowDir, rel);
+      const shadowPath = path.join(snapshot.shadowDir, snapshot.agyCli ? path.basename(rel) : rel);
       const srcPath = path.join(snapshot.sourceDir, rel);
       let shadowSt: fs.Stats;
       let shadowBuf: Buffer;
       try {
         shadowSt = fs.lstatSync(shadowPath);
-        if (shadowSt.isSymbolicLink() || !shadowSt.isFile()) continue;
-        const minBytes = isZeroByteMarkerFile(rel) ? 0 : 16;
-        if (shadowSt.size < minBytes || shadowSt.size > maxAllowedSyncFileBytes(rel)) continue;
+        if (shadowSt.isSymbolicLink() || !shadowSt.isFile()) {
+          if (singleAgy) writeErrors.push("Invalid Agy credential file");
+          continue;
+        }
+        const minBytes = isZeroByteMarkerFile(rel)
+          ? 0
+          : singleAgy || rel === ".claude.json"
+            ? 1
+            : 16;
+        if (shadowSt.size < minBytes || shadowSt.size > maxAllowedSyncFileBytes(rel)) {
+          if (singleAgy) writeErrors.push("Invalid Agy credential size");
+          continue;
+        }
         shadowBuf = fs.readFileSync(shadowPath);
       } catch {
+        if (singleAgy) writeErrors.push("Cannot read Agy credential");
         continue;
       }
 
       const shadowHash = sha256Buf(shadowBuf);
-      const initial = snapshot.entries.get(rel);
       if (initial && initial.srcSha256 === shadowHash) {
         continue; // unchanged in this session
       }
 
+      if (snapshot.engine === "claude" && rel === ".claude.json") {
+        try {
+          const outcome = publishClaudeMetadata(
+            srcPath,
+            initial,
+            shadowBuf,
+            () =>
+              !options?.signal?.aborted &&
+              getAccountAuthEpoch("claude", snapshot.accountId) === snapshot.authEpoch &&
+              readClaudeSetupToken(snapshot.sourceDir) === null &&
+              CLAUDE_OAUTH_CREDENTIAL_FILES.every((name) => {
+                const file = path.join(snapshot.sourceDir, name);
+                const stat = fs.lstatSync(file, { throwIfNoEntry: false });
+                const expected = lockedIdentityHashes.get(name);
+                return stat
+                  ? stat.isFile() && sha256Buf(fs.readFileSync(file)) === expected
+                  : expected === undefined;
+              }),
+          );
+          if (outcome === "updated") updatedFiles.push(rel);
+          if (outcome === "conflict") skippedConflicts.push(rel);
+        } catch (err) {
+          writeErrors.push(rel + ": " + (err instanceof Error ? err.message : String(err)));
+        }
+        continue;
+      }
+
       let srcExists = false;
       let curSrcHash = "";
+      let version: string | undefined;
       try {
         const curSt = fs.lstatSync(srcPath);
         if (curSt.isSymbolicLink() || !curSt.isFile()) continue;
         srcExists = true;
-        curSrcHash = sha256Buf(fs.readFileSync(srcPath));
+        const bytes = fs.readFileSync(srcPath);
+        curSrcHash = sha256Buf(bytes);
+        if (snapshot.engine === "claude") version = fileVersion(curSt, bytes);
       } catch (err) {
         if ((err as NodeJS.ErrnoException)?.code !== "ENOENT") {
           // NEVER treat EACCES / EIO / EBUSY as "file does not exist"!
@@ -1101,7 +1544,11 @@ export async function commitUpdatedAuthSnapshot(
         continue;
       }
 
-      if (isLikelyJsonAuthFile(rel)) {
+      const agyToken =
+        snapshot.engine === "agy" &&
+        isIdentityCredentialFile("agy", rel) &&
+        !isZeroByteMarkerFile(rel);
+      if (isLikelyJsonAuthFile(rel) || agyToken) {
         let parsed: unknown;
         try {
           parsed = JSON.parse(shadowBuf.toString("utf8")) as unknown;
@@ -1119,33 +1566,6 @@ export async function commitUpdatedAuthSnapshot(
         }
         // P1-R2-01 + P1-R3-01: Validate engine-specific core credential completeness AND prevent degraded or
         // already-expired shadow credentials from overwriting healthy source credentials!
-        const parseExpiryMs = (raw: unknown): number | null => {
-          if (typeof raw === "number" && Number.isFinite(raw)) {
-            return raw > 1e12 ? raw : raw * 1000;
-          }
-          if (typeof raw === "string" && raw.trim()) {
-            const n = Number(raw);
-            if (Number.isFinite(n)) return n > 1e12 ? n : n * 1000;
-            const d = Date.parse(raw);
-            if (Number.isFinite(d)) return d;
-          }
-          return null;
-        };
-        const parseJwtExpMs = (jwt: unknown): number | null => {
-          if (typeof jwt !== "string") return null;
-          const parts = jwt.split(".");
-          if (parts.length !== 3) return null;
-          try {
-            const payload = JSON.parse(
-              Buffer.from(parts[1]!, "base64url").toString("utf8"),
-            ) as Record<string, unknown>;
-            return typeof payload.exp === "number" && Number.isFinite(payload.exp)
-              ? payload.exp * 1000
-              : null;
-          } catch {
-            return null;
-          }
-        };
         let srcParsed: Record<string, unknown> | null = null;
         if (srcExists) {
           try {
@@ -1156,6 +1576,10 @@ export async function commitUpdatedAuthSnapshot(
           } catch {
             srcParsed = null;
           }
+        }
+        if (agyToken && !validAgyReplacement(srcParsed, parsed)) {
+          writeErrors.push(`${rel}: invalid or incomplete Agy OAuth credential`);
+          continue;
         }
         const nowMs = Date.now();
 
@@ -1258,7 +1682,7 @@ export async function commitUpdatedAuthSnapshot(
         if (!initial?.existedAtStart) {
           let linked = false;
           try {
-            fs.writeFileSync(tmpPath, shadowBuf, { mode: 0o600, flag: "wx" });
+            fs.writeFileSync(tmpPath, shadowBuf, { mode: 0o600, flag: "wx", flush: true });
             try {
               fs.linkSync(tmpPath, srcPath);
               linked = true;
@@ -1292,7 +1716,11 @@ export async function commitUpdatedAuthSnapshot(
         }
         let renamed = false;
         try {
-          fs.writeFileSync(tmpPath, shadowBuf, { mode: 0o600, flag: "wx" });
+          fs.writeFileSync(tmpPath, shadowBuf, { mode: 0o600, flag: "wx", flush: true });
+          if (version && currentVersion(srcPath) !== version) {
+            skippedConflicts.push(rel);
+            continue;
+          }
           fs.renameSync(tmpPath, srcPath);
           renamed = true;
           try {
@@ -1303,7 +1731,10 @@ export async function commitUpdatedAuthSnapshot(
           updatedFiles.push(rel);
           if (isIdentityCredentialFile(snapshot.engine, rel)) {
             updatedAuthFiles.push(rel);
-            lockedIdentityHashes.set(rel, shadowHash);
+            lockedIdentityHashes.set(
+              rel,
+              active && singleAgy ? agyAccountFingerprint(active, shadowBuf) : shadowHash,
+            );
           }
         } finally {
           if (!renamed) {
@@ -1321,7 +1752,9 @@ export async function commitUpdatedAuthSnapshot(
     const authIdentityValid = skippedConflicts.length === 0 && writeErrors.length === 0;
     const committedAuthFingerprint =
       authIdentityValid && updatedAuthFiles.length > 0
-        ? buildCommittedAuthFingerprint(snapshot.engine, lockedIdentityHashes)
+        ? singleAgy
+          ? lockedIdentityHashes.get(updatedAuthFiles[0]!)
+          : buildCommittedAuthFingerprint(snapshot.engine, lockedIdentityHashes)
         : undefined;
     return {
       updatedFiles,

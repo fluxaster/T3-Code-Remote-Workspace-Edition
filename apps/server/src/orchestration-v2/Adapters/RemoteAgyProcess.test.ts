@@ -374,6 +374,7 @@ rl.on("line", async (line) => {
     cbUrl = envMap.T3_RW_CALLBACK_URL;
     cbSecret = envMap.T3_RW_CALLBACK_SECRET;
     leaseId = envMap.T3_RW_LEASE_ID;
+    process.stdout.write(JSON.stringify({ jsonrpc: "2.0", id: msg.id, result: { sessionId: "agy-ticket-s1" } }) + "\\n");
     // Step 1: Unapproved write -> MUST be denied!
     const unapproved = await callBridge("workspace_write_file", { path: "secret.txt", content: "bad" });
     process.stdout.write(JSON.stringify({ jsonrpc: "2.0", method: "test/step1", params: unapproved }) + "\\n");
@@ -383,6 +384,7 @@ rl.on("line", async (line) => {
       id: 42,
       method: "session/request_permission",
       params: {
+        sessionId: "agy-ticket-s1",
         toolCall: {
           title: "Run mcp_workspace_workspace_write_file?",
           rawInput: { path: "secret.txt", content: "ok-from-107" },
@@ -977,12 +979,14 @@ rl.on("line", async (line) => {
     cbUrl = envMap.T3_RW_CALLBACK_URL;
     cbSecret = envMap.T3_RW_CALLBACK_SECRET;
     leaseId = envMap.T3_RW_LEASE_ID;
+    process.stdout.write(JSON.stringify({ jsonrpc: "2.0", id: msg.id, result: { sessionId: "r9-s1" } }) + "\\n");
     // R9-05: Request approval specifically for "demo.txt"
     process.stdout.write(JSON.stringify({
       jsonrpc: "2.0",
       id: 70,
       method: "session/request_permission",
       params: {
+        sessionId: "r9-s1",
         toolCall: {
           title: "Run mcp_workspace_workspace_write_file?",
           rawInput: { path: "demo.txt", content: "exact" },

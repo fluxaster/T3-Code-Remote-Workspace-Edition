@@ -8,6 +8,7 @@ import type { UsageRefreshOptions } from "./snapshot.ts";
 
 interface ReadRequest<Failure> {
   options: UsageRefreshOptions;
+  waiters: number;
   readonly done: Deferred.Deferred<void, Failure>;
   worker?: Fiber.Fiber<void, Failure>;
 }
@@ -40,13 +41,28 @@ export const makeUsageRefreshQueue = Effect.fn("UsageRefreshQueue.make")(functio
     }).pipe(Effect.andThen(reset)),
   );
 
+  function join(request: ReadRequest<Failure>) {
+    request.waiters++;
+    return Deferred.await(request.done).pipe(
+      Effect.ensuring(
+        Effect.suspend(() => {
+          request.waiters--;
+          if (request.waiters || Deferred.isDoneUnsafe(request.done)) return Effect.void;
+          if (pending === request) pending = undefined;
+          if (active === request) active = undefined;
+          return request.worker ? Fiber.interrupt(request.worker) : Effect.void;
+        }),
+      ),
+    );
+  }
+
   const start = Effect.fn("UsageRefreshQueue.start")(function* (options: UsageRefreshOptions) {
     if (closed) return Effect.void;
     if (pending) {
       if (options.recoverFromFailedAt || (options.fresh && !pending.options.fresh)) {
         pending.options = options;
       }
-      return Deferred.await(pending.done);
+      return join(pending);
     }
     // An ordinary fresh read can still return the failed Host cache.
     if (
@@ -55,10 +71,10 @@ export const makeUsageRefreshQueue = Effect.fn("UsageRefreshQueue.make")(functio
       (!options.recoverFromFailedAt ||
         active.options.recoverFromFailedAt === options.recoverFromFailedAt)
     ) {
-      return Deferred.await(active.done);
+      return join(active);
     }
 
-    const request: ReadRequest<Failure> = { options, done: Deferred.makeUnsafe() };
+    const request: ReadRequest<Failure> = { options, done: Deferred.makeUnsafe(), waiters: 0 };
     pending = request;
     // Consume the strongest request only after the provider's own write lock has been acquired.
     const begin = Effect.suspend(() => {
@@ -84,7 +100,7 @@ export const makeUsageRefreshQueue = Effect.fn("UsageRefreshQueue.make")(functio
     // A closed scope can interrupt a fiber before it installs its exit handler.
     const immediate = worker.pollUnsafe();
     if (immediate) yield* finish(immediate);
-    return Deferred.await(request.done);
+    return join(request);
   }, Effect.uninterruptible);
 
   return { start, reset };

@@ -29,6 +29,7 @@ import {
   type CodexRpcNotifyMessage,
   type CodexRpcResponseMessage,
   type CodexRpcServerRequestMessage,
+  type CodexRpcServerResponseMessage,
   type CodexRpcTerminatedMessage,
   type ControlAck,
   type FilesystemScope,
@@ -59,6 +60,8 @@ import { WorkspacePathMapper } from "../workspace/pathMapper.ts";
 import { sanitizeCodexThreadConfig } from "../shared/codexThreadConfig.ts";
 
 export interface RemoteClientOptions {
+  /** Override the process-wide, Host/device-scoped outbox (e.g. with a persistent Map). */
+  pendingLeaseControls?: Map<string, PendingLeaseControl>;
   serverUrl: string;
   /** Single self-contained Access Key (`t3k_...`) issued by the Remote Workspace Host. */
   accessKey?: string;
@@ -90,9 +93,11 @@ type ControlResponse =
   | CodexProxyOpenAck
   | ClaudeProxyOpenAck
   | AgyProxyOpenAck
-  | ControlAck;
+  | ControlAck
+  | CodexRpcResponseMessage;
 
 interface PendingControl {
+  codexLease?: { leaseId: string; leaseGeneration: number };
   type: WireMessage["type"];
   resolve: (msg: ControlResponse) => void;
   reject: (err: Error) => void;
@@ -280,6 +285,8 @@ export interface RemoteCodexProxyHandle {
   close(killBackground?: boolean): Promise<void>;
 }
 
+type ServerReply = Pick<CodexRpcServerResponseMessage, "ok" | "result" | "error">;
+
 interface InternalCodexProxyState {
   threadId: string;
   workspaceId: string;
@@ -291,10 +298,7 @@ interface InternalCodexProxyState {
   allowedAttachmentDirs: ReadonlyArray<string>;
   pendingRpcs: Map<string, PendingCodexRpc>;
   /** Queued server-request replies submitted while temporarily offline; flushed immediately on reconnect! (Fixes P0-04) */
-  pendingServerResponses: Map<
-    string,
-    { ok: boolean; result?: unknown; error?: { code: number; message: string; data?: unknown } }
-  >;
+  pendingServerResponses: Map<string, ServerReply>;
   seenServerRequestIds: Set<string>;
   events: ProxyEvents;
   replayingExit?: boolean;
@@ -324,6 +328,42 @@ interface PendingStdioFrame {
   line?: string;
   eof?: boolean;
   bytes: number;
+}
+
+type LeaseCommand =
+  | { kind: "close"; engine?: AgentEngineKind }
+  | { kind: "stop"; engine: "runner"; options: { turnId?: string; subagentThreadId?: string } }
+  | { kind: "stop"; engine: "codex"; params: unknown };
+
+export interface PendingLeaseControl {
+  readonly key: string;
+  readonly domain: string;
+  readonly cursor: LeaseResumeCursor;
+  readonly command: LeaseCommand;
+}
+
+function controlKey(domain: string, cursor: LeaseResumeCursor, command: LeaseCommand): string {
+  const { threadId, leaseId, leaseGeneration } = cursor;
+  // Preserve array order and all RPC fields, including nested extension parameters.
+  return JSON.stringify([domain, threadId, leaseId, leaseGeneration, command], (_, value) => {
+    if (!value || typeof value !== "object" || Array.isArray(value)) return value;
+    return Object.fromEntries(
+      Object.keys(value)
+        .sort()
+        .map((key) => [key, value[key]]),
+    );
+  });
+}
+
+function codexRpcError(msg: CodexRpcResponseMessage) {
+  return Object.assign(new Error(msg.error?.message ?? "Remote Codex RPC failed"), {
+    code: msg.error?.code ?? -32000,
+    ...(msg.error?.data !== undefined ? { data: msg.error.data } : {}),
+    ...((msg.error?.data as { outcomeUnconfirmed?: boolean } | undefined)?.outcomeUnconfirmed ===
+    true
+      ? { outcomeUnconfirmed: true }
+      : {}),
+  });
 }
 
 const MAX_OFFLINE_STDIN_ITEMS = 64;
@@ -468,9 +508,9 @@ export interface RemoteAgyProxyHandle {
   close(killBackground?: boolean): Promise<void>;
 }
 
-function truncateAtLineBoundary(text: string, maxChars: number): string {
-  if (text.length <= maxChars) return text;
-  const cut = text.slice(0, maxChars);
+function truncateAtLineBoundary(text: string, maxChars: number, partial: boolean): string {
+  if (!partial && text.length <= maxChars) return text;
+  const cut = text.slice(0, maxChars).replace(/[\uD800-\uDBFF]$/, "");
   const lastNl = cut.lastIndexOf("\n");
   const clean = lastNl > maxChars * 0.6 ? cut.slice(0, lastNl) : cut;
   return `${clean.trimEnd()}\n... [truncated; use workspace_read_file to inspect full instructions]`;
@@ -508,9 +548,11 @@ function discoverLocalProjectInstructions(
         const len = Math.min(rawLst.size, 24 * 1024);
         const buf = Buffer.alloc(len);
         const n = fs.readSync(fd, buf, 0, len, 0);
-        const text = buf.subarray(0, n).toString("utf8").trim();
+        const text = new TextDecoder("utf-8", { fatal: true })
+          .decode(buf.subarray(0, n), { stream: n < rawLst.size })
+          .trim();
         if (text) {
-          return `# ${name}\n${truncateAtLineBoundary(text, 10_000)}`;
+          return `# ${name}\n${truncateAtLineBoundary(text, 10_000, n < rawLst.size)}`;
         }
       } finally {
         fs.closeSync(fd);
@@ -540,6 +582,7 @@ function controlError(message: string, ack: ControlAck): Error {
  *  - Local AGENTS.md / CLAUDE.md discovery (P1-04)
  */
 export class RemoteWorkspaceClient extends EventEmitter {
+  private static readonly sharedLeaseControls = new Map<string, PendingLeaseControl>();
   readonly bridge: LocalWorkspaceBridge;
   readonly meter = new TrafficMeter();
   private readonly opts: RemoteClientOptions;
@@ -569,11 +612,14 @@ export class RemoteWorkspaceClient extends EventEmitter {
   private readonly inFlightThreadOpens = new Map<string, Promise<RemoteThreadSession>>();
   private readonly pendingControls = new Map<string, PendingControl>();
   /** M6: Tracks timed-out open requestIds so late open.ack responses trigger immediate orphan lease close */
-  private readonly timedOutOpenRequests = new Map<string, number>();
+  private readonly timedOutOpenRequests = new Map<string, string>();
   private pingTimer: NodeJS.Timeout | undefined;
   private pongTimeoutTimer: NodeJS.Timeout | undefined;
   private reconnectTimer: NodeJS.Timeout | undefined;
   private reconnectAttempts = 0;
+  private protocolRejections = 0;
+  private readonly pendingLeaseControls: Map<string, PendingLeaseControl>;
+  private readonly controlDomain: string;
   private activeHandshakeAbort: ((err: Error) => void) | null = null;
   private terminalStopReason: string | null = null;
 
@@ -607,6 +653,9 @@ export class RemoteWorkspaceClient extends EventEmitter {
       .update(`${this.resolvedServerUrl}|${this.resolvedDeviceId}`)
       .digest("hex")
       .slice(0, 20);
+    this.controlDomain = trustDomainKey;
+    this.pendingLeaseControls =
+      opts.pendingLeaseControls ?? RemoteWorkspaceClient.sharedLeaseControls;
     this.bridge = new LocalWorkspaceBridge({
       ...(opts.onApprovalRequired ? { onApprovalRequired: opts.onApprovalRequired } : {}),
       trustDomainKey,
@@ -673,7 +722,7 @@ export class RemoteWorkspaceClient extends EventEmitter {
   }
 
   private buildResumeCursors(): LeaseResumeCursor[] {
-    const out: LeaseResumeCursor[] = [];
+    const out: LeaseResumeCursor[] = this.leaseIntents().map((intent) => intent.cursor);
     for (const s of this.sessions.values()) {
       if (s.status !== "active") continue;
       out.push({
@@ -714,7 +763,7 @@ export class RemoteWorkspaceClient extends EventEmitter {
         lastAckSeq: a.lastAckSeq,
       });
     }
-    return out;
+    return [...new Map(out.map((cursor) => [cursor.leaseId, cursor])).values()];
   }
 
   private openSocket(): Promise<HelloAck> {
@@ -796,6 +845,8 @@ export class RemoteWorkspaceClient extends EventEmitter {
           if (msg.type === "hello.ack") {
             clearTimeout(handshakeTimer);
             this.connected = true;
+            clearTimeout(this.reconnectTimer);
+            this.reconnectTimer = undefined;
             this.reconnectAttempts = 0;
             this.hostCapabilities = msg.capabilities;
             this.hostName = msg.hostName;
@@ -857,17 +908,8 @@ export class RemoteWorkspaceClient extends EventEmitter {
                     outcome.leaseGeneration,
                   );
                   this.hookExecutor.updateLeaseGeneration(proxy.leaseId, outcome.leaseGeneration);
-                  // Flush ALL un-acknowledged server-request answers on reconnect! (Fixes P0-R2 ①!)
-                  for (const [srId, payload] of proxy.pendingServerResponses.entries()) {
-                    this.send({
-                      type: "codex.rpc.server_response",
-                      serverRequestId: srId,
-                      leaseId: proxy.leaseId,
-                      leaseGeneration: proxy.leaseGeneration,
-                      ok: payload.ok,
-                      ...(payload.result !== undefined ? { result: payload.result } : {}),
-                      ...(payload.error !== undefined ? { error: payload.error } : {}),
-                    });
+                  for (const [id, reply] of proxy.pendingServerResponses) {
+                    if (!this.sendCodexReply(proxy, id, reply)) break;
                   }
                 } else if (outcome.status === "terminated") {
                   this.terminateLocalCodexProxy(
@@ -941,6 +983,7 @@ export class RemoteWorkspaceClient extends EventEmitter {
               }
             }
 
+            this.resumeControls(msg);
             this.startPingLoop(ws);
             this.emit("connected", msg);
             finishResolve(msg);
@@ -948,6 +991,11 @@ export class RemoteWorkspaceClient extends EventEmitter {
           }
           if (msg.type === "hello.error") {
             const errMsg = (msg as HelloError).message;
+            if (["UNSUPPORTED_VERSION", "AUTH_INVALID", "DEVICE_REVOKED"].includes(msg.code)) {
+              this.terminalStopReason = `${msg.code}: ${errMsg}`;
+              clearTimeout(this.reconnectTimer);
+              this.reconnectTimer = undefined;
+            }
             ws.close();
             finishReject(new Error(`${msg.code}: ${errMsg}`));
             return;
@@ -1023,9 +1071,15 @@ export class RemoteWorkspaceClient extends EventEmitter {
         this.activeT3McpAborts.clear();
 
         // NEVER auto-reconnect when revoked (4003), version mismatch (4002), or superseded (4009)! (fixes P1-05)
-        const fatalClose = code === 4002 || code === 4003 || code === 4009;
+        this.protocolRejections = code === 4000 ? this.protocolRejections + 1 : 0;
+        const fatalClose =
+          this.terminalStopReason !== null ||
+          this.protocolRejections >= 3 ||
+          code === 4002 ||
+          code === 4003 ||
+          code === 4009;
         if (fatalClose) {
-          this.terminalStopReason = `fatal close ${code}: ${reason}`;
+          this.terminalStopReason ??= `fatal close ${code}: ${reason}`;
           if (this.reconnectTimer) {
             clearTimeout(this.reconnectTimer);
             this.reconnectTimer = undefined;
@@ -1097,7 +1151,10 @@ export class RemoteWorkspaceClient extends EventEmitter {
 
   private scheduleReconnect(): void {
     if (this.reconnectTimer || this.closedManually || this.terminalStopReason) return;
-    const delayMs = Math.min(1000 * 2 ** this.reconnectAttempts, 15_000);
+    const delayMs = Math.min(
+      1000 * 2 ** Math.max(this.reconnectAttempts, this.protocolRejections - 1),
+      15_000,
+    );
     this.reconnectAttempts++;
     this.reconnectTimer = setTimeout(() => {
       this.reconnectTimer = undefined;
@@ -1155,6 +1212,7 @@ export class RemoteWorkspaceClient extends EventEmitter {
     if (this.socket !== ws) return;
 
     if (msg.type === "pong") {
+      this.protocolRejections = 0;
       if (this.pongTimeoutTimer) {
         clearTimeout(this.pongTimeoutTimer);
         this.pongTimeoutTimer = undefined;
@@ -1171,10 +1229,13 @@ export class RemoteWorkspaceClient extends EventEmitter {
       msg.type === "control.ack"
     ) {
       const pending = this.pendingControls.get(msg.requestId);
+      if (pending?.codexLease) return;
       if (!pending) {
         // M6: If a late open.ack arrives after sendControl timed out, close the orphaned remote lease immediately!
-        if (msg.type !== "control.ack" && this.timedOutOpenRequests.delete(msg.requestId)) {
-          this.sendLateOrphanClose(msg);
+        const workspaceId = this.timedOutOpenRequests.get(msg.requestId);
+        if (msg.type !== "control.ack" && workspaceId !== undefined) {
+          this.timedOutOpenRequests.delete(msg.requestId);
+          this.sendLateOrphanClose(msg, workspaceId);
         }
         return;
       }
@@ -1182,6 +1243,15 @@ export class RemoteWorkspaceClient extends EventEmitter {
       clearTimeout(pending.timer);
       pending.resolve(msg);
       return;
+    }
+
+    if (
+      msg.type === "lease.expired" ||
+      msg.type === "codex.rpc.terminated" ||
+      msg.type === "claude.proxy.terminated" ||
+      msg.type === "agy.proxy.terminated"
+    ) {
+      this.finishLeaseControls(msg);
     }
 
     if (msg.type === "lease.expired") {
@@ -1285,6 +1355,21 @@ export class RemoteWorkspaceClient extends EventEmitter {
       // Drop stale-generation or already-seen duplicate events!
       if (msg.leaseGeneration < session.leaseGeneration || msg.seq <= session.lastAckSeq) {
         return;
+      }
+      if (msg.event.kind === "turn.completed") {
+        const turnId = msg.event.turnId;
+        for (const intent of this.leaseIntents()) {
+          const { command, cursor } = intent;
+          if (
+            cursor.leaseId === msg.leaseId &&
+            cursor.leaseGeneration === msg.leaseGeneration &&
+            command.kind === "stop" &&
+            command.engine === "runner" &&
+            command.options.turnId === turnId
+          ) {
+            this.forgetControl(intent);
+          }
+        }
       }
       const enriched = this.enrichEventWithClientPath(msg);
       this.emit("event", enriched);
@@ -1392,51 +1477,184 @@ export class RemoteWorkspaceClient extends EventEmitter {
     return msg;
   }
 
+  private leaseIntents(): PendingLeaseControl[] {
+    return [...this.pendingLeaseControls.values()].filter(
+      (intent) => intent.domain === this.controlDomain,
+    );
+  }
+
+  private rememberControl(state: LeaseResumeCursor, command: LeaseCommand): PendingLeaseControl {
+    const { leaseId, leaseGeneration, threadId, workspaceId, lastAckSeq } = state;
+    const cursor = { leaseId, leaseGeneration, threadId, workspaceId, lastAckSeq };
+    const domain = this.controlDomain;
+    const key = controlKey(domain, cursor, command);
+    if (!this.pendingLeaseControls.has(key) && this.leaseIntents().length >= 1024) {
+      throw new Error("Too many unconfirmed controls. Reconnect before sending more.");
+    }
+    const intent = { key, domain, cursor, command };
+    this.pendingLeaseControls.set(key, intent);
+    return intent;
+  }
+
+  private forgetControl(intent: PendingLeaseControl): void {
+    if (this.pendingLeaseControls.get(intent.key) === intent)
+      this.pendingLeaseControls.delete(intent.key);
+  }
+
+  private finishLeaseControls(end: {
+    leaseId: string;
+    leaseGeneration: number;
+    threadId?: string;
+  }): void {
+    for (const intent of this.leaseIntents()) {
+      const { cursor } = intent;
+      if (cursor.leaseId !== end.leaseId || cursor.leaseGeneration > end.leaseGeneration) continue;
+      if (end.threadId !== undefined && cursor.threadId !== end.threadId) continue;
+      this.forgetControl(intent);
+    }
+    for (const [id, pending] of this.pendingControls) {
+      if (
+        pending.codexLease?.leaseId !== end.leaseId ||
+        pending.codexLease.leaseGeneration > end.leaseGeneration
+      )
+        continue;
+      clearTimeout(pending.timer);
+      this.pendingControls.delete(id);
+      pending.reject(lostReply("turn/interrupt", "Codex lease terminated", -32000));
+    }
+  }
+
+  private resumeControls(ack: HelloAck): void {
+    for (const intent of this.leaseIntents()) {
+      const { cursor, command } = intent;
+      const outcome = ack.resumedLeases?.find(
+        (item) => item.leaseId === cursor.leaseId && item.threadId === cursor.threadId,
+      );
+      if (!outcome || outcome.leaseGeneration < cursor.leaseGeneration) continue;
+      this.forgetControl(intent);
+      if (outcome.status !== "active") continue;
+      const next = this.rememberControl(
+        { ...cursor, leaseGeneration: outcome.leaseGeneration },
+        command,
+      );
+      void this.deliverControl(next).catch((error) => {
+        this.emit("lease.control.unconfirmed", { leaseId: cursor.leaseId, error });
+      });
+    }
+  }
+
+  private async requestProxyClose(
+    engine: AgentEngineKind,
+    state: LeaseResumeCursor,
+  ): Promise<void> {
+    await this.deliverControl(this.rememberControl(state, { kind: "close", engine }));
+  }
+
+  private async deliverControl(intent: PendingLeaseControl, timeoutMs?: number): Promise<unknown> {
+    const { cursor, command } = intent;
+    const { threadId, leaseId, leaseGeneration } = cursor;
+    const socket = this.socket;
+    if (!this.connected || socket?.readyState !== WebSocket.OPEN) {
+      if (command.kind === "close") return;
+      throw Object.assign(new Error("Disconnected. Interrupt queued for lease resume."), {
+        code: -32000,
+        outcomeUnconfirmed: true,
+      });
+    }
+    const requestId = `ctl_${crypto.randomBytes(8).toString("hex")}`;
+    if (command.kind === "stop" && command.engine === "codex") {
+      const ack = await this.sendControl<CodexRpcResponseMessage>(
+        requestId,
+        {
+          type: "codex.rpc.request",
+          rpcId: requestId,
+          leaseId,
+          leaseGeneration,
+          method: "turn/interrupt",
+          ...optionalFields({ params: command.params }),
+        },
+        timeoutMs ?? 120_000,
+      );
+      if (!ack.ok) throw codexRpcError(ack);
+      this.forgetControl(intent);
+      return ack.result;
+    }
+
+    const identity = { requestId, threadId, leaseId, leaseGeneration };
+    const message: WireMessage =
+      command.kind === "stop"
+        ? { type: "turn.interrupt", ...identity, ...command.options }
+        : { type: command.engine ? `${command.engine}.proxy.close` : "thread.close", ...identity };
+    let ack: ControlAck;
+    try {
+      ack = await this.sendControl<ControlAck>(
+        requestId,
+        message,
+        command.kind === "close" ? 5_000 : 45_000,
+      );
+    } catch (error) {
+      if (command.kind === "stop") throw error;
+      this.retryClose(intent, socket, error);
+      return;
+    }
+    if (!ack.ok) {
+      if (
+        ["LEASE_EXPIRED", "LEASE_NOT_FOUND", "LEASE_TERMINATED", "NOT_FOUND"].includes(
+          ack.errorCode ?? "",
+        )
+      ) {
+        this.forgetControl(intent);
+      }
+      const error = new Error(`${ack.errorCode ?? "CONTROL_FAILED"}: ${ack.errorMessage}`);
+      if (command.kind === "stop") throw error;
+      this.retryClose(intent, socket, error);
+      return;
+    }
+    if (command.kind === "close") {
+      this.finishLeaseControls(cursor);
+      return;
+    }
+    this.forgetControl(intent);
+    // A stale or failed interrupt must never cancel a replacement lease's local work.
+    return this.bridge.cancelThreadForegroundTasks(threadId, {
+      expectedLeaseId: leaseId,
+      ...optionalFields({ subagentThreadId: command.options.subagentThreadId }),
+    });
+  }
+
+  private retryClose(intent: PendingLeaseControl, socket: WebSocket, error: unknown): void {
+    if (
+      this.socket !== socket ||
+      !this.connected ||
+      this.closedManually ||
+      this.pendingLeaseControls.get(intent.key) !== intent
+    )
+      return;
+    this.emit("proxy.close.retry", { leaseId: intent.cursor.leaseId, error });
+    setTimeout(() => {
+      if (this.socket === socket && this.pendingLeaseControls.get(intent.key) === intent) {
+        void this.deliverControl(intent);
+      }
+    }, 1_000).unref();
+  }
+
   private sendLateOrphanClose(
     ack: ThreadOpenAck | CodexProxyOpenAck | ClaudeProxyOpenAck | AgyProxyOpenAck,
+    workspaceId: string,
   ): void {
-    const reqId = `late_close_${crypto.randomBytes(6).toString("hex")}`;
-    try {
-      if (ack.type === "codex.proxy.open.ack") {
-        this.send({
-          type: "codex.proxy.close",
-          requestId: reqId,
-          threadId: ack.threadId,
-          leaseId: ack.leaseId,
-          leaseGeneration: ack.leaseGeneration,
-          reason: "Late open ack received after client open timeout",
-        });
-      } else if (ack.type === "claude.proxy.open.ack") {
-        this.send({
-          type: "claude.proxy.close",
-          requestId: reqId,
-          threadId: ack.threadId,
-          leaseId: ack.leaseId,
-          leaseGeneration: ack.leaseGeneration,
-          reason: "Late open ack received after client open timeout",
-        });
-      } else if (ack.type === "agy.proxy.open.ack") {
-        this.send({
-          type: "agy.proxy.close",
-          requestId: reqId,
-          threadId: ack.threadId,
-          leaseId: ack.leaseId,
-          leaseGeneration: ack.leaseGeneration,
-          reason: "Late open ack received after client open timeout",
-        });
-      } else if (ack.type === "thread.open.ack") {
-        this.send({
-          type: "thread.close",
-          requestId: reqId,
-          threadId: ack.threadId,
-          leaseId: ack.leaseId,
-          leaseGeneration: ack.leaseGeneration,
-          reason: "Late open ack received after client open timeout",
-        });
-      }
-    } catch {
-      // ignore if disconnected
+    if (ack.type !== "thread.open.ack") {
+      const engine =
+        ack.type === "codex.proxy.open.ack"
+          ? "codex"
+          : ack.type === "claude.proxy.open.ack"
+            ? "claude"
+            : "agy";
+      void this.requestProxyClose(engine, { ...ack, workspaceId, lastAckSeq: 0 });
+      return;
     }
+    void this.deliverControl(
+      this.rememberControl({ ...ack, workspaceId, lastAckSeq: 0 }, { kind: "close" }),
+    );
   }
 
   private createProxyEvents(threadId: string, leaseId: string): ProxyEvents {
@@ -1460,7 +1678,7 @@ export class RemoteWorkspaceClient extends EventEmitter {
       const timer = setTimeout(() => {
         this.pendingControls.delete(requestId);
         if (isOpenReq) {
-          this.timedOutOpenRequests.set(requestId, Date.now());
+          this.timedOutOpenRequests.set(requestId, msg.workspaceId);
           if (this.timedOutOpenRequests.size > 128) {
             const oldest = this.timedOutOpenRequests.keys().next().value;
             if (oldest !== undefined) this.timedOutOpenRequests.delete(oldest);
@@ -1469,6 +1687,9 @@ export class RemoteWorkspaceClient extends EventEmitter {
         reject(lostReply(msg.type, `Control request timed out: ${msg.type}`));
       }, timeoutMs);
       this.pendingControls.set(requestId, {
+        ...(msg.type === "codex.rpc.request"
+          ? { codexLease: { leaseId: msg.leaseId, leaseGeneration: msg.leaseGeneration } }
+          : {}),
         type: msg.type,
         timer,
         reject,
@@ -1477,7 +1698,13 @@ export class RemoteWorkspaceClient extends EventEmitter {
           try {
             resolve(bind ? bind(response) : (response as T));
           } catch (error) {
-            if (response.type !== "control.ack") this.sendLateOrphanClose(response);
+            if (
+              isOpenReq &&
+              response.type !== "control.ack" &&
+              response.type !== "codex.rpc.response"
+            ) {
+              this.sendLateOrphanClose(response, msg.workspaceId);
+            }
             reject(error);
           }
         },
@@ -1678,29 +1905,12 @@ export class RemoteWorkspaceClient extends EventEmitter {
     if (!s || s.status !== "active") {
       throw new Error(`Thread ${threadId} is not active`);
     }
-    // P1-R1-02: Capture original lease identity before async control round-trip so a late ACK
-    // NEVER cancels foreground tasks belonging to a newer lease on the same threadId!
-    const snapLeaseId = s.leaseId;
-    const snapGen = s.leaseGeneration;
-    // Verify with Host FIRST before cancelling local tasks so a stale interrupt for an older turn
-    // NEVER kills a newly started local training job! (Fixes P0-D!)
-    const requestId = `req_${crypto.randomBytes(6).toString("hex")}`;
-    const ack = (await this.sendControl(requestId, {
-      type: "turn.interrupt",
-      requestId,
-      threadId: s.threadId,
-      leaseId: snapLeaseId,
-      leaseGeneration: snapGen,
-      ...(opts?.turnId !== undefined ? { turnId: opts.turnId } : {}),
-      ...(opts?.subagentThreadId !== undefined ? { subagentThreadId: opts.subagentThreadId } : {}),
-    })) as ControlAck;
-    if (!ack.ok) {
-      throw new Error(`${ack.errorCode ?? "INTERRUPT_FAILED"}: ${ack.errorMessage}`);
-    }
-    const localCancelled = await this.bridge.cancelThreadForegroundTasks(threadId, {
-      expectedLeaseId: snapLeaseId,
-      ...(opts?.subagentThreadId !== undefined ? { subagentThreadId: opts.subagentThreadId } : {}),
+    const options = optionalFields({
+      turnId: opts?.turnId,
+      subagentThreadId: opts?.subagentThreadId,
     });
+    const intent = this.rememberControl(s, { kind: "stop", engine: "runner", options });
+    const localCancelled = (await this.deliverControl(intent)) as number;
     return { localCancelled };
   }
 
@@ -1726,6 +1936,7 @@ export class RemoteWorkspaceClient extends EventEmitter {
     // P1-R1-02: If this plain thread session was already retired/replaced by another engine handle,
     // return immediately — NEVER pass `undefined` expectedLeaseId and unbind the newer lease!
     if (!s) return;
+    const intent = this.rememberControl(s, { kind: "close" });
     this.bridge.unbindThread(threadId, killBackground, s.leaseId);
     s.status = "closed";
     this.sessions.delete(threadId);
@@ -1735,15 +1946,7 @@ export class RemoteWorkspaceClient extends EventEmitter {
       leaseId: s.leaseId,
       reason: this.closedManually ? "Client disconnecting" : "Thread closed",
     });
-    if (!this.connected) return;
-    const requestId = `req_${crypto.randomBytes(6).toString("hex")}`;
-    await this.sendControl(requestId, {
-      type: "thread.close",
-      requestId,
-      threadId: s.threadId,
-      leaseId: s.leaseId,
-      leaseGeneration: s.leaseGeneration,
-    }).catch(() => {});
+    await this.deliverControl(intent);
   }
 
   /** P1-02: Uniformly retires any prior plain/Codex/Claude/Agy handle on the same threadId before binding a new lease. */
@@ -1829,7 +2032,17 @@ export class RemoteWorkspaceClient extends EventEmitter {
     for (const threadId of [...this.sessions.keys()]) {
       await this.closeThread(threadId, false);
     }
+    const closes = [
+      ...[...this.codexProxiesByLease.values()].map((state) =>
+        this.requestProxyClose("codex", state),
+      ),
+      ...[...this.claudeProxiesByLease.values()].map((state) =>
+        this.requestProxyClose("claude", state),
+      ),
+      ...[...this.agyProxiesByLease.values()].map((state) => this.requestProxyClose("agy", state)),
+    ];
     this.finalizeTerminalResources("Client disconnecting");
+    await Promise.all(closes);
     // Bounded wait so active local hook process trees finish SIGKILL/taskkill cleanup before shutdown (Fixes P1-02).
     await this.hookExecutor.waitForActiveProcesses(1_500);
     if (this.socket) {
@@ -2600,6 +2813,38 @@ export class RemoteWorkspaceClient extends EventEmitter {
                 }
               }
             }
+            // PERF-P2-02: Forward disable-only toggles for optional MCP servers (never command/url/env/headers or workspace).
+            const isDisabledMcpSpec = (v: unknown) =>
+              Boolean(
+                v &&
+                typeof v === "object" &&
+                !Array.isArray(v) &&
+                (v as { enabled?: unknown }).enabled === false,
+              );
+            const isOptionalMcpName = (name: string) =>
+              /^[a-zA-Z0-9_-]{1,64}$/.test(name) &&
+              name !== "workspace" &&
+              name !== "t3-code" &&
+              name !== "t3-code-direct";
+            for (const [k, v] of Object.entries(rawCfg)) {
+              const mEnabled = /^mcp_servers\.([a-zA-Z0-9_-]{1,64})\.enabled$/.exec(k);
+              if (mEnabled && v === false && isOptionalMcpName(mEnabled[1]!)) {
+                safeCfg[`mcp_servers.${mEnabled[1]!}`] = { enabled: false };
+                continue;
+              }
+              const mObj = /^mcp_servers\.([a-zA-Z0-9_-]{1,64})$/.exec(k);
+              if (mObj && isOptionalMcpName(mObj[1]!) && isDisabledMcpSpec(v)) {
+                safeCfg[`mcp_servers.${mObj[1]!}`] = { enabled: false };
+              }
+            }
+            const nestedMcp = rawCfg.mcp_servers;
+            if (nestedMcp && typeof nestedMcp === "object" && !Array.isArray(nestedMcp)) {
+              for (const [name, v] of Object.entries(nestedMcp as Record<string, unknown>)) {
+                if (isOptionalMcpName(name) && isDisabledMcpSpec(v)) {
+                  safeCfg[`mcp_servers.${name}`] = { enabled: false };
+                }
+              }
+            }
           }
           if (Object.keys(safeCfg).length > 0) cloned.config = safeCfg;
           else delete cloned.config;
@@ -2621,6 +2866,14 @@ export class RemoteWorkspaceClient extends EventEmitter {
           preparedParams = cloned;
         }
 
+        if (method === "turn/interrupt") {
+          const intent = this.rememberControl(state, {
+            kind: "stop",
+            engine: "codex",
+            params: structuredClone(preparedParams),
+          });
+          return this.deliverControl(intent, timeoutMs);
+        }
         const rpcId = `crpc_${crypto.randomBytes(8).toString("hex")}`;
         return new Promise((resolve, reject) => {
           const timer = setTimeout(() => {
@@ -2656,52 +2909,18 @@ export class RemoteWorkspaceClient extends EventEmitter {
       },
       onNotification: (listener) => state.events.on("notification", listener),
       onServerRequest: (listener) => state.events.on("serverRequest", listener),
-      respondServerRequest: (serverRequestId: string, result: unknown) => {
-        if (state.terminated) return;
-        // Persist in outbox until Host explicitly sends `codex.rpc.server_response_ack`! (Fixes P0-R2 ①!)
-        state.pendingServerResponses.set(serverRequestId, { ok: true, result });
-        if (!this.connected) return;
-        this.send({
-          type: "codex.rpc.server_response",
-          serverRequestId,
-          leaseId: state.leaseId,
-          leaseGeneration: state.leaseGeneration,
-          ok: true,
-          result,
-        });
+      respondServerRequest: (id, result) => {
+        this.sendCodexReply(state, id, { ok: true, result });
       },
-      respondServerRequestError: (
-        serverRequestId: string,
-        error: { code: number; message: string; data?: unknown },
-      ) => {
-        if (state.terminated) return;
-        state.pendingServerResponses.set(serverRequestId, { ok: false, error });
-        if (!this.connected) return;
-        this.send({
-          type: "codex.rpc.server_response",
-          serverRequestId,
-          leaseId: state.leaseId,
-          leaseGeneration: state.leaseGeneration,
-          ok: false,
-          error,
-        });
+      respondServerRequestError: (id, error) => {
+        this.sendCodexReply(state, id, { ok: false, error });
       },
       onTerminated: (listener) => state.events.on("terminated", listener),
       close: async (killBackground = false) => {
         if (state.terminated) return;
-        const leaseId = state.leaseId;
-        const leaseGen = state.leaseGeneration;
+        const closing = this.requestProxyClose("codex", state);
         this.terminateLocalCodexProxy(state, 0, "Closed by client", killBackground);
-        if (this.connected) {
-          const reqId = `req_${crypto.randomBytes(6).toString("hex")}`;
-          await this.sendControl(reqId, {
-            type: "codex.proxy.close",
-            requestId: reqId,
-            threadId: state.threadId,
-            leaseId,
-            leaseGeneration: leaseGen,
-          }).catch(() => {});
-        }
+        await closing;
       },
     };
 
@@ -2709,6 +2928,17 @@ export class RemoteWorkspaceClient extends EventEmitter {
   }
 
   private handleCodexRpcResponse(msg: CodexRpcResponseMessage): void {
+    const control = this.pendingControls.get(msg.rpcId);
+    if (
+      control?.codexLease &&
+      control.codexLease.leaseId === msg.leaseId &&
+      control.codexLease.leaseGeneration === msg.leaseGeneration
+    ) {
+      this.pendingControls.delete(msg.rpcId);
+      clearTimeout(control.timer);
+      control.resolve(msg);
+      return;
+    }
     const proxy = this.codexProxiesByLease.get(msg.leaseId);
     if (!proxy) return;
     const pending = proxy.pendingRpcs.get(msg.rpcId);
@@ -2718,15 +2948,7 @@ export class RemoteWorkspaceClient extends EventEmitter {
     if (msg.ok) {
       pending.resolve(rewriteProtocolRemoteCwd(msg.result, proxy.primaryDir));
     } else {
-      const err = Object.assign(new Error(msg.error?.message ?? "Remote Codex RPC failed"), {
-        code: msg.error?.code ?? -32000,
-        ...(msg.error?.data !== undefined ? { data: msg.error.data } : {}),
-        ...((msg.error?.data as { outcomeUnconfirmed?: boolean } | undefined)
-          ?.outcomeUnconfirmed === true
-          ? { outcomeUnconfirmed: true }
-          : {}),
-      });
-      pending.reject(err);
+      pending.reject(codexRpcError(msg));
     }
   }
 
@@ -3079,19 +3301,9 @@ export class RemoteWorkspaceClient extends EventEmitter {
       onTerminated: (listener) => state.events.on("terminated", listener),
       close: async (killBackground = false) => {
         if (state.terminated) return;
-        const leaseId = state.leaseId;
-        const leaseGen = state.leaseGeneration;
+        const closing = this.requestProxyClose("claude", state);
         this.terminateLocalClaudeProxy(state, 0, "Closed by client", killBackground);
-        if (this.connected) {
-          const reqId = `req_${crypto.randomBytes(6).toString("hex")}`;
-          await this.sendControl(reqId, {
-            type: "claude.proxy.close",
-            requestId: reqId,
-            threadId: state.threadId,
-            leaseId,
-            leaseGeneration: leaseGen,
-          }).catch(() => {});
-        }
+        await closing;
       },
     };
     return handle;
@@ -3341,19 +3553,9 @@ export class RemoteWorkspaceClient extends EventEmitter {
       onTerminated: (listener) => state.events.on("terminated", listener),
       close: async (killBackground = false) => {
         if (state.terminated) return;
-        const leaseId = state.leaseId;
-        const leaseGen = state.leaseGeneration;
+        const closing = this.requestProxyClose("agy", state);
         this.terminateLocalAgyProxy(state, 0, "Closed by client", killBackground);
-        if (this.connected) {
-          const reqId = `req_${crypto.randomBytes(6).toString("hex")}`;
-          await this.sendControl(reqId, {
-            type: "agy.proxy.close",
-            requestId: reqId,
-            threadId: state.threadId,
-            leaseId,
-            leaseGeneration: leaseGen,
-          }).catch(() => {});
-        }
+        await closing;
       },
     };
     return handle;
@@ -3365,32 +3567,77 @@ export class RemoteWorkspaceClient extends EventEmitter {
     );
   }
 
+  // Encoding errors are input errors. Only a transport failure can return
+  // false and request replay. Validate offline input before retaining it.
+  private tryProxyFrame(message: WireMessage, queueOnly = false): boolean {
+    const socket = this.socket;
+    if (queueOnly || !this.connected || socket?.readyState !== WebSocket.OPEN) {
+      encodeWireMessage(message, { compress: false });
+      return false;
+    }
+    const frame = encodeWireMessage(message, { compress: true, meter: this.meter });
+    try {
+      socket.send(frame);
+      return true;
+    } catch {
+      socket.terminate();
+      return false;
+    }
+  }
+
+  private sendCodexReply(
+    state: InternalCodexProxyState,
+    serverRequestId: string,
+    reply: ServerReply,
+  ): boolean {
+    if (state.terminated) return false;
+    const sent = this.tryProxyFrame({
+      type: "codex.rpc.server_response",
+      serverRequestId,
+      leaseId: state.leaseId,
+      leaseGeneration: state.leaseGeneration,
+      ...reply,
+    });
+    // Keep valid replies until codex.rpc.server_response_ack, including live sends.
+    state.pendingServerResponses.set(serverRequestId, reply);
+    return sent;
+  }
+
+  private tryProxyStdin(
+    kind: "claude" | "agy",
+    state: InternalClaudeProxyState,
+    { line, eof }: { line?: string; eof?: boolean },
+    queueOnly = false,
+  ): boolean {
+    return this.tryProxyFrame(
+      {
+        type: `${kind}.stdio.in`,
+        leaseId: state.leaseId,
+        leaseGeneration: state.leaseGeneration,
+        ...(line !== undefined ? { line } : {}),
+        ...(eof ? { eof } : {}),
+      },
+      queueOnly,
+    );
+  }
+
   private enqueueOrSendProxyStdin(
     kind: "claude" | "agy",
     state: InternalClaudeProxyState,
     payload: { line?: string; eof?: boolean },
   ): void {
     if (state.terminated || state.replayingExit) return;
-    if (this.connected && state.offlineStdinQueue.length === 0) {
-      try {
-        this.send({
-          type: kind === "claude" ? "claude.stdio.in" : "agy.stdio.in",
-          leaseId: state.leaseId,
-          leaseGeneration: state.leaseGeneration,
-          ...(payload.line !== undefined ? { line: payload.line } : {}),
-          ...(payload.eof ? { eof: true } : {}),
-        });
-        return;
-      } catch {
-        // Fall through to bounded offline queue if socket just closed mid-write
-      }
-    }
+    if (this.tryProxyStdin(kind, state, payload, state.offlineStdinQueue.length > 0)) return;
     const bytes = payload.line !== undefined ? Buffer.byteLength(payload.line, "utf8") : 16;
+    if (bytes > MAX_OFFLINE_STDIN_BYTES) {
+      throw new RangeError(`Input exceeds offline stdin limit (${MAX_OFFLINE_STDIN_BYTES} bytes)`);
+    }
     if (
       state.offlineStdinQueue.length >= MAX_OFFLINE_STDIN_ITEMS ||
       state.offlineStdinBytes + bytes > MAX_OFFLINE_STDIN_BYTES
     ) {
       const reason = `Offline ${kind} stdin queue overflowed (${state.offlineStdinQueue.length} items); terminating proxy safely instead of silently dropping input.`;
+      void this.requestProxyClose(kind, state);
       if (kind === "claude") this.terminateLocalClaudeProxy(state, -1, reason);
       else this.terminateLocalAgyProxy(state, -1, reason);
       return;
@@ -3400,20 +3647,10 @@ export class RemoteWorkspaceClient extends EventEmitter {
   }
 
   private flushProxyOfflineStdin(kind: "claude" | "agy", state: InternalClaudeProxyState): void {
-    // Commit queue head ONLY AFTER this.send() succeeds so a mid-flush socket error NEVER loses remaining items! (Fixes P1-R6-05!)
+    // Commit the head only after a successful send on this binding.
     while (!state.terminated && this.connected && state.offlineStdinQueue.length > 0) {
       const item = state.offlineStdinQueue[0]!;
-      try {
-        this.send({
-          type: kind === "claude" ? "claude.stdio.in" : "agy.stdio.in",
-          leaseId: state.leaseId,
-          leaseGeneration: state.leaseGeneration,
-          ...(item.line !== undefined ? { line: item.line } : {}),
-          ...(item.eof ? { eof: true } : {}),
-        });
-      } catch {
-        break;
-      }
+      if (!this.tryProxyStdin(kind, state, item)) break;
       state.offlineStdinQueue.shift();
       state.offlineStdinBytes = Math.max(0, state.offlineStdinBytes - item.bytes);
     }

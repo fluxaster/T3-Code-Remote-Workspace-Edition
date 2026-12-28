@@ -1,5 +1,10 @@
 import {
   defaultInstanceIdForDriver,
+  resolveProviderInstanceEnabled,
+  type RemoteLocalMcpServerConfig,
+  type RemoteBackupStatus,
+  type LocalMcpChange,
+  applyLocalMcpChange,
   resolveProviderRemoteExecutionMode,
   type ProviderDriverKind,
   type ProviderInstanceConfig,
@@ -16,6 +21,59 @@ import {
 export const REMOTE_HOST_SUPPORTED_DRIVERS = ["codex", "claudeAgent", "antigravity"] as const;
 
 export type RemoteHostSupportedDriver = (typeof REMOTE_HOST_SUPPORTED_DRIVERS)[number];
+
+export type DriverEdits = Partial<Record<RemoteHostSupportedDriver, boolean>>;
+
+export function resolveHostDrivers(summary: UnifiedRemoteHostSummary, edits: DriverEdits) {
+  const defaults =
+    summary.connectedCount > 0 || summary.url !== ""
+      ? summary.enabledDrivers
+      : { codex: true, claudeAgent: true, antigravity: true };
+  return { ...defaults, ...edits };
+}
+
+export { applyLocalMcpChange, type LocalMcpChange };
+
+type LocalMcpList = readonly RemoteLocalMcpServerConfig[];
+type McpCommit = (change: LocalMcpChange) => Promise<number | null>;
+
+export function createLocalMcpQueue() {
+  const tails = new Map<string, Promise<void>>();
+  function enqueue(
+    environmentId: string,
+    change: LocalMcpChange,
+    ...dispatch:
+      | [commit: McpCommit]
+      | [read: () => LocalMcpList | null, persist: (servers: LocalMcpList) => Promise<boolean>]
+  ) {
+    const previous = tails.get(environmentId) ?? Promise.resolve();
+    const task = previous.then(async () => {
+      if (dispatch.length === 1) return dispatch[0](change);
+      // Compatibility for callers that own an in-memory list.
+      const [read, persist] = dispatch;
+      const before = read();
+      if (!before) return null;
+      const after = applyLocalMcpChange(before, change);
+      return (await persist(after)) ? after.length - before.length : null;
+    });
+    const release = () => {
+      if (tails.get(environmentId) === tail) tails.delete(environmentId);
+    };
+    const tail = task.then(release, release);
+    tails.set(environmentId, tail);
+    return task;
+  }
+  return enqueue;
+}
+
+export const enqueueLocalMcpChange = createLocalMcpQueue();
+
+export function hasBackupAccess(
+  instance: ProviderInstanceConfig | undefined,
+  status?: RemoteBackupStatus["targets"][string],
+) {
+  return instance !== undefined && status === "ready";
+}
 
 export interface DecodedBrowserAccessKey {
   readonly kind: "api-key" | "device-key";
@@ -140,28 +198,6 @@ export function defaultRemoteTargetInstanceId(
   return defaultInstanceIdForDriver(driver as ProviderDriverKind);
 }
 
-export function engineKindToSupportedDriver(
-  engine: "codex" | "claude" | "agy",
-): RemoteHostSupportedDriver {
-  if (engine === "codex") return "codex";
-  if (engine === "claude") return "claudeAgent";
-  return "antigravity";
-}
-
-export function remoteAccountInstanceId(
-  engine: "codex" | "claude" | "agy",
-  accountId: string,
-): ProviderInstanceId {
-  const driver = engineKindToSupportedDriver(engine);
-  const clean = accountId.trim().toLowerCase() || "default";
-  if (clean === "default") {
-    return defaultRemoteTargetInstanceId(driver);
-  }
-  const slug = clean.replace(/[^a-z0-9_-]/g, "-");
-  const prefix = engine === "codex" ? "codex" : engine === "claude" ? "claude" : "antigravity";
-  return `${prefix}-remote-${slug}` as ProviderInstanceId;
-}
-
 export type ProjectProviderOverrideMap = Readonly<
   Record<
     string,
@@ -176,6 +212,7 @@ export type ProjectProviderOverrideMap = Readonly<
 export function readUnifiedRemoteHostSummary(
   providerInstances: Readonly<Record<string, ProviderInstanceConfig>> | undefined,
   projectSettingsOverrides?: ProjectProviderOverrideMap,
+  backup?: RemoteBackupStatus,
 ): UnifiedRemoteHostSummary {
   const enabledDrivers: Record<RemoteHostSupportedDriver, boolean> = {
     codex: false,
@@ -242,7 +279,7 @@ export function readUnifiedRemoteHostSummary(
     if (!firstSavedDeviceId && devId) {
       firstSavedDeviceId = devId;
     }
-    const deviceEnabled = inst.enabled !== false;
+    const deviceEnabled = resolveProviderInstanceEnabled(inst);
     const projectEnabled = projectEnabledIds.has(instanceId);
     // R24-P1-02: Project-only identity is orthogonal to whether the instance is currently remote or local!
     if (!deviceEnabled && projectEnabled) {
@@ -279,7 +316,7 @@ export function readUnifiedRemoteHostSummary(
   for (const [instanceId, inst] of Object.entries(providerInstances ?? {})) {
     if (handledDefaultIds.has(instanceId)) continue;
     if (!inst) continue;
-    const deviceEnabled = inst.enabled !== false;
+    const deviceEnabled = resolveProviderInstanceEnabled(inst);
     const effectivelyEnabled = deviceEnabled || projectEnabledIds.has(instanceId);
     if (!effectivelyEnabled) continue;
     if (!REMOTE_HOST_SUPPORTED_DRIVERS.includes(inst.driver as RemoteHostSupportedDriver)) continue;
@@ -309,10 +346,17 @@ export function readUnifiedRemoteHostSummary(
 
   // R24-P0-01: Strictly require a device-enabled remote instance pointing at the SAME normalized Host URL
   // (NEVER fall back to a different independent Host's instance!).
-  const sameHostDeviceEnabled = firstNormalizedWsUrl
-    ? deviceEnabledCandidates.find((c) => c.normalizedWsUrl === firstNormalizedWsUrl)
-    : undefined;
-  const syncTargetInstanceId = sameHostDeviceEnabled?.instanceId ?? null;
+  const candidates = firstNormalizedWsUrl
+    ? deviceEnabledCandidates.filter(
+        (candidate) => candidate.normalizedWsUrl === firstNormalizedWsUrl,
+      )
+    : [];
+  const syncTargetInstanceId =
+    (
+      candidates.find(({ instanceId }) =>
+        hasBackupAccess(providerInstances?.[instanceId], backup?.targets[instanceId]),
+      ) ?? candidates[0]
+    )?.instanceId ?? null;
 
   return {
     url: firstUrl || firstSavedUrl,
@@ -484,7 +528,7 @@ export function planRemoteHostDisconnectTargets(input: {
       }
     }
 
-    const deviceEnabled = existing.enabled !== false;
+    const deviceEnabled = resolveProviderInstanceEnabled(existing);
     const pendingPromises = !deviceEnabled
       ? input.pendingOnlyProjectEnablePromises?.get(instanceId)
       : undefined;
@@ -523,6 +567,8 @@ export function planRemoteHostApplyTargets(input: {
   readonly effectiveSummary: UnifiedRemoteHostSummary;
   readonly pendingOnlyProjectEnablePromises?: ReadonlyMap<string, ReadonlyArray<Promise<boolean>>>;
   readonly selectedDrivers: Record<RemoteHostSupportedDriver, boolean>;
+  readonly driverEdits?: DriverEdits;
+  readonly hostEdited?: boolean;
   /** Drivers explicitly unchecked by the user (distinguishes explicit uncheck from initially-unchecked extra accounts, R24-P1-03). */
   readonly explicitlyUncheckedDrivers?: ReadonlySet<RemoteHostSupportedDriver>;
   readonly normalizedWsUrl: string;
@@ -537,10 +583,17 @@ export function planRemoteHostApplyTargets(input: {
   const uncheckedDrivers = new Set<RemoteHostSupportedDriver>();
 
   for (const driver of REMOTE_HOST_SUPPORTED_DRIVERS) {
+    if (
+      input.driverEdits &&
+      input.driverEdits[driver] === undefined &&
+      !input.hostEdited &&
+      input.effectiveSummary.connectedCount > 0
+    )
+      continue;
     if (!input.selectedDrivers[driver]) {
       const wasActiveDefault =
         input.serverSummary.enabledDrivers[driver] || input.effectiveSummary.enabledDrivers[driver];
-      if (wasActiveDefault || input.explicitlyUncheckedDrivers?.has(driver)) {
+      if (input.explicitlyUncheckedDrivers?.has(driver) ?? wasActiveDefault) {
         uncheckedDrivers.add(driver);
       }
       continue;
@@ -646,59 +699,37 @@ export type AutoBackupBindingStatus =
   | "paused_mismatch"
   | "paused_ambiguous";
 
-/** Mirrors server `resolveAutoBackupRemoteSyncTarget` so UI surfaces paused/mismatched bindings (R25-P2-02). */
+// Older servers omit the status snapshot. Never infer a binding from the number of Hosts.
 export function resolveAutoBackupBindingStatus(input: {
+  readonly backup?: RemoteBackupStatus | undefined;
   readonly autoBackupEnabled: boolean;
   readonly targetInstanceId: string;
   readonly targetHostUrl: string;
   readonly providerInstances: Readonly<Record<string, ProviderInstanceConfig>> | undefined;
 }): AutoBackupBindingStatus {
   if (!input.autoBackupEnabled) return "disabled";
-  const boundInstanceId = input.targetInstanceId.trim();
-  const boundHostRaw = input.targetHostUrl.trim();
-  const hasInstance = boundInstanceId.length > 0;
-  const hasHost = boundHostRaw.length > 0;
-  if (hasInstance !== hasHost) {
-    return "paused_incomplete";
-  }
-  if (hasInstance && hasHost) {
-    const boundHostWs = normalizeRemoteHostWsUrlBrowser(boundHostRaw);
-    if (!boundHostWs) return "paused_mismatch";
-    const inst = input.providerInstances?.[boundInstanceId];
-    if (!inst || inst.enabled === false) return "paused_mismatch";
-    const cfg = inst.config as Record<string, unknown> | undefined;
-    if (
-      resolveProviderRemoteExecutionMode(
-        cfg as { remoteExecutionMode?: string; remoteWorkspaceUrl?: string } | undefined,
-      ) !== "remote"
-    ) {
-      return "paused_mismatch";
+  if (input.backup) {
+    switch (input.backup.binding) {
+      case "disabled":
+        return "disabled";
+      case "ready":
+        return "active";
+      case "incomplete_binding":
+        return "paused_incomplete";
+      default:
+        return "paused_mismatch";
     }
-    const rawUrl = typeof cfg?.remoteWorkspaceUrl === "string" ? cfg.remoteWorkspaceUrl.trim() : "";
-    const resolvedWs = rawUrl ? normalizeRemoteHostWsUrlBrowser(rawUrl) : null;
-    if (!resolvedWs || resolvedWs !== boundHostWs) {
-      return "paused_mismatch";
-    }
-    return "active";
   }
-
-  const distinctHosts = new Set<string>();
-  for (const inst of Object.values(input.providerInstances ?? {})) {
-    if (!inst || inst.enabled === false) continue;
-    const cfg = inst.config as Record<string, unknown> | undefined;
-    if (
-      resolveProviderRemoteExecutionMode(
-        cfg as { remoteExecutionMode?: string; remoteWorkspaceUrl?: string } | undefined,
-      ) !== "remote"
-    ) {
-      continue;
-    }
-    const rawUrl = typeof cfg?.remoteWorkspaceUrl === "string" ? cfg.remoteWorkspaceUrl.trim() : "";
-    const ws = rawUrl ? normalizeRemoteHostWsUrlBrowser(rawUrl) : null;
-    if (!ws) return "paused_ambiguous";
-    distinctHosts.add(ws);
-  }
-  return distinctHosts.size === 1 ? "active" : "paused_ambiguous";
+  const id = input.targetInstanceId.trim();
+  const url = input.targetHostUrl.trim();
+  if (!id && !url) return "paused_ambiguous";
+  if (!id || !url) return "paused_incomplete";
+  const host = normalizeRemoteHostWsUrlBrowser(url);
+  const config = input.providerInstances?.[id]?.config as Record<string, unknown> | undefined;
+  return host &&
+    normalizeRemoteHostWsUrlBrowser(readConfigString(config, "remoteWorkspaceUrl")) === host
+    ? "active"
+    : "paused_mismatch";
 }
 
 function resolveLegacyPrimaryRemoteHostWsUrl(
@@ -706,7 +737,7 @@ function resolveLegacyPrimaryRemoteHostWsUrl(
 ): string | null {
   if (!providerInstances) return null;
   for (const [, inst] of Object.entries(providerInstances)) {
-    if (!inst || inst.enabled === false) continue;
+    if (!inst || !resolveProviderInstanceEnabled(inst)) continue;
     const cfg = inst.config as Record<string, unknown> | undefined;
     if (
       resolveProviderRemoteExecutionMode(
@@ -722,36 +753,8 @@ function resolveLegacyPrimaryRemoteHostWsUrl(
   return null;
 }
 
-function resolveUniqueActiveRemoteHostWsUrl(
-  providerInstances: Readonly<Record<string, ProviderInstanceConfig>> | undefined,
-): string | null {
-  const distinctHosts = new Set<string>();
-  for (const inst of Object.values(providerInstances ?? {})) {
-    if (!inst || inst.enabled === false) continue;
-    const cfg = inst.config as Record<string, unknown> | undefined;
-    if (
-      resolveProviderRemoteExecutionMode(
-        cfg as { remoteExecutionMode?: string; remoteWorkspaceUrl?: string } | undefined,
-      ) !== "remote"
-    ) {
-      continue;
-    }
-    const rawUrl = typeof cfg?.remoteWorkspaceUrl === "string" ? cfg.remoteWorkspaceUrl.trim() : "";
-    const ws = rawUrl ? normalizeRemoteHostWsUrlBrowser(rawUrl) : null;
-    if (!ws) return null;
-    distinctHosts.add(ws);
-  }
-  if (distinctHosts.size !== 1) return null;
-  return distinctHosts.values().next().value ?? null;
-}
-
-/**
- * Resolves whether the auto-backup paused banner should be shown (R28-P2-01):
- * - Host-level `syncEnabled === false` matches by normalized Host WS URL (not requiring matching instanceId).
- * - Legacy servers without `supportsRemoteCloudBackupTargetBinding` are NOT evaluated with multi-host
- *   binding pause rules (they keep uploading to the first enabled remote host unless that host disabled cloud sync).
- */
 export function resolveAutoBackupPausedState(input: {
+  readonly backup?: RemoteBackupStatus | undefined;
   readonly autoBackupEnabled: boolean;
   readonly supportsRemoteCloudBackupTargetBinding: boolean;
   readonly targetInstanceId: string;
@@ -767,7 +770,7 @@ export function resolveAutoBackupPausedState(input: {
     return { bindingStatus: "disabled", isPaused: false };
   }
 
-  if (!input.supportsRemoteCloudBackupTargetBinding) {
+  if (!input.backup && !input.supportsRemoteCloudBackupTargetBinding) {
     const legacyHostWs = resolveLegacyPrimaryRemoteHostWsUrl(input.providerInstances);
     if (!legacyHostWs) {
       return { bindingStatus: "paused_mismatch", isPaused: true };
@@ -780,19 +783,8 @@ export function resolveAutoBackupPausedState(input: {
     };
   }
 
-  const bindingStatus = resolveAutoBackupBindingStatus({
-    autoBackupEnabled: input.autoBackupEnabled,
-    targetInstanceId: input.targetInstanceId,
-    targetHostUrl: input.targetHostUrl,
-    providerInstances: input.providerInstances,
-  });
-
-  const boundHostRaw = input.targetHostUrl.trim();
-  const boundHostWs = boundHostRaw
-    ? normalizeRemoteHostWsUrlBrowser(boundHostRaw)
-    : bindingStatus === "active"
-      ? resolveUniqueActiveRemoteHostWsUrl(input.providerInstances)
-      : null;
+  const bindingStatus = resolveAutoBackupBindingStatus(input);
+  const boundHostWs = normalizeRemoteHostWsUrlBrowser(input.targetHostUrl);
   const isViewingBoundHost =
     Boolean(input.viewedHostNormalizedWsUrl) &&
     Boolean(boundHostWs) &&

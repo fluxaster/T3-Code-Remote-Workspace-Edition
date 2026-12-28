@@ -1,9 +1,11 @@
 import { ProviderSetupError, TextGenerationError } from "@t3tools/contracts";
+import * as Cause from "effect/Cause";
 import * as Deferred from "effect/Deferred";
+import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
 import * as Exit from "effect/Exit";
+import * as Fiber from "effect/Fiber";
 import * as FileSystem from "effect/FileSystem";
-import * as Option from "effect/Option";
 import * as Path from "effect/Path";
 import * as Ref from "effect/Ref";
 import * as Schema from "effect/Schema";
@@ -33,6 +35,59 @@ const isTextGenerationError = Schema.is(TextGenerationError);
 const isProviderSetupError = Schema.is(ProviderSetupError);
 const isNativeSessionId = Schema.is(Schema.String.check(Schema.isUUID(4)));
 
+function refusal(cause: unknown, depth = 0): "quota" | "auth" | "permission" | undefined {
+  if (depth > 5 || !cause || typeof cause !== "object") return;
+  const record = cause as Record<string, unknown>;
+  const description = [
+    record.code,
+    record.status,
+    record.statusCode,
+    record.class,
+    record.reason,
+    record.message,
+    record.errorMessage,
+    record.detail,
+    record.data,
+  ]
+    .filter((value) => typeof value === "string" || typeof value === "number")
+    .join(" ");
+  if (
+    /\b(?:429|quota|usage[_ ]limit|resource_exhausted|rate[_ ]limit(?:ed)?)\b/iu.test(description)
+  )
+    return "quota";
+  if (/\b(?:403|forbidden|permission_denied)\b/iu.test(description)) return "permission";
+  const nested =
+    refusal(record.data, depth + 1) ??
+    refusal(record.error, depth + 1) ??
+    refusal(record.cause, depth + 1);
+  if (nested) return nested;
+  if (
+    isAntigravitySignInRequiredError(cause) ||
+    /\b(?:401|unauthenticated|unauthori[sz]ed|auth_required)\b/iu.test(description)
+  )
+    return "auth";
+}
+
+function generationError(operation: string, cause: unknown) {
+  const category = refusal(cause);
+  if (category) {
+    // The title service uses the refusal in detail to stop retrying.
+    const detail =
+      category === "quota"
+        ? "Antigravity quota exceeded."
+        : category === "permission"
+          ? "Antigravity request forbidden."
+          : `Unauthorized. ${ANTIGRAVITY_SIGN_IN_REQUIRED_MESSAGE}`;
+    return new TextGenerationError({ operation, detail, cause: { category, cause } });
+  }
+  if (isTextGenerationError(cause)) return cause;
+  return new TextGenerationError({
+    operation,
+    detail: isProviderSetupError(cause) ? cause.detail : "Antigravity text generation failed.",
+    cause,
+  });
+}
+
 type AntigravityTextRuntime = Pick<
   AcpSessionRuntime.AcpSessionRuntime["Service"],
   | "start"
@@ -59,6 +114,7 @@ type AntigravityTextRuntime = Pick<
 export interface AntigravityTextGenerationOptions {
   readonly profileDirectory: string;
   readonly isRemote?: boolean;
+  readonly timeoutMs?: number;
   readonly defaultModel?: Effect.Effect<string | undefined>;
   readonly makeRuntime: (
     cwd: string,
@@ -74,6 +130,7 @@ export const makeAntigravityTextGeneration = Effect.fn("makeAntigravityTextGener
 ) {
   const fs = yield* FileSystem.FileSystem;
   const path = yield* Path.Path;
+  const owner = yield* Effect.scope;
   const hasOnlyRuntimeDirectories = Effect.fn(
     "AntigravityTextGeneration.hasOnlyRuntimeDirectories",
   )(function* (cwd: string) {
@@ -126,14 +183,16 @@ export const makeAntigravityTextGeneration = Effect.fn("makeAntigravityTextGener
         const cwd = yield* fs.makeTempDirectoryScoped({ prefix: "t3-antigravity-text-" });
         let sessionId: string | undefined;
         yield* Effect.addFinalizer(() =>
-          removeAntigravitySessionFiles({
-            profileDirectory: options.profileDirectory,
-            sessionId,
-            cwd,
-          }).pipe(
-            Effect.provideService(FileSystem.FileSystem, fs),
-            Effect.provideService(Path.Path, path),
-          ),
+          options.isRemote
+            ? Effect.void
+            : removeAntigravitySessionFiles({
+                profileDirectory: options.profileDirectory,
+                sessionId,
+                cwd,
+              }).pipe(
+                Effect.provideService(FileSystem.FileSystem, fs),
+                Effect.provideService(Path.Path, path),
+              ),
         );
 
         const rawResult = yield* Effect.gen(function* () {
@@ -238,7 +297,6 @@ export const makeAntigravityTextGeneration = Effect.fn("makeAntigravityTextGener
               if (
                 thinking !== undefined &&
                 typeof selected === "string" &&
-                selected !== thinking.currentValue &&
                 collectSessionConfigOptionValues(thinking).includes(selected)
               ) {
                 yield* runtime.setConfigOption(thinking.id, selected).pipe(
@@ -270,13 +328,25 @@ export const makeAntigravityTextGeneration = Effect.fn("makeAntigravityTextGener
             });
             const result = yield* prompt.pipe(
               Effect.onInterrupt(() =>
-                runtime.cancel.pipe(Effect.timeoutOption(2_000), Effect.ignore),
+                runtime.cancel.pipe(
+                  Effect.timeout(2_000),
+                  Effect.catch((error) =>
+                    Effect.logWarning("Antigravity text cancellation failed", {
+                      error: error._tag,
+                    }),
+                  ),
+                ),
               ),
-              // Cold runtime startup and session-file cleanup can outlast the answer; only it is timed.
-              TextGenerationOperations.timeoutResponse(input),
             );
             if (yield* Deferred.isDone(rejected)) {
               return yield* Deferred.await(rejected);
+            }
+            if (result.stopReason === "error" || result.error) {
+              return yield* new TextGenerationError({
+                operation,
+                detail: "Antigravity text generation failed.",
+                cause: result.error ?? result,
+              });
             }
             if (result.stopReason === "cancelled") {
               return yield* new TextGenerationError({
@@ -301,44 +371,47 @@ export const makeAntigravityTextGeneration = Effect.fn("makeAntigravityTextGener
           });
         }
         return yield* TextGenerationOperations.decodeJsonReply(input, "Antigravity", rawResult);
-      }).pipe(
-        Effect.scoped,
-        Effect.timeoutOption(ANTIGRAVITY_TIMEOUT_MS),
-        Effect.flatMap(
-          Option.match({
-            onNone: () =>
-              Effect.fail(
-                new TextGenerationError({
-                  operation,
-                  detail: "Antigravity text generation timed out.",
-                }),
-              ),
-            onSome: Effect.succeed,
-          }),
-        ),
-      );
+      }).pipe(Effect.scoped);
 
       return yield* options
         .withProcess(Scope.close(scope, Exit.void), helper)
         .pipe(Effect.provideService(Scope.Scope, scope));
     },
     (effect, input) =>
-      effect.pipe(
-        Effect.mapError((cause) =>
-          isTextGenerationError(cause)
-            ? cause
-            : new TextGenerationError({
-                operation: input.operation,
-                detail: isProviderSetupError(cause)
-                  ? cause.detail
-                  : isAntigravitySignInRequiredError(cause)
-                    ? ANTIGRAVITY_SIGN_IN_REQUIRED_MESSAGE
-                    : "Antigravity text generation failed.",
-                cause,
-              }),
-        ),
-        Effect.scoped,
-      ),
+      Effect.gen(function* () {
+        const duration = Math.min(
+          options.timeoutMs ?? ANTIGRAVITY_TIMEOUT_MS,
+          input.responseTimeout ? Duration.toMillis(input.responseTimeout) : Infinity,
+        );
+        // Time out the wait, not the resource scope. Interrupting the worker itself waits for
+        // every finalizer, including the remote process close acknowledgement.
+        const worker = yield* effect.pipe(
+          Effect.mapError((cause) => generationError(input.operation, cause)),
+          Effect.scoped,
+          Effect.tapCauseIf(Cause.hasDies, () =>
+            Effect.logError("Antigravity text worker failed", { operation: input.operation }),
+          ),
+          Effect.forkIn(owner),
+        );
+        return yield* Fiber.join(worker).pipe(
+          Effect.timeoutOrElse({
+            duration,
+            orElse: () =>
+              Fiber.interrupt(worker).pipe(
+                Effect.forkIn(owner, { startImmediately: true }),
+                Effect.andThen(
+                  Effect.fail(
+                    new TextGenerationError({
+                      operation: input.operation,
+                      detail: "Antigravity text generation timed out.",
+                    }),
+                  ),
+                ),
+              ),
+          }),
+          Effect.onInterrupt(() => Fiber.interrupt(worker)),
+        );
+      }),
   );
 
   return TextGenerationOperations.fromRunner(

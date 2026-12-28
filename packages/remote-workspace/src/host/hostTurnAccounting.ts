@@ -17,11 +17,17 @@ import {
   MAX_TURN_ITEMS,
   MAX_TURN_RESPONSE_CHARS,
   MAX_TURN_TOOLS,
-  normalizeAgyAcpUsage,
   type ActiveLease,
   type ActiveTurnTracker,
   type CodexCumulativeSnapshot,
 } from "./serverTypes.ts";
+
+import {
+  AgyTurnAccounting,
+  findAgyPrompt,
+  retainAgyPrompt,
+  releaseAgyPrompt,
+} from "./agyTurnAccounting.ts";
 
 export interface HostTurnAccountingHost {
   readonly adminStore: AdminStore;
@@ -53,6 +59,7 @@ function assignClaudeInputs(turn: ActiveTurnTracker, inputs: ClaudeInput[]): voi
 }
 
 export class HostTurnAccounting {
+  private readonly agy = new AgyTurnAccounting(this);
   constructor(private readonly host: HostTurnAccountingHost) {}
 
   createTurnTracker(
@@ -64,6 +71,10 @@ export class HostTurnAccounting {
     primaryThreadId?: string,
     requireInflightMarker = true,
   ): ActiveTurnTracker {
+    if (agySessionId && agyPromptRpcId !== undefined) {
+      const existing = findAgyPrompt(lease, agyPromptRpcId, agySessionId);
+      if (existing) return existing;
+    }
     // P1-05: Snapshot privacy switch at turn creation — never buffer text when recording is off!
     const captureTranscript = this.host.adminStore.getSwitches().recordConversationTranscripts;
     const billableTurnId = `bt_${crypto.randomBytes(6).toString("hex")}`;
@@ -114,6 +125,7 @@ export class HostTurnAccounting {
       requireInflightMarker,
     );
     this.host.initCodexTurnCumulativeBounds(lease, tracker);
+    if (agySessionId) (lease.agyActiveTurnsBySession ??= new Map()).set(agySessionId, tracker);
     lease.activeTurn = tracker;
     return tracker;
   }
@@ -244,7 +256,14 @@ export class HostTurnAccounting {
     const turn = explicitTurn ?? lease.activeTurn;
     if (turn?.flushed) return;
     if (
+      turn?.endReason === "superseded" &&
       status === "interrupted" &&
+      !override &&
+      retainAgyPrompt(lease, turn)
+    )
+      return;
+    if (
+      (status === "interrupted" || status === "error") &&
       !override &&
       !explicitTurn &&
       turn?.claudeCalls &&
@@ -331,9 +350,7 @@ export class HostTurnAccounting {
     if (lease.activeTurn === turn) {
       delete lease.activeTurn;
     }
-    if (turn?.agySessionId && lease.agyActiveTurnsBySession?.get(turn.agySessionId) === turn) {
-      lease.agyActiveTurnsBySession.delete(turn.agySessionId);
-    }
+    if (turn?.agySessionId) releaseAgyPrompt(lease, turn);
     if (
       lease.activeTurn === undefined &&
       lease.agyActiveTurnsBySession &&
@@ -371,7 +388,7 @@ export class HostTurnAccounting {
         ...(cacheWrite1hTokens > 0 ? { cacheWrite1hTokens } : {}),
         ...(breakdown?.length ? { modelUsageBreakdown: breakdown } : {}),
         totalTokens,
-        ...(turn?.contextTokens ? { contextTokens: turn.contextTokens } : {}),
+        ...(turn?.contextTokens !== undefined ? { contextTokens: turn.contextTokens } : {}),
         durationMs,
         ...(toolRpcCount > 0
           ? {
@@ -464,7 +481,7 @@ export class HostTurnAccounting {
         ...(cacheWriteTokens > 0 ? { cacheWriteTokens } : {}),
         ...(cacheWrite1hTokens > 0 ? { cacheWrite1hTokens } : {}),
         totalTokens,
-        ...(turn?.contextTokens ? { contextTokens: turn.contextTokens } : {}),
+        ...(turn?.contextTokens !== undefined ? { contextTokens: turn.contextTokens } : {}),
         durationMs,
         ...(toolRpcCount > 0
           ? {
@@ -639,382 +656,16 @@ export class HostTurnAccounting {
     this.promoteClaudeReply(lease, tracking, remaining);
   }
 
-  /** P1-13 + P1-06: Records pending ACP session/new, session/load, session/set_model, and session/set_config_option requests by JSON-RPC id */
-  observeAgyStdinModelRequest(lease: ActiveLease, line: string): void {
-    const trimmed = line.trim();
-    if (!trimmed.startsWith("{")) return;
-    try {
-      const obj = JSON.parse(trimmed) as Record<string, unknown>;
-      const rpcId = typeof obj.id === "string" || typeof obj.id === "number" ? obj.id : undefined;
-      if (rpcId === undefined) return;
-      const method = typeof obj.method === "string" ? obj.method : "";
-      if (
-        method !== "session/new" &&
-        method !== "session/load" &&
-        method !== "session/set_model" &&
-        method !== "session/set_config_option"
-      ) {
-        return;
-      }
-      const params =
-        obj.params && typeof obj.params === "object"
-          ? (obj.params as Record<string, unknown>)
-          : null;
-      const sessionId =
-        typeof params?.sessionId === "string" && params.sessionId.trim()
-          ? params.sessionId.trim()
-          : undefined;
-      let requestedModel: string | undefined;
-      if (method === "session/set_model") {
-        const m =
-          typeof params?.modelId === "string"
-            ? params.modelId.trim()
-            : typeof params?.model === "string"
-              ? params.model.trim()
-              : "";
-        if (!m) return;
-        requestedModel = m;
-      } else if (method === "session/set_config_option") {
-        const cfgId =
-          typeof params?.configId === "string"
-            ? params.configId.trim().toLowerCase()
-            : typeof params?.id === "string"
-              ? params.id.trim().toLowerCase()
-              : "";
-        if (cfgId !== "model" || typeof params?.value !== "string" || !params.value.trim()) {
-          return;
-        }
-        requestedModel = params.value.trim();
-      }
-      if (!lease.agyPendingModelRequests) lease.agyPendingModelRequests = new Map();
-      const seq = (lease.agyModelSeqCounter ?? 0) + 1;
-      lease.agyModelSeqCounter = seq;
-      lease.agyPendingModelRequests.set(rpcId, {
-        method,
-        seq,
-        ...(sessionId ? { sessionId } : {}),
-        ...(requestedModel ? { requestedModel } : {}),
-      });
-      if (lease.agyPendingModelRequests.size > 64) {
-        const oldest = lease.agyPendingModelRequests.keys().next().value;
-        if (oldest !== undefined) lease.agyPendingModelRequests.delete(oldest);
-      }
-    } catch {
-      // ignore non-json
-    }
+  observeAgyStdinModelRequest(lease: ActiveLease, line: string): string {
+    return this.agy.rewriteOutgoingAgyLine(lease, line);
   }
 
-  inspectAgyStdinPrompt(
-    line: string,
-  ): { prompt: string; model: string; rpcId?: string | number; sessionId?: string } | null {
-    const trimmed = line.trim();
-    if (!trimmed.startsWith("{")) return null;
-    try {
-      const obj = JSON.parse(trimmed) as Record<string, unknown>;
-      if (obj.method !== "session/prompt") return null;
-      const params =
-        obj.params && typeof obj.params === "object"
-          ? (obj.params as Record<string, unknown>)
-          : null;
-      const parts: string[] = [];
-      if (params) {
-        const promptField = params.prompt;
-        if (typeof promptField === "string") {
-          parts.push(promptField);
-        } else if (Array.isArray(promptField)) {
-          for (const item of promptField) {
-            if (typeof item === "string") parts.push(item);
-            else if (item && typeof item === "object") {
-              const it = item as Record<string, unknown>;
-              if (typeof it.text === "string") parts.push(it.text);
-            }
-          }
-        }
-      }
-      const rpcId = typeof obj.id === "string" || typeof obj.id === "number" ? obj.id : undefined;
-      const sessionId = typeof params?.sessionId === "string" ? params.sessionId : undefined;
-      return {
-        prompt: parts.join("\n").trim(),
-        model: typeof params?.model === "string" && params.model.trim() ? params.model.trim() : "",
-        ...optionalFields({ rpcId, sessionId }),
-      };
-    } catch {
-      return null;
-    }
+  inspectAgyStdinPrompt(line: string) {
+    return this.agy.inspectAgyStdinPrompt(line);
   }
 
-  /** P1-06 + P1-13 + P2-13: Scopes Agy updates by sessionId, tracks confirmed ACP model per session, and maps stopReason=cancelled -> interrupted! */
-  observeAgyStdoutLine(lease: ActiveLease, line: string): void {
-    const trimmed = line.trim();
-    if (!trimmed.startsWith("{")) return;
-    let obj: Record<string, unknown>;
-    try {
-      obj = JSON.parse(trimmed) as Record<string, unknown>;
-    } catch {
-      return;
-    }
-    // P1-06 + P1-R2-05: Strictly bind confirmed models ONLY to an explicit non-empty sessionId, guarded by monotonic seq!
-    const rememberAgyModel = (
-      sessionId: string | undefined,
-      modelId: string | undefined,
-      seq?: number,
-    ) => {
-      const sid = typeof sessionId === "string" ? sessionId.trim() : "";
-      const m = typeof modelId === "string" ? modelId.trim() : "";
-      if (!sid || !m) return;
-      if (!lease.agyConfirmedModelSeqBySession) lease.agyConfirmedModelSeqBySession = new Map();
-      const confirmedSeq = lease.agyConfirmedModelSeqBySession.get(sid) ?? 0;
-      if (seq !== undefined) {
-        if (seq < confirmedSeq) {
-          // Late/out-of-order response (e.g. stale session/load arriving after session/set_model or config_option_update): ignore!
-          return;
-        }
-        lease.agyConfirmedModelSeqBySession.set(sid, seq);
-      } else {
-        const nextSeq = Math.max(confirmedSeq, lease.agyModelSeqCounter ?? 0) + 1;
-        lease.agyModelSeqCounter = nextSeq;
-        lease.agyConfirmedModelSeqBySession.set(sid, nextSeq);
-      }
-      if (!lease.agyConfirmedModelBySession) lease.agyConfirmedModelBySession = new Map();
-      lease.agyConfirmedModelBySession.set(sid, m);
-    };
-
-    const extractAgyModelFromResult = (
-      resObj: Record<string, unknown> | null,
-    ): string | undefined => {
-      if (!resObj) return undefined;
-      const modelsObj =
-        resObj.models && typeof resObj.models === "object"
-          ? (resObj.models as Record<string, unknown>)
-          : null;
-      if (typeof modelsObj?.currentModelId === "string" && modelsObj.currentModelId.trim()) {
-        return modelsObj.currentModelId.trim();
-      }
-      if (Array.isArray(resObj.configOptions)) {
-        for (const opt of resObj.configOptions) {
-          if (
-            opt &&
-            typeof opt === "object" &&
-            (opt as Record<string, unknown>).id === "model" &&
-            typeof (opt as Record<string, unknown>).currentValue === "string" &&
-            ((opt as Record<string, unknown>).currentValue as string).trim()
-          ) {
-            return ((opt as Record<string, unknown>).currentValue as string).trim();
-          }
-        }
-      }
-      if (typeof resObj.currentModelId === "string" && resObj.currentModelId.trim()) {
-        return resObj.currentModelId.trim();
-      }
-      if (typeof resObj.modelId === "string" && resObj.modelId.trim()) {
-        return resObj.modelId.trim();
-      }
-      if (typeof resObj.model === "string" && resObj.model.trim()) {
-        return resObj.model.trim();
-      }
-      return undefined;
-    };
-
-    // P1-13 + P1-06 + P1-R2-05: Correlate responses by JSON-RPC id and enforce monotonic sequence order!
-    if (
-      (typeof obj.id === "string" || typeof obj.id === "number") &&
-      ("result" in obj || "error" in obj)
-    ) {
-      const pendingModel = lease.agyPendingModelRequests?.get(obj.id);
-      if (pendingModel) {
-        lease.agyPendingModelRequests?.delete(obj.id);
-        if (!obj.error) {
-          const resObj =
-            obj.result && typeof obj.result === "object"
-              ? (obj.result as Record<string, unknown>)
-              : null;
-          const resolvedSid =
-            (typeof resObj?.sessionId === "string" && resObj.sessionId.trim()) ||
-            pendingModel.sessionId;
-          const confirmed = extractAgyModelFromResult(resObj) || pendingModel.requestedModel;
-          rememberAgyModel(resolvedSid, confirmed, pendingModel.seq);
-        }
-      } else if (!obj.error && obj.result && typeof obj.result === "object") {
-        // Fallback for untracked responses that explicitly carry a sessionId (e.g. session/new response)
-        const resObj = obj.result as Record<string, unknown>;
-        const sid =
-          typeof resObj.sessionId === "string" && resObj.sessionId.trim()
-            ? resObj.sessionId.trim()
-            : undefined;
-        const initModel = extractAgyModelFromResult(resObj);
-        if (sid && initModel) rememberAgyModel(sid, initModel);
-      }
-    }
-
-    const findAgyTurnForSession = (sid: string | undefined): ActiveTurnTracker | undefined => {
-      if (sid) {
-        const mapped = lease.agyActiveTurnsBySession?.get(sid);
-        if (mapped && !mapped.flushed) return mapped;
-        if (lease.activeTurn && !lease.activeTurn.flushed) {
-          if (!lease.activeTurn.agySessionId || lease.activeTurn.agySessionId === sid) {
-            return lease.activeTurn;
-          }
-        }
-        return undefined;
-      }
-      return lease.activeTurn && !lease.activeTurn.flushed ? lease.activeTurn : undefined;
-    };
-
-    if (obj.method === "session/update") {
-      const params =
-        obj.params && typeof obj.params === "object"
-          ? (obj.params as Record<string, unknown>)
-          : null;
-      const updSessionId = typeof params?.sessionId === "string" ? params.sessionId : undefined;
-      const upd =
-        params?.update && typeof params.update === "object"
-          ? (params.update as Record<string, unknown>)
-          : null;
-      if (upd?.sessionUpdate === "config_option_update" && Array.isArray(upd.configOptions)) {
-        for (const opt of upd.configOptions) {
-          if (
-            opt &&
-            typeof opt === "object" &&
-            (opt as Record<string, unknown>).id === "model" &&
-            typeof (opt as Record<string, unknown>).currentValue === "string"
-          ) {
-            rememberAgyModel(updSessionId, (opt as Record<string, unknown>).currentValue as string);
-          }
-        }
-      }
-      const targetTurn = findAgyTurnForSession(updSessionId);
-      if (!targetTurn) {
-        return;
-      }
-      if (upd?.sessionUpdate === "agent_message_chunk") {
-        const content =
-          upd.content && typeof upd.content === "object"
-            ? (upd.content as Record<string, unknown>)
-            : null;
-        if (typeof content?.text === "string") {
-          this.appendLeaseResponse(lease, content.text, undefined, targetTurn);
-        }
-      }
-      // Capture streaming usage updates using unified T3 native ACP semantics (never double-counting cachedWrite or thoughtTokens)
-      const uObj = (upd?.usage ?? upd?.tokenUsage ?? params?.usage) as
-        | Record<string, unknown>
-        | undefined;
-      if (uObj && typeof uObj === "object") {
-        const norm = normalizeAgyAcpUsage(uObj);
-        if (norm.totalTokens > 0 || norm.inputTokens > 0 || norm.outputTokens > 0) {
-          targetTurn.inputTokens = Math.max(targetTurn.inputTokens, norm.inputTokens);
-          targetTurn.outputTokens = Math.max(targetTurn.outputTokens, norm.outputTokens);
-          targetTurn.cachedTokens = Math.max(targetTurn.cachedTokens, norm.cachedTokens);
-          targetTurn.cacheWriteTokens = Math.max(
-            targetTurn.cacheWriteTokens,
-            norm.cacheWriteTokens,
-          );
-          targetTurn.totalTokens = Math.max(
-            targetTurn.totalTokens,
-            Math.max(norm.totalTokens, targetTurn.inputTokens + targetTurn.outputTokens),
-          );
-          if (norm.inputTokens > 0) targetTurn.contextTokens = norm.inputTokens;
-        }
-      }
-      return;
-    }
-
-    if (
-      (typeof obj.id === "string" || typeof obj.id === "number") &&
-      ("result" in obj || "error" in obj)
-    ) {
-      let matchedTurn: ActiveTurnTracker | undefined;
-      if (lease.agyActiveTurnsBySession) {
-        for (const cand of lease.agyActiveTurnsBySession.values()) {
-          if (
-            !cand.flushed &&
-            cand.agyPromptRpcId !== undefined &&
-            cand.agyPromptRpcId === obj.id
-          ) {
-            matchedTurn = cand;
-            break;
-          }
-        }
-      }
-      if (
-        !matchedTurn &&
-        lease.activeTurn &&
-        !lease.activeTurn.flushed &&
-        lease.activeTurn.agyPromptRpcId !== undefined &&
-        lease.activeTurn.agyPromptRpcId === obj.id
-      ) {
-        matchedTurn = lease.activeTurn;
-      }
-      if (matchedTurn) {
-        const resObj =
-          obj.result && typeof obj.result === "object"
-            ? (obj.result as Record<string, unknown>)
-            : null;
-        const usage =
-          resObj?.usage && typeof resObj.usage === "object"
-            ? (resObj.usage as Record<string, unknown>)
-            : null;
-        const norm = usage ? normalizeAgyAcpUsage(usage) : null;
-        const inputTokens =
-          norm && norm.hasExplicitInput ? norm.inputTokens : matchedTurn.inputTokens;
-        const outputTokens =
-          norm && norm.hasExplicitOutput ? norm.outputTokens : matchedTurn.outputTokens;
-        const cachedTokens =
-          norm && norm.hasExplicitCachedRead
-            ? norm.cachedTokens
-            : Math.min(inputTokens, matchedTurn.cachedTokens);
-        const cacheWriteTokens =
-          norm && norm.hasExplicitCachedWrite
-            ? norm.cacheWriteTokens
-            : Math.min(Math.max(0, inputTokens - cachedTokens), matchedTurn.cacheWriteTokens);
-        if (inputTokens > 0) matchedTurn.contextTokens = inputTokens;
-        const computedSum = inputTokens + outputTokens;
-        const hasExplicitFinalCounts = Boolean(
-          norm && (norm.hasExplicitInput || norm.hasExplicitOutput),
-        );
-        const totalTokens =
-          norm && norm.hasExplicitTotal
-            ? Math.max(norm.totalTokens, computedSum)
-            : hasExplicitFinalCounts
-              ? computedSum
-              : computedSum > 0
-                ? computedSum
-                : matchedTurn.totalTokens;
-        // P2-13: Map native ACP stopReason="cancelled" / "canceled" to "interrupted" instead of "ok"!
-        const rawStopReason =
-          typeof resObj?.stopReason === "string" ? resObj.stopReason.trim().toLowerCase() : "";
-        const status: "ok" | "error" | "interrupted" = obj.error
-          ? "error"
-          : rawStopReason === "cancelled" ||
-              rawStopReason === "canceled" ||
-              rawStopReason === "interrupted"
-            ? "interrupted"
-            : rawStopReason === "error" || rawStopReason === "failed"
-              ? "error"
-              : "ok";
-        const finalModel =
-          (typeof resObj?.model === "string" && resObj.model.trim()) ||
-          (matchedTurn.model && matchedTurn.model !== "agy" ? matchedTurn.model : "") ||
-          (matchedTurn.agySessionId
-            ? lease.agyConfirmedModelBySession?.get(matchedTurn.agySessionId)
-            : undefined) ||
-          "agy";
-        this.flushLeaseTurn(
-          lease,
-          status,
-          {
-            model: finalModel,
-            inputTokens,
-            outputTokens,
-            cachedTokens,
-            // P1-06: Always pass explicit cacheWriteTokens (including 0) so flushLeaseTurn never falls back to stale streaming value!
-            cacheWriteTokens,
-            totalTokens,
-          },
-          matchedTurn,
-        );
-      }
-    }
+  observeAgyStdoutLine(lease: ActiveLease, line: string): string | null {
+    return this.agy.observeAndRewriteAgyStdoutLine(lease, line);
   }
 
   observeRunnerEvent(lease: ActiveLease, event: AgentEventPayload): void {

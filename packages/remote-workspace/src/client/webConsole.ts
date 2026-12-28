@@ -9,9 +9,13 @@ import type {
   WorkspaceToolName,
 } from "../protocol/types.ts";
 import { LocalThreadStore } from "./localStore.ts";
-import { RemoteWorkspaceClient, type RemoteThreadSession } from "./remoteClient.ts";
+import {
+  RemoteWorkspaceClient,
+  type RemoteThreadSession,
+  type RemoteClientOptions,
+} from "./remoteClient.ts";
 
-export interface LocalWebConsoleOptions {
+export interface LocalWebConsoleOptions extends Pick<RemoteClientOptions, "pendingLeaseControls"> {
   port?: number;
   serverUrl: string;
   deviceId: string;
@@ -414,6 +418,7 @@ export class LocalWebConsole {
       serverUrl: opts.serverUrl,
       deviceId: opts.deviceId,
       token: opts.token,
+      ...(opts.pendingLeaseControls ? { pendingLeaseControls: opts.pendingLeaseControls } : {}),
       autoReconnect: true,
       onApprovalRequired: (req) => this.handleClientApproval(req),
     });

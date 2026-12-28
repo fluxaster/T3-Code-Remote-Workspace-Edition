@@ -1,6 +1,8 @@
 import { makeVoiceDecoder, hasM4aHeader } from "@t3tools/shared/m4a";
 import { encodeSpeechWav } from "@t3tools/shared/speech";
+import { isUserInteractiveTurnForUsageRefresh } from "@t3tools/shared/remoteWorkspace";
 import {
+  providerTurnSource,
   type ChatAttachment,
   type MessageId,
   type ModelSelection,
@@ -695,13 +697,14 @@ export interface AcpAdapterFlavor {
    * `parked` ones as idle so they are watched for a wake.
    */
   readonly outlivingSubagentsAtWork?: (input: { readonly sessionId: string }) => Effect.Effect<
-    ReadonlyArray<{
-      readonly nativeTaskId: string;
-      readonly childSessionId: string;
-      readonly title: string;
-      readonly prompt: string;
-      readonly parked?: boolean;
-    }>
+    | ReadonlyArray<{
+        readonly nativeTaskId: string;
+        readonly childSessionId: string;
+        readonly title: string;
+        readonly prompt: string;
+        readonly parked?: boolean;
+      }>
+    | undefined
   >;
   /**
    * Polls a local child transcript while active, once with `finalize: true` before idle or exit.
@@ -726,6 +729,7 @@ export interface AcpAdapterFlavor {
   readonly supportsCompaction?: boolean;
   /** Sends `/compact` as a prompt, only to sessions whose advertised commands include `compact`. */
   readonly compactViaAdvertisedCommand?: boolean;
+  readonly requireCompactionEvidence?: boolean;
   /**
    * Native steering: `send` queues a message into the running turn and returns the
    * agent's id for it, which `injectedSteerId` reads from the update that delivers it.
@@ -1822,7 +1826,7 @@ function acpBackendWebSearch(
   }
   const argsText = Object.entries(args ?? {})
     .filter(([, value]) => typeof value === "string" || typeof value === "number")
-    .map(([key, value]) => `${key}: ${value}`)
+    .map(([key, value]) => `${key}: ${String(value)}`)
     .join(", ");
   const query = [
     action?.query,
@@ -1864,7 +1868,7 @@ function trimCitationUrl(raw: string): string {
   }
 }
 
-function providerRequestKind(kind: string | "unknown"): ProviderRequestKind {
+function providerRequestKind(kind: string): ProviderRequestKind {
   switch (kind) {
     case "execute":
       return "command";
@@ -2109,6 +2113,8 @@ interface ActiveAcpTurn {
       }
     | undefined;
   contextUsage: ThreadTokenUsageSnapshot | null;
+  readonly initialUsedTokens: number | undefined;
+  readonly onInteractiveTurnCompleted: AcpSessionRuntime.AcpSessionRuntime["Service"]["onInteractiveTurnCompleted"];
   nativeMetadata: OrchestrationV2ProviderThreadNativeMetadata | null;
   readonly tools: Map<string, AcpToolCallState & { readonly backgroundCommandTaskId?: string }>;
   /** Confirmed T3 MCP tool outputs keyed by `${toolCallId}\0${tool}\0${inputHash}`. */
@@ -3848,6 +3854,50 @@ export const makeAcpAdapter = Effect.fn("makeAcpAdapter")(function* (options: Ac
           const maxTokens = flavor.getModelContextWindow?.(selection, setup);
           return maxTokens === undefined ? usage : { ...usage, maxTokens };
         });
+        const forgetContextUsage = (sessionId: string) =>
+          Ref.update(contextUsageBySessionId, (current) => {
+            const next = new Map(current);
+            next.delete(sessionId);
+            return next;
+          });
+        const hasCompactionDrop = (context: ActiveAcpTurn) =>
+          context.initialUsedTokens !== undefined &&
+          context.contextUsage?.sampledTurnId === context.providerTurnId &&
+          context.contextUsage.usedTokens < context.initialUsedTokens;
+        const clearContextUsage = Effect.fnUntraced(function* (context: ActiveAcpTurn) {
+          context.contextUsage = null;
+          yield* forgetContextUsage(context.nativeThreadId);
+          yield* Ref.update(providerThreadByNativeSessionId, (current) => {
+            const thread = current.get(context.nativeThreadId);
+            return thread
+              ? new Map(current).set(context.nativeThreadId, { ...thread, contextUsage: null })
+              : current;
+          });
+        });
+        const recordContextUsage = Effect.fnUntraced(function* (
+          sessionId: string,
+          reading: ThreadTokenUsageSnapshot,
+          context: ActiveAcpTurn | null | undefined,
+        ) {
+          // An idle usage_update may arrive after turn.terminal. Replays have no live owner.
+          const candidate = context === null ? yield* Ref.get(lastPromptedTurn) : context;
+          const turn = candidate?.nativeThreadId === sessionId ? candidate : undefined;
+          const selection =
+            turn?.input.modelSelection ??
+            (sessionId === (yield* Ref.get(activeSessionId))
+              ? yield* Ref.get(activeSelection)
+              : null);
+          const usage = {
+            ...reading,
+            sampledAt: DateTime.formatIso(yield* DateTime.now),
+            sampledModel: selection?.model,
+            sampledTurnId: turn?.providerTurnId,
+          };
+          yield* Ref.update(contextUsageBySessionId, (current) =>
+            new Map(current).set(sessionId, usage),
+          );
+          if (context && context === turn) context.contextUsage = usage;
+        });
         const publishProviderThreadState = Effect.fnUntraced(function* (
           sessionId: string,
           context: ActiveAcpTurn | null,
@@ -3905,12 +3955,8 @@ export const makeAcpAdapter = Effect.fn("makeAcpAdapter")(function* (options: Ac
             ...previous,
             ...reportedUsage,
           });
-          if (previous !== undefined && Equal.equals(previous, usage)) return;
-          yield* Ref.update(contextUsageBySessionId, (current) =>
-            new Map(current).set(notification.sessionId, usage),
-          );
-          const context = yield* Ref.get(activeTurn);
-          if (context?.nativeThreadId === notification.sessionId) context.contextUsage = usage;
+          const context = live ? yield* Ref.get(activeTurn) : null;
+          yield* recordContextUsage(notification.sessionId, usage, live ? context : undefined);
           if (live) yield* publishProviderThreadState(notification.sessionId, context);
         });
         let scheduleDeferredFinalize: (context: ActiveAcpTurn) => Effect.Effect<void> = () =>
@@ -4471,17 +4517,20 @@ export const makeAcpAdapter = Effect.fn("makeAcpAdapter")(function* (options: Ac
          * unsent text. The permit keeps a flush from landing after the
          * segment's completed snapshot.
          */
-        const emitTextSegment = Effect.fnUntraced(function* (
-          context: ActiveAcpTurn,
-          kind: "user" | "assistant" | "reasoning",
-          completed: boolean,
-          flushOf?: ActiveTextSegment,
-        ) {
-          const segment = textStreamFor(context, kind).current;
-          if (segment === null) return;
-          if (flushOf !== undefined && (segment !== flushOf || !segment.dirty)) return;
-          yield* writeTextSegment(context, kind, segment, completed);
-        }, textEmissionPermit.withPermit);
+        const emitTextSegment = Effect.fnUntraced(
+          function* (
+            context: ActiveAcpTurn,
+            kind: "user" | "assistant" | "reasoning",
+            completed: boolean,
+            flushOf?: ActiveTextSegment,
+          ) {
+            const segment = textStreamFor(context, kind).current;
+            if (segment === null) return;
+            if (flushOf !== undefined && (segment !== flushOf || !segment.dirty)) return;
+            yield* writeTextSegment(context, kind, segment, completed);
+          },
+          (effect) => textEmissionPermit.withPermit(effect),
+        );
 
         const writeTextSegment = Effect.fnUntraced(function* (
           context: ActiveAcpTurn,
@@ -6845,7 +6894,7 @@ export const makeAcpAdapter = Effect.fn("makeAcpAdapter")(function* (options: Ac
               const atWork = yield* flavor.outlivingSubagentsAtWork({
                 sessionId: context.nativeThreadId,
               });
-              for (const child of atWork) {
+              for (const child of atWork ?? []) {
                 if (
                   tracked.has(child.nativeTaskId) ||
                   context.subagentsBySessionId.has(child.childSessionId)
@@ -7271,17 +7320,15 @@ export const makeAcpAdapter = Effect.fn("makeAcpAdapter")(function* (options: Ac
               type: "compaction",
               driver,
               ...(summary === undefined ? {} : { summary }),
-              ...(context.contextUsage?.usedTokens === undefined
+              ...(context.initialUsedTokens === undefined
                 ? {}
-                : { beforeTokenCount: context.contextUsage.usedTokens }),
+                : { beforeTokenCount: context.initialUsedTokens }),
+              ...(status === "completed" && hasCompactionDrop(context)
+                ? { afterTokenCount: context.contextUsage?.usedTokens }
+                : {}),
             };
             if (status === "completed") {
-              context.contextUsage = null;
-              yield* Ref.update(contextUsageBySessionId, (current) => {
-                const updated = new Map(current);
-                updated.delete(context.nativeThreadId);
-                return updated;
-              });
+              if (!hasCompactionDrop(context)) yield* clearContextUsage(context);
               // A completion projected at turn end must not swallow the agent's later real one.
               yield* markSessionCompacted(
                 context.nativeThreadId,
@@ -7324,7 +7371,15 @@ export const makeAcpAdapter = Effect.fn("makeAcpAdapter")(function* (options: Ac
                         ? { isError: true, content: output }
                         : typeof output === "object" && output !== null
                           ? { ...(output as Record<string, unknown>), isError: true }
-                          : { isError: true, content: [{ type: "text", text: String(output) }] };
+                          : {
+                              isError: true,
+                              content: [
+                                {
+                                  type: "text",
+                                  text: typeof output === "string" ? output : String(output),
+                                },
+                              ],
+                            };
               }
               context.blockedInputRecoveryKeys.add(callInputKey);
               context.claimedToolResults.set(callInputKey, output);
@@ -8541,12 +8596,7 @@ export const makeAcpAdapter = Effect.fn("makeAcpAdapter")(function* (options: Ac
             );
             if (stateEvent === undefined) return;
             if (stateEvent._tag === "UsageUpdated") {
-              yield* Ref.update(contextUsageBySessionId, (current) =>
-                new Map(current).set(notification.sessionId, stateEvent.usage),
-              );
-              if (context?.nativeThreadId === notification.sessionId) {
-                context.contextUsage = stateEvent.usage;
-              }
+              yield* recordContextUsage(notification.sessionId, stateEvent.usage, context);
             } else {
               const metadata = yield* Ref.modify(nativeMetadataBySessionId, (current) => {
                 const merged = {
@@ -11467,6 +11517,7 @@ export const makeAcpAdapter = Effect.fn("makeAcpAdapter")(function* (options: Ac
           options?: { readonly unstartedOnly?: boolean },
         ) {
           for (const tool of context.tools.values()) {
+            if (status === "completed" && tool.toolCallId.startsWith("acp-compaction:")) continue;
             if (status === "completed" && context.unawaitedToolCallIds.has(tool.toolCallId)) {
               continue;
             }
@@ -11652,26 +11703,26 @@ export const makeAcpAdapter = Effect.fn("makeAcpAdapter")(function* (options: Ac
           if (settledStatus !== "failed") {
             yield* emitProviderRetry(context, settledStatus);
           }
-          if (
+          const compacted =
             compactsContext &&
-            isCompactCommand(context.input.message) &&
-            settledStatus === "completed"
-          ) {
+            (flavor.requireCompactionEvidence !== true || hasCompactionDrop(context));
+          const compactions = Array.from(context.tools.values()).filter((tool) =>
+            tool.toolCallId.startsWith("acp-compaction:"),
+          );
+          if (settledStatus === "completed") {
+            for (const tool of compactions) {
+              if (tool.status === "completed" || tool.status === "failed") continue;
+              yield* emitTool(context, tool, compacted ? "completed" : "interrupted");
+            }
+          }
+          const implicitCompaction =
+            compacted && settledStatus === "completed" && compactions.length === 0;
+          if (implicitCompaction && isCompactCommand(context.input.message)) {
             yield* markSessionCompacted(context.nativeThreadId);
           }
           const now = yield* DateTime.now;
-          if (
-            compactsContext &&
-            isCompactionMessage(context.input.message) &&
-            settledStatus === "completed" &&
-            !context.tools.keys().some((id) => id.startsWith("acp-compaction:"))
-          ) {
-            context.contextUsage = null;
-            yield* Ref.update(contextUsageBySessionId, (current) => {
-              const updated = new Map(current);
-              updated.delete(context.nativeThreadId);
-              return updated;
-            });
+          if (implicitCompaction && isCompactionMessage(context.input.message)) {
+            if (!hasCompactionDrop(context)) yield* clearContextUsage(context);
             const nativeItemId = `${context.nativeTurnId}:compaction`;
             yield* emitProviderEvent({
               type: "turn_item.updated",
@@ -11690,6 +11741,8 @@ export const makeAcpAdapter = Effect.fn("makeAcpAdapter")(function* (options: Ac
                 driver,
                 status: "completed",
                 title: "Context compacted",
+                beforeTokenCount: context.initialUsedTokens,
+                afterTokenCount: context.contextUsage?.usedTokens,
                 startedAt: context.startedAt,
                 completedAt: now,
                 updatedAt: now,
@@ -11802,6 +11855,16 @@ export const makeAcpAdapter = Effect.fn("makeAcpAdapter")(function* (options: Ac
                   threadDisposition,
                 },
           );
+          const usageLimited = settledStatus === "failed" && failure?.class === "usage_limit";
+          if (
+            context.onInteractiveTurnCompleted &&
+            (settledStatus === "completed" || usageLimited) &&
+            isUserInteractiveTurnForUsageRefresh(
+              providerTurnSource(context.input.message, context.input.appThread, context.input),
+            )
+          ) {
+            yield* context.onInteractiveTurnCompleted(usageLimited);
+          }
           const subagentsRequiringCarryover = [...context.subagents.values()].filter(
             acpSubagentHasPendingBackgroundWork,
           );
@@ -13087,7 +13150,7 @@ export const makeAcpAdapter = Effect.fn("makeAcpAdapter")(function* (options: Ac
                   flavor.outlivingSubagentsAtWork === undefined
                     ? []
                     : yield* flavor.outlivingSubagentsAtWork({ sessionId: requestedSessionId });
-                if (detachedSubagents.every((child) => child.parked === true)) {
+                if (detachedSubagents?.every((child) => child.parked === true)) {
                   yield* runtime.cancel.pipe(
                     Effect.catchCause((cause) =>
                       Effect.logWarning("orchestration-v2.acp-resume-auto-cancel-failed", {
@@ -13111,6 +13174,16 @@ export const makeAcpAdapter = Effect.fn("makeAcpAdapter")(function* (options: Ac
             const rememberedContextUsage = (yield* Ref.get(contextUsageBySessionId)).get(
               requestedSessionId,
             );
+            const priorUsage = rememberedContextUsage ?? turnInput.providerThread.contextUsage;
+            const priorModel =
+              priorUsage?.sampledModel ??
+              turnInput.providerThread.nativeMetadata?.modelSelection?.model;
+            const initialUsage =
+              priorModel && priorModel !== turnInput.modelSelection.model
+                ? null
+                : (priorUsage ?? null);
+            if (rememberedContextUsage && !initialUsage)
+              yield* forgetContextUsage(requestedSessionId);
             const rememberedNativeMetadata = (yield* Ref.get(nativeMetadataBySessionId)).get(
               requestedSessionId,
             );
@@ -13154,7 +13227,9 @@ export const makeAcpAdapter = Effect.fn("makeAcpAdapter")(function* (options: Ac
               assistant: { current: null, nextSegment: 0, closedNamedSegments: new Map() },
               reasoning: { current: null, nextSegment: 0, closedNamedSegments: new Map() },
               closingAssistantSegments: [],
-              contextUsage: rememberedContextUsage ?? turnInput.providerThread.contextUsage ?? null,
+              contextUsage: initialUsage,
+              initialUsedTokens: initialUsage?.usedTokens,
+              onInteractiveTurnCompleted: runtime.onInteractiveTurnCompleted,
               nativeMetadata: initialNativeMetadata,
               tools: new Map(),
               claimedToolResults: new Map(),
@@ -13402,6 +13477,7 @@ export const makeAcpAdapter = Effect.fn("makeAcpAdapter")(function* (options: Ac
             const promptOptions = {
               dispatched: context.promptDispatched,
               released: context.foregroundIdle,
+              stopped: () => context.interrupted || context.finalized,
             };
             context.promptSentAt = yield* Clock.currentTimeMillis;
             if (promptInactivityTimeoutMillis !== undefined) {
@@ -13434,7 +13510,12 @@ export const makeAcpAdapter = Effect.fn("makeAcpAdapter")(function* (options: Ac
                 compactSession === undefined
                   ? sendPromptWhenIdle(
                       context,
-                      () => runtime.prompt({ prompt: promptParts!.prompt }, promptOptions),
+                      () =>
+                        Effect.suspend(() =>
+                          promptOptions.stopped()
+                            ? Effect.succeed({ stopReason: "cancelled" as const })
+                            : runtime.prompt({ prompt: promptParts!.prompt }, promptOptions),
+                        ),
                       superseded,
                     )
                   : Deferred.succeed(context.promptDispatched, undefined).pipe(
@@ -13636,6 +13717,7 @@ export const makeAcpAdapter = Effect.fn("makeAcpAdapter")(function* (options: Ac
                   ) {
                     if (trackedSteer === undefined) {
                       return yield* runtime.prompt(payload, {
+                        stopped: () => context.interrupted || context.finalized,
                         dispatched,
                         released: releasedForSteer,
                       });
@@ -13647,7 +13729,11 @@ export const makeAcpAdapter = Effect.fn("makeAcpAdapter")(function* (options: Ac
                       Effect.forkIn(sessionScope),
                     );
                     return yield* runtime
-                      .prompt(payload, { dispatched: attempt, released: releasedForSteer })
+                      .prompt(payload, {
+                        dispatched: attempt,
+                        released: releasedForSteer,
+                        stopped: () => context.interrupted || context.finalized,
+                      })
                       .pipe(
                         Effect.ensuring(
                           Deferred.isDone(attempt).pipe(
@@ -14551,7 +14637,7 @@ export const makeAcpAdapter = Effect.fn("makeAcpAdapter")(function* (options: Ac
                       } else {
                         // Settled soft interrupts have no prompt to cancel; cancel could kill background subagents.
                         if (!settledSoftInterrupt && (yield* promptStillRunsAfterHold(context))) {
-                          yield* runtime.cancel;
+                          yield* runtime.cancelPrompt?.(context.promptDispatched) ?? runtime.cancel;
                         }
                         if (restartRuntime && flavor.restartRuntimeAfterInterrupt === true) {
                           yield* requireRuntimeRestart;

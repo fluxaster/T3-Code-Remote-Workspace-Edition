@@ -35,6 +35,7 @@ const INITIAL_SUPPORTS_TASK_QUERY_WAIT =
       ? false
       : undefined;
 let leaseRegisteredOnce = false;
+let leaseSupportsTaskQueryWait = INITIAL_SUPPORTS_TASK_QUERY_WAIT;
 /** Per-process random tag so sibling/restarted MCP bridge instances never collide on JSON-RPC ids */
 const BRIDGE_INSTANCE_ID = crypto.randomBytes(4).toString("hex");
 let localCallSeq = 0;
@@ -587,6 +588,7 @@ const SIDE_EFFECT_FILE_TOOLS = new Set<WorkspaceToolName>([
   "workspace_edit_file",
   "workspace_move",
   "workspace_delete",
+  "workspace_mkdir",
 ]);
 
 const taskManager = new McpTaskManager({
@@ -788,22 +790,25 @@ async function handleRequest(req: Record<string, unknown>): Promise<void> {
       try {
         const caps = await invokeHostMcpTasks({ action: "capabilities" }, ctrl.signal);
         if (ctrl.signal.aborted) return;
-        let supportsTaskQueryWait = false;
         if (caps.ok === false) {
-          if (
-            caps.errorCode === "LEASE_STALE" &&
-            !leaseRegisteredOnce &&
-            INITIAL_SUPPORTS_TASK_QUERY_WAIT !== undefined
-          ) {
-            supportsTaskQueryWait = INITIAL_SUPPORTS_TASK_QUERY_WAIT;
-          } else {
+          const coldStart = caps.errorCode === "LEASE_STALE" && !leaseRegisteredOnce;
+          const offline = caps.errorCode === "CLIENT_DISCONNECTED";
+          if (leaseSupportsTaskQueryWait === undefined || (!coldStart && !offline)) {
             sendJson({ jsonrpc: "2.0", id, error: { code: -32603, message: caps.errorMessage } });
             return;
           }
-        } else {
-          supportsTaskQueryWait = caps.supportsTaskQueryWait === true;
+        } else if (leaseSupportsTaskQueryWait === undefined) {
+          if (typeof caps.supportsTaskQueryWait !== "boolean") {
+            sendJson({
+              jsonrpc: "2.0",
+              id,
+              error: { code: -32603, message: "Missing lease task capability snapshot" },
+            });
+            return;
+          }
+          leaseSupportsTaskQueryWait = caps.supportsTaskQueryWait;
         }
-        if (supportsTaskQueryWait) {
+        if (leaseSupportsTaskQueryWait) {
           tools = TOOLS.map((tool) =>
             tool.name === "workspace_task_query"
               ? {

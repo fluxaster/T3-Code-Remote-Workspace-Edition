@@ -166,6 +166,7 @@ interface InFlightLedgerEntry {
 }
 
 interface CompletedLedgerEntry {
+  tool: WorkspaceToolName;
   argsHash: string;
   response: WorkspaceRpcResponse;
   recordedAtMs: number;
@@ -532,6 +533,27 @@ export class LocalWorkspaceBridge {
         errorCode: "LEASE_STALE",
         errorMessage: `Thread ${req.threadId} is not bound or lease is stale on this device`,
         durationMs: Date.now() - started,
+      };
+    }
+
+    // Host-only read of the original ledger. Never run the write, create
+    // an approval prompt, or register a cancellation under the original opId.
+    if (req.tool === "workspace_stat" && typeof req.args.fileReceiptOpId === "string") {
+      const key = `${req.leaseId}:${req.threadId}:${req.args.fileReceiptOpId}`;
+      const receipt = this.completedLedger.get(key);
+      const committed =
+        receipt &&
+        FILE_EDIT_TOOLS.has(receipt.tool) &&
+        receipt.response.ok &&
+        receipt.argsHash === req.args.argsHash;
+      return {
+        type: "ws.rpc.res",
+        rpcId: req.rpcId,
+        opId: req.opId,
+        ok: true,
+        result: committed
+          ? { status: "committed", response: receipt.response }
+          : { status: this.inFlightLedger.has(key) ? "in_flight" : "not_found" },
       };
     }
 
@@ -968,6 +990,7 @@ export class LocalWorkspaceBridge {
     try {
       const response = await promise;
       this.completedLedger.set(ledgerKey, {
+        tool: req.tool,
         argsHash,
         response,
         recordedAtMs: Date.now(),

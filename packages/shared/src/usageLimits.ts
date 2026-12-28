@@ -1,4 +1,5 @@
 import {
+  ANTIGRAVITY_DEFAULT_MODEL,
   type EnvironmentId,
   type ModelSelection,
   type ServerSettings,
@@ -42,13 +43,33 @@ export function claudeScopedWindowId(displayName: string): string {
   return `${SCOPED_WINDOW_PREFIX}${scopeToken(displayName)}`;
 }
 
-/** A model-scoped weekly allowance blocks only its own model; an unknown model is not blocked. */
+function agyPool(id: string) {
+  return /^(gemini|3p)[.-]/i.exec(id)?.[1]?.toLowerCase();
+}
+
 export function windowLimitsModel(
-  window: Pick<ServerProviderUsageWindow, "id">,
+  window: Pick<ServerProviderUsageWindow, "id" | "modelIds" | "providerIds">,
   model: string | null,
+  provider?: Pick<ServerProvider, "driver" | "models">,
 ): boolean {
-  if (!window.id.startsWith(SCOPED_WINDOW_PREFIX)) return true;
-  return model !== null && scopeToken(model).includes(window.id.slice(SCOPED_WINDOW_PREFIX.length));
+  const scope = /^(?:seven_day_|model_)(.+)$/.exec(window.id)?.[1];
+  if (scope && (!model || !scopeToken(model).includes(scope))) return false;
+  if (!model) return !window.modelIds && !window.providerIds;
+  const slug =
+    provider?.driver === "antigravity"
+      ? (provider.models.find((entry) => entry.aliases?.includes(model))?.slug ??
+        (model === ANTIGRAVITY_DEFAULT_MODEL
+          ? provider.models.find((entry) => entry.isDefault)?.slug
+          : undefined) ??
+        model)
+      : model;
+  if (window.modelIds && !window.modelIds.includes(model) && !window.modelIds.includes(slug))
+    return false;
+  if (window.providerIds && !window.providerIds.includes(model.split("/")[0]!)) return false;
+  if (provider?.driver !== "antigravity") return true;
+  const pool = agyPool(window.id);
+  const family = /(?:^|\/)(gemini|claude|gpt)(?:[-_.]|$)/i.exec(slug)?.[1]?.toLowerCase();
+  return !pool || !family || pool === (family === "gemini" ? "gemini" : "3p");
 }
 
 export function exhaustedUsageWindow(
@@ -65,10 +86,7 @@ export function exhaustedUsageWindow(
     (window) =>
       !(hasClaudePlanWindows && window.id === "monthly_spend") &&
       (window.usedPercent ?? 0) >= 100 &&
-      (model == null || window.modelIds === undefined || window.modelIds.includes(model)) &&
-      (model == null ||
-        window.providerIds === undefined ||
-        window.providerIds.includes(model.split("/")[0] ?? "")) &&
+      (model == null || windowLimitsModel(window, model, provider)) &&
       !usageWindowExpired(window, now),
   );
   if (model === undefined) return exhausted[0];
@@ -83,7 +101,8 @@ export function exhaustedUsageWindow(
         // Extra spend is a fallback when the subscription includes rolling allowances.
         const rolling = windows.some(({ id }) => id === "five_hour" || id === "seven_day");
         return limits.find(
-          ({ id }) => !id.startsWith("seven_day_") && !(rolling && id === "monthly_spend"),
+          (window) =>
+            windowLimitsModel(window, null) && !(rolling && window.id === "monthly_spend"),
         );
       }
       case "cursor":
@@ -95,13 +114,13 @@ export function exhaustedUsageWindow(
         return limits.filter(({ id }) => id === "apiPercentUsed" || id === "autoPercentUsed")[1];
       case "antigravity": {
         const requiredPools =
-          windows.some(({ id }) => id.startsWith("gemini-")) &&
-          windows.some(({ id }) => id.startsWith("3p-"))
+          windows.some(({ id }) => agyPool(id) === "gemini") &&
+          windows.some(({ id }) => agyPool(id) === "3p")
             ? 2
             : 1;
         const pools = new Set<string>();
         return limits.find(({ id }) => {
-          const pool = /^(gemini|3p)-/.exec(id)?.[1];
+          const pool = agyPool(id);
           if (!pool) return true;
           pools.add(pool);
           return pools.size === requiredPools;
@@ -112,8 +131,6 @@ export function exhaustedUsageWindow(
     }
   }
   switch (provider?.driver) {
-    case "claudeAgent":
-      return exhausted.find((window) => windowLimitsModel(window, model));
     case "cursor": {
       const api = exhausted.find((window) => window.id === "apiPercentUsed");
       const auto = exhausted.find((window) => window.id === "autoPercentUsed");
@@ -123,20 +140,6 @@ export function exhaustedUsageWindow(
           ? exhausted.find((window) => window.id === "totalPercentUsed")
           : undefined;
       return total ?? (/^(auto|default|grok|composer)/.test(model) ? auto && api : api);
-    }
-    case "antigravity": {
-      // `agy usage` meters Gemini and Claude/GPT ("3p-") models in separate buckets.
-      // A saved default is an alias of the model the instance advertises as its default.
-      const slug = provider.models.find((entry) => entry.aliases?.includes(model))?.slug ?? model;
-      const family = slug.match(/^(gemini|claude|gpt)-/)?.[1];
-      return exhausted.find((window) => {
-        const pool = window.id.match(/^(gemini|3p)-/)?.[1];
-        return (
-          pool === undefined ||
-          family === undefined ||
-          (pool === "gemini") === (family === "gemini")
-        );
-      });
     }
     case "opencode":
       return exhausted.find(
@@ -289,11 +292,9 @@ export function collectExternalUsageLinks(
   return [...links.values()];
 }
 
-function accountKey(
-  driver: ServerProvider["driver"],
-  email: string | undefined,
-  limits?: ServerProviderUsageLimits,
-): string | null {
+function accountKey(report: AccountReport): string | null {
+  const { driver, email, usageLimits: limits } = report;
+  if (report.remoteIdentity) return report.remoteIdentity;
   const normalizedEmail = email?.trim().toLowerCase();
   if (normalizedEmail) return `${driver}:${normalizedEmail}`;
   return limits?.credentialFingerprint
@@ -302,6 +303,7 @@ function accountKey(
 }
 
 interface AccountReport {
+  readonly remoteIdentity?: string | undefined;
   readonly driver: ServerProvider["driver"];
   readonly email?: string | undefined;
   readonly workspaceId?: string | undefined;
@@ -310,6 +312,15 @@ interface AccountReport {
 
 const nativeReport = (provider: ServerProvider): AccountReport => ({
   driver: provider.driver,
+  // A Host profile id is scoped to its remote configuration, even for the default login.
+  remoteIdentity:
+    provider.auth.remoteAccountFingerprint || provider.remoteConfigurationId
+      ? JSON.stringify([
+          provider.driver,
+          provider.remoteConfigurationId ?? provider.auth.endpoint ?? provider.instanceId,
+          provider.auth.remoteAccountFingerprint ?? provider.instanceId,
+        ])
+      : undefined,
   email: provider.auth.email,
   workspaceId: provider.auth.workspaceId,
   usageLimits: provider.usageLimits,
@@ -319,13 +330,13 @@ const nativeReport = (provider: ServerProvider): AccountReport => ({
 function accountKeyResolver(reports: Iterable<AccountReport>) {
   const workspaces = new Map<string, Set<string>>();
   for (const report of reports) {
-    const key = accountKey(report.driver, report.email, report.usageLimits);
+    const key = accountKey(report);
     if (key && report.workspaceId) {
       workspaces.set(key, (workspaces.get(key) ?? new Set()).add(report.workspaceId));
     }
   }
   return (report: AccountReport): string | null => {
-    const key = accountKey(report.driver, report.email, report.usageLimits);
+    const key = accountKey(report);
     if (!key) return null;
     if (report.workspaceId) return `${key}:${report.workspaceId}`;
     const known = workspaces.get(key);
@@ -1131,6 +1142,36 @@ export function hubRoutes(
     account.models ? listed(account) : serving.has(account.driver) || account.driver === driver;
 }
 
+function providerAccountKeys(
+  providers: readonly ServerProvider[],
+  sources: UsageLimitSourceSnapshots,
+) {
+  return accountKeyResolver([
+    ...providers.filter((provider) => provider.enabled).map(nativeReport),
+    ...sources.flatMap((source) => source.accounts),
+  ]);
+}
+
+export function providerLimitsFromReport(
+  report: UsageLimitsReport,
+  provider: ServerProvider,
+  providers: readonly ServerProvider[],
+  sources: UsageLimitSourceSnapshots,
+) {
+  const own = report.accounts.find((account) => account.instanceId === provider.instanceId);
+  if (own) return own.limits;
+  const resolveKey = providerAccountKeys(providers, sources);
+  const key = resolveKey(nativeReport(provider));
+  if (!key) return;
+  const equivalent = new Set(
+    providers
+      .filter((candidate) => candidate.enabled && resolveKey(nativeReport(candidate)) === key)
+      .map((candidate) => candidate.instanceId),
+  );
+  return report.accounts.find((account) => account.instanceId && equivalent.has(account.instanceId))
+    ?.limits;
+}
+
 export function collectProviderUsageLimits(
   instanceId: ProviderInstanceId,
   providers: readonly ServerProvider[],
@@ -1154,10 +1195,7 @@ export function collectProviderUsageLimits(
   if (![...drivers].some((driver) => hasProviderUsageLimits(driver, providers, sources))) {
     return null;
   }
-  const resolveKey = accountKeyResolver([
-    ...providers.filter((provider) => provider.enabled).map(nativeReport),
-    ...sources.flatMap((source) => source.accounts),
-  ]);
+  const resolveKey = providerAccountKeys(providers, sources);
   // Behind a hub, a local login counts only when it is one of the accounts the hub routes to.
   const routedKeys =
     hubs.length > 0

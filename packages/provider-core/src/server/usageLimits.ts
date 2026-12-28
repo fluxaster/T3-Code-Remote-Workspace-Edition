@@ -86,12 +86,16 @@ export const workspaceUsage = new WeakMap<ServerProviderUsageLimits, ServerProvi
 
 export type UsageReport = ServerProvider & { readonly partial?: boolean };
 
+function probeOf(limits: ServerProviderUsageLimits) {
+  const original = probes.get(limits.windows);
+  return original === undefined ? limits : original;
+}
+
 // A probe can confirm a streamed refill without changing any displayed field.
 export function usageProbeTime(provider: ServerProvider, field: "usage" | "workspace" = "usage") {
   const limits = provider.usageLimits;
   if (!limits) return;
-  const original = probes.get(limits.windows);
-  const probe = original === undefined ? limits : original;
+  const probe = probeOf(limits);
   if (!probe) return;
   return field === "workspace"
     ? (retainedWorkspaceTime.get(probe.windows) ?? probe.checkedAt)
@@ -114,9 +118,16 @@ export function usageReports(provider: ServerProvider): UsageReport[] {
   return reports;
 }
 
+export const codexCoreWindows = ["primary", "secondary"] as const;
+const claudeCoreWindows = ["five_hour", "seven_day"] as const;
+
+export type StreamUsageUpdate = ProviderUsageLimitsUpdate & {
+  readonly confirmations?: ReadonlyArray<ServerProviderUsageWindow>;
+};
+
 export function applyUsageLimitsUpdate(input: {
   readonly previous: ServerProviderUsageLimits | undefined;
-  readonly update: ProviderUsageLimitsUpdate;
+  readonly update: StreamUsageUpdate;
   readonly checkedAt: string;
 }): ServerProviderUsageLimits | undefined {
   const { previous, update } = input;
@@ -124,13 +135,29 @@ export function applyUsageLimitsUpdate(input: {
   const now = Date.parse(input.checkedAt);
   const current = previous && usageLimitsAt(previous, now);
   if (update.windows.length === 0) return current;
+  const probe = previous ? probeOf(previous) : null;
   const merged = new Map(current?.windows.map((window) => [window.id, window] as const));
+  const core =
+    update.windows.some(
+      ({ id }) => id === "individual" || codexCoreWindows.some((key) => key === id),
+    ) || codexCoreWindows.some((key) => merged.has(key))
+      ? codexCoreWindows
+      : claudeCoreWindows;
   const pending =
     previous?.unavailable?.reason === "probeFailed"
-      ? new Set(pendingWindows.get(previous) ?? ["five_hour", "seven_day"])
+      ? new Set<string>(pendingWindows.get(previous) ?? core)
       : undefined;
   // Codex repeats unchanged limits on token ticks; avoid allocating snapshots for no-ops.
   let changed = false;
+  // A cached window can confirm availability or fill a gap, never refresh an existing value.
+  for (const window of update.confirmations ?? []) {
+    if (usageWindowExpired(window, now)) continue;
+    if (pending?.delete(window.id)) changed = true;
+    if (!merged.has(window.id)) {
+      merged.set(window.id, window);
+      changed = true;
+    }
+  }
   for (const window of update.windows) {
     if (usageWindowExpired(window, now)) continue;
     const existing = merged.get(window.id);
@@ -144,15 +171,36 @@ export function applyUsageLimitsUpdate(input: {
         ? { windowDurationMins: existing.windowDurationMins }
         : {}),
     };
-    const confirmed = pending?.delete(window.id);
-    if (confirmed || existing === undefined || !usageWindowEquals(existing, next)) {
+    if (existing && codexCoreWindows.some((id) => id === window.id)) {
+      const lastRead = updateTimes.get(existing) ?? probe?.checkedAt;
+      if (lastRead && now < Date.parse(lastRead)) continue;
+      if (existing.resetsAt && next.resetsAt && next.resetsAt < existing.resetsAt) continue;
+      // A lagging counter can still advance below the probe's value in the same period,
+      // and an exhausted probe window without a reset timestamp must not revert until a new period.
+      const samePeriod = existing.resetsAt !== undefined && next.resetsAt === existing.resetsAt;
+      const unresetExhaustedProbe =
+        existing.usedPercent >= 100 &&
+        (existing.resetsAt === undefined ||
+          next.resetsAt === undefined ||
+          next.resetsAt === existing.resetsAt);
+      if (
+        probe?.windows.includes(existing) &&
+        next.usedPercent < existing.usedPercent &&
+        (samePeriod || unresetExhaustedProbe)
+      ) {
+        if (pending?.delete(window.id)) changed = true;
+        continue;
+      }
+    }
+    if (pending?.delete(window.id)) changed = true;
+    if (existing === undefined || !usageWindowEquals(existing, next)) {
       updateTimes.set(next, input.checkedAt);
       merged.set(window.id, next);
       changed = true;
     }
   }
   if (!changed) return current;
-  const hasCorePlanWindows = merged.has("five_hour") && merged.has("seven_day");
+  const hasCorePlanWindows = core.every((id) => merged.has(id));
   const unavailable =
     current === undefined
       ? hasCorePlanWindows
@@ -165,8 +213,7 @@ export function applyUsageLimitsUpdate(input: {
         ? undefined
         : current.unavailable;
   const limits = makeUsageLimits({ checkedAt: input.checkedAt, windows: merged.values() });
-  const probe = previous && probes.get(previous.windows);
-  probes.set(limits.windows, probe === undefined ? (previous ?? null) : probe);
+  probes.set(limits.windows, probe);
   const result = {
     ...limits,
     ...(previous?.resetCredits !== undefined ? { resetCredits: previous.resetCredits } : {}),
@@ -174,10 +221,7 @@ export function applyUsageLimitsUpdate(input: {
     ...(unavailable !== undefined ? { unavailable } : {}),
   };
   if (unavailable?.reason === "probeFailed") {
-    pendingWindows.set(
-      result,
-      pending ?? new Set(["five_hour", "seven_day"].filter((id) => !merged.has(id))),
-    );
+    pendingWindows.set(result, pending ?? new Set(core.filter((id) => !merged.has(id))));
   }
   return result;
 }

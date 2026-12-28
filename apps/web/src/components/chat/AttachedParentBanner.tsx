@@ -207,7 +207,11 @@ export const AttachedParentBanner = memo(function AttachedParentBanner({
   const parent = useAttachedParent(parentRef);
   const parentShell = parent.kind === "live" ? parent.shell : null;
 
-  if (attachedParentThreadId === null || parentRef === null) {
+  if (
+    attachedParentThreadId === null ||
+    parentRef === null ||
+    (currentShell && parentShell && currentShell.projectId !== parentShell.projectId)
+  ) {
     return null;
   }
 

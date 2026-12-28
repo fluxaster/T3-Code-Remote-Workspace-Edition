@@ -83,6 +83,7 @@ import { ThreadDetailsControl } from "./ThreadDetailsControl";
 import { THREAD_DETAILS_PANEL_CHEVRON_CLASS } from "./threadDetailsPanelStyles";
 import { ThreadDetailsSection } from "./ThreadDetailsSection";
 import {
+  collapsedLimitSummary,
   nextPoolReset,
   poolSources,
   resolveAllThreadDetailsProviderLimits,
@@ -145,7 +146,7 @@ export function ThreadDetailsUsage({
     environment?.providers ?? EMPTY_SERVER_PROVIDERS,
     cwd,
   ).filter((provider) => !environment || enabledInProject(environment, provider.instanceId));
-  const subscriptions = environment ? threadSubscriptionProviders(environment) : [];
+  const subscriptions = environment ? threadSubscriptionProviders(environment, true) : [];
   const remoteIds = environment && visibleRemoteUsageIds(environment);
   const providerInstances = environment?.settings?.providerInstances;
   const primaryEnvironmentId = usePrimaryEnvironmentId();
@@ -267,16 +268,8 @@ export function ThreadDetailsUsage({
         key: rowKey,
         reading: limitReading(window, now, showUsed),
       }));
-      // Only native Claude windows use seven_day to distinguish the general allowance.
-      const { driver, accountLabel, provider: groupProvider } = group[0];
-      const weeklyLimits = groupLimits.filter(
-        ({ reading }) =>
-          reading.window.kind === "weekly" &&
-          (accountLabel !== undefined ||
-            driver !== "claudeAgent" ||
-            reading.window.id === "seven_day"),
-      );
-      return { key, group, groupProvider, limits: groupLimits, weeklyLimits };
+      const { provider: groupProvider } = group[0];
+      return { key, group, groupProvider, limits: groupLimits };
     });
     return {
       entry,
@@ -419,26 +412,18 @@ export function ThreadDetailsUsage({
                 />,
               );
             }
-            for (const {
-              key,
-              group,
-              groupProvider,
-              limits: groupLimits,
-              weeklyLimits,
-            } of sectionGroups) {
+            for (const { key, group, groupProvider, limits: groupLimits } of sectionGroups) {
               const { driver, accountLabel, window: first } = group[0];
               const pool = "members" in first ? first : null;
               const label =
                 (driver === groupProvider.driver && !pool && groupProvider.displayName?.trim()) ||
                 (driver ? (providerClients.get(driver)?.label ?? driver) : gt`Usage limits`);
               const count = pool?.columns.length ?? 1;
-              const [weekly] = weeklyLimits;
-              const summary = weekly
-                ? [weekly]
-                : groupLimits.length > 3
-                  ? groupLimits.slice(0, 2)
-                  : groupLimits;
-              const overflow = (weekly ? weeklyLimits : groupLimits).length - summary.length;
+              const { weekly, summary, overflow } = collapsedLimitSummary(
+                groupLimits,
+                groupProvider,
+                entry.isActive ? model : null,
+              );
               const expanded = !(
                 collapsed[key] ?? Boolean(weekly && !(entry.isActive && isRemoteProvider))
               );

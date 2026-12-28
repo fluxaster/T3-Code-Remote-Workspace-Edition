@@ -85,6 +85,11 @@ import {
   type SideEffectRpcOutcomeEntry,
 } from "./serverTypes.ts";
 
+interface FileDispatch extends DispatchedSideEffectRpcEntry {
+  generation?: number;
+  recovered?: WorkspaceRpcResponse;
+}
+
 export interface HostWorkspaceBridgeHost {
   readonly hostId: string;
   readonly adminStore: AdminStore;
@@ -98,7 +103,7 @@ export interface HostWorkspaceBridgeHost {
   readonly mediaOpsInFlight: Map<string, MediaOpInFlightEntry>;
   readonly mediaOpsCompleted: Map<string, MediaOpCompletedEntry>;
   readonly mediaOpsCommitUnknown: Map<string, MediaOpCommitUnknownEntry>;
-  readonly dispatchedSideEffectRpcs: Map<string, DispatchedSideEffectRpcEntry>;
+  readonly dispatchedSideEffectRpcs: Map<string, FileDispatch>;
   activeSyncUploads: number;
   activeSyncDownloads: number;
   getBoundConnection(lease: ActiveLease): ClientConnection | null;
@@ -149,8 +154,39 @@ export interface HostWorkspaceBridgeHost {
   ): Promise<{ tmpPath: string; sizeBytes: number; sha256: string }>;
 }
 
+type TaskCapabilities = Readonly<{
+  supportsSilentTaskQuery: boolean;
+  supportsTaskQueryWait: boolean;
+}>;
+type TaskLease = ActiveLease & { taskCapabilities?: TaskCapabilities };
+
 export class HostWorkspaceBridge {
-  constructor(private readonly host: HostWorkspaceBridgeHost) {}
+  constructor(private readonly host: HostWorkspaceBridgeHost) {
+    if (host.leasesById) {
+      for (const lease of host.leasesById.values()) this.snapshotTaskCapabilities(lease);
+    }
+  }
+
+  private snapshotTaskCapabilities(
+    lease: TaskLease,
+    binding?: ClientConnection,
+  ): TaskCapabilities | undefined {
+    if (lease.taskCapabilities) return lease.taskCapabilities;
+    // The lifecycle binds the original hello capabilities to the session's
+    // launch options at registration. They outlive socket replacement.
+    const session = lease.runner ?? lease.codexProxy ?? lease.claudeProxy ?? lease.agyProxy;
+    const launch = session as
+      | { opts?: { clientCaps?: ClientConnection["capabilities"] } }
+      | undefined;
+    const caps =
+      launch?.opts?.clientCaps ?? (binding ?? this.host.getBoundConnection(lease))?.capabilities;
+    if (!caps) return undefined;
+    lease.taskCapabilities = Object.freeze({
+      supportsSilentTaskQuery: caps.supportsSilentTaskQuery === true,
+      supportsTaskQueryWait: caps.supportsTaskQueryWait === true,
+    });
+    return lease.taskCapabilities;
+  }
 
   async handleClientSyncHttpInner(
     req: http.IncomingMessage,
@@ -883,8 +919,49 @@ export class HostWorkspaceBridge {
           continue;
         }
         if (disp.leaseId === lease.leaseId && disp.opId === opId) {
+          let response = disp.recovered;
+          let status = "unconfirmed";
+          // On the original binding a late response still reaches the normal
+          // RPC handler. Only a new binding needs to consult the client ledger.
+          if (
+            !response &&
+            conn &&
+            conn.deviceId === disp.deviceId &&
+            disp.generation !== lease.leaseGeneration
+          ) {
+            const generation = lease.leaseGeneration;
+            const probe = await this.dispatchInternalWorkspaceRpc(
+              lease,
+              "workspace_stat",
+              { fileReceiptOpId: opId, argsHash: disp.argsHash },
+              { opPrefix: "host_file_receipt", timeoutMs: 5_000 },
+            );
+            const result = probe.result as
+              | { status?: string; response?: WorkspaceRpcResponse }
+              | undefined;
+            if (
+              probe.ok &&
+              !lease.destroyed &&
+              lease.leaseGeneration === generation &&
+              this.host.getBoundConnection(lease) === conn
+            ) {
+              if (result?.status === "in_flight") status = "in_flight";
+              if (
+                result?.status === "committed" &&
+                result.response?.ok &&
+                result.response.opId === opId
+              ) {
+                response = result.response;
+                disp.ts = Date.now();
+                disp.recovered = response;
+              }
+            }
+            response ??= this.host.getFreshSideEffectRpcOutcome(lease.leaseId, opId)?.response;
+          }
           res.writeHead(200, { "content-type": "application/json" });
-          res.end(JSON.stringify({ ok: true, status: "unconfirmed", opId }));
+          res.end(
+            JSON.stringify({ ok: true, status: response ? "committed" : status, opId, response }),
+          );
           return;
         }
       }
@@ -937,15 +1014,26 @@ export class HostWorkspaceBridge {
       lease.lastActivityMs = Date.now();
       const store = (lease.mcpTaskStore ??= new LeaseMcpTaskStore(lease.leaseId));
       const action = typeof body.action === "string" ? body.action : "";
+      const caps = this.snapshotTaskCapabilities(lease);
+      if (store.hasPendingStops() && action !== "cancel")
+        void this.reconcileProcessStops(lease, store);
       if (action === "capabilities") {
-        const conn = this.host.getBoundConnection(lease);
         res.writeHead(200, { "content-type": "application/json" });
+        if (!caps) {
+          res.end(
+            JSON.stringify({
+              ok: false,
+              errorCode: "CLIENT_DISCONNECTED",
+              errorMessage: "No registered client capability snapshot for this lease",
+            }),
+          );
+          return;
+        }
         res.end(
           JSON.stringify({
             ok: true,
             leaseId: lease.leaseId,
-            supportsSilentTaskQuery: Boolean(conn?.capabilities.supportsSilentTaskQuery),
-            supportsTaskQueryWait: conn?.capabilities.supportsTaskQueryWait === true,
+            ...caps,
             capacity: store.checkCapacity(),
           }),
         );
@@ -955,7 +1043,13 @@ export class HostWorkspaceBridge {
         const taskId = typeof body.taskId === "string" ? body.taskId.trim() : "";
         let rec = taskId ? store.getTask(taskId) : null;
         if (rec && rec.status === "working" && !store.isCancelling(taskId)) {
-          await this.pollSingleLeaseWorkingTask(lease, store, rec);
+          if (rec.pollPausedAtMs !== undefined && this.host.getBoundConnection(lease)) {
+            // First live observer joins the lease poller and reconciles all
+            // paused tasks. Parallel gets and the timer share this pass.
+            await store.runPollerOnce(() => this.pollLeaseWorkingTasks(lease));
+          } else {
+            await this.pollSingleLeaseWorkingTask(lease, store, rec);
+          }
           rec = store.getTask(taskId);
         }
         res.writeHead(200, { "content-type": "application/json" });
@@ -965,7 +1059,10 @@ export class HostWorkspaceBridge {
       if (action === "list") {
         // P1-R3-04: Advance working tasks on demand (throttled) and return lightweight summaries without 256KiB outputs (P2-R3-04)!
         if (store.hasWorkingTasks()) {
-          await store.runPollerOnce(() => this.pollLeaseWorkingTasks(lease), 1_000);
+          const resuming =
+            this.host.getBoundConnection(lease) &&
+            store.listWorkingTasks().some((task) => task.pollPausedAtMs !== undefined);
+          await store.runPollerOnce(() => this.pollLeaseWorkingTasks(lease), resuming ? 0 : 1_000);
         }
         res.writeHead(200, { "content-type": "application/json" });
         res.end(JSON.stringify({ ok: true, tasks: store.listTaskSummaries() }));
@@ -1008,6 +1105,7 @@ export class HostWorkspaceBridge {
         // without re-running checkCapacity (which would falsely reject the final active slot)!
         const existing = store.getTask(taskId);
         if (existing) {
+          this.ensureLeaseTaskPoller(lease);
           res.writeHead(200, { "content-type": "application/json" });
           res.end(JSON.stringify({ ok: true, task: existing }));
           return;
@@ -1037,6 +1135,7 @@ export class HostWorkspaceBridge {
             typeof body.ttlMs === "number" && Number.isFinite(body.ttlMs) ? body.ttlMs : 5_400_000,
           ...(typeof body.statusMessage === "string" ? { statusMessage: body.statusMessage } : {}),
         });
+        this.ensureLeaseTaskPoller(lease);
         res.writeHead(200, { "content-type": "application/json" });
         res.end(JSON.stringify({ ok: true, task: rec }));
         return;
@@ -1731,7 +1830,8 @@ export class HostWorkspaceBridge {
         ? body.nativeThreadId
         : undefined;
 
-    const isSideEffectFileOp = SIDE_EFFECT_FILE_TOOLS.has(body.tool);
+    const isSideEffectFileOp =
+      SIDE_EFFECT_FILE_TOOLS.has(body.tool) || body.tool === "workspace_mkdir";
     const isBackgroundExecOp = body.tool === "workspace_exec" && body.args?.background === true;
     const sideEffectArgsHash =
       isSideEffectFileOp || isBackgroundExecOp
@@ -1897,7 +1997,11 @@ export class HostWorkspaceBridge {
         ? taskQueryWaitMs(body.args?.action, body.args?.waitMs)
         : 0;
     // Recheck the live binding even when an MCP caller cached a newer client's schema.
-    if (taskWaitMs > 0 && conn.capabilities.supportsTaskQueryWait !== true) {
+    if (
+      taskWaitMs > 0 &&
+      (!this.snapshotTaskCapabilities(lease)?.supportsTaskQueryWait ||
+        conn.capabilities.supportsTaskQueryWait !== true)
+    ) {
       const unsupported: WorkspaceRpcResponse = {
         type: "ws.rpc.res",
         rpcId: body.opId,
@@ -1939,17 +2043,22 @@ export class HostWorkspaceBridge {
     const activeTurnRef = lease.activeTurn;
     this.host.beginTurnRpc(activeTurnRef, rpcId, rpcStartMs);
     const timeoutMs = this.host.opts.rpcTimeoutMs ?? 300_000;
-    if (isSideEffectFileOp) {
-      const nowMs = Date.now();
-      this.host.dispatchedSideEffectRpcs.set(rpcId, {
-        deviceId: conn.deviceId,
-        leaseId: lease.leaseId,
-        opId: body.opId,
-        tool: body.tool,
-        argsHash: sideEffectArgsHash,
-        ts: nowMs,
-      });
-      this.host.pruneSideEffectRpcCaches(nowMs);
+    // The live RPC owns the metadata even if the bounded late-response
+    // index evicts its entry. Retention starts when the RPC settles.
+    const dispatch: FileDispatch | undefined = isSideEffectFileOp
+      ? {
+          deviceId: conn.deviceId,
+          leaseId: lease.leaseId,
+          opId: body.opId,
+          tool: body.tool,
+          argsHash: sideEffectArgsHash,
+          generation: snapGeneration,
+          ts: Number.POSITIVE_INFINITY,
+        }
+      : undefined;
+    if (dispatch) {
+      this.host.dispatchedSideEffectRpcs.set(rpcId, dispatch);
+      this.host.pruneSideEffectRpcCaches();
     }
     if (isBackgroundExecOp) {
       const store = (lease.mcpTaskStore ??= new LeaseMcpTaskStore(lease.leaseId));
@@ -2048,11 +2157,22 @@ export class HostWorkspaceBridge {
         }
       });
     } finally {
+      if (dispatch) dispatch.ts = Date.now();
       if (taskWaitMs) res.off("close", cancelWaitingRead);
       this.host.endTurnRpc(activeTurnRef, rpcId);
     }
 
     const rpcEndMs = Date.now();
+    if (
+      dispatch &&
+      (rpcRes.outcomeUnconfirmed || rpcRes.ok) &&
+      !this.host.getFreshSideEffectRpcOutcome(lease.leaseId, dispatch.opId, rpcEndMs)
+    ) {
+      if (rpcRes.ok) dispatch.recovered = rpcRes;
+      this.host.dispatchedSideEffectRpcs.delete(rpcId);
+      this.host.dispatchedSideEffectRpcs.set(rpcId, dispatch);
+      this.host.pruneSideEffectRpcCaches(rpcEndMs);
+    }
     const rpcTotalMs = Math.max(0, rpcEndMs - rpcStartMs);
     if (
       rpcRes.ok &&
@@ -2206,6 +2326,18 @@ export class HostWorkspaceBridge {
     reason: string,
     errorCode: WorkspaceRpcResponse["errorCode"] = "EXEC_CANCELLED",
   ): void {
+    // The Host calls this for every disconnect before detaching leases, even
+    // with no transfers. Preserve the binding for custom runners without launch options.
+    if (scope.conn && errorCode === "CLIENT_DISCONNECTED") {
+      for (const lease of this.host.leasesById.values()) {
+        if (
+          lease.boundConnectionId === scope.conn.connectionId &&
+          lease.deviceId === scope.conn.deviceId
+        ) {
+          this.snapshotTaskCapabilities(lease, scope.conn);
+        }
+      }
+    }
     for (const [transferId, entry] of [...this.host.activeMediaOps.entries()]) {
       if (scope.leaseId && entry.leaseId !== scope.leaseId) continue;
       if (scope.opId && entry.opId !== scope.opId) continue;
@@ -2969,7 +3101,7 @@ export class HostWorkspaceBridge {
     store: LeaseMcpTaskStore,
     rec: LeaseMcpTaskRecord,
     initialTotalOutputBytes: number,
-  ): Promise<TaskTail> {
+  ): Promise<TaskTail | undefined> {
     const totalOutputBytes = initialTotalOutputBytes;
     const maxAttempts = 3;
     const permanentCodes = new Set([
@@ -3004,6 +3136,7 @@ export class HostWorkspaceBridge {
       ) {
         return taskTail(tailRes.result as Record<string, unknown>, totalOutputBytes);
       }
+      if (tailRes.errorCode === "CLIENT_DISCONNECTED") return;
       lastCode = tailRes.errorCode ?? "DISCONNECTED";
       lastMessage = tailRes.errorMessage ?? "unavailable";
       if (permanentCodes.has(lastCode)) {
@@ -3045,6 +3178,7 @@ export class HostWorkspaceBridge {
     rec: LeaseMcpTaskRecord,
   ): Promise<void> {
     if (lease.destroyed || rec.status !== "working" || store.isCancelling(rec.taskId)) return;
+    const generation = lease.leaseGeneration;
     const statusRes = await this.dispatchInternalWorkspaceRpc(
       lease,
       "workspace_task_control",
@@ -3053,6 +3187,7 @@ export class HostWorkspaceBridge {
     );
     if (lease.destroyed || rec.status !== "working" || store.isCancelling(rec.taskId)) return;
 
+    if (lease.leaseGeneration !== generation) return;
     if (!statusRes.ok) {
       const code: string = statusRes.errorCode ?? "INTERNAL_ERROR";
       const msg = statusRes.errorMessage ?? `Task status check failed (${code})`;
@@ -3137,6 +3272,7 @@ export class HostWorkspaceBridge {
       typeof r?.totalOutputBytes === "number" ? r.totalOutputBytes : 0;
     const tail = await this.fetchHostTaskTailWithRetry(lease, store, rec, initialTotalOutputBytes);
     if (lease.destroyed || rec.status !== "working" || store.isCancelling(rec.taskId)) return;
+    if (!tail || lease.leaseGeneration !== generation) return;
     const { outputText } = tail;
 
     const exitCode = typeof r?.exitCode === "number" ? r.exitCode : null;
@@ -3215,43 +3351,56 @@ export class HostWorkspaceBridge {
   private async pollLeaseWorkingTasks(lease: ActiveLease): Promise<void> {
     const store = lease.mcpTaskStore;
     if (!store || lease.destroyed) return;
-    const working = store.listWorkingTasks();
-    if (working.length === 0) return;
-    await Promise.all(working.map((rec) => this.pollSingleLeaseWorkingTask(lease, store, rec)));
+    await Promise.all([
+      this.reconcileProcessStops(lease, store),
+      ...store.listWorkingTasks().map((rec) => this.pollSingleLeaseWorkingTask(lease, store, rec)),
+    ]);
+  }
+
+  private async reconcileProcessStops(lease: ActiveLease, store: LeaseMcpTaskStore): Promise<void> {
+    if (lease.destroyed || !store.hasPendingStops() || !this.host.getBoundConnection(lease)) return;
+    await store.reconcileProcessStops(lease.leaseGeneration, (id) => this.killLeaseTask(lease, id));
   }
 
   private async cancelLeaseMcpTask(lease: ActiveLease, store: LeaseMcpTaskStore, taskId: string) {
-    const outcome = await store.cancelTask(taskId, async (rec) => {
-      const killRes = await this.dispatchInternalWorkspaceRpc(
-        lease,
-        "workspace_task_control",
-        { action: "kill", taskId: rec.taskId },
-        { opPrefix: "host_mcptask_kill", timeoutMs: 30_000 },
-      );
-      const kr =
-        killRes.ok &&
-        killRes.result &&
-        typeof killRes.result === "object" &&
-        !Array.isArray(killRes.result)
-          ? (killRes.result as Record<string, unknown>)
-          : null;
-      const clientStatus = typeof kr?.status === "string" ? kr.status : "";
-      const confirmed =
-        killRes.ok &&
-        (clientStatus === "cancelled" ||
-          clientStatus === "timed_out" ||
-          clientStatus === "completed" ||
-          clientStatus === "failed");
-      const detail = confirmed
-        ? ""
-        : (killRes.errorMessage ??
-          (clientStatus ? `client task status is "${clientStatus}"` : "kill not confirmed"));
-      return { confirmed, detail };
-    });
+    const outcome = await store.cancelTask(taskId, (rec) => this.killLeaseTask(lease, rec.taskId));
     if (outcome.ok) {
       lease.lastActivityMs = Date.now();
+      if (!outcome.task.processStopConfirmed) this.ensureLeaseTaskPoller(lease);
     }
     return outcome;
+  }
+
+  private async killLeaseTask(lease: ActiveLease, taskId: string) {
+    const generation = lease.leaseGeneration;
+    const killRes = await this.dispatchInternalWorkspaceRpc(
+      lease,
+      "workspace_task_control",
+      { action: "kill", taskId },
+      { opPrefix: "host_mcptask_kill", timeoutMs: 30_000 },
+    );
+    if (lease.destroyed || generation !== lease.leaseGeneration) {
+      return { confirmed: false, detail: "Lease binding changed during process stop" };
+    }
+    const kr =
+      killRes.ok &&
+      killRes.result &&
+      typeof killRes.result === "object" &&
+      !Array.isArray(killRes.result)
+        ? (killRes.result as Record<string, unknown>)
+        : null;
+    const clientStatus = typeof kr?.status === "string" ? kr.status : "";
+    const confirmed =
+      killRes.ok &&
+      (clientStatus === "cancelled" ||
+        clientStatus === "timed_out" ||
+        clientStatus === "completed" ||
+        clientStatus === "failed");
+    const detail = confirmed
+      ? ""
+      : (killRes.errorMessage ??
+        (clientStatus ? `client task status is "${clientStatus}"` : "kill not confirmed"));
+    return { confirmed, detail };
   }
 }
 

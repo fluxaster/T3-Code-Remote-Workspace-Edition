@@ -9,6 +9,39 @@ import { MAX_TASK_WAIT_MS } from "../protocol/taskQuery.ts";
 
 const MAX_HOST_INSTRUCTIONS_BYTES = 64 * 1024;
 
+export function normalizedInstructions(text: string): string {
+  return text.replace(/\r\n?/g, "\n").trim();
+}
+
+// Only project discovery adds a source heading. The file itself may start with one too.
+function splitProjectInstructions(text: string) {
+  const normalized = normalizedInstructions(text);
+  const title = normalized.match(/^# (?:CLAUDE|AGENTS|GEMINI)\.md(?=\n)/i)?.[0] ?? "";
+  return { title, body: normalized.slice(title.length).trim() };
+}
+
+export function instructionBody(text: string): string {
+  return splitProjectInstructions(text).body;
+}
+
+/** Compare the complete input before applying the prompt budget. Auto-discovered
+ * files may already carry an explicit client truncation marker. */
+export function projectInstructionBlock(project: string, seen: ReadonlySet<string>): string {
+  const { title, body } = splitProjectInstructions(project);
+  if (!body || seen.has(body) || (title && seen.has(normalizedInstructions(project)))) return "";
+  const suffix = "\n... [truncated; use workspace_read_file to inspect full instructions]";
+  if (body.endsWith(suffix)) {
+    const prefix = body.slice(0, -suffix.length);
+    for (const prior of seen) {
+      if (prefix && prior.startsWith(prefix)) return "";
+    }
+  }
+  return project
+    .trim()
+    .slice(0, 12_000)
+    .replace(/[\uD800-\uDBFF]$/, "");
+}
+
 /**
  * Reads an optional host-side global Markdown instruction file for chat sessions.
  * Returns undefined when unset, missing, empty, or unreadable (warns without failing startup).
@@ -113,7 +146,10 @@ export function workspacePrompt(
   }
   const host = options.hostInstructions?.trim();
   if (host) lines.push(host);
-  const project = options.projectInstructions?.trim();
-  if (project) lines.push(`Project instructions:\n${project.slice(0, 12_000)}`);
+  const project = projectInstructionBlock(
+    options.projectInstructions ?? "",
+    new Set(host ? [instructionBody(host)] : []),
+  );
+  if (project) lines.push(`Project instructions:\n${project}`);
   return lines.join("\n");
 }

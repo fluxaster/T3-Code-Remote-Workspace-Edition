@@ -3,7 +3,11 @@ import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
 import { execFileSync, spawn, type ChildProcess } from "node:child_process";
-import { isWindowsProcessMissingError, terminateWindowsTree } from "../windowsProcessTree.ts";
+import {
+  confirmWindowsTreeGone,
+  isWindowsProcessMissingError,
+  terminateWindowsTree,
+} from "../windowsProcessTree.ts";
 import type { ClientCapabilities, ShellKind } from "../protocol/types.ts";
 import { integer, pageBytes } from "../outputBudget.ts";
 import { taskQueryWaitMs, type WorkspaceTaskQueryArgs } from "../protocol/taskQuery.ts";
@@ -51,7 +55,7 @@ export class LocalExecError extends Error {
 interface ResolvedShell {
   kind: Exclude<ShellKind, "auto">;
   executable: string;
-  buildArgs: (command: string) => string[];
+  buildArgs: (command: string, writeScript: (source: string) => string) => string[];
 }
 
 function findExecutableOnPath(names: string[]): string | null {
@@ -145,25 +149,66 @@ function discoverWindowsRipgrep(): string | null {
  * flushes deferred Format-Table/Select-Object output via `| Out-Default` (preventing silent output loss on `exit 0`),
  * AND preserves real native $LASTEXITCODE and PowerShell $? failures!
  */
-function buildPowerShellEncodedArgs(command: string): string[] {
-  const script = [
-    "[Console]::OutputEncoding = [System.Text.UTF8Encoding]::new($false)",
-    "$OutputEncoding = [System.Text.UTF8Encoding]::new($false)",
+function buildPowerShellArgs(
+  this: ResolvedShell,
+  command: string,
+  writeScript: (source: string) => string,
+): string[] {
+  const args = ["-NoProfile", "-NonInteractive", "-OutputFormat", "Text"];
+  const fileArgs = [...args, "-ExecutionPolicy", "Bypass", "-File"];
+  // CLM cannot set Console.OutputEncoding. Reuse the current launch argument after
+  // chcp so the new process initializes with UTF-8, without embedding another script.
+  const body = [
+    "if ($env:T3_PS_UTF8_REEXEC -eq '1') {",
+    "  Remove-Item Env:T3_PS_UTF8_REEXEC -ErrorAction Stop",
+    "  if ($ExecutionContext.SessionState.LanguageMode -eq 'FullLanguage') { $ExecutionContext.SessionState.LanguageMode = 'ConstrainedLanguage' }",
+    "} elseif ($ExecutionContext.SessionState.LanguageMode -ne 'FullLanguage' -and [Console]::OutputEncoding.CodePage -ne 65001) {",
+    "  try {",
+    "    $ProgressPreference = 'SilentlyContinue'",
+    '    & "$env:SystemRoot\\System32\\chcp.com" 65001 | Out-Null',
+    "    if ($LASTEXITCODE -ne 0) { throw 'chcp 65001 failed' }",
+    "    $__t3_self = (Get-Process -Id $PID -ErrorAction Stop).Path",
+    "    if ($PSCommandPath) {",
+    `      $__t3_args = '${fileArgs.join(" ")} "' + $PSCommandPath + '"'`,
+    "    } elseif ([Environment]::CommandLine -match '-EncodedCommand\\s+([A-Za-z0-9+/=]+)\\s*$') {",
+    `      $__t3_args = '${args.join(" ")} -EncodedCommand ' + $Matches[1]`,
+    "    } else { throw 'Missing PowerShell launch argument' }",
+    "    $env:T3_PS_UTF8_REEXEC = '1'",
+    "    $__t3_proc = Start-Process -FilePath $__t3_self -ArgumentList $__t3_args -NoNewWindow -Wait -PassThru -ErrorAction Stop",
+    "    if ($null -eq $__t3_proc -or $__t3_proc.ExitCode -isnot [int]) { throw 'Missing PowerShell exit code' }",
+    "    exit $__t3_proc.ExitCode",
+    '  } catch { Write-Output "PowerShell UTF-8 restart failed: $_"; exit 1 }',
+    "}",
+    "if ($ExecutionContext.SessionState.LanguageMode -eq 'FullLanguage') {",
+    "  try {",
+    "    [Console]::OutputEncoding = [System.Text.UTF8Encoding]::new($false)",
+    "    $OutputEncoding = [Console]::OutputEncoding",
+    '  } catch { & "$env:SystemRoot\\System32\\chcp.com" 65001 2>$null | Out-Null }',
+    "  if ($PSStyle) { $PSStyle.OutputRendering = 'PlainText' }",
+    "} else {",
+    "  try { $OutputEncoding = [System.Text.Encoding]::UTF8 } catch {}",
+    '  & "$env:SystemRoot\\System32\\chcp.com" 65001 2>$null | Out-Null',
+    "}",
     "$ProgressPreference = 'SilentlyContinue'",
-    "if ($PSStyle) { $PSStyle.OutputRendering = 'PlainText' }",
     "$global:LASTEXITCODE = 0",
     "$script:__t3_ok = $true",
     "$script:__t3_code = 0",
     "& {",
+    "try {",
     command,
     "$script:__t3_ok = $?",
+    "} finally {",
     "$script:__t3_code = $global:LASTEXITCODE",
+    "}",
     "} | Out-Default",
     "if ($null -ne $script:__t3_code -and $script:__t3_code -ne 0) { exit $script:__t3_code }",
     "if (-not $script:__t3_ok) { exit 1 }",
   ].join("\n");
-  const encoded = Buffer.from(script, "utf16le").toString("base64");
-  return ["-NoProfile", "-NonInteractive", "-OutputFormat", "Text", "-EncodedCommand", encoded];
+  // Only argv[0] may need quotes. JS lengths count UTF-16 code units just like CreateProcessW.
+  const encoded = [...args, "-EncodedCommand", Buffer.from(body, "utf16le").toString("base64")];
+  const executable = /[ \t]/.test(this.executable) ? '"' + this.executable + '"' : this.executable;
+  if ([executable, ...encoded].join(" ").length + 1 <= 24_000) return encoded;
+  return [...fileArgs, writeScript(body)];
 }
 
 export function detectLocalShells(): {
@@ -181,7 +226,7 @@ export function detectLocalShells(): {
       shells.set("pwsh", {
         kind: "pwsh",
         executable: pwsh,
-        buildArgs: buildPowerShellEncodedArgs,
+        buildArgs: buildPowerShellArgs,
       });
     }
 
@@ -193,7 +238,7 @@ export function detectLocalShells(): {
       shells.set("powershell", {
         kind: "powershell",
         executable: powershell,
-        buildArgs: buildPowerShellEncodedArgs,
+        buildArgs: buildPowerShellArgs,
       });
     }
 
@@ -297,8 +342,16 @@ async function killProcessTreeAsync(
       try {
         await terminateWindowsTree(pid, 10_000, expectedIdentity);
       } catch (err: unknown) {
-        const msg = err instanceof Error ? err.message : String(err);
-        if (!isWindowsProcessMissingError(err)) {
+        if (isWindowsProcessMissingError(err)) {
+          // Parent already exited before taskkill ran; verify no descendants remain alive!
+          try {
+            await confirmWindowsTreeGone(pid, 5_000, true);
+          } catch (confirmErr: unknown) {
+            const cmsg = confirmErr instanceof Error ? confirmErr.message : String(confirmErr);
+            diagnostic = `Parent exited while descendants may remain alive: ${cmsg}`.slice(0, 300);
+          }
+        } else {
+          const msg = err instanceof Error ? err.message : String(err);
           diagnostic = msg.slice(0, 300);
         }
       }
@@ -322,7 +375,7 @@ async function killProcessTreeAsync(
   }
   let timer: NodeJS.Timeout | undefined;
   try {
-    const exited = await Promise.race([
+    const childExited = await Promise.race([
       donePromise.then(() => true),
       new Promise<boolean>((resolve) => {
         timer = setTimeout(
@@ -331,6 +384,8 @@ async function killProcessTreeAsync(
         );
       }),
     ]);
+    // Never claim full-tree cancellation succeeded when tree kill or descendant verification failed!
+    const exited = diagnostic ? false : childExited;
     return { exited, ...(diagnostic ? { diagnostic } : {}) };
   } finally {
     if (timer) clearTimeout(timer);
@@ -520,6 +575,9 @@ export class LocalExecManager {
     env.PYTHONIOENCODING = "utf-8";
     env.LANG = env.LANG ?? "C.UTF-8";
     delete env.T3_REMOTE_HOST_TOKEN;
+    for (const key of Object.keys(env)) {
+      if (key.toUpperCase() === "T3_PS_UTF8_REEXEC") delete env[key];
+    }
     return env;
   }
 
@@ -546,10 +604,35 @@ export class LocalExecManager {
     });
 
     const spawnCmd = useDirectArgv ? input.argv![0]! : shell!.executable;
-    const spawnArgs = useDirectArgv ? input.argv!.slice(1) : shell!.buildArgs(input.command);
+    let scriptPath: string | undefined;
+    const writeScript = (script: string) => {
+      const target = path.join(os.tmpdir(), `t3-exec-${crypto.randomUUID()}.ps1`);
+      const fd = fs.openSync(target, "wx", 0o600);
+      scriptPath = target;
+      try {
+        fs.writeFileSync(fd, "\ufeff" + script, "utf8");
+      } finally {
+        fs.closeSync(fd);
+      }
+      return target;
+    };
+    const removeScript = async () => {
+      if (scriptPath === undefined) return;
+      for (let delay = 25; ; delay *= 2) {
+        try {
+          await fs.promises.rm(scriptPath, { force: true });
+          return;
+        } catch (error) {
+          const code = (error as NodeJS.ErrnoException).code;
+          if (delay > 400 || (code !== "EBUSY" && code !== "EPERM")) throw error;
+          await new Promise((resolve) => setTimeout(resolve, delay));
+        }
+      }
+    };
 
     let child: ChildProcess;
     try {
+      const spawnArgs = shell ? shell.buildArgs(input.command, writeScript) : input.argv!.slice(1);
       child = spawn(spawnCmd, spawnArgs, {
         cwd: resolvedCwd.nativePath,
         env: this.buildSafeEnv(),
@@ -558,6 +641,7 @@ export class LocalExecManager {
         detached: process.platform !== "win32",
       });
     } catch (spawnErr: unknown) {
+      await removeScript();
       throw new LocalExecError(
         "INTERNAL_ERROR",
         `Failed to spawn "${spawnCmd}": ${spawnErr instanceof Error ? spawnErr.message : String(spawnErr)}`,
@@ -613,8 +697,9 @@ export class LocalExecManager {
         checkpointTimer.unref();
       }
     };
-    const finish = (code: number | null) => {
+    const finish = async (code: number | null) => {
       if (record.child !== child) return;
+      child.off("close", finish);
       if (timeoutTimer) clearTimeout(timeoutTimer);
       child.stdout?.off("data", appendChunk);
       child.stderr?.off("data", appendChunk);
@@ -623,9 +708,19 @@ export class LocalExecManager {
       record.exitCode = code;
       if (record.spawnError || record.pipeError) record.status = "failed";
       else if (record.status === "running") record.status = code === 0 ? "completed" : "failed";
-      else if (isActiveTaskStatus(record.status))
+      else if (record.status !== "cancelling" && isActiveTaskStatus(record.status)) {
         record.status = record.timedOut ? "timed_out" : "cancelled";
-      record.finishedAtMs = Date.now();
+      }
+      if (record.status !== "cancelling") {
+        record.finishedAtMs = Date.now();
+      }
+      // Retire the child before yielding to cleanup. A timeout during a
+      // sharing violation must not target the PID of a process that exited.
+      try {
+        if (scriptPath) await removeScript();
+      } catch (error) {
+        degrade(record, "remove PowerShell script", error);
+      }
       flush();
       this.waiters.notify(record);
       try {

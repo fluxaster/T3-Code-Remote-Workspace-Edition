@@ -46,7 +46,8 @@ import { Popover, PopoverPopup, PopoverTrigger } from "../ui/popover";
 import { SharedTooltipTrigger } from "../ui/shared-tooltip";
 import { Spinner } from "../ui/spinner";
 import { toastManager } from "../ui/toast";
-import { AttachedStatusDot, resolveAttachedChildStatus } from "./AttachedParentBanner";
+import { AttachedStatusDot } from "./AttachedParentBanner";
+import { resolveAttachedChildStatus } from "@t3tools/client-runtime/state/attached-threads";
 import type { TimelineRowSharedState } from "./timelineRowContext";
 
 type DeliveryMode = "insert" | "send";

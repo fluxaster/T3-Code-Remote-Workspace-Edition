@@ -12,6 +12,7 @@ import * as ProviderHost from "@t3tools/provider-core/server/ProviderHost";
 import type { ManagedServerProvider, UsageAccount } from "@t3tools/provider-core/server/snapshot";
 import {
   applyUsageLimitsUpdate,
+  codexCoreWindows,
   matchesUsageFailure,
   usageProbeTime,
 } from "@t3tools/provider-core/server/usageLimits";
@@ -23,6 +24,7 @@ import {
 } from "@t3tools/shared/remoteWorkspace";
 import { usageWindowExpired } from "@t3tools/shared/usageLimits";
 import * as Clock from "effect/Clock";
+import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
 import * as Path from "effect/Path";
@@ -58,6 +60,7 @@ interface RemoteUsageBinding {
   >;
   readonly snapshot: ManagedServerProvider;
   readonly usageAccess: Effect.Effect<boolean>;
+  readonly onAccessRevoked?: Effect.Effect<void>;
 }
 
 function hasWindows(limits: ServerProviderUsageLimits | undefined, now: number) {
@@ -69,6 +72,15 @@ function hasWindows(limits: ServerProviderUsageLimits | undefined, now: number) 
   );
 }
 
+export function matchesRemoteUsageAccount(
+  current: ServerProvider["auth"],
+  source: UsageAccount | undefined,
+) {
+  if (!source || current.status === "unauthenticated") return false;
+  const identity = remoteUsageAccount(current);
+  return remoteUsageAccount(source).every((value, index) => value === identity[index]);
+}
+
 export function createRemoteUsage(fingerprint: (value: string) => string) {
   const writers = new Map<string, { readonly lock: Semaphore.Semaphore; readonly owner: symbol }>();
 
@@ -78,6 +90,7 @@ export function createRemoteUsage(fingerprint: (value: string) => string) {
     config,
     snapshot,
     usageAccess,
+    onAccessRevoked,
   }: RemoteUsageBinding) {
     const host = yield* ProviderHost.ProviderHost;
     const fs = yield* FileSystem.FileSystem;
@@ -139,12 +152,23 @@ export function createRemoteUsage(fingerprint: (value: string) => string) {
           }
         : undefined;
     function emptyCooldown(identity: string | undefined) {
-      return { identity, retryAfter: 0, freshUntil: 0, sessionAt: -Infinity, weekAt: -Infinity };
+      return {
+        identity,
+        changed: Deferred.makeUnsafe<void>(),
+        retryAfter: 0,
+        freshUntil: 0,
+        sessionAt: -Infinity,
+        weekAt: -Infinity,
+      };
     }
     let cooldown = emptyCooldown(undefined);
+    function resetCooldown(identity: string | undefined) {
+      Deferred.doneUnsafe(cooldown.changed, Effect.void);
+      cooldown = emptyCooldown(identity);
+    }
     function reconcile(auth: ServerProvider["auth"]) {
       const identity = identityOf(auth);
-      if (cooldown.identity !== identity) cooldown = emptyCooldown(identity);
+      if (cooldown.identity !== identity) resetCooldown(identity);
       if (identity && identity !== saved?.identity) saved = undefined;
       return cooldown;
     }
@@ -184,7 +208,7 @@ export function createRemoteUsage(fingerprint: (value: string) => string) {
         const { auth, usageLimits } = yield* snapshot.getSnapshot;
         if (usageLimits?.unavailable?.failure?.origin === "authChanged") {
           saved = undefined;
-          cooldown = emptyCooldown(undefined);
+          resetCooldown(undefined);
           yield* fs.remove(filePath, { force: true });
           return;
         }
@@ -244,12 +268,13 @@ export function createRemoteUsage(fingerprint: (value: string) => string) {
       "RemoteUsage.applyUsageLimits",
     )(function* (update) {
       if (!current() || !(yield* usageAccess)) return;
-      const markers = reconcile((yield* snapshot.getSnapshot).auth);
+      const { auth } = yield* snapshot.getSnapshot;
+      const markers = reconcile(auth);
       const origin = update.sourceAccount ? identityOf(update.sourceAccount) : undefined;
       if (
-        driver === "claudeAgent" &&
+        (driver === "claudeAgent" || driver === "codex") &&
         !update.needsUsageAccess &&
-        (!origin || origin !== markers.identity)
+        !matchesRemoteUsageAccount(auth, update.sourceAccount)
       )
         return;
       yield* snapshot.applyUsageLimits(update);
@@ -257,25 +282,33 @@ export function createRemoteUsage(fingerprint: (value: string) => string) {
       // A sparse rate-limit event advances checkedAt for the whole display, even for an old week.
       const at = Date.parse(update.checkedAt);
       for (const window of update.windows) {
-        if (window.id === "five_hour") markers.sessionAt = at;
-        if (window.id === "seven_day") markers.weekAt = at;
+        if (window.id === "five_hour" || window.id === codexCoreWindows[0]) markers.sessionAt = at;
+        if (window.id === "seven_day" || window.id === codexCoreWindows[1]) markers.weekAt = at;
       }
       const completeAt = update.complete ? at : Math.min(markers.sessionAt, markers.weekAt);
       markers.freshUntil = Math.max(markers.freshUntil, completeAt + POST_TURN_COOLDOWN_MS);
       const limits = (yield* snapshot.getSnapshot).usageLimits;
       if (!limits || limits === saved?.limits) return;
-      yield* save(driver === "claudeAgent" ? origin : markers.identity);
+      yield* save(origin ?? markers.identity);
     });
     const refreshUsage: NonNullable<ManagedServerProvider["refreshUsage"]> = Effect.fn(
       "RemoteUsage.refresh",
     )(function* (options) {
-      if (!current() || !(yield* usageAccess)) return;
+      if (!current()) return;
+      if (!(yield* usageAccess)) {
+        resetCooldown(undefined);
+        saved = undefined;
+        if (onAccessRevoked) yield* onAccessRevoked;
+        return;
+      }
       if (options?.recoverFromFailedAt) {
         const { usageLimits } = yield* getSnapshot;
         if (!options.fresh || !matchesUsageFailure(usageLimits, options.recoverFromFailedAt))
           return;
       }
-      yield* read(options);
+      const before = reconcile((yield* snapshot.getSnapshot).auth);
+      yield* read(options).pipe(Effect.raceFirst(Deferred.await(before.changed)));
+      if (before !== cooldown || !current()) return;
       const now = yield* Clock.currentTimeMillis;
       const { auth, usageLimits } = yield* snapshot.getSnapshot;
       const markers = reconcile(auth);

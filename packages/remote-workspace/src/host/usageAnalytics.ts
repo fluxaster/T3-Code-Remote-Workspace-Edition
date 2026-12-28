@@ -100,8 +100,8 @@ export function pricedUsage(row: UsageRecord) {
     effectiveTokensPerSec: turnRate(row),
     ...structuredClone(row),
     priced: price.priced,
-    pricingSource: row.pricingSource ?? price.pricingSource,
-    rateVersion: row.rateVersion ?? price.rateVersion,
+    pricingSource: price.pricingSource,
+    rateVersion: price.rateVersion,
     costUsd: Math.round(price.totalCostUsd * 1e6) / 1e6,
     savedCostUsd: Math.round(price.savedCostUsd * 1e6) / 1e6,
   };
@@ -139,8 +139,10 @@ export class Throughput {
   add(row: UsageRecord, output = row.outputTokens): void {
     if (!measured(row)) return;
     const duration = effectiveMs(row.durationMs, row.toolRpcWallMs);
-    this.output += output;
-    this.effective += duration;
+    if (duration > 0) {
+      this.output += output;
+      this.effective += duration;
+    }
     if (output > 0) {
       this.wall += row.durationMs;
       this.wallOutput += output;
@@ -331,6 +333,7 @@ export function buildUsageAnalytics(
   allRecords: readonly UsageRecord[],
 ) {
   const selected: UsageRecord[] = [];
+  const activeDays = new Set<string>();
   const steps: ModelStep[] = [];
   const throughput = new Throughput();
   const shiftMs = -win.tzOffsetMin * 60_000;
@@ -516,6 +519,7 @@ export function buildUsageAnalytics(
   let winSavedCostUsd = 0;
   let winGrossCostUsd = 0;
   let winUnpricedRequests = 0;
+  let partiallyPricedRequests = 0;
 
   let prevTokens = 0;
   let prevCostUsd = 0;
@@ -563,6 +567,7 @@ export function buildUsageAnalytics(
 
     if (tsMs < win.startMs || tsMs >= win.endMs) continue;
 
+    activeDays.add(fmtLocalDay(tsMs));
     selected.push(u);
     throughput.add(u);
     for (const step of u.stepSamples ?? []) steps.push(step);
@@ -581,10 +586,8 @@ export function buildUsageAnalytics(
     winCostUsd += priced.totalCostUsd;
     winSavedCostUsd += priced.savedCostUsd;
     winGrossCostUsd += priced.grossCostUsd;
-    if (!priced.priced) {
-      winUnpricedRequests += 1;
-      if (u.model) unpricedSet.add(u.model);
-    }
+    if (priced.pricingSource === "partial") partiallyPricedRequests++;
+    if (!priced.priced) winUnpricedRequests++;
 
     const isErr = u.status === "error";
     const isOk = u.status === "ok";
@@ -758,7 +761,7 @@ export function buildUsageAnalytics(
       byModel.set(modelKey, group);
       totalsByModel.set(modelKey, (totalsByModel.get(modelKey) ?? 0) + part.outputTokens);
 
-      const rateVersion = u.rateVersion ?? price.rateVersion;
+      const rateVersion = price.rateVersion;
       const tariffKey = `${modelKey}:${price.longContext ? "long" : "std"}:${rateVersion}`;
       const tariff = tariffs.get(tariffKey) ?? {
         engine: u.engine,
@@ -938,6 +941,7 @@ export function buildUsageAnalytics(
       tokDelta,
       costDelta,
       unpricedRequests: winUnpricedRequests,
+      partiallyPricedRequests,
       unpricedModels: [...unpricedSet].sort(),
       okRequests: winOk,
       errorRequests: winError,
@@ -955,7 +959,7 @@ export function buildUsageAnalytics(
       p50DurationMs: pct(0.5),
       p95DurationMs: pct(0.95),
       avgTokensPerRequest,
-      activeDaysCount: dailySeries.filter((d) => d.requests > 0).length,
+      activeDaysCount: activeDays.size,
       globalQuota: globalQuota,
     },
     cacheOverview: {

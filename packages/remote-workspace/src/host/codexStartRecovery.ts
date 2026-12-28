@@ -11,16 +11,34 @@ export function hasCodexWork(turn?: {
   return Boolean(turn && (turn.totalTokens > 0 || turn.codexHasActualWorkEvidence));
 }
 
+type Submission = "not_submitted" | "submitted" | "outcome_unconfirmed";
+
+/** Keep the same evidence on the local error and its JSON-RPC data payload. */
+export function codexRpcFailure(error: unknown, submission: Submission) {
+  const cause = error as { code?: unknown; message?: unknown } | null;
+  const data = { submission, outcomeUnconfirmed: submission === "outcome_unconfirmed" };
+  return {
+    code: typeof cause?.code === "number" ? cause.code : -32000,
+    message: typeof cause?.message === "string" ? cause.message : String(error),
+    ...data,
+    data,
+  };
+}
+
 export function codexOutcomeUnconfirmed(error: unknown): boolean {
   if (!error || typeof error !== "object") return false;
   const failure = error as {
+    submission?: Submission;
     outcomeUnconfirmed?: boolean;
-    data?: { outcomeUnconfirmed?: boolean };
+    data?: { submission?: Submission; outcomeUnconfirmed?: boolean };
     code?: string | number;
     message?: string;
   };
   if (typeof failure.outcomeUnconfirmed === "boolean") return failure.outcomeUnconfirmed;
   if (typeof failure.data?.outcomeUnconfirmed === "boolean") return failure.data.outcomeUnconfirmed;
+  const submission = failure.submission ?? failure.data?.submission;
+  if (submission === "not_submitted" || submission === "submitted") return false;
+  if (submission === "outcome_unconfirmed") return true;
   if (typeof failure.code === "number" && failure.code <= -32600 && failure.code >= -32602)
     return false;
   return (

@@ -306,9 +306,8 @@ export function createRemoteClaudeSpawnProcess(input: {
           await input.onAccountConfirmed(claudeSessionAccount(opened));
           if (killed || exited) return;
         }
-        const effectiveWindow = parseAutoCompactWindow(
-          opened.effectiveAutoCompactWindow ?? autoCompactWindow,
-        );
+        // The client can recompute its request from settings. Only the Host owns this override.
+        const effectiveWindow = parseAutoCompactWindow(opened.effectiveAutoCompactWindow);
         input.onCompactWindow?.(effectiveWindow === null ? undefined : String(effectiveWindow));
         subscriptions.push(
           opened.onStdoutLine((line) => {

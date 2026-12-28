@@ -43,6 +43,7 @@ import {
   readAntigravityExecutedModel,
   readAntigravityPendingReply,
   readAntigravityPromptBackgroundActivity,
+  readRemoteAntigravityChildrenAtWork,
   readAntigravitySubagentTranscript,
 } from "../../provider/acp/AntigravityChildWork.ts";
 import { readAntigravityClientTextFile } from "../../provider/acp/AntigravityClientFiles.ts";
@@ -80,6 +81,7 @@ import {
 } from "@t3tools/provider-acp/server/adapter";
 
 import { AntigravityProviderCapabilities } from "../../provider/acp/AntigravityConfig.ts";
+import type { AntigravitySessionAccount } from "../../provider/AntigravityProvider.ts";
 
 const ANTIGRAVITY_IDLE_TIMEOUT_MS = 30 * 60_000;
 const ANTIGRAVITY_PROVIDER = ProviderDriverKind.make("antigravity");
@@ -100,6 +102,7 @@ export type AntigravityAdapterRuntimeInput = Omit<
 > & {
   readonly processEnvironment?: NodeJS.ProcessEnv;
   readonly profileMcpLogFile?: string;
+  readonly onRemoteAccount?: (account: AntigravitySessionAccount) => void;
 };
 
 // A child transcript can still encode the thinking level in the model ID.
@@ -126,6 +129,7 @@ function subagentModelSelection(
 }
 
 export interface AntigravityAdapterOptions {
+  readonly isRemote?: boolean;
   readonly instanceId: ProviderInstanceId;
   readonly selfInvocation: SelfInvocation;
   readonly makeRuntime: (
@@ -142,7 +146,11 @@ export interface AntigravityAdapterOptions {
   readonly onSessionStarted?: (
     started: AcpSessionRuntime.AcpSessionRuntimeStartResult,
     cwd: string,
-    session?: { readonly resumed: boolean },
+    session?: { readonly resumed: boolean; readonly account?: AntigravitySessionAccount },
+  ) => Effect.Effect<void>;
+  readonly onAccountTurnCompleted?: (
+    account: AntigravitySessionAccount,
+    isUsageLimit: boolean,
   ) => Effect.Effect<void>;
   readonly onSessionEvent?: AcpAdapterFlavor["onSessionEvent"];
   readonly nativeLogging?: Parameters<typeof makeAcpAdapter>[0]["nativeLogging"];
@@ -191,7 +199,7 @@ interface AntigravityFlavorServices {
 export function makeAntigravityAcpAdapterFlavor(
   options: AntigravityAdapterOptions & AntigravityFlavorServices,
 ): AcpAdapterFlavor {
-  const { profileDirectory } = options;
+  const profileDirectory = options.isRemote ? undefined : options.profileDirectory;
   const antigravityClientFileRoots = (cwd: string | null, extraRoots: ReadonlyArray<string>) => [
     ...(cwd === null ? [] : [cwd]),
     ...extraRoots,
@@ -210,12 +218,16 @@ export function makeAntigravityAcpAdapterFlavor(
               `acp-server-t3-${yield* options.random.uuidV4()}.log`,
             );
       let profileMcpChecked = false;
+      let account: AntigravitySessionAccount | undefined;
       let stopProfileMcpWait: Deferred.Deferred<void> | undefined;
       const runtime = yield* options
         .withProcess(
           Scope.close(scope, Exit.void),
           options.makeRuntime({
             ...input,
+            onRemoteAccount: (resolved) => {
+              account = resolved;
+            },
             ...(profileMcpLogFile === undefined ? {} : { profileMcpLogFile }),
             clientFileReads: true,
             sessionSystemPromptAppend: PULL_REQUEST_LINKING_INSTRUCTIONS,
@@ -241,9 +253,19 @@ export function makeAntigravityAcpAdapterFlavor(
       let startupActivity: Deferred.Deferred<void> | undefined;
       let startupDone = false;
       let cancels = 0;
+      const stopStartup = Effect.suspend(() => {
+        cancels += 1;
+        return stopProfileMcpWait === undefined
+          ? Effect.void
+          : Deferred.succeed(stopProfileMcpWait, undefined);
+      });
       let projectUpdate: Parameters<typeof runtime.handleSessionUpdate>[0] | undefined;
       return {
         ...runtime,
+        onInteractiveTurnCompleted: (limit) =>
+          account && options.onAccountTurnCompleted
+            ? options.onAccountTurnCompleted(account, limit)
+            : Effect.void,
         handleReadTextFile: (handler) =>
           runtime.handleReadTextFile((request, context) =>
             handler(request, context).pipe(
@@ -331,12 +353,16 @@ export function makeAntigravityAcpAdapterFlavor(
           if (sending === undefined) return { stopReason: "cancelled" as const };
           return yield* Fiber.join(sending);
         }),
-        cancel: Effect.suspend(() => {
-          cancels += 1;
-          return stopProfileMcpWait === undefined
-            ? Effect.void
-            : Deferred.succeed(stopProfileMcpWait, undefined);
-        }).pipe(Effect.andThen(runtime.cancel)),
+        cancel: stopStartup.pipe(Effect.andThen(runtime.cancel)),
+        cancelPrompt: (dispatched) =>
+          stopStartup.pipe(
+            Effect.andThen(
+              runtime.cancelPrompt?.(dispatched) ??
+                Deferred.isDone(dispatched).pipe(
+                  Effect.flatMap((sent) => (sent ? runtime.cancel : Effect.void)),
+                ),
+            ),
+          ),
         handleSessionUpdate: (handler) => {
           projectUpdate = handler;
           return runtime.handleSessionUpdate((notification) => {
@@ -383,6 +409,7 @@ export function makeAntigravityAcpAdapterFlavor(
           Effect.tap(
             (started) =>
               options.onSessionStarted?.(started, input.cwd, {
+                ...(account ? { account } : {}),
                 resumed:
                   input.resumeSessionId !== undefined &&
                   started.sessionId === input.resumeSessionId,
@@ -492,6 +519,7 @@ export function makeAntigravityAcpAdapterFlavor(
     extractSubagentUpdate: extractAntigravitySubagentUpdate,
     supportsImagePrompts: true,
     compactViaAdvertisedCommand: true,
+    requireCompactionEvidence: true,
     requiresSignIn: isAntigravitySignInRequiredError,
     promptFailure: antigravityPromptFailure,
     checksVersionAtHandshake: true,
@@ -499,7 +527,9 @@ export function makeAntigravityAcpAdapterFlavor(
     promptInactivityTimeout: "15 minutes",
     geminiPromptUsage: true,
     ...(profileDirectory === undefined
-      ? {}
+      ? options.isRemote
+        ? { outlivingSubagentsAtWork: readRemoteAntigravityChildrenAtWork }
+        : {}
       : {
           // Verify silent prompts shortly after usage_update closes a reply instead of waiting 15m.
           unsettledReplyVerifyGrace: "10 seconds",

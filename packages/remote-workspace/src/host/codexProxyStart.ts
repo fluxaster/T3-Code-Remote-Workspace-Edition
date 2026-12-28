@@ -73,7 +73,11 @@ export function recoverProxyStart(
       tracker.observeCodexNotification(lease, "turn/completed", { threadId, turn: found });
     }
   };
-  const release = proxy.observeLateStart?.(bind);
+  const release = proxy.observeLateStart?.(bind, () => {
+    if (current() && turn.codexSubmission === "unconfirmed" && !hasCodexWork(turn)) {
+      tracker.resolveStart(lease, turn, "not_submitted");
+    }
+  });
   const recovery = new CodexStartRecovery(
     () => {
       if (!current()) return;

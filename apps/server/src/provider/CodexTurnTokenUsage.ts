@@ -107,16 +107,8 @@ export function accumulateCodexTurnTokenUsage(
 ): void {
   const current = codexTokenUsageBreakdown(usage.total);
   if (state.activeTurnId !== turnId) {
-    // A resumed thread can seed its baseline from a finished turn. Once the current turn has
-    // recorded usage, a lower total from another turn is stale, not a reset of the current turn.
-    if (
-      state.activeTurnId !== undefined &&
-      state.byTurnId.get(state.activeTurnId)?.observed &&
-      state.baseline !== undefined &&
-      codexCountersRegressed(state.baseline, current)
-    ) {
-      return;
-    }
+    // Resumed history may seed or advance this thread's counters, never rewind them.
+    if (state.baseline && codexCountersRegressed(state.baseline, current)) return;
     state.baseline = current;
     return;
   }

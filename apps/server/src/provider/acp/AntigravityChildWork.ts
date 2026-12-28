@@ -2149,6 +2149,9 @@ export const readAntigravityChildrenAtWork = Effect.fn("readAntigravityChildrenA
  * a restart and wakes them on `send_message` or a board post, so a later run adopts them from these
  * records. `parked` marks a launch whose workers all wait on `swarm_wait`.
  */
+// A local profile cannot establish whether a Host worker is running or idle.
+export const readRemoteAntigravityChildrenAtWork = () => Effect.undefined;
+
 export const readAntigravityDetachedChildrenAtWork = Effect.fn(
   "readAntigravityDetachedChildrenAtWork",
 )(function* (input: { readonly profileDirectory: string; readonly rootSessionId: string }) {

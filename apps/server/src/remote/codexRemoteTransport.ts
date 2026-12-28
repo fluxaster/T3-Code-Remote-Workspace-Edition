@@ -5,6 +5,11 @@ import type { SessionPurpose } from "@t3tools/remote-workspace/client";
 import * as CodexClient from "effect-codex-app-server/client";
 import * as CodexError from "effect-codex-app-server/errors";
 import * as Cause from "effect/Cause";
+import * as Context from "effect/Context";
+import type {
+  CodexAppServerClientFactoryShape,
+  CodexAppServerClientOpenInput,
+} from "../orchestration-v2/Adapters/CodexAdapterSupport.ts";
 import * as Effect from "effect/Effect";
 import * as Queue from "effect/Queue";
 import * as Scope from "effect/Scope";
@@ -14,6 +19,7 @@ import * as Stream from "effect/Stream";
 import { resolveRemoteWorkspaceConfig } from "./remoteWorkspaceConfig.ts";
 import {
   acquireRemoteResource,
+  remoteSessionAccount,
   makeScopedRemoteWorkspaceRuntime,
   type RemoteWorkspaceRuntime,
   type RemoteApprovalReq,
@@ -65,7 +71,52 @@ function formatFileOpReason(req: RemoteApprovalReq): string {
   }
 }
 
-// Virtual Stdio adapter bridging RemoteCodexProxyHandle and effect-codex-app-server
+interface NativeTurns {
+  readonly register: (threadId: string, turnId: string) => void;
+  readonly settle: (threadId: string, turnId: string) => void;
+}
+
+const CaptureLease = Context.Reference<
+  ((proxy: RemoteCodexProxyHandleLike, turns: NativeTurns) => void) | undefined
+>("t3/remote/CodexLease", { defaultValue: () => undefined });
+
+export const openCodexSession = Effect.fn("CodexTransport.openSession")(function* (
+  factory: CodexAppServerClientFactoryShape,
+  input: CodexAppServerClientOpenInput,
+) {
+  const runtime = input.remoteWorkspace;
+  const settings = input.settings;
+  // Older clients verify the requested account at open but omit it from the handle.
+  // Pin a resolved default for this open only so it cannot drift between lookup and ACK.
+  const resolved = runtime ? yield* runtime.resolveCodexAccount(settings) : undefined;
+  const accountId = settings.remoteAccountId.trim() || resolved?.accountId;
+  let lease: RemoteCodexProxyHandleLike | undefined;
+  let nativeTurns: NativeTurns | undefined;
+  const client = yield* factory
+    .open(
+      accountId && runtime
+        ? { ...input, settings: { ...settings, remoteAccountId: accountId } }
+        : input,
+    )
+    .pipe(
+      Effect.provideService(CaptureLease, (proxy, turns) => {
+        lease = proxy;
+        nativeTurns = turns;
+      }),
+    );
+  const opened = lease?.resolvedAccountId ?? lease?.accountId ?? accountId;
+  const sourceAccount =
+    runtime &&
+    remoteSessionAccount({
+      resolvedAccountId: opened,
+      resolvedAccountEmail:
+        lease?.resolvedAccountEmail ??
+        (resolved?.accountId.trim().toLowerCase() === opened?.trim().toLowerCase()
+          ? resolved?.email
+          : undefined),
+    });
+  return { client, lease, sourceAccount, nativeTurns };
+});
 
 const textEncoder = new TextEncoder();
 
@@ -83,6 +134,7 @@ export function makeRemoteCodexStdio(
   Scope.Scope
 > {
   return Effect.gen(function* () {
+    const capture = yield* CaptureLease;
     // Per-stdio TextDecoder instance (never share streaming decoder state across sessions!)
     const textDecoder = new TextDecoder();
     const incoming = yield* Queue.unbounded<Uint8Array, Cause.Done<void>>();
@@ -114,6 +166,7 @@ export function makeRemoteCodexStdio(
     const registerActiveTurn = (tid: string, turnId: string) => {
       const turnKey = `${tid}:${turnId}`;
       if (settledNativeTurns.has(turnKey)) return;
+      primaryNativeThreadId ??= tid;
       activeTurnByNativeThread.set(tid, turnId);
       const waiters = turnWaitersByNativeThread.get(tid);
       if (waiters) {
@@ -133,6 +186,8 @@ export function makeRemoteCodexStdio(
         activeTurnByNativeThread.delete(tid);
       }
     };
+
+    capture?.(proxy, { register: registerActiveTurn, settle: settleActiveTurn });
 
     const waitForSubagentTurn = async (
       subTid: string,
@@ -182,7 +237,6 @@ export function makeRemoteCodexStdio(
               ? turn.id
               : undefined;
         if (method === "turn/started" && tid && turnId) {
-          if (!primaryNativeThreadId) primaryNativeThreadId = tid;
           registerActiveTurn(tid, turnId);
         } else if (method === "turn/completed" && tid && turnId) {
           settleActiveTurn(tid, turnId);
@@ -341,7 +395,6 @@ export function makeRemoteCodexStdio(
                     : primaryNativeThreadId;
                 const turnId = (r.turn as Record<string, unknown> | undefined)?.id;
                 if (tid && typeof turnId === "string" && turnId) {
-                  if (!primaryNativeThreadId) primaryNativeThreadId = tid;
                   registerActiveTurn(tid, turnId);
                 }
               }
@@ -351,8 +404,18 @@ export function makeRemoteCodexStdio(
           .catch((err: unknown) => {
             const errObj =
               err && typeof err === "object"
-                ? (err as { code?: number; message?: string; data?: unknown })
+                ? (err as {
+                    code?: number;
+                    message?: string;
+                    data?: unknown;
+                    outcomeUnconfirmed?: boolean;
+                  })
                 : {};
+            // Pre-flag clients only annotate lost turn/start replies.
+            const lostReply =
+              (method === "turn/steer" || method === "turn/interrupt") &&
+              (errObj.code === -32001 ||
+                errObj.message?.startsWith("Disconnected while waiting for Codex RPC ("));
             pushLine({
               jsonrpc: "2.0",
               id,
@@ -364,7 +427,16 @@ export function makeRemoteCodexStdio(
                     : err instanceof Error
                       ? err.message
                       : String(err),
-                ...(errObj.data !== undefined ? { data: errObj.data } : {}),
+                ...(errObj.outcomeUnconfirmed === true || lostReply
+                  ? {
+                      data: {
+                        ...(typeof errObj.data === "object" ? errObj.data : {}),
+                        outcomeUnconfirmed: true,
+                      },
+                    }
+                  : errObj.data !== undefined
+                    ? { data: errObj.data }
+                    : {}),
               },
             });
           });

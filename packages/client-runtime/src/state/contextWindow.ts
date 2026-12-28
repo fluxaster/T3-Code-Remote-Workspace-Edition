@@ -39,6 +39,7 @@ type NullableContextWindowUsage = {
 };
 
 export interface ContextBounds {
+  readonly windowSource?: "confirmed" | "estimated";
   readonly maxTokens: number | null;
   readonly autoCompactThreshold: number | null;
   readonly thresholdSource: "reported" | "configured" | "model" | "unknown";
@@ -63,6 +64,9 @@ export function resolvePromptCacheHitPercent(
 }
 
 interface BoundOptions {
+  readonly thresholdFromRemoteWindow?: boolean | undefined;
+  readonly previousConfirmedRemoteThreshold?: number | null | undefined;
+  readonly owner?: ContextUsageOwner | undefined;
   readonly fallbackAutoCompactThreshold?: number | null | undefined;
   readonly claudeWindow?: string | null | undefined;
   readonly previousMaxTokens?: number | null | undefined;
@@ -96,7 +100,24 @@ export function resolveContextBounds(
       claudeReserveTokens: null,
     };
   }
+  const remoteWindow =
+    input.thresholdFromRemoteWindow === true || liveUsage?.thresholdFromRemoteWindow === true;
   const estimated = liveUsage?.autoCompactThresholdEstimated === true;
+  const confirmedThreshold =
+    (remoteWindow ? validThreshold(liveUsage?.autoCompactThreshold) : null) ??
+    validThreshold(input.previousConfirmedRemoteThreshold);
+  if (confirmedThreshold !== null) {
+    return {
+      maxTokens,
+      autoCompactThreshold: confirmedThreshold,
+      thresholdSource: "reported",
+      windowSource: "confirmed",
+      claudeReserveTokens:
+        estimated || input.previousConfirmedRemoteThreshold != null
+          ? CLAUDE_AUTO_COMPACT_RESERVE_TOKENS
+          : null,
+    };
+  }
   const reported =
     (estimated ? null : validThreshold(liveUsage?.autoCompactThreshold)) ??
     validThreshold(input.previousReportedThreshold) ??
@@ -118,6 +139,7 @@ export function resolveContextBounds(
       maxTokens,
       autoCompactThreshold: threshold,
       thresholdSource: threshold === null ? "unknown" : useModelLimit ? "model" : "configured",
+      ...(threshold === null ? {} : { windowSource: "estimated" as const }),
       claudeReserveTokens: threshold !== null ? CLAUDE_AUTO_COMPACT_RESERVE_TOKENS : null,
     };
   }
@@ -134,7 +156,15 @@ export function resolveContextBounds(
   };
 }
 
+export interface ContextUsageOwner {
+  readonly providerThreadId: string;
+  readonly nativeId: string | null;
+  readonly model: string;
+  readonly turnId: string;
+}
+
 export type ContextWindowSnapshot = NullableContextWindowUsage & {
+  readonly owner?: ContextUsageOwner | undefined;
   readonly thresholdSource?: ContextBounds["thresholdSource"];
   readonly claudeReserveTokens?: number | null;
   readonly remainingTokens: number | null;
@@ -218,12 +248,14 @@ function usageSnapshot(
   },
   bounds: ContextBounds,
   updatedAt: string,
+  owner?: ContextUsageOwner,
 ): ContextWindowSnapshot {
   const usedTokens = Math.max(0, usage.usedTokens);
   const { maxTokens } = bounds;
   const usedPercentage = maxTokens === null ? null : Math.min(100, (usedTokens / maxTokens) * 100);
   return {
     ...bounds,
+    owner,
     usedTokens,
     totalProcessedTokens: asFiniteNumber(usage.totalProcessedTokens),
     remainingTokens: maxTokens === null ? null : Math.max(0, Math.round(maxTokens - usedTokens)),
@@ -260,11 +292,7 @@ export function deriveLatestContextWindowSnapshot(
       entry.item.status === "completed" &&
       !isRetiredProviderThreadItem(entry.item, providerThread),
   )?.item;
-  const usageUpdatedAt =
-    liveUsage?.updatedAt ??
-    (providerThread != null && contextUsage != null
-      ? DateTime.formatIso(providerThread.updatedAt)
-      : null);
+  const usageUpdatedAt = liveUsage?.updatedAt ?? contextUsage?.sampledAt ?? null;
   if (latest !== undefined) {
     const compactedAt = DateTime.formatIso(latest.completedAt ?? latest.updatedAt);
     // A report in the same millisecond already describes the compacted context.
@@ -279,6 +307,7 @@ export function deriveLatestContextWindowSnapshot(
         },
         bounds,
         compactedAt,
+        options?.owner,
       );
     }
   }
@@ -290,10 +319,11 @@ export function deriveLatestContextWindowSnapshot(
       },
       bounds,
       liveUsage.updatedAt,
+      options?.owner,
     );
   }
   return contextUsage != null && usageUpdatedAt !== null
-    ? usageSnapshot(contextUsage, bounds, usageUpdatedAt)
+    ? usageSnapshot(contextUsage, bounds, usageUpdatedAt, options?.owner)
     : null;
 }
 

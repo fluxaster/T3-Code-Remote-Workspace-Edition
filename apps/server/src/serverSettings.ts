@@ -1,6 +1,8 @@
 import { isRemoteSelection } from "@t3tools/shared/remoteWorkspace";
 import {
   DEFAULT_SERVER_SETTINGS,
+  applyLocalMcpChange,
+  applyProviderInstancePatch,
   type McpServerName,
   type McpServerProjectOverride,
   ModelSelection,
@@ -53,7 +55,8 @@ import { redactConfiguredUrl } from "@t3tools/shared/httpObservability";
 import { resolveSymlinkTarget } from "@t3tools/shared/symlink";
 import { isAgentMcpServerOff } from "@t3tools/shared/agentTools";
 import * as ServerConfig from "./config.ts";
-import { normalizeRemoteWorkspaceWsUrl } from "./remote/remoteWorkspaceConfig.ts";
+import { decodeRemoteAccessKeyInput } from "./remote/remoteWorkspaceConfig.ts";
+import { tryNormalizeRemoteWorkspaceWsUrl } from "@t3tools/shared/remoteWorkspace";
 import {
   makeScopedRemoteWorkspaceRuntime,
   type RemoteWorkspaceRuntime,
@@ -209,6 +212,15 @@ export function redactServerSettingsForClient(
       );
   return redactMcpServerSecrets({
     ...shaped,
+    remoteBackupStatus: {
+      targets: Object.fromEntries(
+        Object.keys(settings.providerInstances).map((id) => [
+          id,
+          resolveRemoteSyncInstance(settings, id).status,
+        ]),
+      ),
+      binding: resolveAutoBackupTarget(settings).status,
+    },
     observability: mapObservabilityUrls(shaped.observability, redactConfiguredUrl),
     secretProviders: withoutUnknownSecretProviderConfigs(shaped),
     // Older clients decode only "cliproxy" sources and reject the whole settings payload otherwise.
@@ -371,6 +383,90 @@ function ensureSecretProviderWritesAllowed(
   return Effect.void;
 }
 
+// Only the writer sees both the latest stored values and the client's field operations.
+const applySettingsWrite = Effect.fn("serverSettings.applySettingsWrite")(function* (
+  current: ServerSettings,
+  patch: ServerSettingsPatch,
+  settingsPath: string,
+  mutation?: ProviderInstanceMutation,
+) {
+  const { providerInstancePatch: edit, localMcpChange, ...fields } = patch;
+  if (
+    (edit && (mutation || fields.providerInstances !== undefined)) ||
+    (localMcpChange && fields.remoteLocalMcpServers !== undefined)
+  ) {
+    return yield* new ServerSettingsError({
+      settingsPath,
+      operation: "normalize",
+      cause: new Error("Cannot replace and edit the same settings in one write."),
+    });
+  }
+  let next = applyServerSettingsPatch(current, fields);
+  if (edit) {
+    const instance = current.providerInstances[edit.instanceId];
+    if (
+      instance
+        ? instance.driver !== edit.driver
+        : edit.instanceId !== defaultInstanceIdForDriver(edit.driver)
+    ) {
+      return yield* new ServerSettingsError({
+        settingsPath,
+        operation: "normalize",
+        cause: new Error("The edited provider instance was removed or replaced."),
+      });
+    }
+    const updated = applyProviderInstancePatch(instance ?? { driver: edit.driver }, edit);
+    next = applyProviderInstanceMutation(next, {
+      operation: "upsert",
+      instanceId: edit.instanceId,
+      instance: updated,
+    });
+    if (
+      edit.resetTextGenerationIfSelected &&
+      updated.enabled === false &&
+      next.textGenerationModelSelection.instanceId === edit.instanceId
+    ) {
+      next = {
+        ...next,
+        textGenerationModelSelection: DEFAULT_SERVER_SETTINGS.textGenerationModelSelection,
+      };
+    }
+  }
+  if (mutation) {
+    yield* ensureProviderInstanceMutationAllowed(current, mutation, settingsPath);
+    next = applyProviderInstanceMutation(next, mutation);
+  }
+  if (localMcpChange) {
+    next = {
+      ...next,
+      remoteLocalMcpServers: applyLocalMcpChange(current.remoteLocalMcpServers, localMcpChange),
+    };
+  }
+  yield* ensureAutoBackupEnablePatchHasValidBinding(next, patch, settingsPath);
+  return next;
+});
+
+// The receipt belongs to the RPC response, never to the stored settings or change stream.
+function makeCommitReceipt() {
+  let revision = 0;
+  return (
+    current: ServerSettings,
+    saved: ServerSettings,
+    patch: ServerSettingsPatch,
+  ): ServerSettings => {
+    revision++;
+    if (!patch.providerInstancePatch && !patch.localMcpChange) return saved;
+    return {
+      ...saved,
+      settingsCommit: {
+        revision,
+        localMcpCountDelta:
+          saved.remoteLocalMcpServers.length - current.remoteLocalMcpServers.length,
+      },
+    };
+  };
+}
+
 function ensureProviderInstanceMutationAllowed(
   settings: ServerSettings,
   mutation: ProviderInstanceMutation,
@@ -391,93 +487,81 @@ function ensureProviderInstanceMutationAllowed(
   return Effect.void;
 }
 
-// R27-P0-02: Enabling or rebinding automatic cloud backup must explicitly supply a valid,
-// active remote target binding in the same patch so older clients cannot silently revive stale targets.
+export function resolveRemoteSyncInstance(
+  settings: ServerSettings,
+  instanceId: string,
+  stateDir?: string,
+  expectedUrl?: string,
+) {
+  const instance = settings.providerInstances[instanceId as ProviderInstanceId];
+  if (!instance) return { status: "missing_instance" } as const;
+  if (!resolveProviderInstanceEnabled(instance)) return { status: "host_disabled" } as const;
+  const config = instance.config as Record<string, unknown>;
+  if (!isRemoteExecution(config)) return { status: "not_remote" } as const;
+  const wsUrl =
+    typeof config.remoteWorkspaceUrl === "string"
+      ? tryNormalizeRemoteWorkspaceWsUrl(config.remoteWorkspaceUrl)
+      : null;
+  if (!wsUrl) return { status: "invalid_url" } as const;
+  if (expectedUrl && expectedUrl !== wsUrl) return { status: "url_mismatch" } as const;
+  const token = config.remotePairingToken;
+  // The settings editor sees a saved reference. The daemon receives materialized credentials.
+  if (token === SECRET_REDACTED || isSecretReference(token)) {
+    return stateDir === undefined
+      ? ({ status: "ready", credentials: undefined } as const)
+      : ({ status: "missing_credentials" } as const);
+  }
+  const rawSecret = typeof token === "string" ? token.trim() : "";
+  const rawDeviceId = typeof config.remoteDeviceId === "string" ? config.remoteDeviceId.trim() : "";
+  // Validation must not create a device identity on disk.
+  const decoded = decodeRemoteAccessKeyInput(
+    rawSecret,
+    stateDir === undefined ? "validate" : rawDeviceId,
+    stateDir,
+  );
+  if (!decoded) return { status: "missing_credentials" } as const;
+  return {
+    status: "ready",
+    credentials: stateDir === undefined ? undefined : { wsUrl, rawDeviceId, rawSecret, decoded },
+  } as const;
+}
+
+export function resolveAutoBackupTarget(settings: ServerSettings, stateDir?: string) {
+  if (!settings.remoteCloudAutoBackupEnabled) return { status: "disabled" } as const;
+  const id = settings.remoteCloudAutoBackupTargetInstanceId.trim();
+  const url = settings.remoteCloudAutoBackupTargetHostUrl.trim();
+  if (!id || !url) return { status: "incomplete_binding" } as const;
+  const expected = tryNormalizeRemoteWorkspaceWsUrl(url);
+  if (!expected) return { status: "invalid_url" } as const;
+  return resolveRemoteSyncInstance(settings, id, stateDir, expected);
+}
+
 function ensureAutoBackupEnablePatchHasValidBinding(
   nextSettings: ServerSettings,
   patch: ServerSettingsPatch,
   settingsPath: string,
 ): Effect.Effect<void, ServerSettingsError> {
-  if (patch.remoteCloudAutoBackupEnabled !== true) {
+  if (
+    !nextSettings.remoteCloudAutoBackupEnabled ||
+    (patch.remoteCloudAutoBackupEnabled !== true &&
+      patch.remoteCloudAutoBackupTargetInstanceId === undefined &&
+      patch.remoteCloudAutoBackupTargetHostUrl === undefined)
+  )
     return Effect.void;
-  }
-  const rawTargetId =
-    typeof patch.remoteCloudAutoBackupTargetInstanceId === "string"
-      ? patch.remoteCloudAutoBackupTargetInstanceId.trim()
-      : "";
-  const rawTargetUrl =
-    typeof patch.remoteCloudAutoBackupTargetHostUrl === "string"
-      ? patch.remoteCloudAutoBackupTargetHostUrl.trim()
-      : "";
-  if (!rawTargetId || !rawTargetUrl) {
-    return Effect.fail(
-      new ServerSettingsError({
-        settingsPath,
-        operation: "normalize",
-        cause: new Error(
-          "Enabling automatic cloud backup requires explicit remoteCloudAutoBackupTargetInstanceId and remoteCloudAutoBackupTargetHostUrl in the same patch.",
-        ),
-      }),
-    );
-  }
-  let normalizedPatchUrl: string;
-  try {
-    normalizedPatchUrl = normalizeRemoteWorkspaceWsUrl(rawTargetUrl);
-  } catch {
-    return Effect.fail(
-      new ServerSettingsError({
-        settingsPath,
-        operation: "normalize",
-        cause: new Error(`Invalid automatic cloud backup target host URL: ${rawTargetUrl}`),
-      }),
-    );
-  }
-  const boundInst = nextSettings.providerInstances[rawTargetId as ProviderInstanceId];
-  if (!boundInst || !resolveProviderInstanceEnabled(boundInst)) {
-    return Effect.fail(
-      new ServerSettingsError({
-        settingsPath,
-        operation: "normalize",
-        cause: new Error(
-          `Automatic cloud backup target instance "${rawTargetId}" is missing or disabled.`,
-        ),
-      }),
-    );
-  }
-  const cfg = boundInst.config as Record<string, unknown> | undefined;
-  if (!isRemoteExecution(cfg)) {
-    return Effect.fail(
-      new ServerSettingsError({
-        settingsPath,
-        operation: "normalize",
-        cause: new Error(
-          `Automatic cloud backup target instance "${rawTargetId}" is not in remote mode.`,
-        ),
-      }),
-    );
-  }
-  const rawInstUrl =
-    typeof cfg?.remoteWorkspaceUrl === "string" ? cfg.remoteWorkspaceUrl.trim() : "";
-  let normalizedInstUrl = "";
-  if (rawInstUrl) {
-    try {
-      normalizedInstUrl = normalizeRemoteWorkspaceWsUrl(rawInstUrl);
-    } catch {
-      normalizedInstUrl = "";
-    }
-  }
-  if (!normalizedInstUrl || normalizedInstUrl !== normalizedPatchUrl) {
-    return Effect.fail(
-      new ServerSettingsError({
-        settingsPath,
-        operation: "normalize",
-        cause: new Error(
-          `Automatic cloud backup target host URL does not match instance "${rawTargetId}".`,
-        ),
-      }),
-    );
-  }
-  return Effect.void;
+  // Require both fields in this write so an old client cannot revive a stale binding.
+  const { status } = resolveAutoBackupTarget({
+    ...nextSettings,
+    remoteCloudAutoBackupTargetInstanceId: patch.remoteCloudAutoBackupTargetInstanceId ?? "",
+    remoteCloudAutoBackupTargetHostUrl: patch.remoteCloudAutoBackupTargetHostUrl ?? "",
+  });
+  if (status === "ready") return Effect.void;
+  return Effect.fail(
+    new ServerSettingsError({
+      settingsPath,
+      operation: "normalize",
+      cause: new Error(`Invalid automatic cloud backup target (${status}).`),
+    }),
+  );
 }
 
 /** Applies an updater to one project's overrides without replacing concurrent changes. */
@@ -587,9 +671,11 @@ const makeTest = Effect.fn("serverSettings.makeTest")(function* (
   const writeSemaphore = yield* Semaphore.make(1);
   const getSettings = Ref.get(currentSettingsRef).pipe(Effect.map(resolveTextGenerationProvider));
 
+  const receipt = makeCommitReceipt();
   const updateTestSettings = (
     update: (current: ServerSettings) => Effect.Effect<ServerSettings, ServerSettingsError>,
     guard?: (current: ServerSettings) => boolean,
+    patch: ServerSettingsPatch = {},
   ): Effect.Effect<ServerSettings, ServerSettingsError> =>
     writeSemaphore.withPermits(1)(
       Effect.gen(function* () {
@@ -601,6 +687,7 @@ const makeTest = Effect.fn("serverSettings.makeTest")(function* (
           Effect.tap((nextSettings) => Ref.set(currentSettingsRef, nextSettings)),
           Effect.map(resolveTextGenerationProvider),
           Effect.tap((resolved) => PubSub.publish(changesPubSub, resolved)),
+          Effect.map((saved) => receipt(current, saved, patch)),
         );
       }),
     );
@@ -613,29 +700,15 @@ const makeTest = Effect.fn("serverSettings.makeTest")(function* (
     getSettings,
     updateSettings: (patch, guard) =>
       updateTestSettings(
-        (currentSettings) =>
-          Effect.gen(function* () {
-            const next = applyServerSettingsPatch(currentSettings, patch);
-            yield* ensureAutoBackupEnablePatchHasValidBinding(next, patch, "test settings");
-            return next;
-          }),
+        (current) => applySettingsWrite(current, patch, "test settings"),
         guard,
+        patch,
       ),
     updateProviderInstance: (mutation, patch = {}, guard) =>
       updateTestSettings(
-        (currentSettings) =>
-          Effect.gen(function* () {
-            yield* ensureProviderInstanceMutationAllowed(
-              currentSettings,
-              mutation,
-              "test settings",
-            );
-            const patched = applyServerSettingsPatch(currentSettings, patch);
-            const next = applyProviderInstanceMutation(patched, mutation);
-            yield* ensureAutoBackupEnablePatchHasValidBinding(next, patch, "test settings");
-            return next;
-          }),
+        (current) => applySettingsWrite(current, patch, "test settings", mutation),
         guard,
+        patch,
       ),
     updateProviderInstanceWithCurrent: (instanceId, transform) =>
       writeSemaphore.withPermits(1)(
@@ -1822,6 +1895,7 @@ const make = Effect.gen(function* () {
     return resolved;
   });
 
+  const receipt = makeCommitReceipt();
   const updateAndPersistSettings = (
     patch: ServerSettingsPatch,
     update: (current: ServerSettings) => Effect.Effect<ServerSettings, ServerSettingsError>,
@@ -1842,7 +1916,12 @@ const make = Effect.gen(function* () {
           const snapshot = yield* getMaterializedSettings;
           if (!guard(snapshot)) return snapshot;
         }
-        return yield* persistUpdatedSettingsUnderLock(current, yield* update(current), patch);
+        const saved = yield* persistUpdatedSettingsUnderLock(
+          current,
+          yield* update(current),
+          patch,
+        );
+        return receipt(current, saved, patch);
       }),
     );
 
@@ -2037,9 +2116,7 @@ const make = Effect.gen(function* () {
         (current) =>
           Effect.gen(function* () {
             yield* ensureSecretProviderWritesAllowed(patch, settingsPath);
-            const next = applyServerSettingsPatch(current, patch);
-            yield* ensureAutoBackupEnablePatchHasValidBinding(next, patch, settingsPath);
-            return next;
+            return yield* applySettingsWrite(current, patch, settingsPath);
           }),
         guard,
       ),
@@ -2049,11 +2126,7 @@ const make = Effect.gen(function* () {
         (current) =>
           Effect.gen(function* () {
             yield* ensureSecretProviderWritesAllowed(patch, settingsPath);
-            yield* ensureProviderInstanceMutationAllowed(current, mutation, settingsPath);
-            const patched = applyServerSettingsPatch(current, patch);
-            const next = applyProviderInstanceMutation(patched, mutation);
-            yield* ensureAutoBackupEnablePatchHasValidBinding(next, patch, settingsPath);
-            return next;
+            return yield* applySettingsWrite(current, patch, settingsPath, mutation);
           }),
         guard,
       ),

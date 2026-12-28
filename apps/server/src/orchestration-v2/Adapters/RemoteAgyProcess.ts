@@ -622,8 +622,21 @@ export function makeRemoteAgyChildProcessSpawner(input: {
       };
 
       pooled.registerApproval(threadId, approvalHandler);
+      // The acquisition finalizer, process kill and late-open callback share one bounded close.
+      const runClose = Effect.runPromiseWith(yield* Effect.context<never>());
       let closeTask: Promise<void> | undefined;
-      const closeProxy = (opened: RemoteAgyProxyHandleLike) => (closeTask ??= opened.close(false));
+      const closeProxy = (opened: RemoteAgyProxyHandleLike) =>
+        (closeTask ??= runClose(
+          Effect.tryPromise({
+            try: () => opened.close(false),
+            catch: (cause) => makeSystemPlatformError("close", cause),
+          }).pipe(
+            Effect.timeout("5 seconds"),
+            Effect.catch((error) =>
+              Effect.logWarning("Remote Antigravity proxy close failed", { error: error._tag }),
+            ),
+          ),
+        ));
       const accountId = input.settings.remoteAccountId?.trim() || undefined;
       const sessionPurpose: SessionPurpose = isLogin ? "login" : (input.purpose ?? "chat");
       const localMcpTargets =

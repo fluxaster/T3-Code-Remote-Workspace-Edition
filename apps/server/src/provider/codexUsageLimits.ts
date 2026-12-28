@@ -1,5 +1,4 @@
 import type {
-  ProviderUsageLimitsUpdate,
   ServerProviderResetCredits,
   ServerProviderUsageLimits,
   ServerProviderUsageWindow,
@@ -8,7 +7,12 @@ import * as DateTime from "effect/DateTime";
 import * as Option from "effect/Option";
 import type * as CodexErrors from "effect-codex-app-server/errors";
 
-import { clampPercent, makeUsageLimits } from "@t3tools/provider-core/server/usageLimits";
+import {
+  clampPercent,
+  codexCoreWindows,
+  makeUsageLimits,
+  type StreamUsageUpdate,
+} from "@t3tools/provider-core/server/usageLimits";
 import { planUsageWindows } from "@t3tools/shared/usageLimits";
 
 interface CodexRateLimitWindow {
@@ -65,8 +69,8 @@ function codexRateLimitsToWindows(
   if (snapshot.limitId && snapshot.limitId !== "codex") return [];
   const isMonthlyPlan = snapshot.planType === "free" || snapshot.planType === "go";
   const positions = [
-    ["primary", snapshot.primary, isMonthlyPlan ? MONTH_MINS : SESSION_MINS],
-    ["secondary", snapshot.secondary, WEEK_MINS],
+    [codexCoreWindows[0], snapshot.primary, isMonthlyPlan ? MONTH_MINS : SESSION_MINS],
+    [codexCoreWindows[1], snapshot.secondary, WEEK_MINS],
   ] as const;
   const windows: ServerProviderUsageWindow[] = [];
   for (const [id, window, fallbackMins] of positions) {
@@ -137,10 +141,11 @@ export function codexRateLimitsToLimits(input: {
 export function codexRateLimitsToUpdate(
   snapshot: CodexRateLimitSnapshot,
   previous?: CodexRateLimitSnapshot,
-): ProviderUsageLimitsUpdate | undefined {
+): StreamUsageUpdate | undefined {
   const previousWindows = previous ? codexRateLimitsToWindows(previous) : [];
   // Token ticks repeat session-cached limits that may predate an account probe or reset.
-  const windows = codexRateLimitsToWindows(snapshot).filter((window) => {
+  const reported = codexRateLimitsToWindows(snapshot);
+  const windows = reported.filter((window) => {
     const existing = previousWindows.find((candidate) => candidate.id === window.id);
     return (
       !existing ||
@@ -150,7 +155,11 @@ export function codexRateLimitsToUpdate(
       existing.windowDurationMins !== window.windowDurationMins
     );
   });
-  return windows.length > 0 ? { windows } : undefined;
+  if (!windows.length) return undefined;
+  // A changed full reading confirms both windows even if just one counter moved.
+  const confirmed = codexCoreWindows.every((id) => reported.some((window) => window.id === id));
+  const confirmations = confirmed ? reported.filter((window) => !windows.includes(window)) : [];
+  return confirmations.length ? { windows, confirmations } : { windows };
 }
 
 export function codexRateLimitsFailureMessage(error: CodexErrors.CodexAppServerError): string {

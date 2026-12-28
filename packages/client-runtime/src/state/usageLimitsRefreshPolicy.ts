@@ -196,11 +196,26 @@ export function visibleRemoteUsageIds({ providers, settings, projectId }: UsageE
   );
 }
 
-export function threadSubscriptionProviders(environment: UsageEnvironment) {
-  const { settings, projectId } = environment;
+function canRequestRemoteUsage(
+  provider: ServerProvider,
+  environment: UsageEnvironment,
+  manual: boolean,
+) {
+  const retryLogin =
+    manual &&
+    provider.enabled &&
+    !provider.usageLimits?.needsUsageAccess &&
+    provider.usageLimits?.unavailable?.remoteSignInRequired === true;
+  return retryLogin
+    ? permitsRemoteUsage(provider, environment.settings, environment.projectId)
+    : canReadRemoteUsage(provider, environment.settings, environment.projectId);
+}
+
+export function threadSubscriptionProviders(environment: UsageEnvironment, manual = false) {
+  const { settings } = environment;
   return environment.providers.filter((provider) => {
     if (isRemoteUsageProvider(provider, settings)) {
-      return canReadRemoteUsage(provider, settings, projectId);
+      return canRequestRemoteUsage(provider, environment, manual);
     }
     const entry = settings?.providerInstances[provider.instanceId];
     return (
@@ -298,8 +313,8 @@ export function createUsageLimitsRefreshPolicy(now: () => number) {
       listeners.delete(listener);
     };
   }
-  function setFocused(next: boolean) {
-    if (focused === next) return;
+  function setFocused(next: boolean, resumed = false) {
+    if (focused === next && !(resumed && next)) return;
     focused = next;
     if (focused) activation++;
     else {
@@ -765,7 +780,7 @@ export async function refreshThreadLimits(
   if (!environment.connected) return;
   await Promise.all([
     refreshHost?.(),
-    ...threadSubscriptionProviders(environment).map((provider) =>
+    ...threadSubscriptionProviders(environment, true).map((provider) =>
       refreshRemoteUsage(policy, dispatch, usageTarget(environment, provider), "manual"),
     ),
   ]);
@@ -793,7 +808,7 @@ export async function refreshLimitsVisit(
     .filter(
       (provider) =>
         (!delayed || delayed.has(provider.instanceId)) &&
-        canReadRemoteUsage(provider, settings, environment.projectId),
+        canRequestRemoteUsage(provider, environment, !automatic),
     )
     .map((provider) =>
       refreshRemoteUsage(policy, dispatch, usageTarget(environment, provider), intent),

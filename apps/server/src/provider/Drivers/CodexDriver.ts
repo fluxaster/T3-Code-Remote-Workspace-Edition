@@ -410,6 +410,10 @@ export const CodexDriver: ProviderDriver<
       checkProvider: Effect.gen(function* () {
         const checked = login;
         const provider = yield* checkProvider;
+        if (isRemote && provider.auth.status === "authenticated") {
+          const account = yield* remoteWorkspace.accountIdentity(effectiveConfig, "codex");
+          return { ...provider, auth: { ...provider.auth, ...account } };
+        }
         const { email, workspaceId } = provider.auth;
         // An auth.json rewrite can renew the same login. Only trust a probe from this generation.
         if (checked === login && email && workspaceId) {

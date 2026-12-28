@@ -27,7 +27,7 @@ import { buildRemoteWorkspacePrompt, mergeClaudePrompt } from "./claudeWorkspace
 import { readHostInstructionsFile } from "./workspacePrompt.ts";
 import { isAllowedMcpBridgeRouteId } from "../protocol/types.ts";
 import {
-  commitUpdatedAuthSnapshot,
+  commitClaudeChat,
   prepareAuthSnapshotSync,
   readClaudeSetupToken,
   redactSecrets,
@@ -1077,7 +1077,7 @@ export class ClaudeProxySession {
     }
     if (this.isExited()) {
       this.proc = null;
-      await commitUpdatedAuthSnapshot(this.authSnapshot).catch(() => {});
+      await commitClaudeChat(this.authSnapshot);
       this.authSnapshot = null;
       await fs.promises.rm(this.sandboxBaseDir, { recursive: true, force: true }).catch(() => {});
       try {

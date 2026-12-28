@@ -24,6 +24,7 @@ import * as Option from "effect/Option";
 import * as Predicate from "effect/Predicate";
 import * as Result from "effect/Result";
 import * as Schema from "effect/Schema";
+import * as Semaphore from "effect/Semaphore";
 import * as Stream from "effect/Stream";
 import * as SubscriptionRef from "effect/SubscriptionRef";
 import type * as EffectAcpErrors from "effect-acp/errors";
@@ -49,6 +50,7 @@ import {
 } from "@t3tools/provider-core/server/snapshotProbe";
 import type {
   ManagedServerProvider,
+  UsageAccount,
   UsageRefreshOptions,
 } from "@t3tools/provider-core/server/snapshot";
 import {
@@ -68,13 +70,22 @@ const AUTH_UNCHECKED_MESSAGE =
 // Each read launches agy, which unpacks about 1 GB, so minute-long health checks read less often.
 const USAGE_REFRESH_INTERVAL_MS = 5 * 60_000;
 // Never relabel existing windows when the profile gains or loses an address.
-const isOtherAccount = (draft: ServerProviderDraft, email: string | undefined) =>
-  draft.auth.email?.toLowerCase() !== email?.toLowerCase() &&
-  (draft.auth.email !== undefined || !!draft.usageLimits?.windows.length);
+type Account = Pick<ServerProvider["auth"], "email" | "remoteAccountFingerprint">;
+export interface AntigravitySessionAccount extends UsageAccount {
+  readonly accountId: string;
+  readonly order: number;
+}
+const isOtherAccount = (draft: ServerProviderDraft, account: Account) =>
+  draft.auth.remoteAccountFingerprint !== account.remoteAccountFingerprint ||
+  (draft.auth.email?.toLowerCase() !== account.email?.toLowerCase() &&
+    (draft.auth.email !== undefined || !!draft.usageLimits?.windows.length));
 
-const PublishingUsage = Context.Reference<boolean>("t3/provider/AntigravityPublishingUsage", {
-  defaultValue: () => false,
-});
+const PublishingUsage = Context.Reference<"health" | "publish" | "retry">(
+  "t3/provider/AntigravityPublishingUsage",
+  {
+    defaultValue: () => "health",
+  },
+);
 
 type SessionSetupResult = Pick<
   AcpSessionRuntime.AcpSessionRuntimeStartResult["sessionSetupResult"],
@@ -250,6 +261,7 @@ export class AntigravityProbeIncompatibility extends Schema.TaggedError<Antigrav
 type AntigravityUsageResult = ServerProviderUsageLimits & {
   /** Present on successful quota reads, even when agy could not identify the account. */
   readonly cliEmail?: string | undefined;
+  readonly remoteAccount?: Account;
 };
 
 interface AntigravityProviderOptions {
@@ -262,12 +274,16 @@ interface AntigravityProviderOptions {
   readonly supportsTextGeneration: Effect.Effect<boolean>;
   readonly probeUsage?:
     | Effect.Effect<AntigravityUsageResult>
-    | ((options?: UsageRefreshOptions) => Effect.Effect<AntigravityUsageResult>);
+    | ((
+        options?: UsageRefreshOptions,
+        account?: AntigravitySessionAccount,
+      ) => Effect.Effect<AntigravityUsageResult>);
   /** Whether the user lets `probeUsage` read the sign-in. Absent means not allowed. */
   readonly usageAccess?: Effect.Effect<boolean>;
   readonly clearUsage?: Effect.Effect<void>;
   /** The signed-in Google account's email, read only with usage access. */
   readonly readAccountEmail?: Effect.Effect<string | undefined>;
+  readonly readRemoteAccount?: Effect.Effect<Account>;
   readonly resolveMaintenance?: Effect.Effect<ProviderMaintenanceCapabilities>;
   /** Republishes the snapshot when something `stampIdentity` reads besides the draft changes. */
   readonly snapshotInputChanges?: Stream.Stream<unknown>;
@@ -393,11 +409,33 @@ export const makeAntigravityProvider = Effect.fn("makeAntigravityProvider")(func
   const usageAccess = usesCredentials
     ? Effect.succeed(true)
     : (options.usageAccess ?? Effect.succeed(false));
-  const readAccountEmail = usageAccess.pipe(
-    Effect.flatMap((allowed) =>
-      allowed && options.readAccountEmail ? options.readAccountEmail : Effect.undefined,
-    ),
-  );
+  const accountSwitch = yield* Semaphore.make(1);
+  let activeAccount: AntigravitySessionAccount | undefined;
+  let issuedOrder = 0;
+  let committedOrder = 0;
+  const reserveAccountOrder = () => ++issuedOrder;
+  const sameAccount = (left: Account, right: Account) =>
+    left.remoteAccountFingerprint === right.remoteAccountFingerprint &&
+    left.email?.toLowerCase() === right.email?.toLowerCase();
+  // A grant can move the default independently of a session that opened while access was denied.
+  const confirmGrant = Effect.fn("AntigravityProvider.confirmGrant")(function* (
+    revision: number,
+    confirmed: Account,
+  ) {
+    if ((yield* SubscriptionRef.get(metadata)).authRevision !== revision) return false;
+    if (activeAccount && !sameAccount(activeAccount, confirmed)) activeAccount = undefined;
+    return true;
+  }, accountSwitch.withPermit);
+  const readAccount = Effect.gen(function* (): Effect.fn.Return<Account> {
+    if (!(yield* usageAccess)) return {};
+    if (activeAccount) {
+      const { email, remoteAccountFingerprint } = activeAccount;
+      return { remoteAccountFingerprint, ...(email ? { email } : {}) };
+    }
+    if (options.readRemoteAccount) return yield* options.readRemoteAccount;
+    const email = yield* options.readAccountEmail ?? Effect.undefined;
+    return email ? { email } : {};
+  });
   let lastUsageReadAt: number | undefined;
   // Session starts whose account change has not yet published its cleared limits. A read that
   // fails before then would keep the previous account's windows, so reads wait for it.
@@ -407,31 +445,62 @@ export const makeAntigravityProvider = Effect.fn("makeAntigravityProvider")(func
       const probe = options.probeUsage;
       if (!probe) return;
       const request = yield* begin;
-      if (request.recoverFromFailedAt) {
-        const { draft } = yield* SubscriptionRef.get(metadata);
-        if (!matchesUsageFailure(draft.usageLimits, request.recoverFromFailedAt)) return;
-      }
-      const probeUsageEffect = typeof probe === "function" ? probe(request) : probe;
+      const before = yield* SubscriptionRef.get(metadata);
+      if (
+        request.recoverFromFailedAt &&
+        !matchesUsageFailure(before.draft.usageLimits, request.recoverFromFailedAt)
+      )
+        return;
+      const needsIdentity =
+        before.draft.usageLimits?.needsUsageAccess || !before.draft.auth.remoteAccountFingerprint;
+      const confirmed =
+        needsIdentity && options.readRemoteAccount && (yield* usageAccess)
+          ? yield* options.readRemoteAccount
+          : undefined;
+      if (confirmed && !(yield* confirmGrant(before.authRevision, confirmed))) return;
+      const origin = activeAccount;
+      const probeUsageEffect = typeof probe === "function" ? probe(request, origin) : probe;
       const result: AntigravityUsageResult = yield* withUsageAccess(usageAccess, probeUsageEffect);
+      if (!(yield* usageAccess)) return;
       const checkedAtMs = yield* Clock.currentTimeMillis;
+      const publishing = yield* PublishingUsage;
       yield* SubscriptionRef.update(metadata, (state) => {
-        const { cliEmail, ...probed } = result;
+        if (
+          origin !== activeAccount ||
+          (options.readRemoteAccount && before.authRevision !== state.authRevision)
+        )
+          return state;
+        const { cliEmail, remoteAccount, ...probed } = result;
         const { draft } = state;
         const cliRead = "cliEmail" in result && draft.auth.status !== "unauthenticated";
+        const identity = remoteAccount?.remoteAccountFingerprint ? remoteAccount : confirmed;
+        const email =
+          identity?.email ??
+          (identity?.remoteAccountFingerprint === draft.auth.remoteAccountFingerprint
+            ? draft.auth.email
+            : undefined);
+        const auth = identity?.remoteAccountFingerprint
+          ? { ...draft.auth, remoteAccountFingerprint: identity.remoteAccountFingerprint, email }
+          : cliRead
+            ? { ...draft.auth, email: cliEmail }
+            : draft.auth;
+        const switched = isOtherAccount(draft, auth);
+        usageReadPending = false;
         return {
           ...state,
           // An older health check or session must not relabel these windows.
-          authRevision: cliRead ? state.authRevision + 1 : state.authRevision,
+          authRevision: cliRead || switched ? state.authRevision + 1 : state.authRevision,
           draft: {
             ...draft,
-            auth: cliRead ? { ...draft.auth, email: cliEmail } : draft.auth,
-            usageLimits: cliRead
-              ? probed
-              : resolveUsageLimitsAfterProbe({
-                  published: draft.usageLimits,
-                  now: checkedAtMs,
-                  probed,
-                }),
+            auth,
+            usageLimits:
+              cliRead || switched
+                ? probed
+                : resolveUsageLimitsAfterProbe({
+                    published: draft.usageLimits,
+                    now: checkedAtMs,
+                    probed,
+                  }),
           },
         };
       }).pipe(
@@ -439,7 +508,7 @@ export const makeAntigravityProvider = Effect.fn("makeAntigravityProvider")(func
         Effect.andThen(
           Deferred.await(republish).pipe(
             Effect.flatten,
-            Effect.provideService(PublishingUsage, true),
+            Effect.provideService(PublishingUsage, publishing === "retry" ? "retry" : "publish"),
             Effect.ignoreCause({ log: true }),
             Effect.forkIn(scope),
           ),
@@ -447,6 +516,7 @@ export const makeAntigravityProvider = Effect.fn("makeAntigravityProvider")(func
       );
     }),
   );
+  let usageReadPending = false;
   const refreshUsage = Effect.fn("AntigravityProvider.refreshUsage")(function* (
     throttled = false,
     request?: UsageRefreshOptions,
@@ -467,11 +537,13 @@ export const makeAntigravityProvider = Effect.fn("makeAntigravityProvider")(func
     )
       return;
     lastUsageReadAt = now;
+    usageReadPending = true;
     const done = yield* usageQueue.start(request ?? { fresh: false });
     if (request) yield* done;
   });
   const resetUsage = Effect.gen(function* () {
     lastUsageReadAt = undefined;
+    usageReadPending = false;
     yield* usageQueue.reset;
     if (options.clearUsage) yield* options.clearUsage;
   });
@@ -484,8 +556,15 @@ export const makeAntigravityProvider = Effect.fn("makeAntigravityProvider")(func
     const changed = yield* SubscriptionRef.modify(metadata, (state) => {
       if (state.draft.usageLimits?.needsUsageAccess) return [false, state] as const;
       // The address is read with usage access, so it goes with it.
-      const { email: _email, ...auth } = state.draft.auth;
-      return [true, { ...state, draft: { ...state.draft, auth, usageLimits: denied } }] as const;
+      const { email: _email, remoteAccountFingerprint: _account, ...auth } = state.draft.auth;
+      return [
+        true,
+        {
+          ...state,
+          authRevision: state.authRevision + 1,
+          draft: { ...state.draft, auth, usageLimits: denied },
+        },
+      ] as const;
     });
     if (changed) yield* (yield* Deferred.await(applyUsageLimits))(denied);
   });
@@ -518,15 +597,27 @@ export const makeAntigravityProvider = Effect.fn("makeAntigravityProvider")(func
               : `Antigravity did not respond to its local health check within ${timeoutMs / 1_000} seconds.`;
     const supportsTextGeneration =
       initialized !== undefined ? yield* options.supportsTextGeneration : false;
-    const email = yield* readAccountEmail;
-    const accountChanged = isOtherAccount(before.draft, email);
+    const account = yield* readAccount;
+    const accountChanged = isOtherAccount(before.draft, account);
     // A read already running belongs to the previous account; stop it before the address changes.
-    if (accountChanged) yield* resetUsage;
+    let interruptedRead = false;
+    if (
+      accountChanged &&
+      !before.draft.usageLimits?.needsUsageAccess &&
+      before.authRevision === (yield* SubscriptionRef.get(metadata)).authRevision
+    ) {
+      interruptedRead = usageReadPending;
+      yield* resetUsage;
+    }
     const updatedAt = DateTime.formatIso(yield* DateTime.now);
     const applyCheck = (state: AntigravityProviderState) => {
       if (state.authRevision !== before.authRevision) return state;
       const { message: _previousMessage, ...draft } = state.draft;
-      const { email: _previousEmail, ...auth } = draft.auth;
+      const {
+        email: _previousEmail,
+        remoteAccountFingerprint: _previousAccount,
+        ...auth
+      } = draft.auth;
       const previousVersion =
         initialized?.invalidatedVersion === draft.version ? null : draft.version;
       const authenticated = draft.auth.status === "authenticated";
@@ -544,8 +635,8 @@ export const makeAntigravityProvider = Effect.fn("makeAntigravityProvider")(func
           auth: {
             ...auth,
             // Usage access can be revoked while this check runs; a denied instance shows no address.
-            ...(email && auth.status !== "unauthenticated" && !draft.usageLimits?.needsUsageAccess
-              ? { email }
+            ...(auth.status !== "unauthenticated" && !draft.usageLimits?.needsUsageAccess
+              ? account
               : {}),
           },
           installed: !missingInstallation,
@@ -555,7 +646,7 @@ export const makeAntigravityProvider = Effect.fn("makeAntigravityProvider")(func
           checkedAt: updatedAt,
           usageLimits:
             missingInstallation ||
-            (draft.usageLimits?.windows.length && isOtherAccount(draft, email))
+            (draft.usageLimits?.windows.length && isOtherAccount(draft, account))
               ? undefined
               : draft.usageLimits,
           ...(missingInstallation
@@ -579,20 +670,38 @@ export const makeAntigravityProvider = Effect.fn("makeAntigravityProvider")(func
     };
     // This state is published as it changes, so a failure the managed provider discards stays out.
     const deferFailure = errorMessage !== undefined && (yield* DeferringFailedCheck);
+    let clearedAtCommit = false;
     const next = yield* SubscriptionRef.modifySome(metadata, (state) => {
       const checked = applyCheck(state);
       const stored = deferFailure && state.draft.status === "ready" ? state : checked;
+      if (
+        stored !== state &&
+        Boolean(state.draft.usageLimits?.windows.length) &&
+        !stored.draft.usageLimits
+      ) {
+        clearedAtCommit = true;
+      }
       return [checked, stored === state ? Option.none() : Option.some(stored)];
     });
     // A republish normally ends the read. If the account switched during the health
-    // check, the discarded windows belong to the old account and we need a new read.
+    // check, preserve any in-flight read demand or windows cleared at commit time.
     const discarded =
       accountChanged &&
-      before.draft.usageLimits?.windows.length &&
+      (clearedAtCommit || interruptedRead || Boolean(before.draft.usageLimits?.windows.length)) &&
+      !next.draft.usageLimits &&
       next.draft.auth.status !== "unauthenticated";
+    const publishing = yield* PublishingUsage;
     if (
       initialized &&
-      (discarded || !(yield* PublishingUsage)) &&
+      discarded &&
+      options.readRemoteAccount &&
+      publishing !== "retry" &&
+      (yield* usageAccess)
+    ) {
+      yield* refreshUsage().pipe(Effect.provideService(PublishingUsage, "retry"));
+    } else if (
+      initialized &&
+      (discarded || publishing === "health") &&
       (options.refreshUsageOnHealthCheck !== false || !(yield* usageAccess))
     ) {
       yield* refreshUsage(!accountChanged);
@@ -630,7 +739,7 @@ export const makeAntigravityProvider = Effect.fn("makeAntigravityProvider")(func
         Stream.runForEach(
           Effect.fnUntraced(function* ({ draft }) {
             const published = yield* getPublished;
-            if (published.usageLimits?.windows.length && published.auth.email !== draft.auth.email)
+            if (published.usageLimits?.windows.length && isOtherAccount(published, draft.auth))
               return;
             yield* publishSnapshot(yield* options.stampIdentity(draft));
           }),
@@ -643,7 +752,7 @@ export const makeAntigravityProvider = Effect.fn("makeAntigravityProvider")(func
   const onSessionStarted = Effect.fn("AntigravityProvider.onSessionStarted")(function* (
     started: AcpSessionRuntime.AcpSessionRuntimeStartResult,
     cwd?: string,
-    session?: { readonly resumed?: boolean },
+    session?: { readonly resumed?: boolean; readonly account?: AntigravitySessionAccount },
   ) {
     if (!settings.enabled) return;
     const authoritative = session?.resumed !== true;
@@ -658,8 +767,8 @@ export const makeAntigravityProvider = Effect.fn("makeAntigravityProvider")(func
     const supportsTextGeneration = yield* options.supportsTextGeneration;
     const updatedAt = DateTime.formatIso(yield* DateTime.now);
     const supportedRuntimeModes = antigravityRuntimeModes(started.sessionSetupResult);
-    const sessionEmail = yield* readAccountEmail;
-    const accountChanged = isOtherAccount(before.draft, sessionEmail);
+    const account = yield* readAccount;
+    const accountChanged = isOtherAccount(before.draft, account);
     if (accountChanged) yield* resetUsage;
     const storeSession = SubscriptionRef.modify(metadata, (state) => {
       if (
@@ -669,7 +778,12 @@ export const makeAntigravityProvider = Effect.fn("makeAntigravityProvider")(func
         return [supportedRuntimeModes, state] as const;
       }
       const { message: _previousMessage, ...draft } = state.draft;
-      const email = state.authRevision === before.authRevision ? sessionEmail : draft.auth.email;
+      const { email, remoteAccountFingerprint } =
+        state.authRevision === before.authRevision ? account : draft.auth;
+      const identity = {
+        ...(email ? { email } : {}),
+        ...(remoteAccountFingerprint ? { remoteAccountFingerprint } : {}),
+      };
       const workspaces = draft.workspaceSnapshots ?? [];
       const workspace = cwd ? workspaces.find((entry) => entry.cwd === cwd) : undefined;
       const skills = cwd ? discoveredSkills.get(cwd) : undefined;
@@ -688,7 +802,7 @@ export const makeAntigravityProvider = Effect.fn("makeAntigravityProvider")(func
             status: "authenticated",
             type: options.auth?.type ?? "oauth-personal",
             label: options.auth?.label ?? "Google account",
-            ...(email && !draft.usageLimits?.needsUsageAccess ? { email } : {}),
+            ...(!draft.usageLimits?.needsUsageAccess ? identity : {}),
           },
           checkedAt: updatedAt,
           models: buildAntigravityModelsFromSession(started.sessionSetupResult, thinkingLevels, {
@@ -698,7 +812,7 @@ export const makeAntigravityProvider = Effect.fn("makeAntigravityProvider")(func
           }),
           supportedRuntimeModes,
           supportsTextGeneration,
-          ...(isOtherAccount(draft, email) ? { usageLimits: undefined } : {}),
+          ...(isOtherAccount(draft, identity) ? { usageLimits: undefined } : {}),
           ...(cwd
             ? {
                 workspaceSnapshots: [
@@ -730,7 +844,7 @@ export const makeAntigravityProvider = Effect.fn("makeAntigravityProvider")(func
             yield* Effect.interruptible(
               Deferred.await(republish).pipe(
                 Effect.flatten,
-                Effect.provideService(PublishingUsage, true),
+                Effect.provideService(PublishingUsage, "publish"),
                 Effect.ignoreCause({ log: true }),
               ),
             ).pipe(
@@ -851,7 +965,7 @@ export const makeAntigravityProvider = Effect.fn("makeAntigravityProvider")(func
     // Enrichment keeps published limits, so only a health check removes the old account's.
     yield* Deferred.await(republish).pipe(
       Effect.flatten,
-      Effect.provideService(PublishingUsage, true),
+      Effect.provideService(PublishingUsage, "publish"),
       Effect.ignoreCause({ log: true }),
       Effect.forkIn(scope),
     );
@@ -859,6 +973,41 @@ export const makeAntigravityProvider = Effect.fn("makeAntigravityProvider")(func
     workspaceCommands.clear();
     thinkingLevels.clear();
     defaultModelSlug = undefined;
+  });
+
+  type AccountEvent =
+    | { kind: "started"; args: Parameters<typeof onSessionStarted> }
+    | { kind: "authRequired"; account?: AntigravitySessionAccount }
+    | { kind: "signedOut" };
+  const commitAccount = Effect.fn("AntigravityProvider.commitAccount")(function* (
+    event: AccountEvent,
+  ) {
+    const account =
+      event.kind === "started"
+        ? event.args[2]?.account
+        : event.kind === "signedOut"
+          ? activeAccount
+          : event.account;
+    const order =
+      event.kind === "signedOut"
+        ? reserveAccountOrder()
+        : (account?.order ?? reserveAccountOrder());
+    yield* accountSwitch.withPermit(
+      Effect.suspend(() => {
+        if (order <= committedOrder) return Effect.void;
+        if (
+          event.kind !== "started" &&
+          account &&
+          activeAccount &&
+          !sameAccount(activeAccount, account)
+        )
+          return Effect.void;
+        issuedOrder = Math.max(issuedOrder, order);
+        committedOrder = order;
+        activeAccount = event.kind === "started" ? account : undefined;
+        return event.kind === "started" ? onSessionStarted(...event.args) : clearAccountMetadata();
+      }),
+    );
   });
 
   const snapshotForCwd = Effect.fn("AntigravityProvider.snapshotForCwd")(function* (
@@ -916,7 +1065,12 @@ export const makeAntigravityProvider = Effect.fn("makeAntigravityProvider")(func
         }
       }),
     } satisfies ManagedServerProvider,
-    onSessionStarted,
+    reserveAccountOrder,
+    onAccessRevoked: denyUsage,
+    onSessionStarted: (...args: Parameters<typeof onSessionStarted>) =>
+      commitAccount({ kind: "started", args }),
+    isActiveAccount: (account: AntigravitySessionAccount) =>
+      activeAccount ? sameAccount(activeAccount, account) : committedOrder === 0,
     onConfigOptionsUpdated,
     onAvailableCommands,
     // The new sign-in may be another account. Clear and republish its limits so a failed read
@@ -931,13 +1085,15 @@ export const makeAntigravityProvider = Effect.fn("makeAntigravityProvider")(func
       Effect.andThen(
         Deferred.await(republish).pipe(
           Effect.flatten,
-          Effect.provideService(PublishingUsage, true),
+          Effect.provideService(PublishingUsage, "publish"),
         ),
       ),
       Effect.asVoid,
     ),
-    onSignedOut: clearAccountMetadata(),
-    onAuthRequired: clearAccountMetadata(),
+    onSignedOut: commitAccount({ kind: "signedOut" }),
+    onAuthRequired: commitAccount({ kind: "authRequired" }),
+    onRemoteAuthRequired: (account: AntigravitySessionAccount) =>
+      commitAccount({ kind: "authRequired", account }),
     snapshotForCwd,
   };
 });

@@ -436,6 +436,7 @@ export const make = Effect.gen(function* () {
   const runFork = Effect.runForkWith(context);
   const runPromise = Effect.runPromiseWith(context);
   const mainWindowMutex = yield* Semaphore.make(1);
+  const cancelRecovery = new WeakMap<Electron.BrowserWindow, () => void>();
   const pendingMainReveals = new WeakMap<Electron.BrowserWindow, Effect.Effect<void>>();
   const revealMain = Effect.fn("desktop.window.revealMain")((window: Electron.BrowserWindow) =>
     Effect.suspend(() => pendingMainReveals.get(window) ?? electronWindow.reveal(window)),
@@ -1075,6 +1076,14 @@ export const make = Effect.gen(function* () {
     let developmentLoadRetryIndex = 0;
     let developmentLoadRetryFiber: Fiber.Fiber<void, never> | undefined;
     let rendererRecoveryTimestamps: number[] = [];
+    let recovery: Fiber.Fiber<void> | undefined;
+    let recoveryGeneration = 0;
+    const cancelRendererRecovery = () => {
+      recoveryGeneration++;
+      if (recovery) runFork(Fiber.interrupt(recovery));
+      recovery = undefined;
+    };
+    cancelRecovery.set(window, cancelRendererRecovery);
     const clearDevelopmentLoadRetry = () => {
       if (developmentLoadRetryFiber === undefined) {
         return;
@@ -1115,7 +1124,9 @@ export const make = Effect.gen(function* () {
       return retryInMs;
     };
 
+    window.webContents.on("did-start-loading", cancelRendererRecovery);
     window.webContents.on("did-finish-load", () => {
+      cancelRendererRecovery();
       if (
         environment.isDevelopment &&
         !isSameOriginRendererNavigation({
@@ -1163,7 +1174,9 @@ export const make = Effect.gen(function* () {
         details.reason === "killed" ||
         details.reason === "abnormal-exit";
 
-      runFork(
+      cancelRendererRecovery();
+      const generation = recoveryGeneration;
+      recovery = runFork(
         Effect.gen(function* () {
           const now = yield* Clock.currentTimeMillis;
           rendererRecoveryTimestamps = rendererRecoveryTimestamps.filter(
@@ -1194,9 +1207,10 @@ export const make = Effect.gen(function* () {
           if (!shouldRecover) {
             return;
           }
-          rendererRecoveryTimestamps.push(now + reloadInMs);
           yield* Effect.sleep(reloadInMs);
-          if (!window.isDestroyed()) {
+          if (generation === recoveryGeneration && !window.isDestroyed()) {
+            recovery = undefined;
+            rendererRecoveryTimestamps.push(now + reloadInMs);
             loadApplication();
           }
         }),
@@ -1251,6 +1265,8 @@ export const make = Effect.gen(function* () {
     }
 
     window.on("closed", () => {
+      cancelRendererRecovery();
+      cancelRecovery.delete(window);
       closeThreadPopouts();
       if (!backendHasStarted) mainClosedDuringStartup = true;
       clearDevelopmentLoadRetry();
@@ -1492,6 +1508,7 @@ export const make = Effect.gen(function* () {
       const window = yield* electronWindow.main;
       if (Option.isNone(window) || window.value.isDestroyed()) return;
       const webContents = window.value.webContents;
+      if (command !== "toggleDevTools") cancelRecovery.get(window.value)?.();
       if (command === "reload") webContents.reload();
       else if (command === "forceReload") webContents.reloadIgnoringCache();
       else webContents.toggleDevTools();

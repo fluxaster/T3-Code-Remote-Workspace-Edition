@@ -401,6 +401,10 @@
       "types": "./src/state/threadStream.ts",
       "default": "./src/state/threadStream.ts"
     },
+    "./state/stop-intent-store": {
+      "types": "./src/state/stopIntentStore.ts",
+      "default": "./src/state/stopIntentStore.ts"
+    },
     "./state/thread-history-merge": {
       "types": "./src/state/threadHistoryMerge.ts",
       "default": "./src/state/threadHistoryMerge.ts"

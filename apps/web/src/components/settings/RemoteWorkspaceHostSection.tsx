@@ -3,6 +3,7 @@ import type {
   ProviderDriverKind,
   ProviderInstanceConfig,
   ProviderInstanceId,
+  RemoteBackupStatus,
   RemoteLocalMcpEngine,
   RemoteLocalMcpServerConfig,
   RemoteWorkspaceFilesystemScope,
@@ -14,7 +15,7 @@ import {
   remoteEngineToDriverKind,
   remoteInstanceHost,
 } from "@t3tools/shared/remoteWorkspace";
-import { T, Var, useGT } from "gt-react";
+import { msg, T, Var, useGT, useMessages } from "gt-react";
 import {
   AlertCircleIcon,
   CheckCircle2Icon,
@@ -35,6 +36,10 @@ import {
 import { useEffect, useEffectEvent, useRef, useState } from "react";
 
 import { cn } from "../../lib/utils";
+import { welcomeAgentState } from "../../onboarding/welcomePage.logic";
+import { isAntigravitySignInUnchecked, PROVIDER_STATUS_STYLES } from "./providerStatus";
+import { useAtomCommand } from "../../state/use-atom-command";
+import { serverEnvironment } from "~/state/server";
 import { useEnvironmentHttpBaseUrl, usePrimaryEnvironmentId } from "../../state/environments";
 import { callEnvironmentRemoteSyncApi } from "../../state/remoteSyncHttp";
 import { createRemoteHostReads, runRemoteHostAction } from "../../state/remoteHostRequests";
@@ -46,6 +51,11 @@ import { toastManager } from "../ui/toast";
 import { SettingsGroup } from "./SettingsGroup";
 import { SettingsRow, SettingsSection } from "./settingsLayout";
 import {
+  enqueueLocalMcpChange,
+  type LocalMcpChange,
+  type DriverEdits,
+  resolveHostDrivers,
+  hasBackupAccess,
   decodeRemoteAccessKeyBrowser,
   defaultRemoteTargetInstanceId,
   formatBytesCompact,
@@ -84,6 +94,7 @@ interface RemoteWorkspaceHostSectionProps {
   readonly autoBackupEnabled: boolean;
   readonly autoBackupIntervalMinutes: number;
   readonly autoBackupKeepCount: number;
+  readonly remoteBackupStatus?: RemoteBackupStatus | undefined;
   readonly autoBackupTargetInstanceId?: string;
   readonly autoBackupTargetHostUrl?: string;
   readonly supportsRemoteCloudBackupTargetBinding?: boolean;
@@ -96,7 +107,6 @@ interface RemoteWorkspaceHostSectionProps {
     options?: { readonly shouldCommit?: () => Promise<boolean> },
   ) => Promise<ProviderInstancePatchOutcome>;
   readonly onUpdateFilesystemScope: (scope: RemoteWorkspaceFilesystemScope) => void;
-  readonly onUpdateLocalMcpServers: (servers: readonly RemoteLocalMcpServerConfig[]) => void;
   readonly onUpdateAutoBackup: (patch: {
     readonly remoteCloudAutoBackupEnabled?: boolean;
     readonly remoteCloudAutoBackupIntervalMinutes?: number;
@@ -104,7 +114,7 @@ interface RemoteWorkspaceHostSectionProps {
     readonly remoteCloudAutoBackupTargetInstanceId?: string;
     readonly remoteCloudAutoBackupTargetHostUrl?: string;
   }) => void;
-  readonly onRefreshProviders: () => Promise<void> | void;
+  readonly onRefreshProviders: () => Promise<void>;
 }
 
 interface RemoteHostAccountItem {
@@ -233,24 +243,41 @@ function mergeScopedSyncState(
 function driverLiveStatusDot(
   provider: ServerProvider | undefined,
   isRemoteEnabled: boolean,
+  isApplying: boolean,
   gt: ReturnType<typeof useGT>,
+  m: ReturnType<typeof useMessages>,
 ): { readonly colorClass: string; readonly label: string } {
   if (!isRemoteEnabled) {
     return { colorClass: "bg-muted-foreground/40", label: gt`Local CLI` };
   }
-  if (!provider) {
-    return { colorClass: "bg-warning/80", label: gt`Checking` };
+  if (!provider || welcomeAgentState(provider, null) === "checking") {
+    return { colorClass: PROVIDER_STATUS_STYLES.neutral.dot, label: gt`Checking` };
   }
   if (provider.status === "ready") {
     return {
-      colorClass: "bg-success",
+      colorClass: PROVIDER_STATUS_STYLES.ready.dot,
       label: provider.version ? gt`Connected · v${{ version: provider.version }}` : gt`Connected`,
     };
   }
-  if (provider.status === "error") {
-    return { colorClass: "bg-destructive", label: gt`Unavailable` };
+  if (isApplying) {
+    return { colorClass: PROVIDER_STATUS_STYLES.neutral.dot, label: gt`Checking` };
   }
-  return { colorClass: "bg-warning", label: gt`Needs sign-in` };
+  if (provider.status === "error") {
+    return { colorClass: PROVIDER_STATUS_STYLES.error.dot, label: gt`Unavailable` };
+  }
+  if (provider.auth.status === "unauthenticated") {
+    return { colorClass: PROVIDER_STATUS_STYLES.warning.dot, label: gt`Needs sign-in` };
+  }
+  if (isAntigravitySignInUnchecked(provider)) {
+    return {
+      colorClass: PROVIDER_STATUS_STYLES.neutral.dot,
+      label: m(msg("Installed · Sign-in not checked")),
+    };
+  }
+  return {
+    colorClass: PROVIDER_STATUS_STYLES.warning.dot,
+    label: m(msg("Needs attention")),
+  };
 }
 
 export function RemoteWorkspaceHostSection({
@@ -263,6 +290,7 @@ export function RemoteWorkspaceHostSection({
   autoBackupEnabled,
   autoBackupIntervalMinutes,
   autoBackupKeepCount,
+  remoteBackupStatus,
   autoBackupTargetInstanceId = "",
   autoBackupTargetHostUrl = "",
   supportsRemoteCloudBackupTargetBinding = false,
@@ -270,11 +298,11 @@ export function RemoteWorkspaceHostSection({
   canManageProviders,
   onApplyInstancePatch,
   onUpdateFilesystemScope,
-  onUpdateLocalMcpServers,
   onUpdateAutoBackup,
   onRefreshProviders,
 }: RemoteWorkspaceHostSectionProps) {
   const gt = useGT();
+  const m = useMessages();
   const primaryEnvironmentId = usePrimaryEnvironmentId();
   const environmentHttpBaseUrl = useEnvironmentHttpBaseUrl(environmentId);
   const syncEnvTarget = {
@@ -282,21 +310,20 @@ export function RemoteWorkspaceHostSection({
     primaryEnvironmentId,
     httpBaseUrl: environmentHttpBaseUrl,
   };
-  const summary = readUnifiedRemoteHostSummary(providerInstances, projectSettingsOverrides);
+  const summary = readUnifiedRemoteHostSummary(
+    providerInstances,
+    projectSettingsOverrides,
+    remoteBackupStatus,
+  );
 
   const [urlDraft, setUrlDraft] = useState<string | null>(null);
   const [accessKeyInput, setAccessKeyInput] = useState("");
   const [showKey, setShowKey] = useState(false);
-  const [selectedDrivers, setSelectedDrivers] = useState<
-    Record<RemoteHostSupportedDriver, boolean>
-  >(() =>
-    summary.connectedCount > 0
-      ? summary.enabledDrivers
-      : { codex: true, claudeAgent: true, antigravity: true },
+  const [driverEdits, setDriverEdits] = useState<DriverEdits>({});
+  const selectedDrivers = resolveHostDrivers(summary, driverEdits);
+  const userUncheckedDrivers = new Set(
+    REMOTE_HOST_SUPPORTED_DRIVERS.filter((driver) => driverEdits[driver] === false),
   );
-  const [userUncheckedDrivers, setUserUncheckedDrivers] = useState<
-    ReadonlySet<RemoteHostSupportedDriver>
-  >(() => new Set());
   const [isApplying, setIsApplying] = useState(false);
 
   const [syncBusy, setSyncBusy] = useState(false);
@@ -381,6 +408,18 @@ export function RemoteWorkspaceHostSection({
     updateScopedSyncState(syncScopeKey, activeScopeGen, { confirmDialog: dialog });
   };
 
+  const updateSettings = useAtomCommand(serverEnvironment.updateSettings, { reportFailure: false });
+  const [addingMcp, setAddingMcp] = useState(false);
+  const saveMcp = (change: LocalMcpChange) =>
+    enqueueLocalMcpChange(environmentId, change, async (localMcpChange) => {
+      const result = await updateSettings({ environmentId, input: { patch: { localMcpChange } } });
+      if (result._tag === "Failure" || !result.value.settingsCommit) {
+        toastManager.add({ type: "error", title: gt`Setting not saved` });
+        return null;
+      }
+      return result.value.settingsCommit.localMcpCountDelta;
+    });
+
   const handleImportLocalMcps = async () => {
     await runRemoteHostAction(
       setImportingLocalMcps,
@@ -398,19 +437,18 @@ export function RemoteWorkspaceHostSection({
           });
           return;
         }
-        const existingSlugs = new Set(localMcpServers.map((s) => s.slug.toLowerCase()));
-        const additions = found.filter((s) => !existingSlugs.has(s.slug.toLowerCase()));
-        if (additions.length === 0) {
+        const count = await saveMcp({ type: "import", servers: found });
+        if (count === null) return;
+        if (count === 0) {
           toastManager.add({
             type: "info",
             title: gt`All discovered MCPs are already configured`,
           });
           return;
         }
-        onUpdateLocalMcpServers([...localMcpServers, ...additions]);
         toastManager.add({
           type: "success",
-          title: gt`Imported ${{ count: additions.length }} local MCP server(s)`,
+          title: gt`Imported ${{ count }} local MCP server(s)`,
           description: gt`Credentials stay strictly on this computer. Takes effect on new sessions.`,
         });
       },
@@ -424,7 +462,7 @@ export function RemoteWorkspaceHostSection({
     );
   };
 
-  const handleAddLocalMcp = () => {
+  const handleAddLocalMcp = async () => {
     const cleanSlug = mcpDraftSlug
       .trim()
       .toLowerCase()
@@ -436,13 +474,6 @@ export function RemoteWorkspaceHostSection({
         type: "error",
         title: gt`Invalid MCP slug`,
         description: gt`Use lowercase letters, digits, hyphens, or underscores (e.g. postgres).`,
-      });
-      return;
-    }
-    if (localMcpServers.some((s) => s.slug.toLowerCase() === cleanSlug)) {
-      toastManager.add({
-        type: "error",
-        title: gt`MCP slug "${{ slug: cleanSlug }}" already exists`,
       });
       return;
     }
@@ -512,7 +543,18 @@ export function RemoteWorkspaceHostSection({
       };
     }
 
-    onUpdateLocalMcpServers([...localMcpServers, nextItem]);
+    setAddingMcp(true);
+    const added = await saveMcp({ type: "add", servers: [nextItem] }).finally(() =>
+      setAddingMcp(false),
+    );
+    if (added === null) return;
+    if (added === 0) {
+      toastManager.add({
+        type: "error",
+        title: gt`MCP slug "${{ slug: cleanSlug }}" already exists`,
+      });
+      return;
+    }
     setMcpDraftSlug("");
     setMcpDraftName("");
     setMcpDraftUrl("");
@@ -621,10 +663,16 @@ export function RemoteWorkspaceHostSection({
     Boolean(targetInstanceId) &&
     Boolean(savedNormalizedWsUrl) &&
     supportsRemoteCloudBackupTargetBinding;
-  const canEnableOrRebindAutoBackup = canMutateSavedRemoteHost;
-  // R27-P2-01 + R28-P2-01: Match host-level syncEnabled by normalized Host URL (not instanceId)
-  // and avoid reporting multi-host binding pause on legacy servers without target-binding capability.
+  const canEnableOrRebindAutoBackup =
+    canMutateSavedRemoteHost &&
+    syncEnabled === true &&
+    !!targetInstanceId &&
+    hasBackupAccess(
+      providerInstances?.[targetInstanceId],
+      remoteBackupStatus?.targets[targetInstanceId],
+    );
   const { isPaused: isAutoBackupPaused } = resolveAutoBackupPausedState({
+    backup: remoteBackupStatus,
     autoBackupEnabled,
     supportsRemoteCloudBackupTargetBinding,
     targetInstanceId: autoBackupTargetInstanceId,
@@ -675,6 +723,7 @@ export function RemoteWorkspaceHostSection({
       const missingKeyDrivers = REMOTE_HOST_SUPPORTED_DRIVERS.filter(
         (driver) =>
           selectedDrivers[driver] &&
+          (hasUnsavedHostEdits || !isConnected || driverEdits[driver] === true) &&
           (summary.savedKeyByDriver[driver] === undefined ||
             summary.savedUrlByDriver[driver] !== normalizedWsUrl),
       );
@@ -706,7 +755,9 @@ export function RemoteWorkspaceHostSection({
         serverSummary: summary,
         effectiveSummary,
         pendingOnlyProjectEnablePromises,
-        selectedDrivers,
+        selectedDrivers: resolveHostDrivers(effectiveSummary, driverEdits),
+        driverEdits,
+        hostEdited: hasUnsavedHostEdits,
         explicitlyUncheckedDrivers: userUncheckedDrivers,
         normalizedWsUrl,
         trimmedKey,
@@ -763,7 +814,7 @@ export function RemoteWorkspaceHostSection({
       if (allOk) {
         setUrlDraft(null);
         setAccessKeyInput("");
-        setUserUncheckedDrivers(new Set());
+        setDriverEdits({});
         toastManager.add({
           type: "success",
           title: gt`Remote Workspace Host updated`,
@@ -827,8 +878,7 @@ export function RemoteWorkspaceHostSection({
 
       if (failedTargets.length === 0) {
         setAccessKeyInput("");
-        setSelectedDrivers({ codex: false, claudeAgent: false, antigravity: false });
-        setUserUncheckedDrivers(new Set());
+        setDriverEdits({});
         updateScopedSyncState(syncScopeKey, activeScopeGen, {
           syncSnapshots: [],
           syncError: null,
@@ -844,11 +894,7 @@ export function RemoteWorkspaceHostSection({
       } else {
         // R21-P2-01: Keep failed drivers checked and report partial failure instead of claiming all disconnected.
         const failedDrivers = new Set(failedTargets.map((t) => t.driver));
-        setSelectedDrivers({
-          codex: failedDrivers.has("codex"),
-          claudeAgent: failedDrivers.has("claudeAgent"),
-          antigravity: failedDrivers.has("antigravity"),
-        });
+        setDriverEdits({});
         const failedNames = [...failedDrivers].map((d) => DRIVER_LABELS[d]).join(", ");
         toastManager.add({
           type: "error",
@@ -1127,44 +1173,42 @@ export function RemoteWorkspaceHostSection({
         <SettingsRow
           title={gt`Remote engines`}
           description={gt`Choose which engines run on the Remote Workspace Host. Checked engines switch to Remote mode; unchecked engines stay on Local CLI.`}
-          control={
-            <div className="flex flex-wrap items-center justify-end gap-3">
-              {REMOTE_HOST_SUPPORTED_DRIVERS.map((driver) => {
-                const instanceId = defaultRemoteTargetInstanceId(driver);
-                const live = serverProviders.find((p) => p.instanceId === instanceId);
-                const dot = driverLiveStatusDot(live, summary.enabledDrivers[driver], gt);
-                return (
-                  <label
-                    key={driver}
-                    className="flex cursor-pointer items-center gap-2 rounded-md border border-border/70 bg-muted/20 px-2.5 py-1.5 text-xs"
-                  >
-                    <span
-                      className={cn("size-2 shrink-0 rounded-full", dot.colorClass)}
-                      aria-label={dot.label}
-                    />
-                    <span className="font-medium">{DRIVER_LABELS[driver]}</span>
-                    <span className="text-2xs text-muted-foreground">{dot.label}</span>
-                    <Switch
-                      checked={selectedDrivers[driver]}
-                      disabled={disabled}
-                      onCheckedChange={(checked) => {
-                        const nextChecked = Boolean(checked);
-                        setSelectedDrivers((prev) => ({ ...prev, [driver]: nextChecked }));
-                        setUserUncheckedDrivers((prev) => {
-                          const next = new Set(prev);
-                          if (nextChecked) next.delete(driver);
-                          else next.add(driver);
-                          return next;
-                        });
-                      }}
-                      aria-label={gt`Route ${{ engine: DRIVER_LABELS[driver] }} via Remote Workspace Host`}
-                    />
-                  </label>
-                );
-              })}
-            </div>
-          }
-        />
+        >
+          <div className="mt-2.5 mb-2 flex flex-wrap items-center gap-2.5">
+            {REMOTE_HOST_SUPPORTED_DRIVERS.map((driver) => {
+              const instanceId = defaultRemoteTargetInstanceId(driver);
+              const live = serverProviders.find((p) => p.instanceId === instanceId);
+              const dot = driverLiveStatusDot(
+                live,
+                summary.enabledDrivers[driver],
+                isApplying,
+                gt,
+                m,
+              );
+              return (
+                <label
+                  key={driver}
+                  className="flex cursor-pointer items-center gap-2 rounded-md border border-border/70 bg-muted/20 px-2.5 py-1.5 text-xs"
+                >
+                  <span
+                    className={cn("size-2 shrink-0 rounded-full", dot.colorClass)}
+                    aria-label={dot.label}
+                  />
+                  <span className="font-medium">{DRIVER_LABELS[driver]}</span>
+                  <span className="text-2xs text-muted-foreground">{dot.label}</span>
+                  <Switch
+                    checked={selectedDrivers[driver]}
+                    disabled={disabled}
+                    onCheckedChange={(checked) => {
+                      setDriverEdits((prev) => ({ ...prev, [driver]: Boolean(checked) }));
+                    }}
+                    aria-label={gt`Route ${{ engine: DRIVER_LABELS[driver] }} via Remote Workspace Host`}
+                  />
+                </label>
+              );
+            })}
+          </div>
+        </SettingsRow>
 
         <SettingsRow
           title={gt`Local filesystem access`}
@@ -1222,7 +1266,11 @@ export function RemoteWorkspaceHostSection({
               <Button
                 type="button"
                 size="sm"
-                disabled={disabled || !effectiveUrlInput.trim()}
+                disabled={
+                  disabled ||
+                  !effectiveUrlInput.trim() ||
+                  (isConnected && !hasUnsavedHostEdits && !Object.keys(driverEdits).length)
+                }
                 onClick={() => void handleApply()}
               >
                 {isApplying ? <T>Applying...</T> : <T>Connect &amp; Apply</T>}
@@ -1610,7 +1658,7 @@ export function RemoteWorkspaceHostSection({
                 <Button
                   type="button"
                   size="xs"
-                  disabled={disabled}
+                  disabled={disabled || addingMcp}
                   onClick={() => setShowAddMcpForm((prev) => !prev)}
                 >
                   <PlusIcon className="size-3" />
@@ -1686,7 +1734,10 @@ export function RemoteWorkspaceHostSection({
           </div>
 
           {showAddMcpForm ? (
-            <div className="space-y-3 border-t border-border/60 bg-muted/20 px-4 py-3 text-xs">
+            <fieldset
+              disabled={disabled || addingMcp}
+              className="space-y-3 border-t border-border/60 bg-muted/20 px-4 py-3 text-xs"
+            >
               <div className="grid gap-2 sm:grid-cols-3">
                 <Input
                   size="sm"
@@ -1782,7 +1833,7 @@ export function RemoteWorkspaceHostSection({
                   </Button>
                 </div>
               </div>
-            </div>
+            </fieldset>
           ) : null}
 
           {localMcpServers.length > 0 ? (
@@ -1812,11 +1863,7 @@ export function RemoteWorkspaceHostSection({
                       checked={srv.enabled}
                       disabled={disabled}
                       onCheckedChange={(checked) =>
-                        onUpdateLocalMcpServers(
-                          localMcpServers.map((item) =>
-                            item.id === srv.id ? { ...item, enabled: Boolean(checked) } : item,
-                          ),
-                        )
+                        void saveMcp({ type: "toggle", id: srv.id, enabled: Boolean(checked) })
                       }
                       aria-label={gt`Toggle local MCP ${{ slug: srv.slug }}`}
                     />
@@ -1825,11 +1872,7 @@ export function RemoteWorkspaceHostSection({
                       size="icon-xs"
                       variant="ghost-muted"
                       disabled={disabled}
-                      onClick={() =>
-                        onUpdateLocalMcpServers(
-                          localMcpServers.filter((item) => item.id !== srv.id),
-                        )
-                      }
+                      onClick={() => void saveMcp({ type: "remove", id: srv.id })}
                       aria-label={gt`Remove local MCP ${{ slug: srv.slug }}`}
                     >
                       <Trash2Icon className="size-3" />

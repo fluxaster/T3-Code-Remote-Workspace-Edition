@@ -1,4 +1,5 @@
 import type { ClientCapabilities, WorkspaceRootDescriptor } from "../protocol/types.ts";
+import { instructionBody, projectInstructionBlock } from "./workspacePrompt.ts";
 
 export function buildRemoteWorkspacePrompt(opts: {
   clientCaps: ClientCapabilities;
@@ -8,14 +9,6 @@ export function buildRemoteWorkspacePrompt(opts: {
   const project = primary?.clientDisplayPath || primary?.displayName || ".";
   const { platform, arch, defaultShell } = opts.clientCaps;
   return `OS=${platform}/${arch}  defaultShell=${defaultShell}  projectDir=${project}`;
-}
-
-function instructionBody(text: string): string {
-  return text
-    .replace(/\r\n?/g, "\n")
-    .trim()
-    .replace(/^#\s+(?:CLAUDE|AGENTS)\.md\n/i, "")
-    .trim();
 }
 
 /** Prefer explicit CLI text when a complete project or host instruction block also occurs there. */
@@ -55,14 +48,9 @@ export function mergeClaudePrompt(
       seen.add(body);
     }
   }
-  const instructions = project?.trim().slice(0, 12_000);
-  if (instructions) {
-    const body = instructionBody(instructions);
-    if (body && !seen.has(body) && !hasCompleteBody(body)) {
-      parts.push(instructions);
-      seen.add(body);
-    }
-  }
+  const instructions = projectInstructionBlock(project ?? "", seen);
+  if (instructions && project && !hasCompleteBody(instructionBody(project)))
+    parts.push(instructions);
   parts.push(...explicitParts);
   return parts.join("\n\n");
 }

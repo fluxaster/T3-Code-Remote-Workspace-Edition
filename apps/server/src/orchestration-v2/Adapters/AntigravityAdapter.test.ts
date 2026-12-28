@@ -682,9 +682,30 @@ describe("AntigravityAdapter compaction", () => {
                   yield* ctrl.emitAvailableCommands(
                     commandNames.map((name) => ({ name, description: `${name} command` })),
                   );
+                  if (compact) {
+                    yield* ctrl.emitSessionUpdate(
+                      normalizeAntigravitySessionUpdate({
+                        sessionId: SESSION_ID,
+                        update: { sessionUpdate: "usage_update", used: 50_000, size: 1_000_000 },
+                      }).update,
+                    );
+                  }
                   return agyStartResult();
                 }),
-                onPrompt: () => Effect.succeed(END_TURN),
+                onPrompt: Effect.fn("compact.onPrompt")(function* (payload, _promptOptions, ctrl) {
+                  const text = payload.prompt
+                    .map((p) => (p.type === "text" ? p.text : ""))
+                    .join("");
+                  if (compact && text === "/compact") {
+                    yield* ctrl.emitSessionUpdate(
+                      normalizeAntigravitySessionUpdate({
+                        sessionId: SESSION_ID,
+                        update: { sessionUpdate: "usage_update", used: 12_000, size: 1_000_000 },
+                      }).update,
+                    );
+                  }
+                  return END_TURN;
+                }),
               });
               capturedController = fake.controller;
               const rt = fake.attach(input);

@@ -1,5 +1,4 @@
 import {
-  DESKTOP_UPDATE_IN_PROGRESS_MARKER_FILE,
   ServerSelfUpdateError,
   type ServerSelfUpdateCapability,
   type ServerSelfUpdateInput,
@@ -8,53 +7,23 @@ import {
   type ServerSelfUpdateResult,
 } from "@t3tools/contracts";
 import * as HostProcess from "@t3tools/shared/HostProcess";
-import * as Config from "effect/Config";
 import * as Context from "effect/Context";
 import * as Effect from "effect/Effect";
 import * as Option from "effect/Option";
-import * as Ref from "effect/Ref";
-import * as Schema from "effect/Schema";
 import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
 import * as Path from "effect/Path";
 import * as Queue from "effect/Queue";
-import * as Schedule from "effect/Schedule";
 import * as Stream from "effect/Stream";
-import { HttpClient } from "effect/http";
 
-import {
-  CLI_RELEASE_BASE_URL_ENV,
-  cliReleaseChannelOf,
-  crossesReleaseTrack,
-} from "@t3tools/shared/cliRelease";
+import { crossesReleaseTrack } from "@t3tools/shared/cliRelease";
 
 import packageJson from "../../package.json" with { type: "json" };
-import { resolveMirrorVersion, resolveNewestVersion } from "../cli/update.ts";
 import * as ServerConfig from "../config.ts";
-import * as DesktopAppUpdate from "../desktopUpdate/DesktopAppUpdate.ts";
-import * as DesktopUpdateMarker from "../desktopUpdate/DesktopUpdateMarker.ts";
-import { databaseMigrationHead } from "../persistence/databaseMigrationHead.ts";
-import * as ManagedPolicy from "../policy/ManagedPolicy.ts";
-import { managedUpdateMirror, managedUpdateRefusal } from "../policy/managedUpdates.ts";
-import * as ProcessRunner from "../processRunner.ts";
-import { forkParked } from "../serverActivation.ts";
-import {
-  ensurePinnedRuntimeInstalled,
-  isUnpublishedRelease,
-  pinnedRuntimePaths,
-  PinnedRuntimePreflightBlockedError,
-  prunePinnedRuntimes,
-} from "./pinnedRuntime.ts";
+import { pinnedRuntimePaths, prunePinnedRuntimes } from "./pinnedRuntime.ts";
 import { bootServiceProgramOf, bootServiceUnitPath } from "./bootService.ts";
-import { runStagedServicePreflight } from "./servicePreflight.ts";
 import * as ServiceLauncherClient from "./serviceLauncherClient.ts";
-import {
-  compareExactServiceVersions,
-  decodeServiceUnit,
-  isExactServiceVersion,
-} from "./serviceProtocol.ts";
-
-const isPreflightBlocked = Schema.is(PinnedRuntimePreflightBlockedError);
+import { decodeServiceUnit } from "./serviceProtocol.ts";
 
 export function resolveServerSelfUpdateCapability(_input: {
   readonly desktopManaged: boolean;
@@ -151,43 +120,24 @@ export function trackSwitchBlockReason(input: {
 
 export const make = Effect.fn("cloud.server_self_update.make")(function* () {
   const serverConfig = yield* ServerConfig.ServerConfig;
-  const desktopAppUpdate = yield* DesktopAppUpdate.DesktopAppUpdate;
-  const policy = yield* ManagedPolicy.ManagedPolicy;
   const launcher = yield* ServiceLauncherClient.ServiceLauncherClient;
-  const runner = yield* ProcessRunner.ProcessRunner;
-  const fs = yield* FileSystem.FileSystem;
-  const path = yield* Path.Path;
-  const platform = yield* HostProcess.Platform;
-  const arch = yield* HostProcess.Architecture;
-  const httpClient = yield* HttpClient.HttpClient;
-  const mirror = managedUpdateMirror(policy.document);
-  const releaseBaseUrl =
-    mirror?.feedUrl ??
-    Option.getOrUndefined(yield* Config.String(CLI_RELEASE_BASE_URL_ENV).pipe(Config.option));
-  const installing = yield* Ref.make(false);
 
   yield* pruneRuntimes({ baseDir: serverConfig.baseDir, managed: launcher.managed }).pipe(
     Effect.forkScoped,
   );
 
-  const capability: ServerSelfUpdateCapability | null =
-    serverConfig.mode === "desktop" ? "desktop-managed" : launcher.managed ? "boot-service" : null;
   const failWith = (reason: string, cause?: unknown) =>
     cause === undefined
       ? new ServerSelfUpdateError({ reason })
       : new ServerSelfUpdateError({ reason, cause });
 
-  const crossesTrackUnsafely = (input: ServerSelfUpdateInput) =>
-    trackSwitchBlockReason({
-      serverVersion: packageJson.version,
-      targetVersion: input.targetVersion,
-      targetDatabaseMigration: input.targetDatabaseMigration,
-      databaseMigration: () => databaseMigrationHead(serverConfig.dbPath),
-    });
-
   const update: ServerSelfUpdate["Service"]["update"] = Effect.fn(
     "cloud.server_self_update.update",
-  )(function* (_input, _reportProgress = () => Effect.void, _onHandoffAccepted = () => Effect.void) {
+  )(function* (
+    _input,
+    _reportProgress = () => Effect.void,
+    _onHandoffAccepted = () => Effect.void,
+  ) {
     return yield* failWith(
       "Automatic server self-updates are disabled in T3 Code Remote Workspace Edition.",
     );
@@ -206,9 +156,7 @@ export const make = Effect.fn("cloud.server_self_update.make")(function* () {
   });
 });
 
-export const layer = Layer.effect(ServerSelfUpdate, make()).pipe(
-  Layer.provide(ProcessRunner.layer),
-);
+export const layer = Layer.effect(ServerSelfUpdate, make());
 
 // The update outlives client sockets; progress offers to a closed queue are ignored.
 export const updateProgressStream = (

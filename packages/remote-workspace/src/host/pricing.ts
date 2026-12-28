@@ -1,7 +1,7 @@
 import type { AgentEngineKind } from "../protocol/types.ts";
 
-export const RATE_VERSION = "t3-reference-2026-12-27";
-export type PricingSource = "exact" | "inferred" | "unknown";
+export const RATE_VERSION = "t3-reference-2026-12-29";
+export type PricingSource = "exact" | "inferred" | "partial" | "unknown";
 export interface ModelRateTier {
   readonly pricingSource: PricingSource;
   readonly rateVersion: string;
@@ -124,15 +124,10 @@ const OPENAI_RATES: ReadonlyArray<RateTuple> = (
 const GEMINI_RATES: ReadonlyArray<RateTuple> = (
   [
     ["gemini-4-neon", 3.0, 15.0, 0.15],
-    ["gemini-neon", 3.0, 15.0, 0.15],
     ["gemini-4-helium", 1.5, 7.5, 0.075],
-    ["gemini-helium", 1.5, 7.5, 0.075],
-    ["gemini-4-hydrogen-orchestrator", 1.5, 7.5, 0.075],
     ["gemini-4-hydrogen", 1.5, 7.5, 0.075],
-    ["gemini-hydrogen", 1.5, 7.5, 0.075],
     ["gemini-4-argon", 1.25, 10.0, 0.125],
-    ["gemini-4-carbon", 0.3, 2.5, 0.03],
-    ["gemini-carbon", 0.3, 2.5, 0.03],
+    ["gemini-4-carbon", 4, 20, 0.2],
     ["gemini-pro-agent", 1.25, 10.0, 0.125],
     ["gemini-3.8-pro", 1.25, 10.0, 0.125],
     ["gemini-3.7-pro", 1.25, 10.0, 0.125],
@@ -144,10 +139,10 @@ const GEMINI_RATES: ReadonlyArray<RateTuple> = (
     ["gemini-3.8-flash-lite", 0.1, 0.4, 0.01],
     ["gemini-3-flash-lite", 0.1, 0.4, 0.01],
     ["gemini-2.5-flash-lite", 0.1, 0.4, 0.01],
-    ["gemini-3.8-flash", 0.3, 2.5, 0.03],
+    ["gemini-3.8-flash", 0.75, 3.75, 0.075],
     ["gemini-3.7-flash", 0.3, 2.5, 0.03],
     ["gemini-3.6-flash", 0.3, 2.5, 0.03],
-    ["gemini-3-flash", 0.3, 2.5, 0.03],
+    ["gemini-3-flash", 0.5, 3, 0.05],
     ["gemini-2.5-flash", 0.3, 2.5, 0.03],
   ] as RateTuple[]
 ).sort((a, b) => b[0].length - a[0].length);
@@ -359,7 +354,11 @@ function lookupTier(
     const collapsed = norm
       .replace(/\s*\([^)]*\)\s*/g, "")
       .trim()
-      .replace(/\s+/g, "-");
+      .replace(/[\s_]+/g, "-")
+      .replace(/^(?:models\/)?(?:orchestrator-)?gemini-/, "gemini-")
+      .replace(/^gemini-(?:4-)?(neon|carbon|argon|helium|hydrogen)(?=-|$)/, "gemini-4-$1")
+      .replace(/^gemini-3-8-/, "gemini-3.8-")
+      .replace(/-(?:preview|orchestrator)(?=-|$)/g, "");
     for (const [prefix, inp, out, cache] of GEMINI_RATES) {
       if (matchesExactOrEffortSuffix(collapsed, prefix)) {
         // Gemini 2.5/3.x Pro has a >200K long-context multiplier; Gemini 4 Neon/Helium/Hydrogen are flat-rate per ledger!
@@ -1303,8 +1302,14 @@ export function priceUsageRecord(input: {
       grossCostUsd += sub.grossCostUsd;
     }
     return {
-      priced: anyPriced && allPriced,
-      pricingSource: !allPriced ? "unknown" : inferred ? "inferred" : "exact",
+      priced: anyPriced,
+      pricingSource: !anyPriced
+        ? "unknown"
+        : !allPriced
+          ? "partial"
+          : inferred
+            ? "inferred"
+            : "exact",
       rateVersion: RATE_VERSION,
       longContext: anyLong,
       rateInputPerM: primaryTier?.rateInputPerM ?? 0,

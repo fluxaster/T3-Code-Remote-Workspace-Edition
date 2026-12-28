@@ -1,11 +1,17 @@
 import { optionalFields } from "../optionalFields.ts";
-import { readHostInstructionsFile, workspacePrompt } from "./workspacePrompt.ts";
+import {
+  normalizedInstructions,
+  projectInstructionBlock,
+  readHostInstructionsFile,
+  workspacePrompt,
+} from "./workspacePrompt.ts";
 import * as crypto from "node:crypto";
 import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
 import { guardChildPipes } from "./childPipes.ts";
-import { codexOutcomeUnconfirmed } from "./codexStartRecovery.ts";
+import { codexOutcomeUnconfirmed, codexRpcFailure } from "./codexStartRecovery.ts";
+import { MAX_WIRE_FRAME_BYTES } from "../protocol/codec.ts";
 import {
   cleanCodexEcho,
   CodexPostCompact,
@@ -105,6 +111,24 @@ interface TrackedServerRequest {
   timer: NodeJS.Timeout;
 }
 
+type ServerRequestStatus = "accepted" | "expired" | "cancelled";
+type ServerAnswer = {
+  ok: boolean;
+  result?: unknown;
+  error?: { code: number; message: string; data?: unknown };
+};
+
+// Reserve space for the host's RPC id, lease generation and wire header.
+function checkResponseSize(value: unknown, leaseId: string): void {
+  const bytes =
+    Buffer.byteLength(JSON.stringify(value) ?? "null") + Buffer.byteLength(JSON.stringify(leaseId));
+  if (bytes + 512 > MAX_WIRE_FRAME_BYTES) throw responseTooLarge();
+}
+
+function responseTooLarge() {
+  return codexRpcFailure({ code: -32013, message: "RESPONSE_TOO_LARGE" }, "submitted");
+}
+
 /**
  * STRICT ALLOWLIST of client->app-server JSON-RPC methods (Fixes P0-02!).
  * Replaces fragile denylists across Codex 0.179.0's 113+ client request methods:
@@ -125,6 +149,7 @@ const ALLOWED_CLIENT_REQUEST_METHODS = new Set<string>([
   "thread/start",
   "thread/resume",
   "thread/fork",
+  "thread/settings/update",
   "thread/list",
   "thread/read",
   "thread/turns/list",
@@ -353,21 +378,29 @@ export class CodexProxySession {
   private readonly stableWorkspaceDir: string;
   private readonly emptyCwd: string;
   private readonly shadowCodexHome: string;
-  private readonly remoteInstructions: string;
+  private readonly hostAgentsMd: string | undefined;
   private authSnapshot: AuthSyncSnapshot | null = null;
   private proc: ChildProcess | null = null;
-  private procExited = true;
+  // Undefined until start() actually owns a process. An unattached
+  // transport has no OS close event to wait for.
+  private procExited?: boolean;
   private processTreeCleaned = true;
   private treeKillConfirmed = true;
-  private hadTreeKillFailure = false;
   private lastSpawnedPid?: number;
-  private procClosedPromise: Promise<void> = Promise.resolve();
   private nextUpstreamId = 1;
   private readonly pendingUpstream = new Map<number, PendingHostRpc>();
-  private timedOutStart?: { id: number; bind?: (nativeId: string) => void };
+  private timedOutStart?: {
+    id: number;
+    bind?: (nativeId: string) => void;
+    reject?: () => void;
+    rejectDuplicate?: (nativeId: string) => boolean;
+  };
   private readonly pendingServerRequests = new Map<string, TrackedServerRequest>();
-  /** Bounded ledger of already-delivered serverRequestIds so lost ACKs re-ACK cleanly without double-writing upstream! (Fixes P1-R6-04!) */
-  private readonly completedServerRequests = new Set<string>();
+  /** Terminal receipts are replayable without a second upstream response. */
+  private readonly completedServerRequests = new Map<string, ServerRequestStatus>();
+  private readonly boundThreadIds = new Set<string>();
+  private readonly localRoutes: string[];
+  private readonly sharedServers: SharedMcpServerRecord[];
   /** Native thread IDs associated with this lease (used to scope thread/list strictly to archive checks — P1-05) */
   private readonly knownNativeThreadIds = new Set<string>();
   private _primaryProviderThreadId = "";
@@ -378,6 +411,16 @@ export class CodexProxySession {
   constructor(opts: CodexProxySessionOptions) {
     this.opts = opts;
     this.purpose = opts.purpose ?? "chat";
+    this.localRoutes =
+      this.purpose === "chat" && opts.t3McpBaseUrl
+        ? (opts.t3McpBridgeRoutes ?? []).filter(isLocalCustomMcpRouteId).sort()
+        : [];
+    this.sharedServers =
+      this.purpose === "chat"
+        ? (opts.sharedMcps ?? [])
+            .filter((mcp) => mcp.enabled && /^[a-z0-9][a-z0-9_-]{0,31}$/.test(mcp.slug))
+            .sort((a, b) => a.slug.localeCompare(b.slug))
+        : [];
     this.enableWorkspaceTools =
       this.purpose === "chat" ||
       (this.purpose === "text-generation" && opts.allowWorkspaceTools === true);
@@ -402,7 +445,10 @@ export class CodexProxySession {
     this.stableWorkspaceDir = layout.workspaceBaseDir;
     this.emptyCwd = layout.workCwd;
     this.shadowCodexHome = path.join(this.sandboxBaseDir, "codex_home");
-    this.remoteInstructions = this.enableWorkspaceTools ? workspacePrompt("codex-proxy", opts) : "";
+    this.hostAgentsMd =
+      this.purpose === "chat"
+        ? readHostInstructionsFile(opts.codexAgentsMdFile, "codex-proxy")
+        : undefined;
   }
 
   get primaryProviderThreadId(): string {
@@ -431,8 +477,7 @@ export class CodexProxySession {
   cancelAllPendingServerRequests(reason: string): number {
     let count = 0;
     for (const [srId, tracked] of [...this.pendingServerRequests.entries()]) {
-      clearTimeout(tracked.timer);
-      this.pendingServerRequests.delete(srId);
+      this.finishServerRequest(srId, "cancelled");
       count++;
       try {
         this.writeUpstream({
@@ -496,7 +541,6 @@ export class CodexProxySession {
     this.procExited = false;
     this.processTreeCleaned = false;
     this.treeKillConfirmed = false;
-    this.hadTreeKillFailure = false;
     if (proc.pid !== undefined) {
       this.lastSpawnedPid = proc.pid;
     }
@@ -539,15 +583,9 @@ export class CodexProxySession {
       }
     });
 
-    let resolveClosed!: () => void;
-    this.procClosedPromise = new Promise<void>((r) => {
-      resolveClosed = r;
-    });
-
     proc.once("close", (code, signal) => {
       delete this.postCompact;
       this.procExited = true;
-      resolveClosed();
       const safeTail = redactHostPathsInText(stderrTail.trim().slice(-300), [
         this.stableWorkspaceDir,
         this.emptyCwd,
@@ -558,8 +596,7 @@ export class CodexProxySession {
         p.reject({ code: -32000, message: reason, outcomeUnconfirmed: true });
       }
       this.pendingUpstream.clear();
-      for (const sr of this.pendingServerRequests.values()) clearTimeout(sr.timer);
-      this.pendingServerRequests.clear();
+      this.retireServerRequests();
       if (!this.closed) {
         this.closed = true;
         this.opts.onTerminated(code, reason);
@@ -572,15 +609,13 @@ export class CodexProxySession {
         return;
       }
       this.procExited = true;
-      resolveClosed();
       const reason = `codex app-server spawn error: ${redactHostPathsInText(err.message, [this.stableWorkspaceDir, this.emptyCwd])}`;
       for (const p of this.pendingUpstream.values()) {
         clearTimeout(p.timer);
         p.reject({ code: -32000, message: reason, outcomeUnconfirmed: true });
       }
       this.pendingUpstream.clear();
-      for (const sr of this.pendingServerRequests.values()) clearTimeout(sr.timer);
-      this.pendingServerRequests.clear();
+      this.retireServerRequests();
       if (!this.closed) {
         this.closed = true;
         this.opts.onTerminated(-1, reason);
@@ -644,11 +679,7 @@ export class CodexProxySession {
 
     // 1. Client-side local private MCP reverse-tunnel routes (local-*), deterministically sorted (chat only)
     if (this.purpose === "chat" && this.opts.t3McpBaseUrl) {
-      const sortedRoutes = (this.opts.t3McpBridgeRoutes ?? [])
-        .filter((routeId) => isLocalCustomMcpRouteId(routeId))
-        .slice()
-        .sort();
-      for (const routeId of sortedRoutes) {
+      for (const routeId of this.localRoutes) {
         extraMcpBlocks.push(
           `[mcp_servers.${routeId}]`,
           `url = ${tomlEsc(`${this.opts.t3McpBaseUrl}/${routeId}`)}`,
@@ -662,14 +693,7 @@ export class CodexProxySession {
     }
 
     // 2. Server-side team-shared HTTP/SSE MCP servers (shared_<slug>), deterministically sorted (chat only)
-    const sortedMcps =
-      this.purpose === "chat"
-        ? (this.opts.sharedMcps ?? [])
-            .filter((mcp) => mcp.enabled && /^[a-z0-9][a-z0-9_-]{0,31}$/.test(mcp.slug))
-            .slice()
-            .sort((a, b) => a.slug.localeCompare(b.slug))
-        : [];
-    for (const mcp of sortedMcps) {
+    for (const mcp of this.sharedServers) {
       const serverName = `shared_${mcp.slug}`;
       extraMcpBlocks.push(
         `[mcp_servers.${serverName}]`,
@@ -708,10 +732,7 @@ export class CodexProxySession {
       : [];
 
     let agentsMdBytes = 0;
-    const hostAgentsMd =
-      this.purpose === "chat"
-        ? readHostInstructionsFile(this.opts.codexAgentsMdFile, "codex-proxy")
-        : undefined;
+    const hostAgentsMd = this.hostAgentsMd;
     if (hostAgentsMd) {
       const payload = `${hostAgentsMd}\n`;
       agentsMdBytes = Buffer.byteLength(payload, "utf8");
@@ -807,18 +828,67 @@ export class CodexProxySession {
   }
 
   private writeUpstream(obj: Record<string, unknown>): void {
-    if (!this.proc?.stdin || this.proc.stdin.destroyed || this.closed) {
-      throw { code: -32000, message: "Remote Codex proxy session is closed" };
+    const proc = this.proc;
+    const stdin = proc?.stdin;
+    if (
+      !stdin ||
+      stdin.destroyed ||
+      stdin.writableEnded ||
+      stdin.writable === false ||
+      this.closed ||
+      proc.exitCode != null ||
+      proc.signalCode != null ||
+      this.procExited
+    ) {
+      throw codexRpcFailure(new Error("Remote Codex proxy session is closed"), "not_submitted");
     }
-    this.proc.stdin.write(JSON.stringify(obj) + "\n", "utf8");
+    try {
+      // A false return is accepted with backpressure. Only a synchronous throw rejects this write.
+      stdin.write(JSON.stringify(obj) + "\n", "utf8");
+    } catch (error) {
+      throw codexRpcFailure(error, "not_submitted");
+    }
+  }
+
+  private threadConfig(raw: unknown): Record<string, unknown> | undefined {
+    const config =
+      sanitizeCodexThreadConfig(
+        raw,
+        this.purpose === "chat" && this.opts.t3McpBaseUrl
+          ? { baseUrl: this.opts.t3McpBaseUrl, callbackSecret: this.opts.callbackSecret }
+          : undefined,
+      ) ?? {};
+    if (!raw || typeof raw !== "object" || Array.isArray(raw)) return;
+    const source = raw as Record<string, unknown>;
+    const nested = source.mcp_servers as Record<string, unknown> | undefined;
+    const disabled = (spec: unknown) =>
+      spec &&
+      typeof spec === "object" &&
+      !Array.isArray(spec) &&
+      (spec as { enabled?: unknown }).enabled === false;
+    for (const name of [
+      ...this.localRoutes,
+      ...this.sharedServers.map((mcp) => `shared_${mcp.slug}`),
+    ]) {
+      const key = `mcp_servers.${name}`;
+      if (source[`${key}.enabled`] === false || disabled(source[key]) || disabled(nested?.[name])) {
+        config[key] = { enabled: false };
+      }
+    }
+    return Object.keys(config).length ? config : undefined;
   }
 
   private mergeDeveloperInstructions(existing: unknown): string | undefined {
-    const base = typeof existing === "string" ? existing.trim() : "";
-    if (!this.remoteInstructions) {
-      return base || undefined;
-    }
-    return base ? `${this.remoteInstructions}\n\n${base}` : this.remoteInstructions;
+    const explicit = typeof existing === "string" ? existing.trim() : "";
+    if (!this.enableWorkspaceTools) return explicit || undefined;
+    // AGENTS.md is loaded natively. Compare full bodies before budgeting project text.
+    const seen = new Set([normalizedInstructions(this.hostAgentsMd ?? "")]);
+    const key = normalizedInstructions(explicit);
+    const base = seen.has(key) ? "" : explicit;
+    if (key) seen.add(key);
+    const projectInstructions = projectInstructionBlock(this.opts.projectInstructions ?? "", seen);
+    const remote = workspacePrompt("codex-proxy", { ...this.opts, projectInstructions });
+    return base && key !== normalizedInstructions(remote) ? `${remote}\n\n${base}` : remote;
   }
 
   private assertNoHostLocalInputs(inputArr: unknown): void {
@@ -868,6 +938,22 @@ export class CodexProxySession {
         ? { ...(params as Record<string, unknown>) }
         : undefined;
 
+    if (method === "thread/settings/update") {
+      const { threadId, serviceTier } = obj ?? {};
+      if (typeof threadId !== "string" || !this.boundThreadIds.has(threadId)) {
+        throw { code: -32602, message: "Thread is not bound to this Codex session" };
+      }
+      if (
+        serviceTier !== null &&
+        serviceTier !== "fast" &&
+        serviceTier !== "flex" &&
+        serviceTier !== "priority"
+      ) {
+        throw { code: -32602, message: "Invalid serviceTier" };
+      }
+      return { sanitizedParams: { threadId, serviceTier } };
+    }
+
     if (method === "thread/start" || method === "thread/resume" || method === "thread/fork") {
       const next: Record<string, unknown> = obj ?? {};
       next.cwd = this.emptyCwd;
@@ -884,12 +970,7 @@ export class CodexProxySession {
       else delete next.developerInstructions;
       // STRICT ALLOWLIST on `config`: preserve safe model knobs + authenticated loopback T3 MCP bridge (chat only!)
       if ("config" in next) {
-        const safeCfg = sanitizeCodexThreadConfig(
-          next.config,
-          this.purpose === "chat" && this.opts.t3McpBaseUrl
-            ? { baseUrl: this.opts.t3McpBaseUrl, callbackSecret: this.opts.callbackSecret }
-            : undefined,
-        );
+        const safeCfg = this.threadConfig(next.config);
         if (safeCfg) next.config = safeCfg;
         else delete next.config;
       }
@@ -1042,6 +1123,9 @@ export class CodexProxySession {
         const threadObj = copy.thread as Record<string, unknown>;
         if (typeof threadObj.id === "string" && threadObj.id) {
           this.knownNativeThreadIds.add(threadObj.id);
+          if (method === "thread/start" || method === "thread/resume" || method === "thread/fork") {
+            this.boundThreadIds.add(threadObj.id);
+          }
         }
         if (
           (method === "thread/start" ||
@@ -1082,11 +1166,18 @@ export class CodexProxySession {
     return copy;
   }
 
+  rejectDuplicateLateStart(check: (nativeId: string) => boolean): void {
+    if (this.timedOutStart) this.timedOutStart.rejectDuplicate = check;
+  }
+
   /** The RPC has already failed locally. Keep only its identity for the
    * recovery window so a late reply cannot resolve a different request. */
-  observeLateStart(bind: (nativeId: string) => void): () => void {
+  observeLateStart(bind: (nativeId: string) => void, reject: () => void): () => void {
     const start = this.timedOutStart;
-    if (start) start.bind = bind;
+    if (start) {
+      start.bind = bind;
+      start.reject = reject;
+    }
     return () => {
       if (this.timedOutStart === start) delete this.timedOutStart;
     };
@@ -1101,33 +1192,38 @@ export class CodexProxySession {
       onSubmissionSync?: (phase: "preparing" | "submitting") => void;
     },
   ): Promise<unknown> {
-    const { shortCircuit, sanitizedParams } = this.sanitizeClientRequest(method, params);
+    let request: ReturnType<CodexProxySession["sanitizeClientRequest"]>;
+    try {
+      request = this.sanitizeClientRequest(method, params);
+      if (method === "turn/start") options?.onSubmissionSync?.("preparing");
+    } catch (error) {
+      throw codexRpcFailure(error, "not_submitted");
+    }
+    const { shortCircuit, sanitizedParams } = request;
     if (shortCircuit !== undefined) {
-      if (options?.onResultSync) {
-        try {
-          options.onResultSync(shortCircuit);
-        } catch {
-          // Keep RPC resolution resilient if sync observer fails
-        }
-      }
+      options?.onResultSync?.(shortCircuit);
       return shortCircuit;
     }
 
     const id = this.nextUpstreamId++;
     if (method === "turn/start") delete this.timedOutStart;
     const recovery = method === "turn/start" ? this.postCompact?.take(sanitizedParams) : undefined;
-    if (method === "turn/start") options?.onSubmissionSync?.("preparing");
     return new Promise((resolve, reject) => {
       // The existing start deadline includes the silent reads. Only an RPC
       // already written upstream can need late-ACK recovery or reconciliation.
       let submitted = false;
       const fail: PendingHostRpc["reject"] = (error) => {
+        const uncertain = submitted && codexOutcomeUnconfirmed(error);
         if (recovery) {
           recovery.cancel();
-          if (!submitted || !codexOutcomeUnconfirmed(error)) recovery.restore();
-          if (!submitted) error = { ...error, outcomeUnconfirmed: false };
+          if (!uncertain) recovery.restore();
         }
-        reject(error);
+        reject(
+          codexRpcFailure(
+            error,
+            !submitted ? "not_submitted" : uncertain ? "outcome_unconfirmed" : "submitted",
+          ),
+        );
       };
       const timer = setTimeout(() => {
         this.pendingUpstream.delete(id);
@@ -1140,23 +1236,30 @@ export class CodexProxySession {
       }, timeoutMs);
       this.pendingUpstream.set(id, {
         resolve: (res) => {
-          const sanitized = this.sanitizeResult(method, res, sanitizedParams);
-          // P1-R12-01: Fire optional sync observer BEFORE Promise resolution so same-chunk notifications
-          // processed synchronously by `readline` see updated thread state (e.g. `thread/fork` cold-resume)!
-          if (options?.onResultSync) {
-            try {
-              options.onResultSync(sanitized);
-            } catch {
-              // Keep RPC resolution resilient if sync observer fails
-            }
+          try {
+            const sanitized = this.sanitizeResult(method, res, sanitizedParams);
+            // Register ownership before a delivery failure or the next same-chunk notification.
+            const delivered: unknown = options?.onResultSync?.(sanitized);
+            if (delivered === false) throw responseTooLarge();
+            checkResponseSize(sanitized, this.opts.leaseId);
+            resolve(sanitized);
+          } catch (error) {
+            const message = (error as Error)?.message ?? "";
+            reject(
+              error instanceof RangeError ||
+                /exceeds max frame|too large|send failed/i.test(message)
+                ? responseTooLarge()
+                : codexRpcFailure(error, "submitted"),
+            );
           }
-          resolve(sanitized);
         },
         reject: fail,
         timer,
       });
       const dispatch = (upstreamParams: unknown) => {
         try {
+          // An in-process pipe can synchronously deliver a reply or close inside write().
+          submitted = true;
           this.writeUpstream({
             jsonrpc: "2.0",
             id,
@@ -1166,13 +1269,12 @@ export class CodexProxySession {
         } catch (err) {
           clearTimeout(timer);
           this.pendingUpstream.delete(id);
-          recovery?.cancel();
-          recovery?.restore();
-          reject(err);
+          submitted = false;
+          fail(codexRpcFailure(err, "not_submitted"));
           return;
         }
-        submitted = true;
-        if (method === "turn/start") options?.onSubmissionSync?.("submitting");
+        if (method === "turn/start" && this.pendingUpstream.has(id))
+          options?.onSubmissionSync?.("submitting");
       };
       if (!recovery) return dispatch(sanitizedParams);
 
@@ -1204,22 +1306,35 @@ export class CodexProxySession {
     });
   }
 
-  respondToServerRequest(
-    serverRequestId: string,
-    payload: {
-      ok: boolean;
-      result?: unknown;
-      error?: { code: number; message: string; data?: unknown };
-    },
-  ): boolean {
-    if (this.completedServerRequests.has(serverRequestId)) {
-      return true;
+  private finishServerRequest(id: string, status: ServerRequestStatus): void {
+    const tracked = this.pendingServerRequests.get(id);
+    if (!tracked) return;
+    clearTimeout(tracked.timer);
+    this.pendingServerRequests.delete(id);
+    this.completedServerRequests.set(id, status);
+    if (this.completedServerRequests.size > 256) {
+      this.completedServerRequests.delete(this.completedServerRequests.keys().next().value!);
     }
+  }
+
+  private retireServerRequests(): void {
+    for (const id of this.pendingServerRequests.keys()) this.finishServerRequest(id, "cancelled");
+  }
+
+  // The legacy boolean asks the host to ACK and retire the client's outbox entry.
+  // Send the disposition over the existing sequenced notification channel.
+  respondToServerRequest(serverRequestId: string, payload: ServerAnswer): boolean {
+    const receipt = this.respondToServerRequestWithReceipt(serverRequestId, payload);
+    if (!receipt) return false;
+    this.opts.onNotification("serverRequest/responseStatus", receipt);
+    return true;
+  }
+
+  respondToServerRequestWithReceipt(serverRequestId: string, payload: ServerAnswer) {
+    const status = this.completedServerRequests.get(serverRequestId);
+    if (status) return { serverRequestId, status, accepted: status === "accepted" };
     const tracked = this.pendingServerRequests.get(serverRequestId);
-    if (!tracked) return false;
-    if (this.closed || !this.proc?.stdin || this.proc.stdin.destroyed) {
-      return false;
-    }
+    if (!tracked) return;
     try {
       if (payload.ok) {
         this.writeUpstream({
@@ -1235,16 +1350,10 @@ export class CodexProxySession {
         });
       }
     } catch {
-      return false;
+      return;
     }
-    clearTimeout(tracked.timer);
-    this.pendingServerRequests.delete(serverRequestId);
-    this.completedServerRequests.add(serverRequestId);
-    if (this.completedServerRequests.size > 256) {
-      const oldest = this.completedServerRequests.values().next().value;
-      if (oldest !== undefined) this.completedServerRequests.delete(oldest);
-    }
-    return true;
+    this.finishServerRequest(serverRequestId, "accepted");
+    return { serverRequestId, status: "accepted" as const, accepted: true };
   }
 
   private handleUpstreamMessage(msg: Record<string, unknown>): void {
@@ -1254,31 +1363,42 @@ export class CodexProxySession {
       const pending = this.pendingUpstream.get(idNum);
       if (!pending) {
         const late = this.timedOutStart;
-        if (late?.id === idNum) {
+        if (late && late.id === msg.id && !this.closed) {
+          if (msg.error) {
+            if (typeof msg.error === "object" && !codexOutcomeUnconfirmed(msg.error)) {
+              delete this.timedOutStart;
+              late.reject?.();
+            }
+            return;
+          }
           delete this.timedOutStart;
           const nativeId = (msg.result as { turn?: { id?: unknown } } | undefined)?.turn?.id;
-          if (!this.closed && !msg.error && typeof nativeId === "string" && nativeId)
+          if (typeof nativeId === "string" && nativeId && !late.rejectDuplicate?.(nativeId))
             late.bind?.(nativeId);
         }
         return;
       }
       this.pendingUpstream.delete(idNum);
-      if (msg.result !== undefined) {
-        this.captureSedimentLinksFromObject(msg.result);
-      }
       clearTimeout(pending.timer);
       if (msg.error && typeof msg.error === "object") {
         const errObj = msg.error as Record<string, unknown>;
-        pending.reject({
+        const error = {
           outcomeUnconfirmed: codexOutcomeUnconfirmed(errObj),
           code: typeof errObj.code === "number" ? errObj.code : -32000,
           message:
             typeof errObj.message === "string"
               ? redactHostPathsInText(errObj.message, [this.stableWorkspaceDir, this.emptyCwd])
               : "Codex RPC error",
-        });
+        };
+        try {
+          checkResponseSize(error, this.opts.leaseId);
+          pending.reject(error);
+        } catch {
+          pending.reject({ ...responseTooLarge(), outcomeUnconfirmed: error.outcomeUnconfirmed });
+        }
       } else {
         pending.resolve(msg.result);
+        if (msg.result !== undefined) this.captureSedimentLinksFromObject(msg.result);
       }
       return;
     }
@@ -1340,7 +1460,8 @@ export class CodexProxySession {
       const serverRequestId = `sr_${crypto.randomBytes(8).toString("hex")}`;
       const srTimeoutMs = this.opts.serverRequestTimeoutMs ?? 180_000;
       const timer = setTimeout(() => {
-        if (this.pendingServerRequests.delete(serverRequestId)) {
+        if (this.pendingServerRequests.has(serverRequestId)) {
+          this.finishServerRequest(serverRequestId, "expired");
           try {
             this.writeUpstream({
               jsonrpc: "2.0",
@@ -1357,12 +1478,33 @@ export class CodexProxySession {
       }, srTimeoutMs);
       timer.unref?.();
       this.pendingServerRequests.set(serverRequestId, { upstreamId, method, timer });
-      this.opts.onServerRequest(serverRequestId, method, this.sanitizeNotificationParams(params));
+      try {
+        const sanitized = this.sanitizeNotificationParams(params);
+        checkResponseSize({ method, params: sanitized }, this.opts.leaseId);
+        const delivered: unknown = this.opts.onServerRequest(serverRequestId, method, sanitized);
+        if (delivered === false) throw responseTooLarge();
+      } catch {
+        if (!this.pendingServerRequests.has(serverRequestId)) return;
+        this.finishServerRequest(serverRequestId, "cancelled");
+        const { code, message } = responseTooLarge();
+        this.writeUpstream({ jsonrpc: "2.0", id: upstreamId, error: { code, message } });
+      }
       return;
     }
 
     // 3) Upstream server->client notification
     if (method) {
+      if (
+        method === "serverRequest/resolved" ||
+        method === "$/cancelRequest" ||
+        method === "notifications/cancelled"
+      ) {
+        const event = params as { requestId?: unknown; id?: unknown } | undefined;
+        const id = event?.requestId ?? event?.id;
+        for (const [key, tracked] of this.pendingServerRequests) {
+          if (tracked.upstreamId === id) this.finishServerRequest(key, "cancelled");
+        }
+      }
       this.postCompact?.observe(method, params);
       const sanitized = this.sanitizeNotificationParams(params);
       if (sanitized && typeof sanitized === "object" && !Array.isArray(sanitized)) {
@@ -1565,7 +1707,7 @@ export class CodexProxySession {
 
   isExited(): boolean {
     // P1-19 + P1-R1-04: Require both process close AND full process-tree cleanup.
-    return this.procExited && this.processTreeCleaned;
+    return this.procExited !== false && this.processTreeCleaned;
   }
 
   async close(): Promise<void> {
@@ -1597,8 +1739,7 @@ export class CodexProxySession {
       p.reject({ code: -32000, message: "Codex proxy session closed", outcomeUnconfirmed: true });
     }
     this.pendingUpstream.clear();
-    for (const sr of this.pendingServerRequests.values()) clearTimeout(sr.timer);
-    this.pendingServerRequests.clear();
+    this.retireServerRequests();
 
     const proc = this.proc;
     if (!this.isExited()) {
@@ -1606,15 +1747,10 @@ export class CodexProxySession {
         proc,
         ...(this.lastSpawnedPid !== undefined ? { pid: this.lastSpawnedPid } : {}),
         treeKillConfirmed: this.treeKillConfirmed,
-        hadPreviousTreeKillFailure: this.hadTreeKillFailure,
-        isExited: () => this.procExited,
-        closedPromise: this.procClosedPromise,
+        isExited: () => this.procExited === true,
         graceMs: 1500,
         forceMs: 1000,
       });
-      if (res.unexpectedError) {
-        this.hadTreeKillFailure = true;
-      }
       if (res.treeKilled) {
         this.treeKillConfirmed = true;
       }

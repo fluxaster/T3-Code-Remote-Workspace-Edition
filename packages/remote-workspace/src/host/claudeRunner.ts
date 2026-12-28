@@ -17,7 +17,7 @@ import {
 import { claudeAgentId } from "./turnPerformance.ts";
 import type { RunnerUsage } from "./turnState.ts";
 import {
-  commitUpdatedAuthSnapshot,
+  commitClaudeChat,
   getAccountAuthEpoch,
   prepareAuthSnapshotSync,
   readClaudeSetupToken,
@@ -628,7 +628,15 @@ export class ClaudeCodeRunner implements AgentRunner {
     // Handled via client-side bridge approval gate
   }
 
-  async close(): Promise<void> {
+  private closing?: Promise<void>;
+
+  close(): Promise<void> {
+    return (this.closing ??= this.closeProcess().finally(() => {
+      delete this.closing;
+    }));
+  }
+
+  private async closeProcess(): Promise<void> {
     this.closed = true;
     const proc = this.currentProc;
     const exitedPromise = this.currentProcExited;
@@ -666,7 +674,7 @@ export class ClaudeCodeRunner implements AgentRunner {
       this.currentProc = null;
       this.currentProcSettled = true;
     }
-    await commitUpdatedAuthSnapshot(this.authSnapshot).catch(() => {});
+    await commitClaudeChat(this.authSnapshot);
     this.authSnapshot = null;
     await fs.promises.rm(this.sandboxBaseDir, { recursive: true, force: true }).catch(() => {});
   }

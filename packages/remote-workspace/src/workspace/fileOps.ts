@@ -102,74 +102,92 @@ export class WorkspaceFileError extends Error {
   }
 }
 
-// ---------- Per-file async mutex (eliminates concurrent same-version write/edit races) ----------
-
-const fileLocks = new Map<string, Promise<void>>();
+// Register the entire path set synchronously. Each writer waits for earlier
+// readers and writers, each reader only for earlier writers on that path.
+type PathLock = { writer?: Promise<void>; readers: Set<Promise<void>> };
+const fileLocks = new Map<string, PathLock>();
 
 async function withFileLock<T>(
-  canonicalKey: string,
+  target: string | readonly string[],
   fn: () => Promise<T>,
   signal?: AbortSignal,
 ): Promise<T> {
-  if (signal?.aborted) {
-    throw new WorkspaceFileError("EXEC_CANCELLED", "Operation aborted before acquiring file lock");
+  const cancelled = () =>
+    new WorkspaceFileError("EXEC_CANCELLED", "Operation aborted while waiting for file lock");
+  if (signal?.aborted) throw cancelled();
+  const targets = new Set(typeof target === "string" ? [target] : target);
+  const keys = new Set(targets);
+  for (const key of targets) {
+    let current = key;
+    while (path.dirname(current) !== current) {
+      current = path.dirname(current);
+      keys.add(current);
+    }
   }
-  const prev = fileLocks.get(canonicalKey) ?? Promise.resolve();
+
+  const blockers = new Set<Promise<void>>();
+  const held: Array<[string, PathLock]> = [];
   let release!: () => void;
-  const next = new Promise<void>((resolve) => {
+  const done = new Promise<void>((resolve) => {
     release = resolve;
   });
-  const chained = prev.then(() => next);
-  fileLocks.set(canonicalKey, chained);
-
-  // P2-07: Allow queued waiters to reject promptly with EXEC_CANCELLED on abort,
-  // while still holding `release()` until `prev` settles so later waiters NEVER leapfrog `prev`!
-  if (signal) {
-    let onAbort: (() => void) | null = null;
-    try {
+  for (const key of [...keys].sort()) {
+    const lock: PathLock = fileLocks.get(key) ?? { readers: new Set() };
+    fileLocks.set(key, lock);
+    held.push([key, lock]);
+    if (lock.writer) blockers.add(lock.writer);
+    if (targets.has(key)) {
+      for (const reader of lock.readers) blockers.add(reader);
+      lock.readers.clear();
+      lock.writer = done;
+    } else {
+      lock.readers.add(done);
+    }
+  }
+  const unlock = () => {
+    for (const [key, lock] of held) {
+      if (lock.writer === done) delete lock.writer;
+      lock.readers.delete(done);
+      if (!lock.writer && !lock.readers.size) fileLocks.delete(key);
+    }
+    release();
+  };
+  const ready = Promise.all(blockers);
+  let abort!: () => void;
+  try {
+    if (signal) {
       await Promise.race([
-        prev,
+        ready,
         new Promise<never>((_, reject) => {
-          onAbort = () =>
-            reject(
-              new WorkspaceFileError(
-                "EXEC_CANCELLED",
-                "Operation aborted while waiting for file lock",
-              ),
-            );
-          if (signal.aborted) onAbort();
-          else signal.addEventListener("abort", onAbort, { once: true });
+          abort = () => reject(cancelled());
+          signal.addEventListener("abort", abort, { once: true });
         }),
       ]);
-    } catch (err) {
-      void prev.finally(() => {
-        release();
-        if (fileLocks.get(canonicalKey) === chained) {
-          fileLocks.delete(canonicalKey);
-        }
-      });
-      throw err;
-    } finally {
-      if (onAbort) signal.removeEventListener("abort", onAbort);
+    } else {
+      await ready;
     }
-  } else {
-    await prev;
+  } catch (error) {
+    // A cancelled writer still forms a barrier for its successors.
+    void ready.then(unlock);
+    throw error;
+  } finally {
+    if (signal) signal.removeEventListener("abort", abort);
   }
-
   try {
-    // Re-check AbortSignal AFTER waiting on file lock (fixes P0-B queued write after unbind!)
-    if (signal?.aborted) {
-      throw new WorkspaceFileError(
-        "EXEC_CANCELLED",
-        "Operation aborted while waiting for file lock",
-      );
-    }
+    if (signal?.aborted) throw cancelled();
     return await fn();
   } finally {
-    release();
-    if (fileLocks.get(canonicalKey) === chained) {
-      fileLocks.delete(canonicalKey);
-    }
+    unlock();
+  }
+}
+
+function verifyEntry(mapper: WorkspacePathMapper, input: string, key: string): void {
+  const current = mapper.resolveEntry(input, {
+    requireWritable: true,
+    checkNoReadOnlyDescendants: true,
+  });
+  if (current.canonicalKey !== key) {
+    throw new WorkspaceFileError("PATH_INVALID", "Entry path changed while waiting for the lock");
   }
 }
 
@@ -270,6 +288,15 @@ function detectEolFromText(text: string): EolStyle {
 
 export function normalizeToLf(text: string): string {
   return text.replace(/\r\n/g, "\n");
+}
+
+function verifyEncodedSize(buffer: Buffer): void {
+  if (buffer.length > MAX_EDIT_FILE_BYTES) {
+    throw new WorkspaceFileError(
+      "FILE_TOO_LARGE",
+      `Encoded file (${buffer.length} bytes including line endings and BOM) exceeds ${MAX_EDIT_FILE_BYTES} bytes`,
+    );
+  }
 }
 
 export function applyEolAndBom(lfText: string, eol: EolStyle, hasBom: boolean): Buffer {
@@ -1197,6 +1224,7 @@ export async function statOp(
   return withFileLock(
     resolved.canonicalKey,
     async () => {
+      mapper.reverify(resolved);
       let st: fs.Stats;
       try {
         st = await fs.promises.lstat(resolved.ioPath);
@@ -1243,12 +1271,16 @@ export async function mkdirOp(
     throw new WorkspaceFileError("INTERNAL_ERROR", "Mkdir aborted");
   }
   const resolved = mapper.resolve(input.path, { requireWritable: true });
-  const existed = fs.existsSync(resolved.ioPath);
-  if (input.signal?.aborted) {
-    throw new WorkspaceFileError("INTERNAL_ERROR", "Mkdir aborted");
-  }
-  await fs.promises.mkdir(resolved.ioPath, { recursive: true });
-  return { path: resolved.virtualPath, clientPath: resolved.nativePath, created: !existed };
+  return withFileLock(
+    resolved.canonicalKey,
+    async () => {
+      mapper.reverify(resolved, { requireWritable: true });
+      const existed = fs.existsSync(resolved.ioPath);
+      await fs.promises.mkdir(resolved.ioPath, { recursive: true });
+      return { path: resolved.virtualPath, clientPath: resolved.nativePath, created: !existed };
+    },
+    input.signal,
+  );
 }
 
 export async function moveOp(
@@ -1265,7 +1297,7 @@ export async function moveOp(
     checkNoReadOnlyDescendants: true,
   });
 
-  const lockKeys = [src.canonicalKey, dst.canonicalKey].sort();
+  const lockKeys = [src.canonicalKey, dst.canonicalKey];
   if (
     src.relativePosix === "" ||
     dst.relativePosix === "" ||
@@ -1278,6 +1310,8 @@ export async function moveOp(
     );
   }
   const runMove = async () => {
+    verifyEntry(mapper, input.from, src.canonicalKey);
+    verifyEntry(mapper, input.to, dst.canonicalKey);
     if (input.signal?.aborted) {
       throw new WorkspaceFileError("INTERNAL_ERROR", "Move aborted");
     }
@@ -1541,14 +1575,7 @@ export async function moveOp(
     return { from: src.virtualPath, to: dst.virtualPath, clientPath: dstTargetPath };
   };
 
-  if (lockKeys[0] === lockKeys[1]) {
-    return withFileLock(lockKeys[0]!, runMove, input.signal);
-  }
-  return withFileLock(
-    lockKeys[0]!,
-    () => withFileLock(lockKeys[1]!, runMove, input.signal),
-    input.signal,
-  );
+  return withFileLock(lockKeys, runMove, input.signal);
 }
 
 /**
@@ -1573,6 +1600,7 @@ export async function deleteOp(
   return withFileLock(
     resolved.canonicalKey,
     async () => {
+      verifyEntry(mapper, input.path, resolved.canonicalKey);
       if (input.signal?.aborted) {
         throw new WorkspaceFileError("EXEC_CANCELLED", "Delete aborted");
       }
@@ -1855,6 +1883,7 @@ export async function readFileOp(
       | { kind: "small"; st: fs.Stats; buf: Buffer }
       | { kind: "large"; st: fs.Stats; fd: fs.promises.FileHandle; probe: Buffer }
     > => {
+      mapper.reverify(resolved);
       throwIfAborted();
       let st: fs.Stats;
       try {
@@ -2219,6 +2248,8 @@ export async function writeFileOp(
             : Buffer.from(input.content, "utf8")
           : applyEolAndBom(input.content, targetEol, hasBom);
 
+      verifyEncodedSize(outBuf);
+
       // P1-01: Stage new file to unique temp file and publish atomically via no-clobber link()
       // so ENOSPC / mid-write failure never leaves a partial file at the final path!
       if (existingBuf === null) {
@@ -2338,14 +2369,8 @@ export async function editFileOp(
         );
       }
 
-      const body = Buffer.from(updated, "utf8");
-      if (body.length > MAX_EDIT_FILE_BYTES) {
-        throw new WorkspaceFileError(
-          "FILE_TOO_LARGE",
-          `Edited result (${body.length} bytes) exceeds safe text edit limit`,
-        );
-      }
-      const outBuf = hasBom ? Buffer.concat([Buffer.from([0xef, 0xbb, 0xbf]), body]) : body;
+      const outBuf = Buffer.from(hasBom ? "\ufeff" + updated : updated, "utf8");
+      verifyEncodedSize(outBuf);
       await atomicWriteBuffer(resolved.ioPath, outBuf, {
         expectedVersion: previousVersion,
         virtualPath: resolved.virtualPath,

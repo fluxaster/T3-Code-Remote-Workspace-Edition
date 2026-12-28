@@ -821,6 +821,69 @@ export const RemoteLocalMcpServerConfig = Schema.Struct({
 });
 export type RemoteLocalMcpServerConfig = typeof RemoteLocalMcpServerConfig.Type;
 
+export const LocalMcpChange = Schema.Union([
+  Schema.Struct({
+    type: Schema.Literals(["add", "import"]),
+    servers: Schema.Array(RemoteLocalMcpServerConfig),
+  }),
+  Schema.Struct({ type: Schema.Literal("remove"), id: TrimmedString }),
+  Schema.Struct({ type: Schema.Literal("toggle"), id: TrimmedString, enabled: Schema.Boolean }),
+  Schema.Struct({
+    type: Schema.Literal("update"),
+    id: TrimmedString,
+    fields: Schema.Struct({
+      name: Schema.optionalKey(TrimmedString),
+      enabled: Schema.optionalKey(Schema.Boolean),
+      transport: Schema.optionalKey(RemoteLocalMcpTransport),
+      engines: Schema.optionalKey(Schema.Array(RemoteLocalMcpEngine)),
+      url: RemoteLocalMcpServerConfig.fields.url,
+      headers: RemoteLocalMcpServerConfig.fields.headers,
+      command: RemoteLocalMcpServerConfig.fields.command,
+      args: RemoteLocalMcpServerConfig.fields.args,
+      env: RemoteLocalMcpServerConfig.fields.env,
+      cwd: RemoteLocalMcpServerConfig.fields.cwd,
+    }),
+  }),
+]);
+export type LocalMcpChange = typeof LocalMcpChange.Type;
+
+export function applyLocalMcpChange(
+  current: readonly RemoteLocalMcpServerConfig[],
+  change: LocalMcpChange,
+) {
+  if (change.type === "remove") return current.filter((server) => server.id !== change.id);
+  if (change.type === "toggle" || change.type === "update") {
+    const fields = change.type === "toggle" ? { enabled: change.enabled } : change.fields;
+    return current.map((server) => (server.id === change.id ? { ...server, ...fields } : server));
+  }
+  const ids = new Set(current.map((server) => server.id));
+  const slugs = new Set(current.map((server) => server.slug.toLowerCase()));
+  const merged = [...current];
+  for (const server of change.servers) {
+    const slug = server.slug.toLowerCase();
+    if (ids.has(server.id) || slugs.has(slug)) continue;
+    ids.add(server.id);
+    slugs.add(slug);
+    merged.push(server);
+  }
+  return merged;
+}
+
+const RemoteTargetStatus = Schema.Literals([
+  "ready",
+  "missing_instance",
+  "host_disabled",
+  "not_remote",
+  "invalid_url",
+  "url_mismatch",
+  "missing_credentials",
+]);
+const RemoteBackupStatus = Schema.Struct({
+  targets: Schema.Record(Schema.String, RemoteTargetStatus),
+  binding: Schema.Union([RemoteTargetStatus, Schema.Literals(["disabled", "incomplete_binding"])]),
+});
+export type RemoteBackupStatus = typeof RemoteBackupStatus.Type;
+
 export const REMOTE_EXECUTION_MODES = [
   { value: "local", label: "Local CLI" },
   { value: "remote", label: "Remote workspace host" },
@@ -1843,6 +1906,13 @@ export const ServerSettings = Schema.Struct({
     Schema.withDecodingDefault(Effect.succeed("follow-runtime-mode" as const)),
   ),
   /** Per-machine private local MCP servers (HTTP/SSE or Stdio) bridged over the encrypted remote workspace tunnel. */
+  remoteBackupStatus: Schema.optionalKey(RemoteBackupStatus),
+  settingsCommit: Schema.optionalKey(
+    Schema.Struct({
+      revision: Schema.Int,
+      localMcpCountDelta: Schema.Int,
+    }),
+  ),
   remoteLocalMcpServers: Schema.Array(RemoteLocalMcpServerConfig).pipe(
     Schema.withDecodingDefault(Effect.succeed([])),
   ),
@@ -2678,7 +2748,60 @@ const ModelSelectionPatch = Schema.Struct({
   options: Schema.optionalKey(ProviderOptionSelections),
 });
 
+export const PROVIDER_INSTANCE_EDITABLE_FIELDS = [
+  "enabled",
+  "usageAccess",
+  "displayName",
+  "accentColor",
+  "environment",
+] as const;
+const ProviderFieldDelta = Schema.Struct({
+  key: Schema.String,
+  hasKey: Schema.Boolean,
+  value: Schema.optional(Schema.Unknown),
+});
+const ProviderInstancePatch = Schema.Struct({
+  topLevel: Schema.Array(
+    Schema.Struct({
+      ...ProviderFieldDelta.fields,
+      key: Schema.Literals(PROVIDER_INSTANCE_EDITABLE_FIELDS),
+    }),
+  ),
+  config: Schema.Array(ProviderFieldDelta),
+});
+export type ProviderInstancePatch = typeof ProviderInstancePatch.Type;
+
+export function applyProviderInstancePatch(
+  base: ProviderInstanceConfig,
+  patch: ProviderInstancePatch,
+): ProviderInstanceConfig {
+  const next = { ...base };
+  for (const delta of patch.topLevel) {
+    if (delta.hasKey) Object.assign(next, { [delta.key]: delta.value });
+    else delete next[delta.key];
+  }
+  if (patch.config.length > 0) {
+    const fields = new Map(Object.entries(isPlainJsonRecord(base.config) ? base.config : {}));
+    for (const delta of patch.config) {
+      if (delta.hasKey) fields.set(delta.key, delta.value);
+      else fields.delete(delta.key);
+    }
+    if (fields.size) next.config = Object.fromEntries(fields);
+    else delete next.config;
+  }
+  return next;
+}
+
 export const ServerSettingsPatch = Schema.Struct({
+  providerInstancePatch: Schema.optionalKey(
+    Schema.Struct({
+      instanceId: ProviderInstanceId,
+      driver: ProviderDriverKind,
+      resetTextGenerationIfSelected: Schema.optionalKey(Schema.Literal(true)),
+      ...ProviderInstancePatch.fields,
+    }),
+  ),
+  localMcpChange: Schema.optionalKey(LocalMcpChange),
   rememberCodexMcpToolApproval: Schema.optionalKey(CodexMcpToolApproval),
   revokeCodexMcpToolApprovals: Schema.optionalKey(Schema.Array(CodexMcpToolApproval)),
   setModelFavorites: Schema.optionalKey(
@@ -2965,7 +3088,7 @@ export function requiredScopesForServerSettingsPatch(
   patch: ServerSettingsPatch,
 ): ReadonlyArray<AuthEnvironmentScope> {
   let changesProviders = patch.removeProjectMcpServer !== undefined;
-  let changesSettings = false;
+  let changesSettings = patch.providerInstancePatch?.resetTextGenerationIfSelected === true;
   let changesAccess = false;
   for (const [key, value] of Object.entries(patch)) {
     if (value === undefined) continue;
@@ -2974,6 +3097,8 @@ export function requiredScopesForServerSettingsPatch(
     } else if (
       key === "providers" ||
       key === "providerInstances" ||
+      key === "providerInstancePatch" ||
+      key === "localMcpChange" ||
       key === "usageLimitSources" ||
       key === "textGenerators" ||
       key === "secretProviders" ||

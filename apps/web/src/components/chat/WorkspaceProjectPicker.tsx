@@ -42,6 +42,7 @@ import { type HandleNewThreadOptions, useNewThreadHandler } from "~/hooks/useHan
 import {
   canUseNativeProjectFolderPicker,
   usePickAndAddProject,
+  resolvePickedFolderPath,
 } from "~/hooks/usePickAndAddProject";
 import { useScratchProject } from "~/hooks/useScratchProject";
 import { useClientSettings } from "~/hooks/useSettings";
@@ -53,6 +54,7 @@ import { cn } from "~/lib/utils";
 import { readLocalApi } from "~/localApi";
 import { useProjects } from "~/state/entities";
 import { useEnvironments, usePrimaryEnvironmentId } from "~/state/environments";
+import { parseWslUncPath } from "~/wslPaths";
 import { projectEnvironment, useProjectIconFallbacks } from "~/state/projects";
 import { canMoveThreadWorkspaceAtom, openThreadWorkspaceDialog } from "~/state/threadWorkspace";
 import { useAtomCommand } from "~/state/use-atom-command";
@@ -415,7 +417,9 @@ export const WorkspaceProjectPicker = memo(function WorkspaceProjectPicker({
   const showScratchOption =
     supportsScratch &&
     (normalizedQuery.length === 0 ||
-      foldSearchText("no project scratch").includes(normalizedQuery));
+      foldSearchText(`no project scratch 无项目 临时工作区 ${gt`No project`}`).includes(
+        normalizedQuery,
+      ));
 
   const activeEnvironment = environments.find((entry) => entry.environmentId === environmentId);
   const isDesktopLocalEnvironment = canUseNativeProjectFolderPicker({
@@ -626,16 +630,41 @@ export const WorkspaceProjectPicker = memo(function WorkspaceProjectPicker({
             resolvedCwd ? { initialPath: resolvedCwd } : undefined,
           );
           if (!pickedPath) return;
+          const resolved = resolvePickedFolderPath(
+            pickedPath,
+            environmentId,
+            environments,
+            parseWslUncPath(pickedPath)
+              ? {
+                  primaryEnvironmentId,
+                  wslState: await window.desktopBridge?.getWslState(),
+                  desktopLocalBootstraps: window.desktopBridge?.getLocalEnvironmentBootstraps(),
+                }
+              : undefined,
+          );
+          if (!resolved.ok || resolved.environmentId !== environmentId) {
+            toastManager.add(
+              stackedThreadToast({
+                type: "error",
+                title: gt`Could not change folder`,
+                description:
+                  !resolved.ok && resolved.reason === "unrepresentable-path"
+                    ? gt`This folder's name ends in whitespace, which project paths cannot keep. Rename the folder, then choose it again.`
+                    : gt`Start the matching WSL backend, then choose the folder again.`,
+              }),
+            );
+            return;
+          }
           const existing = findProjectByPath(
             projects.filter(
               (project) => project.environmentId === environmentId && !project.archivedAt,
             ),
-            pickedPath,
+            resolved.workspaceRoot,
           );
           const ok = await executeMoveThreadWorkspace(
             existing
               ? { type: "project", projectId: existing.id }
-              : { type: "directory", path: pickedPath },
+              : { type: "directory", path: resolved.workspaceRoot },
           );
           if (ok) {
             setOpen(false);

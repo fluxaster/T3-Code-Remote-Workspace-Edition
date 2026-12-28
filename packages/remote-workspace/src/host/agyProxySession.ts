@@ -1,3 +1,4 @@
+import { buildAgyRuntimeProfile } from "./agyRuntimeProfile.ts";
 import { optionalFields } from "../optionalFields.ts";
 import { readHostInstructionsFile, workspacePrompt } from "./workspacePrompt.ts";
 import * as crypto from "node:crypto";
@@ -117,89 +118,7 @@ const KNOWN_WORKSPACE_TOOLS = new Set<string>([
   "workspace_op_status",
 ]);
 
-function detectLinuxCaBundle(): string | undefined {
-  if (process.platform !== "linux") return undefined;
-  for (const candidate of [
-    process.env.SSL_CERT_FILE,
-    "/etc/ssl/certs/ca-certificates.crt",
-    "/etc/ssl/certs/ca-bundle.crt",
-    "/etc/pki/tls/certs/ca-bundle.crt",
-    "/etc/ssl/cert.pem",
-  ]) {
-    if (candidate && path.isAbsolute(candidate) && fs.existsSync(candidate)) {
-      return candidate;
-    }
-  }
-  return undefined;
-}
-
-/**
- * Builds minimal environment for Antigravity (`agy acp`) on a headless Linux host:
- *  - CRITICAL FIX (AntigravityDriver.ts:124): `agy`'s bundled Python crashes with
- *    "python-socks is required to use a SOCKS proxy" if ALL_PROXY=socks5h://... is set!
- *    Therefore we inject ONLY HTTP_PROXY / HTTPS_PROXY / GRPC_PROXY_EXP pointing to EgressGuard's
- *    loopback HTTP-CONNECT->SOCKS5 bridge (backed by systemd cgroup IPAddressDeny=any at OS layer!)
- *    and EXPLICITLY omit ALL_PROXY/all_proxy!
- *  - Isolates HOME into the sandbox directory (never leaks /root), sets SSH_CONNECTION +
- *    AGY_CLI_FORCE_FILE_TOKEN_STORAGE=1 + Linux SSL_CERT_FILE for 100% headless Linux operation.
- */
-export function buildMinimalAgyProxyEnv(
-  shadowGeminiHome: string,
-  proxyEnv: Record<string, string>,
-  sandboxHomeDir?: string,
-): NodeJS.ProcessEnv {
-  const keepKeys = [
-    "PATH",
-    "Path",
-    "SYSTEMROOT",
-    "SystemRoot",
-    "COMSPEC",
-    "ComSpec",
-    "WINDIR",
-    "TMP",
-    "TEMP",
-    "TMPDIR",
-    "LANG",
-    "LC_ALL",
-    "NODE_EXTRA_CA_CERTS",
-  ];
-  const env: NodeJS.ProcessEnv = {};
-  for (const k of keepKeys) {
-    if (process.env[k] !== undefined) env[k] = process.env[k];
-  }
-  // Isolate HOME / USERPROFILE into sandbox so agy never reads/writes host /root!
-  const isolatedHome = sandboxHomeDir ?? shadowGeminiHome;
-  env.HOME = isolatedHome;
-  env.USERPROFILE = isolatedHome;
-
-  // Inject ONLY HTTP(S)_PROXY + GRPC_PROXY_EXP + NO_PROXY (NEVER socks5 ALL_PROXY which crashes bundled Python!)
-  if (proxyEnv.HTTP_PROXY) {
-    env.HTTP_PROXY = proxyEnv.HTTP_PROXY;
-    env.http_proxy = proxyEnv.HTTP_PROXY;
-    env.GRPC_PROXY_EXP = proxyEnv.HTTP_PROXY;
-    env.grpc_proxy = proxyEnv.HTTP_PROXY;
-  }
-  if (proxyEnv.HTTPS_PROXY) {
-    env.HTTPS_PROXY = proxyEnv.HTTPS_PROXY;
-    env.https_proxy = proxyEnv.HTTPS_PROXY;
-  }
-  env.NO_PROXY = proxyEnv.NO_PROXY ?? "127.0.0.1,localhost,::1";
-  env.no_proxy = env.NO_PROXY;
-
-  const caBundle = detectLinuxCaBundle();
-  if (caBundle) {
-    env.SSL_CERT_FILE = caBundle;
-  }
-
-  // Headless Linux compatibility: file token storage (no gnome-keyring/X11 needed) + no auto-update
-  env.GEMINI_HOME = shadowGeminiHome;
-  env.SSH_CONNECTION = "127.0.0.1 0 127.0.0.1 0";
-  env.AGY_CLI_FORCE_FILE_TOKEN_STORAGE = "1";
-  env.AGY_ACP_FORCE_FILE_STORAGE = "1";
-  env.AGY_CLI_DISABLE_AUTO_UPDATE = "true";
-  env.PYTHONUNBUFFERED = "1";
-  return env;
-}
+export const buildMinimalAgyProxyEnv = buildAgyRuntimeProfile;
 
 const EAGER_WORKSPACE_TITLE_RE = /^Run mcp_workspace_(?<tool>[A-Za-z0-9_]+)\??$/i;
 const PROXIED_MCP_TITLE_RE = /^MCP Tool (?<tool>[A-Za-z0-9_]+)\??$/i;
@@ -284,8 +203,131 @@ export function extractBoundWorkspaceMcpTool(params: Record<string, unknown>): s
   return null;
 }
 
-function isBoundWorkspaceMcpPermission(params: Record<string, unknown>): boolean {
-  return extractBoundWorkspaceMcpTool(params) !== null;
+type AcpFrame = Record<string, unknown>;
+
+function record(value: unknown): AcpFrame {
+  return value && typeof value === "object" && !Array.isArray(value) ? (value as AcpFrame) : {};
+}
+
+function eagerServer(name: string, registered: ReadonlySet<string>): string | undefined {
+  const separator = name.startsWith("mcp__") ? "__" : "_";
+  const matches = [...registered].filter((server) => {
+    const prefix = "mcp" + separator + server + separator;
+    return name.startsWith(prefix) && /^[\w.-]+$/.test(name.slice(prefix.length));
+  });
+  // A single underscore can also occur inside a slug. Do not guess between two bindings.
+  return matches.length === 1 ? matches[0] : undefined;
+}
+
+export function classifyAgyRequest(frame: AcpFrame, registered: ReadonlySet<string>) {
+  if (frame.method === "elicitation/create") return "question";
+  if (frame.method !== "session/request_permission") return "other";
+  const params = record(frame.params);
+  const call = record(params.toolCall);
+  const input = record(call.rawInput);
+  const meta = record(call._meta);
+  const names = [input.ServerName, input.serverName, meta.mcpServer].filter((v) => v !== undefined);
+  if (names.some((v) => typeof v !== "string" || !registered.has(v)) || new Set(names).size > 1)
+    return "deny";
+  const server = names[0];
+  const name = typeof call.name === "string" ? call.name.trim() : "";
+  const title = typeof call.title === "string" ? call.title.trim() : "";
+  const eager = /^(?:Run )?(mcp_[\w.-]+)\??$/.exec(title)?.[1];
+  const proxyCall = /^(?:mcp|mcp_tool|call_mcp_tool|use_mcp_tool)$/i.test(name);
+  const direct = name.startsWith("mcp_") && !proxyCall ? name : eager;
+  const interaction = (v: unknown) => typeof v === "string" && /^interaction_[\w.-]+$/.test(v);
+  if (
+    !server &&
+    !direct &&
+    (interaction(name) || interaction(call.toolCallId) || interaction(frame.id)) &&
+    (!name || interaction(name)) &&
+    !["execute", "edit", "delete", "move"].includes(String(call.kind))
+  ) {
+    return "question";
+  }
+  // An eager title cannot override a different structured tool or claim a native command.
+  if (eager && name && name !== eager && !proxyCall) return "deny";
+  if (
+    input.ToolName !== undefined &&
+    input.toolName !== undefined &&
+    input.ToolName !== input.toolName
+  )
+    return "deny";
+  if (
+    server &&
+    name &&
+    !direct &&
+    !proxyCall &&
+    name !== (input.ToolName ?? input.toolName) &&
+    !KNOWN_WORKSPACE_TOOLS.has(name)
+  )
+    return "deny";
+  if (
+    /^(run_command|execute_command|bash|shell|write_to_file|read_file|edit_file|view_file)$/i.test(
+      name,
+    )
+  )
+    return "deny";
+  if (direct) {
+    const owner = eagerServer(direct, registered);
+    if (!owner || (server && owner !== server) || (eager && direct !== eager)) return "deny";
+    if (owner !== "workspace") return "mcp";
+  } else if (server && server !== "workspace") {
+    return "mcp";
+  }
+  return registered.has("workspace") && extractBoundWorkspaceMcpTool(params) ? "mcp" : "deny";
+}
+
+/** Bind the sanitized registration to the session actually acknowledged by ACP. */
+interface Registration {
+  sid: string;
+  sequence: number;
+  servers: ReadonlySet<string>;
+}
+
+class SessionRegistrations {
+  private sequence = 0;
+  private readonly pending = new Map<string | number, Registration>();
+  private readonly sessions = new Map<string, Registration>();
+
+  request(frame: AcpFrame, names: string[]): void {
+    const sid = record(frame.params).sessionId;
+    if (typeof frame.id !== "string" && typeof frame.id !== "number") return;
+    if (this.pending.has(frame.id)) throw new Error("Duplicate ACP session request ID");
+    this.pending.set(frame.id, {
+      sid:
+        (frame.method === "session/load" || frame.method === "session/resume") &&
+        typeof sid === "string"
+          ? sid
+          : "",
+      sequence: ++this.sequence,
+      servers: new Set(names),
+    });
+  }
+
+  observe(frame: AcpFrame): void {
+    if (frame.method || (typeof frame.id !== "string" && typeof frame.id !== "number")) return;
+    const request = this.pending.get(frame.id);
+    if (!request || !("result" in frame || "error" in frame)) return;
+    this.pending.delete(frame.id);
+    if (frame.error) return;
+    const sid = record(frame.result).sessionId ?? request.sid;
+    if (
+      typeof sid === "string" &&
+      sid &&
+      (this.sessions.get(sid)?.sequence ?? 0) < request.sequence
+    ) {
+      this.sessions.set(sid, request);
+    }
+  }
+
+  lookup(sid: unknown): ReadonlySet<string> {
+    if (typeof sid === "string") return this.sessions.get(sid)?.servers ?? new Set();
+    if (sid === undefined && this.sessions.size === 1 && !this.pending.size) {
+      return this.sessions.values().next().value!.servers;
+    }
+    return new Set();
+  }
 }
 
 /**
@@ -299,6 +341,7 @@ function isBoundWorkspaceMcpPermission(params: Record<string, unknown>): boolean
  */
 export class AgyProxySession {
   private readonly opts: AgyProxySessionOptions;
+  private readonly registrations = new SessionRegistrations();
   private readonly purpose: SessionPurpose;
   private readonly enableWorkspaceTools: boolean;
   private readonly deviceSandboxParent: string;
@@ -576,6 +619,7 @@ export class AgyProxySession {
       existingAgy.eagerMcpServers = eagerNames;
       existingMeta.antigravity = existingAgy;
       params._meta = existingMeta;
+      this.registrations.request(msg, eagerNames);
       return JSON.stringify({ ...msg, params });
     }
     return line;
@@ -597,51 +641,17 @@ export class AgyProxySession {
       // non-JSON line
     }
 
+    if (parsed) this.registrations?.observe(parsed);
     if (
       parsed &&
-      parsed.id !== undefined &&
-      parsed.method === "session/request_permission" &&
-      parsed.params &&
-      typeof parsed.params === "object"
+      (parsed.method === "session/request_permission" || parsed.method === "elicitation/create")
     ) {
-      const params = parsed.params as Record<string, unknown>;
-      const options = Array.isArray(params.options)
-        ? (params.options as Array<Record<string, unknown>>)
-        : [];
-      // P1-04: Bind permission acceptance strictly to tools actually registered for THIS session's purpose!
-      const isWorkspaceMcp = this.enableWorkspaceTools && isBoundWorkspaceMcpPermission(params);
-      const tc =
-        params.toolCall && typeof params.toolCall === "object"
-          ? (params.toolCall as Record<string, unknown>)
-          : null;
-      const rawIn =
-        tc?.rawInput && typeof tc.rawInput === "object"
-          ? (tc.rawInput as Record<string, unknown>)
-          : null;
-      // Security: Never trust display `title` for permission authorization — bind strictly to
-      // structured MCP ServerName against THIS lease's exact registered bridged/shared MCP set!
-      const rawServerName = String(rawIn?.ServerName ?? rawIn?.serverName ?? "").trim();
-      const allowedBridgedServers = new Set<string>();
-      if (this.purpose === "chat") {
-        allowedBridgedServers.add("t3-code");
-        for (const routeId of this.opts.t3McpBridgeRoutes ?? []) {
-          if (isLocalCustomMcpRouteId(routeId)) allowedBridgedServers.add(routeId);
-        }
-        for (const mcp of this.opts.sharedMcps ?? []) {
-          if (mcp.enabled && /^[a-z0-9][a-z0-9_-]{0,31}$/.test(mcp.slug)) {
-            allowedBridgedServers.add(`shared_${mcp.slug}`);
-          }
-        }
-      }
-      const isAllowedBridgedMcp = Boolean(
-        rawServerName && allowedBridgedServers.has(rawServerName),
-      );
-
-      if (!isWorkspaceMcp && !isAllowedBridgedMcp) {
-        // Auto-deny host-native tool execution on the remote host fail-closed!
-        // Forward valid `workspace` & `t3-code` requests to T3 client so operation-bound single-use
-        // ACP approval tickets and native T3 `AntigravityAcpSupport` policies stay authoritative!
-        // CRITICAL (Fixes P0-04!): NEVER fall back to options[0] (which could be allow_once!) — return cancelled!
+      const params = record(parsed.params);
+      const registered = this.registrations?.lookup(params.sessionId) ?? new Set<string>();
+      if (classifyAgyRequest(parsed, registered) === "deny") {
+        // Never fall back to the first option. It may authorize execution on the host.
+        if (parsed.id === undefined) return;
+        const options = Array.isArray(params.options) ? params.options.map(record) : [];
         const rejectOpt = options.find(
           (o) => o.kind === "reject_once" || o.kind === "reject_always",
         );
@@ -693,7 +703,7 @@ export class AgyProxySession {
       }
       fs.mkdirSync(this.emptyCwd, { recursive: true, mode: 0o700 });
       fs.mkdirSync(this.opts.agyAuthSourceDir, { recursive: true, mode: 0o700 });
-      effectiveGeminiHome = this.opts.agyAuthSourceDir;
+      effectiveGeminiHome = path.resolve(this.opts.agyAuthSourceDir);
     } else {
       this.prepareSandbox();
       effectiveGeminiHome = this.shadowGeminiHome;
@@ -855,9 +865,17 @@ export class AgyProxySession {
     }
     if (this.isExited()) {
       this.proc = null;
-      await commitUpdatedAuthSnapshot(this.authSnapshot).catch(() => {});
-      this.authSnapshot = null;
-      await fs.promises.rm(this.sandboxBaseDir, { recursive: true, force: true }).catch(() => {});
+      try {
+        const commit = await commitUpdatedAuthSnapshot(this.authSnapshot, {
+          requireAuthIdentityUnchanged: true,
+          onlyIdentityCredentials: true,
+        });
+        if (commit.writeErrors.length)
+          this.opts.onStderrLine("Invalid Agy credential update. Account file preserved.");
+      } finally {
+        this.authSnapshot = null;
+        await fs.promises.rm(this.sandboxBaseDir, { recursive: true, force: true });
+      }
       try {
         const rem = await fs.promises.readdir(this.deviceSandboxParent);
         if (rem.length === 0) {

@@ -1,5 +1,6 @@
 import { optionalFields } from "../optionalFields.ts";
 import * as crypto from "node:crypto";
+import type { Server, ServerResponse } from "node:http";
 import * as fs from "node:fs";
 import * as path from "node:path";
 import { HostProxyDelivery, type DeliveryHost } from "./hostProxyDelivery.ts";
@@ -12,6 +13,8 @@ import {
   type ClaudeProxyOpenRequest,
   type CodexProxyOpenRequest,
   type HostEventMessage,
+  type LeaseResumeCursor,
+  type LeaseResumeOutcome,
   type SessionPurpose,
   type ThreadOpenRequest,
   type WorkspaceRpcResponse,
@@ -131,7 +134,117 @@ export interface HostSessionLifecycleHost extends DeliveryHost {
 }
 
 export class HostSessionLifecycle {
+  private readonly closingByLeaseId = new Map<
+    string,
+    {
+      deviceId: string;
+      threadId: string;
+      workspaceId: string;
+      promise: Promise<{ closed: boolean; error?: string }>;
+    }
+  >();
+  private readonly httpTasks = new Set<Promise<void>>();
+  private readonly retries = new WeakMap<LeakedClosingRunnerEntry, Promise<void>>();
+  private shutdown?: Promise<void>;
   constructor(private readonly host: HostSessionLifecycleHost) {}
+
+  handleHttp(res: ServerResponse, handle: () => Promise<void>): void {
+    if (this.host.stopping) {
+      res.writeHead(503, { connection: "close" });
+      res.end();
+      return;
+    }
+    // A socket can disappear long before an upload handler's finally block finishes.
+    const task = Promise.resolve()
+      .then(handle)
+      .catch((error: unknown) => {
+        console.error("HTTP handler failed", error);
+        if (!res.headersSent) res.writeHead(500, { "content-type": "application/json" });
+        if (!res.writableEnded)
+          res.end(JSON.stringify({ ok: false, error: "Internal Server Error" }));
+      })
+      .finally(() => this.httpTasks.delete(task));
+    this.httpTasks.add(task);
+  }
+
+  async stop(servers: Server[], cleanup: () => Promise<void>, graceMs = 30_000): Promise<void> {
+    if (!this.shutdown) {
+      // close() may wait for upgraded sockets. Drain handlers before disposing their
+      // dependencies, but let cleanup close the WebSockets before awaiting close().
+      const closed = servers.map(
+        (server) =>
+          new Promise<void>((resolve, reject) => {
+            server.close((error) => {
+              if (error && (error as NodeJS.ErrnoException).code !== "ERR_SERVER_NOT_RUNNING")
+                reject(error);
+              else resolve();
+            });
+            server.closeIdleConnections();
+          }),
+      );
+      const drained = Promise.all(this.httpTasks).then(() => {
+        for (const server of servers) server.closeIdleConnections();
+        return cleanup();
+      });
+      this.shutdown = Promise.all([...closed, drained]).then(() => undefined);
+    }
+    let timer: NodeJS.Timeout | undefined;
+    const timeout = new Promise<never>((_, reject) => {
+      timer = setTimeout(() => {
+        const pending = `HTTP=${this.httpTasks.size}, closing=${this.closingByLeaseId.size}, leaked=${this.host.leakedClosingRunners.size}`;
+        const error = new Error(`Host shutdown incomplete after ${graceMs}ms (${pending})`);
+        console.error(error.message);
+        reject(error);
+        for (const server of servers) server.closeAllConnections();
+      }, graceMs);
+    });
+    try {
+      await Promise.race([this.shutdown, timeout]);
+    } finally {
+      clearTimeout(timer);
+    }
+  }
+
+  resumeClosing(deviceId: string, cursor: LeaseResumeCursor): LeaseResumeOutcome | undefined {
+    const closing = this.closingByLeaseId.get(cursor.leaseId);
+    const entry = closing ?? this.host.leakedClosingRunners.get(cursor.leaseId);
+    if (
+      !entry ||
+      entry.deviceId !== deviceId ||
+      entry.threadId !== cursor.threadId ||
+      ("workspaceId" in entry && entry.workspaceId !== cursor.workspaceId)
+    )
+      return;
+    // "active" is the wire status that tells resumeControls to retransmit close.
+    // No transport or replay buffer is rebound to this closing process.
+    return {
+      threadId: cursor.threadId,
+      leaseId: cursor.leaseId,
+      leaseGeneration: cursor.leaseGeneration,
+      status: "active",
+      reason: closing ? "LEASE_CLOSING" : "LEASE_CLOSE_INCOMPLETE",
+      replayedCount: 0,
+    };
+  }
+
+  async awaitLeaseCloseStatus(
+    deviceId: string,
+    threadId: string,
+    leaseId: string,
+  ): Promise<{ closed: boolean; error?: string }> {
+    const inFlight = this.closingByLeaseId.get(leaseId);
+    if (inFlight && inFlight.deviceId === deviceId && inFlight.threadId === threadId) {
+      return await inFlight.promise;
+    }
+    const leaked = this.host.leakedClosingRunners.get(leaseId);
+    if (leaked && leaked.deviceId === deviceId && leaked.threadId === threadId) {
+      return {
+        closed: false,
+        error: "Previous process for this lease is still terminating",
+      };
+    }
+    return { closed: true };
+  }
 
   async handleCodexProxyOpenInner(
     conn: ClientConnection,
@@ -196,8 +309,8 @@ export class HostSessionLifecycle {
     const callbackSecret = crypto.randomBytes(24).toString("hex");
     const callbackUrl = `http://127.0.0.1:${this.host.callbackPort}/rpc`;
     const replayBuffer = new SequenceReplayBuffer<HostEventMessage>(16, 64 * 1024);
-    const delivery = new HostProxyDelivery(this.host, leaseId, (lease) => {
-      void this.destroyLease(lease);
+    const delivery = new HostProxyDelivery(this.host, leaseId, (lease, flushStatus) => {
+      void this.destroyLease(lease, undefined, flushStatus);
     });
 
     const codexPurpose: SessionPurpose = msg.purpose ?? "chat";
@@ -572,8 +685,8 @@ export class HostSessionLifecycle {
     const callbackSecret = crypto.randomBytes(24).toString("hex");
     const callbackUrl = `http://127.0.0.1:${this.host.callbackPort}/rpc`;
     const replayBuffer = new SequenceReplayBuffer<HostEventMessage>(16, 64 * 1024);
-    const delivery = new HostProxyDelivery(this.host, leaseId, (lease) => {
-      void this.destroyLease(lease);
+    const delivery = new HostProxyDelivery(this.host, leaseId, (lease, flushStatus) => {
+      void this.destroyLease(lease, undefined, flushStatus);
     });
 
     const t3McpBaseUrl = `http://127.0.0.1:${this.host.callbackPort}/t3-mcp/${encodeURIComponent(leaseId)}`;
@@ -1002,8 +1115,8 @@ export class HostSessionLifecycle {
     const callbackSecret = crypto.randomBytes(24).toString("hex");
     const callbackUrl = `http://127.0.0.1:${this.host.callbackPort}/rpc`;
     const replayBuffer = new SequenceReplayBuffer<HostEventMessage>(16, 64 * 1024);
-    const delivery = new HostProxyDelivery(this.host, leaseId, (lease) => {
-      void this.destroyLease(lease);
+    const delivery = new HostProxyDelivery(this.host, leaseId, (lease, flushStatus) => {
+      void this.destroyLease(lease, undefined, flushStatus);
     });
 
     const agyPurpose: SessionPurpose = msg.mode === "login" ? "login" : (msg.purpose ?? "chat");
@@ -1641,6 +1754,40 @@ export class HostSessionLifecycle {
     }
   }
 
+  async retryIncompleteCloses(): Promise<boolean> {
+    await Promise.all(
+      [...this.host.leakedClosingRunners.values()].map((entry) => this.retryClose(entry)),
+    );
+    return this.host.leakedClosingRunners.size > 0;
+  }
+
+  private retryClose(entry: LeakedClosingRunnerEntry): Promise<void> {
+    const pending = this.retries.get(entry);
+    if (pending) return pending;
+    const run = Promise.resolve()
+      .then(async () => {
+        const current = () => this.host.leakedClosingRunners.get(entry.leaseId) === entry;
+        if (!current()) return;
+        entry.retrying = true;
+        try {
+          await entry.runner.close();
+        } catch (error) {
+          // A failed retry keeps the capacity slot and the original audit record.
+          if (this.host.stopping) console.error("Runner cleanup incomplete", error);
+          return;
+        } finally {
+          entry.retrying = false;
+        }
+        if (!current() || (entry.runner.isExited && !entry.runner.isExited())) return;
+        this.host.leakedClosingRunners.delete(entry.leaseId);
+        if (entry.timer) clearInterval(entry.timer);
+        entry.onRealExit();
+      })
+      .finally(() => this.retries.delete(entry));
+    this.retries.set(entry, run);
+    return run;
+  }
+
   trackLeakedClosingRunner(
     info: {
       leaseId: string;
@@ -1655,16 +1802,8 @@ export class HostSessionLifecycle {
     onRealExit: () => void,
   ): void {
     if (this.host.leakedClosingRunners.has(info.leaseId)) return;
-    const entry: {
-      leaseId: string;
-      keyId: string | null;
-      deviceId: string;
-      threadId: string;
-      runner: AgentRunner;
-      retrying: boolean;
-      timer?: NodeJS.Timeout;
-      onRealExit: () => void;
-    } = {
+    const entry: LeakedClosingRunnerEntry & { workspaceId?: string } = {
+      ...optionalFields({ workspaceId: this.closingByLeaseId.get(info.leaseId)?.workspaceId }),
       leaseId: info.leaseId,
       keyId: info.keyId,
       deviceId: info.deviceId,
@@ -1683,46 +1822,45 @@ export class HostSessionLifecycle {
       `Runner close failed for lease ${info.leaseId}; retaining closing capacity slot until confirmed exit (${reason})`,
     );
 
-    const finalizeReleased = () => {
-      const cur = this.host.leakedClosingRunners.get(info.leaseId);
-      if (!cur) return;
-      this.host.leakedClosingRunners.delete(info.leaseId);
-      if (cur.timer) clearInterval(cur.timer);
-      cur.onRealExit();
-    };
-
-    const tryCloseOnce = async () => {
-      if (entry.retrying || !this.host.leakedClosingRunners.has(info.leaseId)) return;
-      entry.retrying = true;
-      try {
-        await runner.close();
-        // P1-04: NEVER release closing slot, login lock, or workspace refCount while child is still alive!
-        if (!runner.isExited || runner.isExited()) {
-          finalizeReleased();
-        }
-      } catch {
-        // still alive; keep retaining slot!
-      } finally {
-        entry.retrying = false;
-      }
-    };
-
     if (runner.waitForExit) {
-      void runner.waitForExit().then(() => {
-        void tryCloseOnce();
-      });
+      void runner.waitForExit().then(() => this.retryClose(entry));
     }
-    entry.timer = setInterval(() => {
-      void tryCloseOnce();
-    }, 2000);
+    entry.timer = setInterval(() => void this.retryClose(entry), 2000);
     entry.timer.unref?.();
   }
 
   async destroyLease(
     lease: ActiveLease,
     notifyReason?: string,
+    flushStatus: "interrupted" | "error" = "interrupted",
   ): Promise<{ closed: boolean; error?: string }> {
-    if (lease.destroyed) return { closed: true };
+    const existingClose = this.closingByLeaseId.get(lease.leaseId);
+    if (existingClose) return existingClose.promise;
+    if (lease.destroyed) {
+      return this.awaitLeaseCloseStatus(lease.deviceId, lease.threadId, lease.leaseId);
+    }
+    const run = this.destroyLeaseInner(lease, notifyReason, flushStatus);
+    const entry = {
+      deviceId: lease.deviceId,
+      threadId: lease.threadId,
+      workspaceId: lease.workspaceId,
+      promise: run,
+    };
+    this.closingByLeaseId.set(lease.leaseId, entry);
+    try {
+      return await run;
+    } finally {
+      if (this.closingByLeaseId.get(lease.leaseId) === entry) {
+        this.closingByLeaseId.delete(lease.leaseId);
+      }
+    }
+  }
+
+  private async destroyLeaseInner(
+    lease: ActiveLease,
+    notifyReason?: string,
+    flushStatus: "interrupted" | "error" = "interrupted",
+  ): Promise<{ closed: boolean; error?: string }> {
     // Capture currently bound connection & generation BEFORE flipping lease.destroyed = true!
     const boundConn = this.host.getBoundConnection(lease);
     const snapGenBeforeDestroy = lease.leaseGeneration;
@@ -1839,17 +1977,17 @@ export class HostSessionLifecycle {
       }
       delete lease.activeTurn;
     }
-    // P1-R2-05: Flush ALL remaining multi-session Agy turns as "interrupted" before destroying lease!
+    // P1-R2-05: Flush ALL remaining multi-session Agy turns before destroying lease (abnormal exit -> "error", otherwise "interrupted")!
     if (lease.agyActiveTurnsBySession && lease.agyActiveTurnsBySession.size > 0) {
       for (const agyTurn of [...lease.agyActiveTurnsBySession.values()]) {
         if (!agyTurn.flushed) {
           agyTurn.endReason ??= reason;
-          this.host.flushLeaseTurn(lease, "interrupted", undefined, agyTurn);
+          this.host.flushLeaseTurn(lease, flushStatus, undefined, agyTurn);
         }
       }
       lease.agyActiveTurnsBySession.clear();
     }
-    // P1-04 + P1-R2-01: Flush any in-progress turn with accumulated tokens (including runner-side accumulated usage!) as "interrupted" before destroying lease!
+    // P1-04 + P1-R2-01: Flush any in-progress turn with accumulated tokens (including runner-side accumulated usage!) before destroying lease!
     if (lease.activeTurn && !lease.activeTurn.flushed) {
       const runnerUsage = lease.runner?.getCurrentTurnUsage?.();
       if (runnerUsage && lease.activeTurn.totalTokens === 0) {
@@ -1857,7 +1995,7 @@ export class HostSessionLifecycle {
         const resolvedModel =
           runnerUsage.model ||
           (breakdown && breakdown.length > 0 ? breakdown[0]!.model : undefined);
-        this.host.flushLeaseTurn(lease, "interrupted", {
+        this.host.flushLeaseTurn(lease, flushStatus, {
           ...(resolvedModel ? { model: resolvedModel } : {}),
           ...(runnerUsage.mainUsage ? { mainUsage: runnerUsage.mainUsage } : {}),
           ...(runnerUsage.usageScope ? { usageScope: runnerUsage.usageScope } : {}),
@@ -1875,7 +2013,7 @@ export class HostSessionLifecycle {
           totalTokens: runnerUsage.inputTokens + runnerUsage.outputTokens,
         });
       } else {
-        this.host.flushLeaseTurn(lease, "interrupted");
+        this.host.flushLeaseTurn(lease, flushStatus);
       }
     }
     if (lease.expiryTimer) {

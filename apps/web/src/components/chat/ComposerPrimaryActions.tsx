@@ -1,8 +1,9 @@
 import {
   memo,
-  useEffect,
+  useLayoutEffect,
   useImperativeHandle,
   useState,
+  useSyncExternalStore,
   type MouseEventHandler,
   type PointerEventHandler,
   type ReactNode,
@@ -33,6 +34,11 @@ import {
   alternateComposerDispatchAction,
   resolveComposerDispatchMode,
 } from "@t3tools/client-runtime/state/composer-dispatch";
+import {
+  createStopIntentStore,
+  sharedStopIntentStore,
+  stopIntentKey,
+} from "@t3tools/client-runtime/state/stop-intent-store";
 
 interface PendingActionState {
   questionIndex: number;
@@ -50,6 +56,8 @@ interface ComposerPrimaryActionsProps {
   pendingAction: PendingActionState | null;
   isRunning: boolean;
   canInterrupt: boolean;
+  environmentId?: string | null;
+  threadId?: string | null;
   runId?: string | null;
   followUpBehavior?: "queue" | "steer";
   canSteer?: boolean;
@@ -101,10 +109,6 @@ const formatPendingPrimaryActionLabel = (
   return input.questionIndex > 0 ? resolve(msg("Submit answers")) : resolve(msg("Submit answer"));
 };
 
-const STOP_PENDING_MAX_MS = 10_000;
-// The action that takes Stop's place ignores clicks this long, so repeat Stop clicks can't resume.
-const STOP_LANDED_CLICK_GUARD_MS = 500;
-
 const messageActionPillClassName =
   "inline-flex shrink-0 cursor-pointer items-center justify-center gap-1.5 whitespace-nowrap rounded-full bg-message-action font-medium text-base text-message-action-foreground shadow-xs shadow-message-action/24 outline-none hover:bg-message-action-hover focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring focus-visible:ring-offset-1 focus-visible:ring-offset-background disabled:pointer-events-none disabled:opacity-64 disabled:shadow-none sm:text-sm";
 
@@ -112,7 +116,7 @@ const preventPointerFocus: PointerEventHandler<HTMLElement> = (event) => {
   event.preventDefault();
 };
 
-type StopPhase = "pending" | "timedOut" | "landed" | null;
+type StopPhase = "pending" | "landed" | null;
 
 /** Lets the stop shortcut go through the same pending Stop state as a click. */
 export interface ComposerStopHandle {
@@ -120,41 +124,34 @@ export interface ComposerStopHandle {
 }
 
 function useStopPhase(input: {
+  environmentId?: string | null;
+  threadId?: string | null;
   runId: string | null;
   canInterrupt: boolean;
   canOperateThread: boolean;
   onInterrupt: () => void;
   stopRef: Ref<ComposerStopHandle | null> | undefined;
 }) {
-  const { runId, canInterrupt, canOperateThread, onInterrupt, stopRef } = input;
-  const [stopPhase, setStopPhase] = useState<StopPhase>(null);
-  // Only a clicked Stop needs the landed guard; a shortcut leaves no pointer over the swapped-in action.
-  const [stopClicked, setStopClicked] = useState(false);
-  const [stopRunId, setStopRunId] = useState(runId);
-  if (runId !== null && stopRunId !== runId) {
-    setStopRunId(runId);
-    setStopPhase(null);
-  } else if (canOperateThread) {
-    // Losing permission also clears canInterrupt; it does not acknowledge the stop.
-    if ((stopPhase === "pending" || stopPhase === "timedOut") && !canInterrupt)
-      setStopPhase(stopClicked ? "landed" : null);
-    else if (stopPhase === "landed" && canInterrupt) setStopPhase(null);
-  }
-  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- timers that re-enable an unsettled Stop and end the landed click guard
-  useEffect(() => {
-    if (stopPhase === "pending") {
-      const timeout = setTimeout(() => setStopPhase("timedOut"), STOP_PENDING_MAX_MS);
-      return () => clearTimeout(timeout);
-    }
-    if (stopPhase === "landed") {
-      const timeout = setTimeout(() => setStopPhase(null), STOP_LANDED_CLICK_GUARD_MS);
-      return () => clearTimeout(timeout);
-    }
-  }, [stopPhase]);
+  const { environmentId, threadId, runId, canInterrupt, canOperateThread, onInterrupt, stopRef } =
+    input;
+  const [localStore] = useState(createStopIntentStore);
+  const store = environmentId && threadId ? sharedStopIntentStore : localStore;
+  const key = stopIntentKey(environmentId ?? "", threadId ?? "", runId);
+  const intent = useSyncExternalStore(
+    store.subscribe,
+    () => store.read(key),
+    () => null,
+  );
+  // A loss of permission also clears canInterrupt, without acknowledging the stop.
+  const completed = canOperateThread && !canInterrupt && intent?.phase === "pending";
+  const stopPhase = completed ? (intent.clicked ? "landed" : null) : (intent?.phase ?? null);
+  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- settle the shared intent before the replacement button receives pointer events
+  useLayoutEffect(() => {
+    if (completed) store.settle(key, intent);
+    else if (canInterrupt && !intent) store.observeRun(key);
+  }, [canInterrupt, completed, intent, key, store]);
   const requestStop = (clicked: boolean) => {
-    if (!canOperateThread || stopPhase === "pending") return;
-    setStopPhase("pending");
-    setStopClicked(clicked);
+    if (!canOperateThread || !canInterrupt || !store.request(key, clicked)) return;
     onInterrupt();
   };
   useImperativeHandle(stopRef, () => ({ requestStop: () => requestStop(false) }));
@@ -214,6 +211,8 @@ export function CollapsedComposerStopAction({
   stopShortcutLabel = null,
   canOperateThread,
   canInterrupt,
+  environmentId = null,
+  threadId = null,
   runId,
   hasSendableContent,
   isEditingQueuedMessage,
@@ -224,6 +223,8 @@ export function CollapsedComposerStopAction({
   stopShortcutLabel?: string | null;
   canOperateThread: boolean;
   canInterrupt: boolean;
+  environmentId?: string | null;
+  threadId?: string | null;
   runId: string | null;
   hasSendableContent: boolean;
   isEditingQueuedMessage: boolean;
@@ -231,6 +232,8 @@ export function CollapsedComposerStopAction({
   stopRef?: Ref<ComposerStopHandle | null>;
 }) {
   const [stopPhase, requestStop] = useStopPhase({
+    environmentId,
+    threadId,
     runId,
     canInterrupt,
     canOperateThread,
@@ -238,13 +241,12 @@ export function CollapsedComposerStopAction({
     stopRef,
   });
   const guardLandedClick: MouseEventHandler = (event) => {
-    if (stopPhase === "landed") event.stopPropagation();
+    if (stopPhase === "landed") {
+      event.preventDefault();
+      event.stopPropagation();
+    }
   };
-  if (
-    !(canInterrupt || stopPhase === "pending" || stopPhase === "timedOut") ||
-    hasSendableContent ||
-    isEditingQueuedMessage
-  ) {
+  if (!(canInterrupt || stopPhase === "pending") || hasSendableContent || isEditingQueuedMessage) {
     return (
       <span className="contents" onClickCapture={guardLandedClick}>
         {children}
@@ -276,6 +278,8 @@ export const ComposerPrimaryActions = memo(function ComposerPrimaryActions({
   pendingAction,
   isRunning,
   canInterrupt,
+  environmentId = null,
+  threadId = null,
   runId = null,
   followUpBehavior = "steer",
   canSteer = true,
@@ -305,6 +309,8 @@ export const ComposerPrimaryActions = memo(function ComposerPrimaryActions({
   const m = useMessages();
   const formattingLocale = useFormattingLocale();
   const [stopPhase, requestStop] = useStopPhase({
+    environmentId,
+    threadId,
     runId,
     canInterrupt,
     canOperateThread,
@@ -373,9 +379,7 @@ export const ComposerPrimaryActions = memo(function ComposerPrimaryActions({
   const withStopButton = (action: ReactNode) => (
     <>
       {action}
-      {stopPhase === "pending" || stopPhase === "timedOut"
-        ? renderStopGenerationButton(false)
-        : null}
+      {stopPhase === "pending" ? renderStopGenerationButton(false) : null}
     </>
   );
 
@@ -435,15 +439,13 @@ export const ComposerPrimaryActions = memo(function ComposerPrimaryActions({
             m,
           )}
         </button>
-        {canInterrupt || stopPhase === "pending" || stopPhase === "timedOut"
-          ? renderStopGenerationButton(true)
-          : null}
+        {canInterrupt || stopPhase === "pending" ? renderStopGenerationButton(true) : null}
       </div>
     );
   }
 
   if (
-    (canInterrupt || stopPhase === "pending" || stopPhase === "timedOut") &&
+    (canInterrupt || stopPhase === "pending") &&
     !hasSendableContent &&
     !isEditingQueuedMessage &&
     !isSendHeld

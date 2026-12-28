@@ -1,6 +1,10 @@
 import { optionalFields } from "../optionalFields.ts";
 import * as path from "node:path";
-import { RemoteWorkspaceClient, type RemoteThreadSession } from "../client/remoteClient.ts";
+import {
+  RemoteWorkspaceClient,
+  type RemoteThreadSession,
+  type RemoteClientOptions,
+} from "../client/remoteClient.ts";
 import type {
   AgentEngineKind,
   HostEventMessage,
@@ -9,7 +13,10 @@ import type {
 } from "../protocol/types.ts";
 import type { ClientApprovalCallback } from "../workspace/bridge.ts";
 
-export interface T3RemoteWorkspaceSettings {
+export interface T3RemoteWorkspaceSettings extends Pick<
+  RemoteClientOptions,
+  "pendingLeaseControls"
+> {
   readonly instanceId: string;
   readonly serverUrl: string;
   readonly deviceId: string;
@@ -247,7 +254,10 @@ export class T3RemoteWorkspaceAdapter {
     this.client = new RemoteWorkspaceClient({
       serverUrl: settings.serverUrl,
       deviceId: settings.deviceId,
-      ...optionalFields({ deviceName: settings.deviceName }),
+      ...optionalFields({
+        deviceName: settings.deviceName,
+        pendingLeaseControls: settings.pendingLeaseControls,
+      }),
       token: settings.pairingToken,
       ...optionalFields({ onApprovalRequired: settings.onApprovalRequired }),
       autoReconnect: true,

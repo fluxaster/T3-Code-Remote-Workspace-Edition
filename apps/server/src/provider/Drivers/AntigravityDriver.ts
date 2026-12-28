@@ -93,10 +93,14 @@ import {
   normalizeRemoteWorkspaceWsUrlSafe,
   resolveRemoteWorkspaceConfig,
 } from "../../remote/remoteWorkspaceConfig.ts";
-import { probeRemoteEngineHost } from "../../remote/remoteWorkspaceRuntime.ts";
+import {
+  probeRemoteEngineHost,
+  remoteSessionAccount,
+} from "../../remote/remoteWorkspaceRuntime.ts";
 import { ProviderDriverError } from "../Errors.ts";
 import {
   AntigravityProbeIncompatibility,
+  type AntigravitySessionAccount,
   makeAntigravityProvider,
 } from "../AntigravityProvider.ts";
 import { makeAntigravityUsageProbe } from "../antigravityUsageLimits.ts";
@@ -603,9 +607,9 @@ export const AntigravityDriver: ProviderDriver<
     const classifyModels = (draft: ServerProviderDraft) =>
       Effect.all([
         currentCatalog,
-        managedRuntimeState,
-        installation.latestVersion,
-        updateChecksEnabled,
+        isRemoteAgy ? Effect.undefined : managedRuntimeState,
+        isRemoteAgy ? Effect.succeed(null) : installation.latestVersion,
+        isRemoteAgy ? Effect.succeed(false) : updateChecksEnabled,
       ]).pipe(
         Effect.map(([catalog, state, manifestLatestVersion, checksEnabled]) => {
           const listed = draft.models.map((model) => model.slug);
@@ -785,6 +789,29 @@ export const AntigravityDriver: ProviderDriver<
       | { readonly identity: ExternalExecutableIdentity; readonly version: string }
       | undefined;
 
+    // openAgyProxy checks the Host acknowledgement against an explicit ID. Pin
+    // the current default before opening so a later default switch cannot relabel it.
+    const resolveSessionAccount = Effect.fn("AntigravityDriver.resolveSessionAccount")(
+      function* () {
+        const order = provider.reserveAccountOrder();
+        const selected = yield* remoteWorkspace.resolveAccount(settings, "agy");
+        const accountId =
+          settings.remoteAccountId.trim().toLowerCase() || selected?.accountId.trim().toLowerCase();
+        const auth = remoteSessionAccount({
+          resolvedAccountId: accountId,
+          resolvedAccountEmail: selected?.email,
+        });
+        if (!accountId || !auth) {
+          return yield* new ProviderSetupError({
+            instanceId,
+            operation: "start",
+            detail: "Could not resolve the remote Antigravity account.",
+          });
+        }
+        return { ...auth, accountId, order };
+      },
+    );
+
     const makeRuntime = Effect.fn("AntigravityDriver.makeRuntime")(function* (
       input: AntigravityAdapterRuntimeInput & {
         readonly remotePurpose?: "chat" | "text-generation" | "health-check";
@@ -798,8 +825,10 @@ export const AntigravityDriver: ProviderDriver<
         processEnvironment: threadEnvironment,
         profileMcpLogFile,
         remotePurpose,
+        onRemoteAccount,
         ...runtimeInput
       } = input;
+      const account = isRemoteAgy && onRemoteAccount ? yield* resolveSessionAccount() : undefined;
       const { makeAntigravityAcpRuntime } = yield* loadAcpSupport;
 
       if (isRemoteAgy) {
@@ -839,7 +868,7 @@ export const AntigravityDriver: ProviderDriver<
           };
         };
         const remoteSpawner = makeRemoteAgyChildProcessSpawner({
-          settings,
+          settings: account ? { ...settings, remoteAccountId: account.accountId } : settings,
           remoteWorkspace,
           cwd: runtimeInput.cwd,
           ...(runtimeInput.extraRoots ? { extraRoots: runtimeInput.extraRoots } : {}),
@@ -860,6 +889,7 @@ export const AntigravityDriver: ProviderDriver<
           },
           profileMcpNames: [],
         }).pipe(Effect.provideService(SecureRandom.SecureRandom, random));
+        if (account) onRemoteAccount?.(account);
         return {
           ...runtime,
           newSession: (options) =>
@@ -891,9 +921,10 @@ export const AntigravityDriver: ProviderDriver<
               .start()
               .pipe(
                 Effect.tapError((cause): Effect.Effect<void> =>
+                  account &&
                   runtimeInput.onAuthorizationUrl === undefined &&
                   isAntigravitySignInRequiredError(cause)
-                    ? provider.onAuthRequired
+                    ? provider.onRemoteAuthRequired(account)
                     : Effect.void,
                 ),
               ),
@@ -982,14 +1013,19 @@ export const AntigravityDriver: ProviderDriver<
           Effect.provideService(Path.Path, path),
         ),
       );
+      let account: AntigravitySessionAccount | undefined;
       const runtime = yield* makeRuntime({
         cwd,
         mcpServers: [],
+        onRemoteAccount: (resolved) => {
+          account = resolved;
+        },
         ...(isRemoteAgy ? { remotePurpose: "health-check" as const } : {}),
         ...(input.onAuthorizationUrl ? { onAuthorizationUrl: input.onAuthorizationUrl } : {}),
       });
       return {
         ...runtime,
+        account,
         start: () =>
           runtime.start().pipe(
             Effect.tap((started) =>
@@ -1108,9 +1144,13 @@ export const AntigravityDriver: ProviderDriver<
       runtime: Pick<
         AcpSessionRuntime.AcpSessionRuntime["Service"],
         "getEvents" | "drainEvents" | "setModel"
-      >,
+      > & { readonly account?: AntigravitySessionAccount | undefined },
     ) {
-      yield* provider.onSessionStarted(started);
+      yield* provider.onSessionStarted(
+        started,
+        undefined,
+        runtime.account ? { account: runtime.account } : undefined,
+      );
       yield* authFlow.onSignedInElsewhere;
       yield* Stream.runForEach(runtime.getEvents(), (event) => {
         if (event._tag === "EventStreamBarrier") {
@@ -1319,49 +1359,58 @@ export const AntigravityDriver: ProviderDriver<
       stampIdentity: classifyModels,
       resolveMaintenance,
       canInstall: !isRemoteAgy && installation.supported && settings.binaryPath.trim() === "",
-      snapshotInputChanges: Stream.merge(
-        Stream.merge(
-          installation.changes.pipe(
-            Stream.changesWith(
-              (previous, next) =>
-                previous.version === next.version &&
-                previous.installedVersion === next.installedVersion,
+      snapshotInputChanges: isRemoteAgy
+        ? Stream.empty
+        : Stream.merge(
+            Stream.merge(
+              installation.changes.pipe(
+                Stream.changesWith(
+                  (previous, next) =>
+                    previous.version === next.version &&
+                    previous.installedVersion === next.installedVersion,
+                ),
+              ),
+              installation.latestVersionChanges.pipe(Stream.changes),
+            ),
+            host.settings.changes.pipe(
+              Stream.map((current) => current.enableProviderUpdateChecks),
+              Stream.changes,
+              Stream.tap((checksEnabled) =>
+                checksEnabled
+                  ? managedRuntimeState.pipe(
+                      Effect.flatMap((state) =>
+                        state !== undefined &&
+                        (state.installedVersion != null ||
+                          activeObservation?.executable.source === "path")
+                          ? Effect.forkIn(installation.checkForUpdate, driverScope)
+                          : Effect.void,
+                      ),
+                    )
+                  : Effect.void,
+              ),
             ),
           ),
-          installation.latestVersionChanges.pipe(Stream.changes),
-        ),
-        host.settings.changes.pipe(
-          Stream.map((current) => current.enableProviderUpdateChecks),
-          Stream.changes,
-          Stream.tap((checksEnabled) =>
-            checksEnabled
-              ? managedRuntimeState.pipe(
-                  Effect.flatMap((state) =>
-                    state !== undefined &&
-                    (state.installedVersion != null ||
-                      activeObservation?.executable.source === "path")
-                      ? Effect.forkIn(installation.checkForUpdate, driverScope)
-                      : Effect.void,
-                  ),
-                )
-              : Effect.void,
-          ),
-        ),
-      ),
       probe,
       probeUsage: isRemoteAgy
-        ? (probeOptions) =>
+        ? (probeOptions, account) =>
             remoteWorkspace
-              .readLimits(settings, "agy", probeOptions)
-              .pipe(Effect.map((outcome) => outcome.usageLimits))
+              .readLimits(
+                account ? { ...settings, remoteAccountId: account.accountId } : settings,
+                "agy",
+                probeOptions,
+              )
+              .pipe(
+                Effect.map(({ usageLimits, auth }) => ({
+                  ...usageLimits,
+                  ...(auth ? { remoteAccount: auth } : {}),
+                })),
+              )
         : usage.probe,
       usageAccess,
       clearUsage: isRemoteAgy ? Effect.void : usage.clear,
-      readAccountEmail: isRemoteAgy
-        ? remoteWorkspace
-            .accountIdentity(settings, "agy")
-            .pipe(Effect.map((account) => account.email))
-        : usage.accountEmail,
+      ...(isRemoteAgy
+        ? { readRemoteAccount: remoteWorkspace.accountIdentity(settings, "agy") }
+        : { readAccountEmail: usage.accountEmail }),
       auth: { type: auth.authMethod, label: antigravityAuthLabel(auth.authMethod) },
       ...(rememberedRuntimeModes ? { rememberedRuntimeModes } : {}),
       rememberRuntimeModes: (modes) =>
@@ -1407,6 +1456,31 @@ export const AntigravityDriver: ProviderDriver<
         (snapshot) => snapshot.slashCommands?.some((command) => command.name === "goal") === true,
       ),
     );
+    const usageBinding = isRemoteAgy
+      ? yield* remoteWorkspace.bindUsage({
+          snapshot: provider.snapshot,
+          driver: DRIVER,
+          instanceId,
+          config: settings,
+          usageAccess,
+          onAccessRevoked: provider.onAccessRevoked,
+        })
+      : undefined;
+    // Instance-wide completion events lack the owning session. Only a completion
+    // carrying the account captured by the turn may start a remote read.
+    const onTurnCompleted = Effect.fn("AntigravityDriver.onTurnCompleted")(function* (turn: {
+      readonly status: "completed" | "failed" | "interrupted" | "cancelled";
+      readonly isUsageLimit?: boolean;
+      readonly account?: AntigravitySessionAccount;
+    }) {
+      if (
+        !turn.account ||
+        !provider.isActiveAccount(turn.account) ||
+        !usageBinding?.onTurnCompleted
+      )
+        return;
+      yield* usageBinding.onTurnCompleted(turn);
+    });
     const orchestrationAdapter = yield* makeLazyProviderAdapter({
       instanceId,
       driver: DRIVER,
@@ -1434,6 +1508,13 @@ export const AntigravityDriver: ProviderDriver<
         const makeNativeLogger = yield* makeAcpNativeLoggerFactory();
         return yield* makeAntigravityAdapter({
           instanceId,
+          isRemote: isRemoteAgy,
+          onAccountTurnCompleted: (account, isUsageLimit) =>
+            onTurnCompleted({
+              account,
+              status: isUsageLimit ? "failed" : "completed",
+              isUsageLimit,
+            }).pipe(Effect.forkIn(driverScope), Effect.asVoid),
           selfInvocation,
           makeRuntime,
           withProcess: authFlow.withProcess,
@@ -1511,12 +1592,8 @@ export const AntigravityDriver: ProviderDriver<
           ),
       }),
       Effect.tapError((cause) =>
-        isAntigravitySignInRequiredError(cause)
-          ? provider.onAuthRequired
-          : // The health check reports setup failures too, so re-run it to put this one on the card.
-            cause._tag === "ProviderSetupError"
-            ? provider.snapshot.refresh
-            : Effect.void,
+        // The health check reports setup failures too, so re-run it to put this one on the card.
+        cause._tag === "ProviderSetupError" ? provider.snapshot.refresh : Effect.void,
       ),
       Effect.mapError((cause) =>
         cause._tag === "ProviderDriverError"
@@ -1549,15 +1626,8 @@ export const AntigravityDriver: ProviderDriver<
       accentColor,
       enabled,
       isRemote: isRemoteAgy,
-      ...(isRemoteAgy
-        ? yield* remoteWorkspace.bindUsage({
-            snapshot: provider.snapshot,
-            driver: DRIVER,
-            instanceId,
-            config: settings,
-            usageAccess,
-          })
-        : { snapshot: provider.snapshot }),
+      snapshot: usageBinding?.snapshot ?? provider.snapshot,
+      ...(isRemoteAgy ? { onTurnCompleted } : {}),
       snapshotForCwd: (cwd) =>
         !enabled
           ? provider.snapshot.getSnapshot
@@ -1615,7 +1685,7 @@ export const AntigravityDriver: ProviderDriver<
       orchestrationAdapter,
       textGeneration,
       ...(isRemoteAgy ? {} : { auth: authFlow.controller }),
-      invalidateCaches: installation.invalidateUpdateCheck,
+      invalidateCaches: isRemoteAgy ? Effect.void : installation.invalidateUpdateCheck,
       refreshModels,
     } satisfies ProviderInstance;
   }),

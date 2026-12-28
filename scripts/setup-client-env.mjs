@@ -1,35 +1,30 @@
 #!/usr/bin/env node
 /**
- * T3 Code · Remote Workspace Edition — Client Environment Setup & Health Check
- *
- * Automates the local workstation setup items that improve Agent speed & reliability:
- *   1. Pre-installs T3's pinned `chrome-headless-shell` (reading VERSION & SHA-256 directly
- *      from `apps/server/src/preview/PreviewBrowser.ts`, with proxy support + SHA-256 verification)
- *      so HTML preview / screenshot tools never stall on cold start.
- *   2. Checks (and optionally installs with --install-tools) `ripgrep` (rg) for fast workspace_grep
- *      and `pnpm` via Corepack.
- *   3. Optionally scans a workspace directory (`--workspace <dir>`) for Git `dubious ownership`
- *      repositories and prints or applies (`--fix-git-safe-dir`) a scoped `safe.directory` rule.
- *
- * Usage:
- *   node scripts/setup-client-env.mjs                     # Check env + pre-install preview browser
- *   node scripts/setup-client-env.mjs --check             # Read-only health check (no changes)
- *   node scripts/setup-client-env.mjs --install-tools     # Also install ripgrep & enable pnpm
- *   node scripts/setup-client-env.mjs --proxy http://127.0.0.1:7890
- *   node scripts/setup-client-env.mjs --workspace D:/Projects --fix-git-safe-dir
+ * Client environment setup & health check (run with `--help` for usage).
  */
 
-import { spawnSync } from "node:child_process";
-import * as crypto from "node:crypto";
-import * as fs from "node:fs";
-import * as os from "node:os";
-import * as path from "node:path";
-import { fileURLToPath } from "node:url";
+import * as NodeChildProcess from "node:child_process";
+import * as NodeCrypto from "node:crypto";
+import * as NodeFS from "node:fs";
+import * as NodeOS from "node:os";
+import * as NodePath from "node:path";
+import * as NodeURL from "node:url";
 
-const __filename = fileURLToPath(import.meta.url);
-const __dirname = path.dirname(__filename);
-const REPO_ROOT = path.resolve(__dirname, "..");
-const PREVIEW_BROWSER_SRC = path.join(REPO_ROOT, "apps", "server", "src", "preview", "PreviewBrowser.ts");
+// oxlint-disable-next-line t3code/no-global-process-runtime -- standalone Node CLI script outside Effect runtime
+const HOST_PLATFORM = NodeOS.platform();
+// oxlint-disable-next-line t3code/no-global-process-runtime -- standalone Node CLI script outside Effect runtime
+const HOST_ARCH = NodeOS.arch();
+const __filename = NodeURL.fileURLToPath(import.meta.url);
+const __dirname = NodePath.dirname(__filename);
+const REPO_ROOT = NodePath.resolve(__dirname, "..");
+const PREVIEW_BROWSER_SRC = NodePath.join(
+  REPO_ROOT,
+  "apps",
+  "server",
+  "src",
+  "preview",
+  "PreviewBrowser.ts",
+);
 
 function parseArgs(argv) {
   const opts = {
@@ -38,7 +33,7 @@ function parseArgs(argv) {
     installTools: false,
     fixGitSafeDir: false,
     proxy: process.env.HTTPS_PROXY || process.env.https_proxy || process.env.ALL_PROXY || "",
-    baseDir: path.join(os.homedir(), ".t3", "userdata"),
+    baseDir: NodePath.join(NodeOS.homedir(), ".t3", "userdata"),
     workspace: "",
     help: false,
   };
@@ -50,8 +45,8 @@ function parseArgs(argv) {
     else if (a === "--install-tools") opts.installTools = true;
     else if (a === "--fix-git-safe-dir") opts.fixGitSafeDir = true;
     else if (a === "--proxy" && argv[i + 1]) opts.proxy = argv[++i];
-    else if (a === "--base-dir" && argv[i + 1]) opts.baseDir = path.resolve(argv[++i]);
-    else if (a === "--workspace" && argv[i + 1]) opts.workspace = path.resolve(argv[++i]);
+    else if (a === "--base-dir" && argv[i + 1]) opts.baseDir = NodePath.resolve(argv[++i]);
+    else if (a === "--workspace" && argv[i + 1]) opts.workspace = NodePath.resolve(argv[++i]);
     else {
       console.error(`Unknown argument: ${a}`);
       process.exit(2);
@@ -61,7 +56,7 @@ function parseArgs(argv) {
 }
 
 function runCmd(cmd, args, extra = {}) {
-  return spawnSync(cmd, args, {
+  return NodeChildProcess.spawnSync(cmd, args, {
     encoding: "utf8",
     windowsHide: true,
     ...extra,
@@ -70,7 +65,7 @@ function runCmd(cmd, args, extra = {}) {
 
 function commandVersion(cmd, args = ["--version"]) {
   let res = runCmd(cmd, args);
-  if ((res.error || res.status !== 0) && process.platform === "win32") {
+  if ((res.error || res.status !== 0) && HOST_PLATFORM === "win32") {
     res = runCmd("cmd.exe", ["/d", "/c", cmd, ...args]);
   }
   if (res.error || res.status !== 0) return null;
@@ -78,18 +73,21 @@ function commandVersion(cmd, args = ["--version"]) {
   return line.trim();
 }
 
-function resolveChromePlatform(platform = process.platform, arch = process.arch) {
-  if (platform === "linux") return arch === "x64" ? "linux64" : arch === "arm64" ? "linux-arm64" : null;
-  if (platform === "darwin") return arch === "arm64" ? "mac-arm64" : arch === "x64" ? "mac-x64" : null;
-  if (platform === "win32") return arch === "ia32" ? "win32" : arch === "x64" || arch === "arm64" ? "win64" : null;
+function resolveChromePlatform(platform = HOST_PLATFORM, arch = HOST_ARCH) {
+  if (platform === "linux")
+    return arch === "x64" ? "linux64" : arch === "arm64" ? "linux-arm64" : null;
+  if (platform === "darwin")
+    return arch === "arm64" ? "mac-arm64" : arch === "x64" ? "mac-x64" : null;
+  if (platform === "win32")
+    return arch === "ia32" ? "win32" : arch === "x64" || arch === "arm64" ? "win64" : null;
   return null;
 }
 
 function readPinnedBrowserRelease() {
-  if (!fs.existsSync(PREVIEW_BROWSER_SRC)) {
+  if (!NodeFS.existsSync(PREVIEW_BROWSER_SRC)) {
     throw new Error(`Cannot locate ${PREVIEW_BROWSER_SRC}`);
   }
-  const src = fs.readFileSync(PREVIEW_BROWSER_SRC, "utf8");
+  const src = NodeFS.readFileSync(PREVIEW_BROWSER_SRC, "utf8");
   const verMatch = src.match(/export\s+const\s+VERSION\s*=\s*"([^"]+)"/);
   if (!verMatch) {
     throw new Error("Could not parse pinned VERSION from PreviewBrowser.ts");
@@ -97,7 +95,7 @@ function readPinnedBrowserRelease() {
   const version = verMatch[1];
   const chromePlat = resolveChromePlatform();
   if (!chromePlat) {
-    throw new Error(`Unsupported platform/arch: ${process.platform}/${process.arch}`);
+    throw new Error(`Unsupported platform/arch: ${HOST_PLATFORM}/${HOST_ARCH}`);
   }
   const escapedKey = chromePlat.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
   const entryRe = new RegExp(
@@ -115,46 +113,56 @@ function readPinnedBrowserRelease() {
     bytes,
     sha256,
     url: `https://storage.googleapis.com/chrome-for-testing-public/${version}/${chromePlat}/chrome-headless-shell-${chromePlat}.zip`,
-    exeName: process.platform === "win32" ? "chrome-headless-shell.exe" : "chrome-headless-shell",
+    exeName: HOST_PLATFORM === "win32" ? "chrome-headless-shell.exe" : "chrome-headless-shell",
   };
 }
 
 function sha256File(filePath) {
-  const hash = crypto.createHash("sha256");
-  const fd = fs.openSync(filePath, "r");
+  const hash = NodeCrypto.createHash("sha256");
+  const fd = NodeFS.openSync(filePath, "r");
   try {
     const buf = Buffer.allocUnsafe(1024 * 1024);
     let n = 0;
-    while ((n = fs.readSync(fd, buf, 0, buf.length, null)) > 0) {
+    while ((n = NodeFS.readSync(fd, buf, 0, buf.length, null)) > 0) {
       hash.update(buf.subarray(0, n));
     }
   } finally {
-    fs.closeSync(fd);
+    NodeFS.closeSync(fd);
   }
   return hash.digest("hex");
 }
 
 function ensurePreviewBrowser(opts) {
   const release = readPinnedBrowserRelease();
-  const targetDir = path.join(opts.baseDir, "tools", "chrome-headless-shell", release.platform, release.version);
-  const targetExe = path.join(targetDir, release.exeName);
+  const targetDir = NodePath.join(
+    opts.baseDir,
+    "tools",
+    "chrome-headless-shell",
+    release.platform,
+    release.version,
+  );
+  const targetExe = NodePath.join(targetDir, release.exeName);
 
-  if (fs.existsSync(targetExe)) {
-    const sizeMb = (fs.statSync(targetExe).size / (1024 * 1024)).toFixed(1);
-    console.log(`[OK]   chrome-headless-shell ${release.version} (${release.platform}) ready: ${targetExe} (${sizeMb} MB)`);
+  if (NodeFS.existsSync(targetExe)) {
+    const sizeMb = (NodeFS.statSync(targetExe).size / (1024 * 1024)).toFixed(1);
+    console.log(
+      `[OK]   chrome-headless-shell ${release.version} (${release.platform}) ready: ${targetExe} (${sizeMb} MB)`,
+    );
     return true;
   }
 
   if (opts.checkOnly || opts.skipBrowser) {
-    console.log(`[MISS] chrome-headless-shell ${release.version} (${release.platform}) not pre-installed at ${targetExe}`);
+    console.log(
+      `[MISS] chrome-headless-shell ${release.version} (${release.platform}) not pre-installed at ${targetExe}`,
+    );
     return false;
   }
 
-  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "t3-preview-browser-"));
-  const zipPath = path.join(tmpDir, `chrome-headless-shell-${release.platform}.zip`);
-  const extractDir = path.join(tmpDir, "extract");
+  const tmpDir = NodeFS.mkdtempSync(NodePath.join(NodeOS.tmpdir(), "t3-preview-browser-"));
+  const zipPath = NodePath.join(tmpDir, `chrome-headless-shell-${release.platform}.zip`);
+  const extractDir = NodePath.join(tmpDir, "extract");
   try {
-    const curlBin = process.platform === "win32" ? "curl.exe" : "curl";
+    const curlBin = HOST_PLATFORM === "win32" ? "curl.exe" : "curl";
     const curlArgs = ["-fL", "--retry", "3", "--connect-timeout", "15", "-o", zipPath];
     if (opts.proxy) {
       curlArgs.push("-x", opts.proxy);
@@ -166,7 +174,10 @@ function ensurePreviewBrowser(opts) {
         (opts.proxy ? ` via ${opts.proxy}` : "") +
         "...",
     );
-    const dl = spawnSync(curlBin, curlArgs, { stdio: "inherit", windowsHide: true });
+    const dl = NodeChildProcess.spawnSync(curlBin, curlArgs, {
+      stdio: "inherit",
+      windowsHide: true,
+    });
     if (dl.error || dl.status !== 0) {
       throw new Error(`curl download failed (code=${dl.status ?? dl.error?.message})`);
     }
@@ -177,8 +188,8 @@ function ensurePreviewBrowser(opts) {
     }
     console.log(`[OK]   SHA-256 verified (${actualSha.slice(0, 16)}...)`);
 
-    fs.mkdirSync(extractDir, { recursive: true });
-    if (process.platform === "win32") {
+    NodeFS.mkdirSync(extractDir, { recursive: true });
+    if (HOST_PLATFORM === "win32") {
       const unzip = runCmd("tar.exe", ["-xf", zipPath, "-C", extractDir]);
       if (unzip.status !== 0) {
         const ps = runCmd("powershell.exe", [
@@ -197,27 +208,27 @@ function ensurePreviewBrowser(opts) {
       }
     }
 
-    const nestedRoot = path.join(extractDir, `chrome-headless-shell-${release.platform}`);
-    const srcRoot = fs.existsSync(nestedRoot) ? nestedRoot : extractDir;
+    const nestedRoot = NodePath.join(extractDir, `chrome-headless-shell-${release.platform}`);
+    const srcRoot = NodeFS.existsSync(nestedRoot) ? nestedRoot : extractDir;
     const stagingDir = `${targetDir}.staging-${process.pid}`;
-    fs.rmSync(stagingDir, { recursive: true, force: true });
-    fs.mkdirSync(path.dirname(targetDir), { recursive: true });
-    fs.cpSync(srcRoot, stagingDir, { recursive: true });
-    if (fs.existsSync(targetDir)) {
-      fs.rmSync(targetDir, { recursive: true, force: true });
+    NodeFS.rmSync(stagingDir, { recursive: true, force: true });
+    NodeFS.mkdirSync(NodePath.dirname(targetDir), { recursive: true });
+    NodeFS.cpSync(srcRoot, stagingDir, { recursive: true });
+    if (NodeFS.existsSync(targetDir)) {
+      NodeFS.rmSync(targetDir, { recursive: true, force: true });
     }
-    fs.renameSync(stagingDir, targetDir);
+    NodeFS.renameSync(stagingDir, targetDir);
 
-    if (process.platform !== "win32" && fs.existsSync(targetExe)) {
-      fs.chmodSync(targetExe, 0o755);
+    if (HOST_PLATFORM !== "win32" && NodeFS.existsSync(targetExe)) {
+      NodeFS.chmodSync(targetExe, 0o755);
     }
-    if (!fs.existsSync(targetExe)) {
+    if (!NodeFS.existsSync(targetExe)) {
       throw new Error(`Extracted archive did not produce ${targetExe}`);
     }
     console.log(`[OK]   Installed chrome-headless-shell ${release.version} -> ${targetExe}`);
     return true;
   } finally {
-    fs.rmSync(tmpDir, { recursive: true, force: true });
+    NodeFS.rmSync(tmpDir, { recursive: true, force: true });
   }
 }
 
@@ -226,24 +237,37 @@ function checkAndInstallTools(opts) {
   if (rgVer) {
     console.log(`[OK]   ripgrep: ${rgVer}`);
   } else {
-    console.log("[WARN] ripgrep (rg) not found in PATH (workspace_grep will fall back to slower Node scan)");
+    console.log(
+      "[WARN] ripgrep (rg) not found in PATH (workspace_grep will fall back to slower Node scan)",
+    );
     if (opts.installTools && !opts.checkOnly) {
-      if (process.platform === "win32") {
+      if (HOST_PLATFORM === "win32") {
         console.log("[ACT]  Installing ripgrep via winget...");
-        spawnSync("winget", ["install", "--id", "BurntSushi.ripgrep.MSVC", "-e", "--accept-source-agreements", "--accept-package-agreements"], {
-          stdio: "inherit",
-        });
-      } else if (process.platform === "darwin") {
+        NodeChildProcess.spawnSync(
+          "winget",
+          [
+            "install",
+            "--id",
+            "BurntSushi.ripgrep.MSVC",
+            "-e",
+            "--accept-source-agreements",
+            "--accept-package-agreements",
+          ],
+          {
+            stdio: "inherit",
+          },
+        );
+      } else if (HOST_PLATFORM === "darwin") {
         console.log("[ACT]  Installing ripgrep via brew...");
-        spawnSync("brew", ["install", "ripgrep"], { stdio: "inherit" });
+        NodeChildProcess.spawnSync("brew", ["install", "ripgrep"], { stdio: "inherit" });
       } else {
         console.log("       Linux hint: sudo apt-get install -y ripgrep");
       }
     } else {
       const hint =
-        process.platform === "win32"
+        HOST_PLATFORM === "win32"
           ? "winget install BurntSushi.ripgrep.MSVC"
-          : process.platform === "darwin"
+          : HOST_PLATFORM === "darwin"
             ? "brew install ripgrep"
             : "sudo apt-get install -y ripgrep";
       console.log(`       Install hint: ${hint}`);
@@ -257,9 +281,13 @@ function checkAndInstallTools(opts) {
     console.log("[WARN] pnpm not found in PATH");
     if (opts.installTools && !opts.checkOnly) {
       console.log("[ACT]  Enabling pnpm via corepack...");
-      const res = spawnSync(process.platform === "win32" ? "corepack.cmd" : "corepack", ["enable", "pnpm"], {
-        stdio: "inherit",
-      });
+      const res = NodeChildProcess.spawnSync(
+        HOST_PLATFORM === "win32" ? "corepack.cmd" : "corepack",
+        ["enable", "pnpm"],
+        {
+          stdio: "inherit",
+        },
+      );
       if (res.status !== 0) {
         console.log("       Corepack fallback hint: npm install -g pnpm");
       }
@@ -271,25 +299,29 @@ function checkAndInstallTools(opts) {
   const gitVer = commandVersion("git");
   console.log(gitVer ? `[OK]   git: ${gitVer}` : "[WARN] git not found in PATH");
 
-  if (process.platform === "win32") {
+  if (HOST_PLATFORM === "win32") {
     const pwshVer = commandVersion("pwsh");
-    console.log(pwshVer ? `[OK]   pwsh: ${pwshVer}` : "[INFO] pwsh (PowerShell 7) not found; Windows PowerShell 5.1 will be used");
+    console.log(
+      pwshVer
+        ? `[OK]   pwsh: ${pwshVer}`
+        : "[INFO] pwsh (PowerShell 7) not found; Windows PowerShell 5.1 will be used",
+    );
   }
 }
 
 function checkWorkspaceGitOwnership(opts) {
   if (!opts.workspace) return;
-  if (!fs.existsSync(opts.workspace)) {
+  if (!NodeFS.existsSync(opts.workspace)) {
     console.log(`[WARN] Workspace directory does not exist: ${opts.workspace}`);
     return;
   }
-  const entries = fs.readdirSync(opts.workspace, { withFileTypes: true });
+  const entries = NodeFS.readdirSync(opts.workspace, { withFileTypes: true });
   const repoDirs = [];
-  if (fs.existsSync(path.join(opts.workspace, ".git"))) repoDirs.push(opts.workspace);
+  if (NodeFS.existsSync(NodePath.join(opts.workspace, ".git"))) repoDirs.push(opts.workspace);
   for (const ent of entries) {
     if (!ent.isDirectory()) continue;
-    const p = path.join(opts.workspace, ent.name);
-    if (fs.existsSync(path.join(p, ".git"))) repoDirs.push(p);
+    const p = NodePath.join(opts.workspace, ent.name);
+    if (NodeFS.existsSync(NodePath.join(p, ".git"))) repoDirs.push(p);
   }
   if (repoDirs.length === 0) {
     console.log(`[INFO] No Git repositories found directly under ${opts.workspace}`);
@@ -304,12 +336,16 @@ function checkWorkspaceGitOwnership(opts) {
     }
   }
   if (dubious.length === 0) {
-    console.log(`[OK]   Git ownership verified across ${repoDirs.length}/${repoDirs.length} repositories in ${opts.workspace}`);
+    console.log(
+      `[OK]   Git ownership verified across ${repoDirs.length}/${repoDirs.length} repositories in ${opts.workspace}`,
+    );
     return;
   }
 
   const normalizedGlob = `${opts.workspace.replace(/\\/g, "/").replace(/\/+$/, "")}/*`;
-  console.log(`[WARN] ${dubious.length}/${repoDirs.length} Git repos in ${opts.workspace} have dubious ownership errors.`);
+  console.log(
+    `[WARN] ${dubious.length}/${repoDirs.length} Git repos in ${opts.workspace} have dubious ownership errors.`,
+  );
   if (opts.fixGitSafeDir && !opts.checkOnly) {
     const res = runCmd("git", ["config", "--global", "--add", "safe.directory", normalizedGlob]);
     if (res.status === 0) {
@@ -318,7 +354,9 @@ function checkWorkspaceGitOwnership(opts) {
       console.error(`[ERR]  Failed to add safe.directory: ${res.stderr}`);
     }
   } else {
-    console.log(`       Recommended scoped fix: git config --global --add safe.directory "${normalizedGlob}"`);
+    console.log(
+      `       Recommended scoped fix: git config --global --add safe.directory "${normalizedGlob}"`,
+    );
     console.log("       (Or re-run with --fix-git-safe-dir)");
   }
 }

@@ -157,16 +157,14 @@ export async function collectPostCompactContext(
   async function readFiles() {
     let attempts = 0;
     let count = 0;
-    let chars = 0;
+    let remaining = MAX_REHYDRATE_TOTAL_CHARS;
+    const expandable: Array<{ index: number; entry: RecentWorkspaceFileEntry; bytes: number }> = [];
     const canRead = () =>
-      isCurrent() &&
-      deadline - Date.now() >= 400 &&
-      attempts < MAX_REHYDRATE_ATTEMPTS &&
-      count < MAX_REHYDRATE_INJECT_FILES &&
-      (codex || chars < MAX_REHYDRATE_TOTAL_CHARS);
+      isCurrent() && deadline - Date.now() >= 400 && attempts < MAX_REHYDRATE_ATTEMPTS;
 
     async function readOne(
       entry: RecentWorkspaceFileEntry,
+      maxBytes: number,
     ): Promise<RehydratedFileSnippet | undefined> {
       const file = { path: entry.path, action: entry.action, editCount: entry.editCount };
       if (!silentFiles && (codex || runtimeMode !== "full-access")) {
@@ -184,9 +182,6 @@ export async function collectPostCompactContext(
         };
       }
 
-      const maxBytes = codex
-        ? MAX_REHYDRATE_BYTES_PER_FILE
-        : Math.min(MAX_REHYDRATE_BYTES_PER_FILE, MAX_REHYDRATE_TOTAL_CHARS - chars);
       const focus = entry.startLine ? Math.max(1, entry.startLine - 10) : 1;
       for (const startLine of focus > 1 ? [focus, 1] : [1]) {
         if (!canRead()) return;
@@ -217,6 +212,7 @@ export async function collectPostCompactContext(
         if (typeof data?.content !== "string") return;
         // A previously viewed region may now be beyond EOF. Try the head once.
         if (!data.content.trim()) continue;
+
         const first =
           typeof data.startLine === "number" && data.startLine >= 1 ? data.startLine : startLine;
         const content = data.content
@@ -239,20 +235,49 @@ export async function collectPostCompactContext(
     // Codex can read the open slots concurrently. Keep LRU order regardless
     // of response order. Claude needs each actual length for its hook cap.
     let next = 0;
-    while (next < entries.length && canRead()) {
-      const slots = codex ? MAX_REHYDRATE_INJECT_FILES - count : 1;
-      const batch = entries.slice(next, next + slots);
+    const base = Math.floor(MAX_REHYDRATE_TOTAL_CHARS / MAX_REHYDRATE_INJECT_FILES);
+    while (next < entries.length && count < MAX_REHYDRATE_INJECT_FILES && canRead()) {
+      const slots = Math.min(MAX_REHYDRATE_INJECT_FILES - count, entries.length - next);
+      const maxBytes = codex
+        ? MAX_REHYDRATE_BYTES_PER_FILE
+        : Math.min(MAX_REHYDRATE_BYTES_PER_FILE, remaining - base * (slots - 1));
+      const batch = entries.slice(next, next + (codex ? slots : 1));
       next += batch.length;
-      const results = await Promise.all(batch.map(readOne));
+      const results = await Promise.all(batch.map((entry) => readOne(entry, maxBytes)));
       if (!isCurrent()) return;
-      for (const snippet of results) {
+      for (const [index, snippet] of results.entries()) {
         if (!snippet) continue;
         snippets.push(snippet);
-        if (snippet.content) {
-          count++;
-          chars += snippet.content.length;
+        if (!snippet.content) continue;
+        count++;
+        if (!codex) {
+          const bytes = Math.min(maxBytes, Buffer.byteLength(snippet.content));
+          remaining -= bytes;
+          if (snippet.truncated && maxBytes < MAX_REHYDRATE_BYTES_PER_FILE) {
+            expandable.push({ index: snippets.length - 1, entry: batch[index]!, bytes });
+          }
         }
       }
+    }
+
+    // Short or missing later files may leave space for an earlier edit. Read
+    // one fresh range instead of joining fragments across filesystem versions.
+    for (const { index, entry, bytes } of expandable) {
+      if (!canRead() || remaining < 256) break;
+      const limit = Math.min(MAX_REHYDRATE_BYTES_PER_FILE, bytes + remaining);
+      if (limit <= bytes) continue;
+      const expanded = await readOne(entry, limit);
+      if (expanded?.content) {
+        snippets[index] = expanded;
+        remaining += bytes - Math.min(limit, Buffer.byteLength(expanded.content));
+      }
+    }
+    if (expandable.length) {
+      // The formatter rolls unused space forward, so emit short complete
+      // ranges first. The file index keeps its original recent-edit order.
+      const large = (file: RehydratedFileSnippet) =>
+        Number(file.truncated || (file.content?.length ?? 0) >= base);
+      snippets.sort((a, b) => large(a) - large(b));
     }
   }
 

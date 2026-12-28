@@ -1,38 +1,19 @@
-import type {
-  EnvironmentId,
-  ProjectId,
-  ProjectSettingsOverrides,
-  ProviderDriverKind,
-  ProviderInstanceConfig,
-  ProviderInstanceId,
+import {
+  applyProviderInstancePatch,
+  PROVIDER_INSTANCE_EDITABLE_FIELDS,
+  type EnvironmentId,
+  type ProjectId,
+  type ProjectSettingsOverrides,
+  type ProviderDriverKind,
+  type ProviderInstanceConfig,
+  type ProviderInstanceId,
+  type ProviderInstancePatch,
 } from "@t3tools/contracts";
 import { useSyncExternalStore } from "react";
 
-const TOP_LEVEL_KEYS = [
-  "enabled",
-  "usageAccess",
-  "displayName",
-  "accentColor",
-  "environment",
-] as const;
-type TopLevelInstanceKey = (typeof TOP_LEVEL_KEYS)[number];
-
-export interface ProviderInstanceFieldDelta {
-  readonly key: string;
-  readonly hasKey: boolean;
-  readonly value: unknown;
-}
-
-export interface ProviderInstanceTopLevelDelta {
-  readonly key: TopLevelInstanceKey;
-  readonly hasKey: boolean;
-  readonly value: unknown;
-}
-
-export interface ProviderInstancePatch {
-  readonly topLevel: ReadonlyArray<ProviderInstanceTopLevelDelta>;
-  readonly config: ReadonlyArray<ProviderInstanceFieldDelta>;
-}
+export { applyProviderInstancePatch, type ProviderInstancePatch };
+export type ProviderInstanceFieldDelta = ProviderInstancePatch["config"][number];
+export type ProviderInstanceTopLevelDelta = ProviderInstancePatch["topLevel"][number];
 
 export interface ProviderInstancePersistOutcome {
   readonly ok: boolean;
@@ -42,6 +23,7 @@ export interface ProviderInstancePersistOutcome {
 export type ProviderInstancePersistExecutor = (
   previous: ProviderInstanceConfig,
   next: ProviderInstanceConfig,
+  patch: ProviderInstancePatch,
 ) => Promise<ProviderInstancePersistOutcome>;
 
 function stableSerialize(value: unknown): string {
@@ -75,7 +57,7 @@ export function diffProviderInstancePatch(
   const topLevel: ProviderInstanceTopLevelDelta[] = [];
   const prevRec = previous as unknown as Record<string, unknown>;
   const nextRec = next as unknown as Record<string, unknown>;
-  for (const key of TOP_LEVEL_KEYS) {
+  for (const key of PROVIDER_INSTANCE_EDITABLE_FIELDS) {
     const prevHas =
       Object.prototype.hasOwnProperty.call(prevRec, key) && prevRec[key] !== undefined;
     const nextHas =
@@ -84,7 +66,7 @@ export function diffProviderInstancePatch(
       prevHas !== nextHas ||
       (prevHas && stableSerialize(prevRec[key]) !== stableSerialize(nextRec[key]))
     ) {
-      topLevel.push({ key, hasKey: nextHas, value: nextHas ? nextRec[key] : undefined });
+      topLevel.push(nextHas ? { key, hasKey: true, value: nextRec[key] } : { key, hasKey: false });
     }
   }
 
@@ -99,40 +81,10 @@ export function diffProviderInstancePatch(
       prevHas !== nextHas ||
       (prevHas && stableSerialize(prevCfg[key]) !== stableSerialize(nextCfg[key]))
     ) {
-      config.push({ key, hasKey: nextHas, value: nextHas ? nextCfg[key] : undefined });
+      config.push(nextHas ? { key, hasKey: true, value: nextCfg[key] } : { key, hasKey: false });
     }
   }
   return { topLevel, config };
-}
-
-export function applyProviderInstancePatch(
-  base: ProviderInstanceConfig,
-  patch: ProviderInstancePatch,
-): ProviderInstanceConfig {
-  const nextRec: Record<string, unknown> = { ...(base as unknown as Record<string, unknown>) };
-  for (const delta of patch.topLevel) {
-    if (delta.hasKey) {
-      nextRec[delta.key] = delta.value;
-    } else {
-      delete nextRec[delta.key];
-    }
-  }
-  if (patch.config.length > 0) {
-    const nextCfg: Record<string, unknown> = { ...normalizeConfigObj(base.config) };
-    for (const delta of patch.config) {
-      if (delta.hasKey) {
-        nextCfg[delta.key] = delta.value;
-      } else {
-        delete nextCfg[delta.key];
-      }
-    }
-    if (Object.keys(nextCfg).length > 0) {
-      nextRec.config = nextCfg;
-    } else {
-      delete nextRec.config;
-    }
-  }
-  return nextRec as unknown as ProviderInstanceConfig;
 }
 
 export type ProviderInstancePatchOutcome = "saved" | "superseded" | "failed";
@@ -171,6 +123,7 @@ type InFlightLaneItem =
 
 interface InstanceSaveLane {
   serverInstance: ProviderInstanceConfig;
+  serverRevision: number;
   latestConfirmed: ProviderInstanceConfig | null;
   /** FIFO list of serialized confirmed instances awaiting their config-stream echoes (R19-P1-02). */
   ackEchoKeys: string[];
@@ -179,6 +132,7 @@ interface InstanceSaveLane {
   generation: number;
   version: number;
   cachedServerRef: ProviderInstanceConfig | undefined;
+  cachedServerKey: string;
   cachedVersion: number;
   cachedOptimistic: ProviderInstanceConfig | undefined;
 }
@@ -293,7 +247,8 @@ export function reconcileProviderInstanceServerSnapshot(
     if (incomingKey === prevServerKey) {
       return;
     }
-    // Genuine external edit from another client/tab: adopt it as the new authoritative server base.
+    // Intermediate echoes do not invalidate a newer local write.
+    lane.serverRevision++;
     lane.ackEchoKeys = [];
     lane.latestConfirmed = null;
     notifyLane(laneKey);
@@ -304,6 +259,7 @@ export function reconcileProviderInstanceServerSnapshot(
   if (incomingKey === prevServerKey) {
     return;
   }
+  lane.serverRevision++;
   lane.latestConfirmed = null;
   notifyLane(laneKey);
   maybeCleanupIdleLane(laneKey);
@@ -338,6 +294,7 @@ function pumpLane(laneKey: string) {
   }
 
   const generation = lane.generation;
+  let submittedRevision = lane.serverRevision;
 
   if (nextItem.kind === "remove") {
     lane.inFlight = {
@@ -386,15 +343,16 @@ function pumpLane(laneKey: string) {
             notifyLane(laneKey);
             return;
           }
-          // Reset succeeded: shift confirmed baseline to fresh default instance so queued edits never resurrect old fields (R20-P1-02).
-          const defaultInstance: ProviderInstanceConfig = { driver: nextItem.driver };
-          const defaultKey = stableSerialize(defaultInstance);
-          const serverKey = stableSerialize(activeLane.serverInstance);
-          if (activeLane.ackEchoKeys.length === 0 && defaultKey === serverKey) {
-            activeLane.latestConfirmed = null;
-          } else {
-            activeLane.latestConfirmed = defaultInstance;
-            activeLane.ackEchoKeys.push(defaultKey);
+          if (submittedRevision === activeLane.serverRevision) {
+            const defaultInstance: ProviderInstanceConfig = { driver: nextItem.driver };
+            const defaultKey = stableSerialize(defaultInstance);
+            const serverKey = stableSerialize(activeLane.serverInstance);
+            if (activeLane.ackEchoKeys.length === 0 && defaultKey === serverKey) {
+              activeLane.latestConfirmed = null;
+            } else {
+              activeLane.latestConfirmed = defaultInstance;
+              activeLane.ackEchoKeys.push(defaultKey);
+            }
           }
         }
         nextItem.resolve(ok);
@@ -432,10 +390,11 @@ function pumpLane(laneKey: string) {
         return { skipped: true, submitted: initialSubmitted, outcome: { ok: true } };
       }
     }
+    submittedRevision = lane.serverRevision;
     const base = confirmedBaseOf(lane);
     const submitted = applyProviderInstancePatch(base, nextItem.patch);
     lane.inFlight = { kind: "patch", patch: nextItem.patch, submitted };
-    const outcome = await nextItem.execute(base, submitted).then(
+    const outcome = await nextItem.execute(base, submitted, nextItem.patch).then(
       (res) => res,
       () => ({ ok: false }) satisfies ProviderInstancePersistOutcome,
     );
@@ -455,7 +414,7 @@ function pumpLane(laneKey: string) {
       pumpLane(laneKey);
       return;
     }
-    if (outcome.ok) {
+    if (outcome.ok && submittedRevision === activeLane.serverRevision) {
       const confirmed = outcome.confirmedInstance ?? submitted;
       const confirmedKey = stableSerialize(confirmed);
       const serverKey = stableSerialize(activeLane.serverInstance);
@@ -481,6 +440,7 @@ function getOrCreateLane(
   if (!lane) {
     lane = {
       serverInstance,
+      serverRevision: 0,
       latestConfirmed: null,
       ackEchoKeys: [],
       inFlight: null,
@@ -488,6 +448,7 @@ function getOrCreateLane(
       generation: 0,
       version: 0,
       cachedServerRef: undefined,
+      cachedServerKey: "",
       cachedVersion: -1,
       cachedOptimistic: undefined,
     };
@@ -645,8 +606,18 @@ export function getOptimisticProviderInstance(
   ) {
     return lane.cachedOptimistic;
   }
+  const serverKey = stableSerialize(serverInstance);
+  if (
+    lane.cachedServerKey === serverKey &&
+    lane.cachedVersion === lane.version &&
+    lane.cachedOptimistic
+  ) {
+    lane.cachedServerRef = serverInstance;
+    return lane.cachedOptimistic;
+  }
   const optimistic = computeOptimisticInstance(lane, serverInstance);
   lane.cachedServerRef = serverInstance;
+  lane.cachedServerKey = serverKey;
   lane.cachedVersion = lane.version;
   lane.cachedOptimistic = optimistic;
   return optimistic;

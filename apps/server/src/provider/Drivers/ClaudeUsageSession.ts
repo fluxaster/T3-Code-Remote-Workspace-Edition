@@ -3,6 +3,7 @@ import type {
   ProviderUsageLimitsReport,
   UsageAccount,
 } from "@t3tools/provider-core/server/snapshot";
+import { matchesRemoteUsageAccount } from "../../remote/remoteUsage.ts";
 import * as Effect from "effect/Effect";
 
 export type ClaudeUsageSession = {
@@ -11,7 +12,9 @@ export type ClaudeUsageSession = {
 };
 
 /** Each query keeps its own ACK. A later query may open before an older ACK arrives. */
-export function createClaudeUsageSessions(snapshot: ManagedServerProvider) {
+export function createClaudeUsageSessions(
+  snapshot: Pick<ManagedServerProvider, "getSnapshot" | "applyUsageLimits" | "confirmUsageAccount">,
+) {
   let issued = 0;
   let confirmed = 0;
   return Effect.gen(function* (): Effect.fn.Return<ClaudeUsageSession> {
@@ -20,7 +23,14 @@ export function createClaudeUsageSessions(snapshot: ManagedServerProvider) {
     let sourceAccount: UsageAccount | undefined;
     return {
       confirm: Effect.fn("ClaudeUsageSession.confirm")(function* (account) {
-        if (order <= confirmed || !snapshot.confirmUsageAccount) return;
+        if (sourceAccount || !snapshot.confirmUsageAccount) return;
+        if (order <= confirmed) {
+          const { auth } = yield* snapshot.getSnapshot;
+          if (matchesRemoteUsageAccount(auth, account)) {
+            sourceAccount = account;
+          }
+          return;
+        }
         confirmed = order;
         if (!account) return;
         yield* snapshot.confirmUsageAccount(account, openedWith);

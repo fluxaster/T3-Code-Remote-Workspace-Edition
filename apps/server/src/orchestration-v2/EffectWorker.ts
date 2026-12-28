@@ -403,6 +403,16 @@ export const layerExecutor: Layer.Layer<
                 Effect.catch((error) =>
                   Effect.gen(function* () {
                     if (
+                      isProviderTurnControlError(error) &&
+                      error.outcomeUnconfirmed === true &&
+                      effect.request.type === "provider-turn.steer"
+                    ) {
+                      // Steer delivery outcome is unconfirmed: finish this send effect without
+                      // retrying or creating a duplicate follow-up; turn-terminal unread receipt
+                      // reconciliation decides whether a follow-up is needed.
+                      return;
+                    }
+                    if (
                       !isProviderTurnControlError(error) ||
                       (!error.turnCompleted && !error.steerDeclined) ||
                       effect.request.type !== "provider-turn.steer"

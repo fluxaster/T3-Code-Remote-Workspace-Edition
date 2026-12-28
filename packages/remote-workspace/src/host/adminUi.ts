@@ -748,6 +748,7 @@ tbody tr:hover { background: var(--bg-subtle); }
     selectedTurnId: null,
     sessionDetailLoaded: new Set(),
     sessionDetailLoading: new Set(),
+    sessionDetailCache: new Map(),
     sessionSearchSeq: 0,
     sessionFilter: { q: "", engine: "", keyId: "", status: "", page: 1, pageSize: 30 },
     security: null,
@@ -755,11 +756,29 @@ tbody tr:hover { background: var(--bg-subtle); }
     ipFilter: { q: "", status: "all", page: 1, pageSize: 20 },
     auditSeq: 0,
     engines: null,
+    oauthCodeDrafts: {},
+    expandedLimitAccounts: new Set(),
     catalog: null,
     backups: null,
     backupKeyFilter: "",
     settings: null,
     pollTimer: null,
+    viewSeq: 0,
+    modalSeq: 0,
+  };
+  const sameStrList = (a, b) => {
+    const la = Array.isArray(a) ? a : [];
+    const lb = Array.isArray(b) ? b : [];
+    if (la.length !== lb.length) return false;
+    for (let i = 0; i < la.length; i += 1) {
+      if (la[i] !== lb[i]) return false;
+    }
+    return true;
+  };
+  const sameStrSet = (a, b) => {
+    const sa = [...new Set(Array.isArray(a) ? a : [])].sort();
+    const sb = [...new Set(Array.isArray(b) ? b : [])].sort();
+    return sameStrList(sa, sb);
   };
 
   const t = (zh, en) => (S.lang === "en" ? en : zh);
@@ -1197,6 +1216,7 @@ tbody tr:hover { background: var(--bg-subtle); }
   }
 
   function openModal({ title, bodyHtml, confirmLabel, confirmClass = "btn-primary", onConfirm, showCancel = true, maxWidth = 500 }) {
+    const myModalSeq = ++S.modalSeq;
     const root = $("modalRoot");
     root.innerHTML =
       '<div class="modal-backdrop" id="activeModal">' +
@@ -1212,10 +1232,16 @@ tbody tr:hover { background: var(--bg-subtle); }
         '</div>' +
       '</div>';
     const close = () => {
-      root.innerHTML = "";
       document.removeEventListener("keydown", onEsc);
+      if (myModalSeq === S.modalSeq) root.innerHTML = "";
     };
-    const onEsc = (e) => { if (e.key === "Escape") close(); };
+    const onEsc = (e) => {
+      if (myModalSeq !== S.modalSeq) {
+        document.removeEventListener("keydown", onEsc);
+        return;
+      }
+      if (e.key === "Escape") close();
+    };
     document.addEventListener("keydown", onEsc);
     $("modalCloseBtn").onclick = close;
     if ($("modalCancelBtn")) $("modalCancelBtn").onclick = close;
@@ -1228,9 +1254,11 @@ tbody tr:hover { background: var(--bg-subtle); }
         btn.disabled = true;
         try {
           const keepOpen = await onConfirm();
+          if (myModalSeq !== S.modalSeq) return;
           if (keepOpen !== true) close();
           else btn.disabled = false;
         } catch (err) {
+          if (myModalSeq !== S.modalSeq) return;
           const msg = err?.message || String(err);
           if (errBox) { errBox.textContent = msg; errBox.classList.remove("hidden"); }
           toast(msg, "err");
@@ -1251,6 +1279,10 @@ tbody tr:hover { background: var(--bg-subtle); }
   }
 
   function showLogin() {
+    S.viewSeq += 1;
+    S.modalSeq += 1;
+    if (S.pollTimer) { clearTimeout(S.pollTimer); S.pollTimer = null; }
+    $("modalRoot").innerHTML = "";
     hideChartTip();
     $("appShell").classList.add("hidden");
     $("loginView").classList.remove("hidden");
@@ -1409,8 +1441,9 @@ tbody tr:hover { background: var(--bg-subtle); }
     const hitPct = Math.max(0, Math.min(100, Number(c.hitRate || 0)));
     const sweep = 270;
     const activeSweep = hitPct > 0 ? Math.max(2, (sweep * hitPct) / 100) : 0;
-    const totalIn = Math.max(1, (c.cachedTokens || 0) + (c.uncachedInputTokens || 0));
-    const cachedShare = Math.round(((c.cachedTokens || 0) / totalIn) * 100);
+    const rawTotalIn = (c.cachedTokens || 0) + (c.uncachedInputTokens || 0);
+    const cachedShare = rawTotalIn > 0 ? Math.round(((c.cachedTokens || 0) / rawTotalIn) * 100) : 0;
+    const uncachedShare = rawTotalIn > 0 ? 100 - cachedShare : 0;
     const models = (c.byModel || []).slice(0, 4);
 
     return '<div class="card">' +
@@ -1436,7 +1469,7 @@ tbody tr:hover { background: var(--bg-subtle); }
               '<span style="color:var(--ok-text);font-weight:500;">' + esc(t("缓存读取 ", "Cached ")) + fmtTokensShort(c.cachedTokens || 0) + ' (' + cachedShare + '%)</span>' +
               '<span class="muted">' + esc(t("未缓存新输入 ", "New In ")) + fmtTokensShort(c.uncachedInputTokens || 0) + '</span>' +
             '</div>' +
-            '<div class="cost-stack" style="margin-bottom:0;"><div style="background:var(--chart-cache);width:' + cachedShare + '%"></div><div style="background:var(--chart-in);width:' + (100 - cachedShare) + '%"></div></div>' +
+            '<div class="cost-stack" style="margin-bottom:0;"><div style="background:var(--chart-cache);width:' + cachedShare + '%"></div><div style="background:var(--chart-in);width:' + uncachedShare + '%"></div></div>' +
           '</div>' +
         '</div>' +
       '</div>' +
@@ -1518,6 +1551,8 @@ tbody tr:hover { background: var(--bg-subtle); }
 
   async function loadView(viewName, silent = false) {
     hideChartTip();
+    if (S.pollTimer) { clearTimeout(S.pollTimer); S.pollTimer = null; }
+    const reqSeq = ++S.viewSeq;
     S.view = viewName;
     document.querySelectorAll(".nav-item").forEach((b) => {
       b.classList.toggle("active", b.dataset.view === viewName);
@@ -1525,54 +1560,73 @@ tbody tr:hover { background: var(--bg-subtle); }
     if (!silent) {
       $("viewRoot").innerHTML = '<div class="empty">' + esc(t("加载中...", "Loading...")) + '</div>';
     }
+    const isStale = () => reqSeq !== S.viewSeq || S.view !== viewName || $("appShell").classList.contains("hidden");
     try {
       if (viewName === "overview") {
-        S.overview = await api("/overview?" + buildRangeQuery());
+        const ov = await api("/overview?" + buildRangeQuery());
+        if (isStale()) return;
+        S.overview = ov;
         updateSidebarTelemetry(S.overview);
         const snapMeta = await api("/sync/snapshots").catch(() => ({ snapshots: [] }));
+        if (isStale()) return;
         $("navSnaps").textContent = String((snapMeta.snapshots || []).length);
         renderOverview();
       } else if (viewName === "usage") {
         const [u, keysRes] = await Promise.all([api("/usage?" + buildRangeQuery()), api("/keys")]);
+        if (isStale()) return;
         S.usage = u;
         S.keys = keysRes.keys || [];
         if (S.usageTab === "ledger") {
-          S.usageLedger = await fetchUsageLedgerData();
+          const ledgerData = await fetchUsageLedgerData();
+          if (isStale()) return;
+          S.usageLedger = ledgerData;
         }
         renderUsage();
       } else if (viewName === "sessions") {
         const qs = buildSessionQuery();
         const [sess, keysRes] = await Promise.all([api("/sessions?" + qs), api("/keys")]);
+        if (isStale()) return;
         S.sessionsData = sess;
         S.keys = keysRes.keys || [];
         renderSessions();
       } else if (viewName === "keys") {
         const res = await api("/keys");
+        if (isStale()) return;
         S.keys = res.keys || [];
         $("navKeys").textContent = String(S.keys.filter((k) => k.enabled && !k.revoked).length);
         renderKeys();
       } else if (viewName === "security") {
         const qs = buildSecurityQuery();
-        S.security = await api("/security?" + qs);
+        const sec = await api("/security?" + qs);
+        if (isStale()) return;
+        S.security = sec;
         renderSecurity();
       } else if (viewName === "engines") {
-        S.engines = await api("/engines");
+        const eng = await api("/engines");
+        if (isStale()) return;
+        S.engines = eng;
         renderEngines();
       } else if (viewName === "catalog") {
-        S.catalog = await api("/catalog");
+        const cat = await api("/catalog");
+        if (isStale()) return;
+        S.catalog = cat;
         renderCatalog();
       } else if (viewName === "backups") {
         const qs = S.backupKeyFilter ? ("?keyId=" + encodeURIComponent(S.backupKeyFilter)) : "";
         const [b, k] = await Promise.all([api("/sync/snapshots" + qs), api("/keys")]);
+        if (isStale()) return;
         S.backups = b;
         S.keys = k.keys || [];
         $("navSnaps").textContent = String((b.snapshots || []).length);
         renderBackups();
       } else if (viewName === "settings") {
-        S.settings = await api("/settings");
+        const settingsRes = await api("/settings");
+        if (isStale()) return;
+        S.settings = settingsRes;
         renderSettings();
       }
     } catch (err) {
+      if (isStale()) return;
       toast(err.message || String(err), "err");
     }
   }
@@ -1627,9 +1681,19 @@ tbody tr:hover { background: var(--bg-subtle); }
 
   function usageCostLabel(row) {
     if (!row.priced) return t("未定价", "Unpriced");
-    const label = row.pricingSource === "inferred" ? t("推定价格 ", "Inferred ") : "";
+    const label =
+      row.pricingSource === "partial"
+        ? t("部分计价 ", "Partial ")
+        : row.pricingSource === "inferred"
+          ? t("推定价格 ", "Inferred ")
+          : "";
     return label + fmtMoney(row.costUsd);
   }
+  const reloadIfSameView = async (viewName, seq) => {
+    if (S.view === viewName && S.viewSeq === seq) {
+      await loadView(viewName, true);
+    }
+  };
 
   function healthBadge(sum) {
     const value = sum.errorFreeRate;
@@ -2150,7 +2214,11 @@ tbody tr:hover { background: var(--bg-subtle); }
   function renderSessions() {
     const data = S.sessionsData;
     const leases = data.activeLeases || [];
-    const history = data.history || [];
+    const history = (data.history || []).map((h) => {
+      const cached = h && S.sessionDetailCache.get(h.id);
+      return cached ? { ...h, ...cached, isSummary: false } : h;
+    });
+    data.history = history;
     const total = Number(data.total ?? history.length);
     const page = Number(data.page || S.sessionFilter.page || 1);
     const totalPages = Number(data.totalPages || 1);
@@ -2233,7 +2301,7 @@ tbody tr:hover { background: var(--bg-subtle); }
             '<span class="num">' + esc(t("第 " + page + "/" + totalPages + " 页 · " + fmtNum(total) + " 条", "Page " + page + "/" + totalPages + " · " + fmtNum(total))) + '</span>' +
             '<div style="display:flex;align-items:center;gap:4px;">' +
               '<select id="sessPageSize" class="select" style="width:auto;height:24px;padding:1px 6px;font-size:11px;">' +
-                [20, 30, 50].map((s) => '<option value="' + s + '"' + (s === pageSize ? " selected" : "") + '>' + s + '/页</option>').join("") +
+                [20, 30, 50].map((s) => '<option value="' + s + '"' + (s === pageSize ? " selected" : "") + '>' + s + esc(t("/页", "/page")) + '</option>').join("") +
               '</select>' +
               '<button class="pager-btn" style="height:24px;min-width:24px;" id="sessPrev"' + (page <= 1 ? " disabled" : "") + '>‹</button>' +
               '<button class="pager-btn" style="height:24px;min-width:24px;" id="sessNext"' + (page >= totalPages ? " disabled" : "") + '>›</button>' +
@@ -2282,16 +2350,28 @@ tbody tr:hover { background: var(--bg-subtle); }
     }
 
     const fetchFullSelected = async (turnId) => {
-      if (!turnId || S.sessionDetailLoaded.has(turnId) || S.sessionDetailLoading.has(turnId)) return;
+      if (!turnId || S.sessionDetailCache.has(turnId) || S.sessionDetailLoading.has(turnId)) return;
       S.sessionDetailLoading.add(turnId);
       try {
         const full = await api("/sessions/" + encodeURIComponent(turnId));
-        S.sessionDetailLoaded.add(turnId);
-        if (full.entry && S.sessionsData?.history) {
-          const idx = S.sessionsData.history.findIndex((h) => h.id === full.entry.id);
-          if (idx >= 0) {
-            S.sessionsData.history[idx] = { ...full.entry, isSummary: false };
-            if (S.selectedTurnId === full.entry.id) renderSessions();
+        if (full.entry) {
+          S.sessionDetailLoaded.add(turnId);
+          if (S.sessionDetailCache.size >= 200) {
+            const oldestKey = S.sessionDetailCache.keys().next().value;
+            if (oldestKey !== undefined) S.sessionDetailCache.delete(oldestKey);
+          }
+          const detailBody = {
+            promptPreview: full.entry.promptPreview,
+            responsePreview: full.entry.responsePreview,
+            toolsUsed: full.entry.toolsUsed,
+          };
+          S.sessionDetailCache.set(full.entry.id, detailBody);
+          if (S.view === "sessions" && S.sessionsData?.history) {
+            const idx = S.sessionsData.history.findIndex((h) => h.id === full.entry.id);
+            if (idx >= 0) {
+              S.sessionsData.history[idx] = { ...S.sessionsData.history[idx], ...detailBody, isSummary: false };
+              if (S.selectedTurnId === full.entry.id) renderSessions();
+            }
           }
         }
       } catch {
@@ -2299,18 +2379,18 @@ tbody tr:hover { background: var(--bg-subtle); }
         S.sessionDetailLoading.delete(turnId);
       }
     };
-    if (sel && sel.isSummary && !S.sessionDetailLoaded.has(sel.id)) {
+    if (sel && sel.isSummary && !S.sessionDetailCache.has(sel.id)) {
       void fetchFullSelected(sel.id);
     }
 
     let searchTimer = null;
     const refreshFiltered = async (preserveFocus = false) => {
       const seq = ++S.sessionSearchSeq;
+      const viewSeqSnap = S.viewSeq;
       try {
         const sess = await api("/sessions?" + buildSessionQuery());
-        if (seq !== S.sessionSearchSeq) return;
+        if (seq !== S.sessionSearchSeq || viewSeqSnap !== S.viewSeq || S.view !== "sessions") return;
         S.sessionsData = sess;
-        S.sessionDetailLoaded.clear();
         const caret = preserveFocus && $("sessQ") ? $("sessQ").selectionStart : null;
         renderSessions();
         if (preserveFocus && $("sessQ")) {
@@ -2318,7 +2398,7 @@ tbody tr:hover { background: var(--bg-subtle); }
           if (typeof caret === "number") $("sessQ").setSelectionRange(caret, caret);
         }
       } catch (err) {
-        if (seq !== S.sessionSearchSeq) return;
+        if (seq !== S.sessionSearchSeq || viewSeqSnap !== S.viewSeq || S.view !== "sessions") return;
         toast(err?.message || String(err), "err");
       }
     };
@@ -2389,7 +2469,7 @@ tbody tr:hover { background: var(--bg-subtle); }
         const allowedEngines = [...document.querySelectorAll(".mkEng:checked")].map((c) => c.value);
         if (!allowedEngines.length) throw new Error(t("请至少勾选一个允许的引擎", "Select at least one allowed engine"));
         const allowedIps = $("mkIps").value.split(",").map((s) => s.trim()).filter(Boolean);
-        const body = {
+        const nextVals = {
           name,
           note: $("mkNote").value.trim(),
           expiresAt: $("mkExp").value.trim() || null,
@@ -2400,10 +2480,23 @@ tbody tr:hover { background: var(--bg-subtle); }
           allowedIps,
         };
         if (isEdit) {
-          await api("/keys/" + encodeURIComponent(editKey.keyId), { method: "PATCH", body });
+          const patch = {};
+          if (nextVals.name !== (editKey.name || "")) patch.name = nextVals.name;
+          if (nextVals.note !== (editKey.note || "")) patch.note = nextVals.note;
+          if (nextVals.expiresAt !== (editKey.expiresAt || null)) patch.expiresAt = nextVals.expiresAt;
+          if (nextVals.maxConcurrentSessions !== Number(editKey.maxConcurrentSessions || 0)) patch.maxConcurrentSessions = nextVals.maxConcurrentSessions;
+          if (nextVals.dailyTokenLimit !== Number(editKey.dailyTokenLimit || 0)) patch.dailyTokenLimit = nextVals.dailyTokenLimit;
+          if (nextVals.monthlyTokenLimit !== Number(editKey.monthlyTokenLimit || 0)) patch.monthlyTokenLimit = nextVals.monthlyTokenLimit;
+          if (!sameStrSet(nextVals.allowedEngines, editKey.allowedEngines || [])) patch.allowedEngines = nextVals.allowedEngines;
+          if (!sameStrList(nextVals.allowedIps, editKey.allowedIps || [])) patch.allowedIps = nextVals.allowedIps;
+          if (Object.keys(patch).length === 0) {
+            toast(t("未检测到修改", "No changes to save"));
+            return;
+          }
+          await api("/keys/" + encodeURIComponent(editKey.keyId), { method: "PATCH", body: patch });
           toast(t("API Key 配置已更新", "API key updated"));
         } else {
-          const res = await api("/keys", { method: "POST", body });
+          const res = await api("/keys", { method: "POST", body: nextVals });
           S.createdKeySecret = { name: res.key.name, apiKey: res.apiKey };
           toast(t("新 API Key 已生成，请立即复制保存", "New API key created — copy and save it now"));
         }
@@ -2776,7 +2869,8 @@ tbody tr:hover { background: var(--bg-subtle); }
     const data = S.engines;
     const accounts = data.accounts || [];
     const jobs = data.loginJobs || [];
-    const activeJob = jobs.find((j) => j.status === "starting" || j.status === "awaiting_code") || jobs[0] || null;
+    const activeJobs = jobs.filter((j) => j.status === "starting" || j.status === "awaiting_code");
+    const visibleJobs = activeJobs.length > 0 ? activeJobs : (jobs[0] ? [jobs[0]] : []);
     setTopbar(
       t("引擎与多账号管理", "Engines & Accounts"),
       t("全部引擎通过受控出口代理执行，支持多账号隔离配置、OAuth 无头登录与 5h/7d 官方额度实时探测", "Enforced egress routing with isolated multi-account profiles, headless OAuth sign-in, and live 5h/7d quota probes"),
@@ -2786,11 +2880,13 @@ tbody tr:hover { background: var(--bg-subtle); }
     );
     $("engRefresh").onclick = () => loadView("engines");
     $("engProbeLimitsBtn").onclick = () => runAction($("engProbeLimitsBtn"), async () => {
+      const seq = S.viewSeq;
       await api("/engines/limits", { method: "POST", body: { refresh: true } });
       toast(t("已完成已登录账号的 5h/7d 订阅额度探测", "Finished probing 5h/7d subscription limits"));
-      await loadView("engines", true);
+      await reloadIfSameView("engines", seq);
     });
     $("verifyEgressBtn").onclick = () => runAction($("verifyEgressBtn"), async () => {
+      const seq = S.viewSeq;
       const res = await api("/engines/verify-egress", { method: "POST" });
       toast(
         res.egress?.verified
@@ -2798,28 +2894,38 @@ tbody tr:hover { background: var(--bg-subtle); }
           : t("出口校验未通过", "Egress verification failed"),
         res.egress?.verified ? "ok" : "err"
       );
-      await loadView("engines", true);
+      await reloadIfSameView("engines", seq);
     });
 
-    const renderLimitBars = (limits) => {
+    const fmtWindowPct = (pct) => String(pct) + "%";
+    const renderLimitBars = (limits, acctKey) => {
       if (!limits || !Array.isArray(limits.windows) || !limits.windows.length) {
         return '<div class="dim" style="font-size:11.5px;margin-top:6px;">' +
           esc(limits?.unavailableMessage || t("点击「刷新额度」查看官方 5h / 7d 窗口", "Click Refresh to fetch live 5h / 7d windows")) +
         '</div>';
       }
+      const expanded = S.expandedLimitAccounts.has(acctKey);
+      const shownWindows = expanded ? limits.windows : limits.windows.slice(0, 4);
+      const extraCount = limits.windows.length - 4;
       return '<div style="display:flex;flex-direction:column;gap:6px;margin-top:8px;">' +
-        limits.windows.slice(0, 4).map((w) => {
-          const pct = Math.max(0, Math.min(100, Math.round(w.usedPercent || 0)));
-          const cls = pct >= 90 ? "err" : pct >= 75 ? "warn" : "";
+        shownWindows.map((w) => {
+          const rawPct = Math.max(0, Math.min(100, Number(w.usedPercent || 0)));
+          const pctLabel = fmtWindowPct(rawPct);
+          const cls = rawPct >= 90 ? "err" : rawPct >= 75 ? "warn" : "";
           const resetStr = w.resetsAt ? (" · " + fmtShortTime(w.resetsAt)) : "";
           return '<div>' +
             '<div style="display:flex;justify-content:space-between;font-size:11.5px;margin-bottom:2px;">' +
               '<span class="muted">' + esc(w.label) + '</span>' +
-              '<span class="mono num">' + pct + '%<span class="dim">' + esc(resetStr) + '</span></span>' +
+              '<span class="mono num">' + esc(pctLabel) + '<span class="dim">' + esc(resetStr) + '</span></span>' +
             '</div>' +
-            '<div class="bar-track" style="margin:0;"><div class="bar-fill ' + cls + '" style="width:' + pct + '%"></div></div>' +
+            '<div class="bar-track" style="margin:0;"><div class="bar-fill ' + cls + '" style="width:' + rawPct + '%"></div></div>' +
           '</div>';
         }).join("") +
+        (extraCount > 0
+          ? '<div style="display:flex;justify-content:flex-end;margin-top:2px;"><button type="button" class="btn btn-ghost btn-xs" data-toggle-limits="' + esc(acctKey) + '">' +
+              esc(expanded ? t("收起窗口", "Show fewer") : t("展开其余 " + extraCount + " 个窗口", "Show " + extraCount + " more")) +
+            '</button></div>'
+          : '') +
       '</div>';
     };
 
@@ -2898,7 +3004,7 @@ tbody tr:hover { background: var(--bg-subtle); }
                     '</div>' +
                     '<button class="toggle ' + (a.enabled ? "on" : "") + '" data-acct-toggle-eng="' + esc(a.engine) + '" data-acct-toggle-id="' + esc(a.accountId) + '" data-acct-next="' + (!a.enabled) + '" title="' + esc(t("启用/停用此账号", "Enable/disable account")) + '"></button>' +
                   '</div>' +
-                  renderLimitBars(a.limits) +
+                  renderLimitBars(a.limits, a.engine + ":" + a.accountId) +
                   '<div style="display:flex;gap:6px;flex-wrap:wrap;margin-top:10px;">' +
                     (a.engine === "claude"
                       ? '<button class="btn btn-primary btn-sm" data-start-login="claude" data-login-mode="setup-token" data-login-acct="' + esc(a.accountId) + '">' + esc(t("获取 1 年期 Token", "Get 1-Yr Token")) + '</button>' +
@@ -2911,7 +3017,7 @@ tbody tr:hover { background: var(--bg-subtle); }
                     (a.authenticated && a.authMode === "oauth" && a.hasRefreshToken
                       ? '<button class="btn btn-ghost btn-sm" data-refresh-token-eng="' + esc(a.engine) + '" data-refresh-token-acct="' + esc(a.accountId) + '">' + esc(t("刷新 Token", "Refresh Token")) + '</button>'
                       : '') +
-                    '<button class="btn btn-ghost btn-sm" data-probe-eng="' + esc(a.engine) + '" data-probe-acct="' + esc(a.accountId) + '">' + esc(t("刷新额度", "Refresh Limits")) + '</button>' +
+                    '<button class="btn btn-ghost btn-sm" data-probe-eng="' + esc(a.engine) + '" data-probe-acct="' + esc(a.accountId) + '"' + (!a.enabled ? (' disabled title="' + esc(t("账号已停用，启用后可探测额度", "Enable account to refresh limits")) + '"') : '') + '>' + esc(t("刷新额度", "Refresh Limits")) + '</button>' +
                     (!isDef
                       ? '<button class="btn btn-danger-ghost btn-sm" data-del-acct-eng="' + esc(a.engine) + '" data-del-acct-id="' + esc(a.accountId) + '">' + esc(t("删除", "Delete")) + '</button>'
                       : '') +
@@ -2923,40 +3029,42 @@ tbody tr:hover { background: var(--bg-subtle); }
         }).join("") +
       '</div>' +
 
-      (activeJob
-        ? '<div class="card"><div class="card-head"><div><h3 class="card-title">' + esc(activeJob.mode === "setup-token" ? t("Claude 1 年期 Setup-Token 签发任务", "Claude 1-Year Setup-Token Job") : t("无头登录任务", "Headless Login Job")) + ' · ' + esc(activeJob.engine.toUpperCase()) + ' / ' + esc(activeJob.accountId || "default") + ' (' + esc(activeJob.jobId) + ')</h3>' +
-            '<p class="card-desc">' + esc(t("状态：", "Status: ")) + esc(activeJob.status) + (activeJob.error ? (' · ' + esc(activeJob.error)) : '') + '</p></div>' +
-            ((activeJob.status === "starting" || activeJob.status === "awaiting_code")
-              ? '<button class="btn btn-danger-ghost btn-sm" id="cancelLoginBtn">' + esc(t("取消登录", "Cancel Login")) + '</button>'
+      visibleJobs.map((job) => {
+        const draftVal = S.oauthCodeDrafts[job.jobId] || "";
+        return '<div class="card"><div class="card-head"><div><h3 class="card-title">' + esc(job.mode === "setup-token" ? t("Claude 1 年期 Setup-Token 签发任务", "Claude 1-Year Setup-Token Job") : t("无头登录任务", "Headless Login Job")) + ' · ' + esc(job.engine.toUpperCase()) + ' / ' + esc(job.accountId || "default") + ' (' + esc(job.jobId) + ')</h3>' +
+            '<p class="card-desc">' + esc(t("状态：", "Status: ")) + esc(job.status) + (job.error ? (' · ' + esc(job.error)) : '') + '</p></div>' +
+            ((job.status === "starting" || job.status === "awaiting_code")
+              ? '<button class="btn btn-danger-ghost btn-sm" data-cancel-job="' + esc(job.jobId) + '">' + esc(t("取消登录", "Cancel Login")) + '</button>'
               : '') +
           '</div>' +
-          (activeJob.authUrl
+          (job.authUrl
             ? '<div class="secret-banner" style="margin-bottom:12px;">' +
                 '<div style="font-size:12.5px;color:var(--ok-text);font-weight:600;">' +
-                  esc(activeJob.mode === "setup-token"
+                  esc(job.mode === "setup-token"
                     ? t("1. 在本地浏览器打开官方授权链接并确认签发 1 年期 Token（服务端将自动捕获并按 0600 权限隔离保存，日志不输出原始令牌）：", "1. Open the official URL in your browser to authorize a 1-year token (captured & stored 0600 automatically; raw token never logged):")
                     : t("1. 在本地浏览器打开授权链接并完成登录：", "1. Open the authorization URL in your browser and sign in:")) +
                 '</div>' +
-                '<div class="secret-code"><a href="' + esc(activeJob.authUrl) + '" target="_blank" rel="noopener noreferrer" class="mono" style="flex:1;min-width:0;overflow-x:auto;font-size:12px;">' + esc(activeJob.authUrl) + '</a><button class="btn btn-secondary btn-sm" id="copyOauthUrl">' + esc(t("复制链接", "Copy URL")) + '</button></div>' +
+                '<div class="secret-code"><a href="' + esc(job.authUrl) + '" target="_blank" rel="noopener noreferrer" class="mono" style="flex:1;min-width:0;overflow-x:auto;font-size:12px;">' + esc(job.authUrl) + '</a><button class="btn btn-secondary btn-sm" data-copy-job-url="' + esc(job.authUrl) + '">' + esc(t("复制链接", "Copy URL")) + '</button></div>' +
               '</div>' +
-              (activeJob.engine !== "codex"
+              (job.engine !== "codex"
                 ? '<div class="inline-row" style="margin-bottom:8px;">' +
-                    '<input id="oauthCodeInput" class="input mono" placeholder="' + esc(activeJob.mode === "setup-token" ? t("2. 粘贴页面显示的授权码 (code#state)，提交后自动保存 1 年期 Token", "2. Paste the displayed code#state; the 1-year token will be saved automatically") : t("2. 粘贴浏览器回调的授权码 (Authorization Code / Callback URL)", "2. Paste the callback code or full callback URL")) + '" />' +
-                    '<button class="btn btn-primary" id="submitOauthBtn">' + esc(t("提交授权码", "Submit Code")) + '</button>' +
+                    '<input class="input mono" data-job-code="' + esc(job.jobId) + '" value="' + esc(draftVal) + '" placeholder="' + esc(job.mode === "setup-token" ? t("2. 粘贴页面显示的授权码 (code#state)，提交后自动保存 1 年期 Token", "2. Paste the displayed code#state; the 1-year token will be saved automatically") : t("2. 粘贴浏览器回调的授权码 (Authorization Code / Callback URL)", "2. Paste the callback code or full callback URL")) + '" />' +
+                    '<button class="btn btn-primary" data-submit-job="' + esc(job.jobId) + '">' + esc(t("提交授权码", "Submit Code")) + '</button>' +
                   '</div>'
                 : '<div class="muted" style="font-size:12px;margin-bottom:8px;">' + esc(t("请在浏览器输入下方日志中的一次性设备验证码，完成后本页将自动检测成功。", "Enter the one-time device code shown below in your browser; status updates automatically.")) + '</div>')
             : '<div class="muted" style="font-size:12.5px;">' + esc(t("正在等待远端 CLI 输出授权链接，请稍候点击刷新...", "Waiting for remote CLI to print authorization URL; refresh shortly...")) + '</div>') +
-          '<div class="terminal-log">' + esc((activeJob.outputTail || []).join(String.fromCharCode(10)) || t("(无输出)", "(No output)")) + '</div>' +
-        '</div>'
-        : "");
+          '<div class="terminal-log">' + esc((job.outputTail || []).join(String.fromCharCode(10)) || t("(无输出)", "(No output)")) + '</div>' +
+        '</div>';
+      }).join("");
 
     document.querySelectorAll("[data-eng-toggle]").forEach((b) => {
       b.onclick = () => runAction(b, async () => {
         const eng = b.dataset.engToggle;
         const next = b.dataset.next === "true";
+        const seq = S.viewSeq;
         await api("/settings", { method: "PATCH", body: { switches: { enginesEnabled: { [eng]: next } } } });
         toast(next ? t("已启用 " + eng.toUpperCase(), "Enabled " + eng.toUpperCase()) : t("已全局停用 " + eng.toUpperCase(), "Disabled " + eng.toUpperCase()));
-        await loadView("engines", true);
+        await reloadIfSameView("engines", seq);
       });
     });
 
@@ -2976,13 +3084,14 @@ tbody tr:hover { background: var(--bg-subtle); }
             if (!label && !rawId) {
               throw new Error(t("请至少填写显示名称或账号标识", "Enter a display name or account ID"));
             }
+            const seq = S.viewSeq;
             const res = await api("/engines/accounts", {
               method: "POST",
               body: { engine: eng, accountId: rawId, label: label || rawId, note: $("naNote").value.trim() },
             });
             const createdId = res?.account?.accountId || rawId;
             toast(t("账号已创建（" + createdId + "），请完成登录或导入凭证", "Account created (" + createdId + ") — sign in or import credentials"));
-            await loadView("engines", true);
+            await reloadIfSameView("engines", seq);
           },
         });
         setTimeout(() => $("naLabel")?.focus(), 40);
@@ -2994,12 +3103,13 @@ tbody tr:hover { background: var(--bg-subtle); }
         const eng = b.dataset.acctToggleEng;
         const id = b.dataset.acctToggleId;
         const next = b.dataset.acctNext === "true";
+        const seq = S.viewSeq;
         await api("/engines/accounts/" + encodeURIComponent(eng) + "/" + encodeURIComponent(id), {
           method: "PATCH",
           body: { enabled: next },
         });
         toast(next ? t("已启用账号 " + id, "Enabled " + id) : t("已停用账号 " + id, "Disabled " + id));
-        await loadView("engines", true);
+        await reloadIfSameView("engines", seq);
       });
     });
     document.querySelectorAll("[data-del-acct-id]").forEach((b) => {
@@ -3011,9 +3121,10 @@ tbody tr:hover { background: var(--bg-subtle); }
         ),
         confirmLabel: t("确认删除", "Delete Account"),
         onConfirm: async () => {
+          const seq = S.viewSeq;
           await api("/engines/accounts/" + encodeURIComponent(b.dataset.delAcctEng) + "/" + encodeURIComponent(b.dataset.delAcctId), { method: "DELETE" });
           toast(t("已删除账号 " + b.dataset.delAcctId, "Account deleted"));
-          await loadView("engines", true);
+          await reloadIfSameView("engines", seq);
         },
       });
     });
@@ -3028,12 +3139,13 @@ tbody tr:hover { background: var(--bg-subtle); }
           onConfirm: async () => {
             const authJson = $("impCodexJson").value.trim();
             if (!authJson) throw new Error(t("请粘贴 auth.json 内容", "Paste auth.json content"));
+            const seq = S.viewSeq;
             await api("/engines/accounts/codex/" + encodeURIComponent(acctId) + "/import-auth", {
               method: "POST",
               body: { authJson },
             });
             toast(t("Codex auth.json 已导入账号 " + acctId, "Imported Codex auth.json into " + acctId));
-            await loadView("engines", true);
+            await reloadIfSameView("engines", seq);
           },
         });
       };
@@ -3055,23 +3167,26 @@ tbody tr:hover { background: var(--bg-subtle); }
           onConfirm: async () => {
             const token = $("claudeSetupTokInput").value.trim();
             if (!token) throw new Error(t("请粘贴 sk-ant-oat01-... 格式的令牌", "Paste a sk-ant-oat01-... token"));
+            const seq = S.viewSeq;
             await api("/engines/accounts/claude/" + encodeURIComponent(acctId) + "/setup-token", {
               method: "POST",
               body: { token },
             });
             toast(t("已保存 Claude 1 年期 Setup-Token", "Saved Claude 1-year setup-token"));
-            await loadView("engines", true);
+            await reloadIfSameView("engines", seq);
           },
         });
         if (hasExisting) {
           setTimeout(() => {
+            const modalSeq = S.modalSeq;
             const clearBtn = $("clearClaudeSetupTokBtn");
             if (clearBtn) {
               clearBtn.onclick = () => runAction(clearBtn, async () => {
+                const seq = S.viewSeq;
                 await api("/engines/accounts/claude/" + encodeURIComponent(acctId) + "/setup-token", { method: "DELETE" });
-                $("modalCloseBtn")?.click();
+                if (S.modalSeq === modalSeq) $("modalCloseBtn")?.click();
                 toast(t("已清除 Setup-Token，现在可使用标准 OAuth 登录", "Cleared setup-token; you can now sign in with standard OAuth"));
-                await loadView("engines", true);
+                await reloadIfSameView("engines", seq);
               });
             }
           }, 20);
@@ -3080,6 +3195,7 @@ tbody tr:hover { background: var(--bg-subtle); }
     });
     document.querySelectorAll("[data-refresh-token-acct]").forEach((b) => {
       b.onclick = () => runAction(b, async () => {
+        const seq = S.viewSeq;
         const eng = b.dataset.refreshTokenEng;
         const acct = b.dataset.refreshTokenAcct;
         try {
@@ -3093,23 +3209,31 @@ tbody tr:hover { background: var(--bg-subtle); }
               : t("检查完成：" + (res?.outcome?.detail || st), "Checked: " + (res?.outcome?.detail || st))
           );
         } finally {
-          await loadView("engines", true);
+          await reloadIfSameView("engines", seq);
         }
       });
     });
     document.querySelectorAll("[data-probe-acct]").forEach((b) => {
       b.onclick = () => runAction(b, async () => {
-        await api("/engines/limits", {
+        const seq = S.viewSeq;
+        const res = await api("/engines/limits", {
           method: "POST",
           body: { engine: b.dataset.probeEng, accountId: b.dataset.probeAcct, refresh: true },
         });
-        toast(t("额度已更新", "Limits refreshed"));
-        await loadView("engines", true);
+        const snap = Array.isArray(res?.limits) ? res.limits[0] : null;
+        if (snap && Array.isArray(snap.windows) && snap.windows.length > 0 && !snap.unavailableReason) {
+          toast(t("额度已更新", "Limits refreshed"));
+        } else {
+          const reason = (snap && snap.unavailableMessage) || t("未能获取可用额度数据", "No usage limits returned");
+          toast(reason, "err");
+        }
+        await reloadIfSameView("engines", seq);
       });
     });
     document.querySelectorAll("[data-start-login]").forEach((b) => {
       b.onclick = () => runAction(b, async () => {
         const mode = b.dataset.loginMode || "oauth";
+        const seq = S.viewSeq;
         await api("/engines/login/start", {
           method: "POST",
           body: { engine: b.dataset.startLogin, accountId: b.dataset.loginAcct || "default", mode },
@@ -3119,33 +3243,64 @@ tbody tr:hover { background: var(--bg-subtle); }
             ? t("已启动 Claude 1 年期 Setup-Token 流程，请打开授权链接并粘贴授权码", "Started Claude 1-year setup-token flow — open URL and paste code")
             : t("已启动远端登录进程，请打开授权链接完成认证", "Remote login started — open the authorization link")
         );
-        await loadView("engines", true);
+        await reloadIfSameView("engines", seq);
       });
     });
-    if ($("copyOauthUrl")) $("copyOauthUrl").onclick = () => copyText(activeJob.authUrl, t("授权链接已复制", "Authorization URL copied"));
-    if ($("submitOauthBtn")) {
-      $("submitOauthBtn").onclick = () => runAction($("submitOauthBtn"), async () => {
-        const code = $("oauthCodeInput").value.trim();
+    document.querySelectorAll("[data-toggle-limits]").forEach((b) => {
+      b.onclick = () => {
+        const k = b.dataset.toggleLimits;
+        if (S.expandedLimitAccounts.has(k)) S.expandedLimitAccounts.delete(k);
+        else S.expandedLimitAccounts.add(k);
+        renderEngines();
+      };
+    });
+    document.querySelectorAll("[data-copy-job-url]").forEach((b) => {
+      b.onclick = () => copyText(b.dataset.copyJobUrl, t("授权链接已复制", "Authorization URL copied"));
+    });
+    document.querySelectorAll("[data-job-code]").forEach((inp) => {
+      inp.oninput = () => {
+        S.oauthCodeDrafts[inp.dataset.jobCode] = inp.value;
+      };
+    });
+    document.querySelectorAll("[data-submit-job]").forEach((b) => {
+      b.onclick = () => runAction(b, async () => {
+        const jobId = b.dataset.submitJob;
+        const inp = [...document.querySelectorAll("[data-job-code]")].find((el) => el.dataset.jobCode === jobId);
+        const code = ((inp && inp.value) || S.oauthCodeDrafts[jobId] || "").trim();
         if (!code) return toast(t("请输入授权码", "Enter authorization code"), "err");
-        await api("/engines/login/submit", { method: "POST", body: { jobId: activeJob.jobId, code } });
+        const seq = S.viewSeq;
+        await api("/engines/login/submit", { method: "POST", body: { jobId, code } });
+        delete S.oauthCodeDrafts[jobId];
         toast(t("授权码已提交，正在完成认证...", "Code submitted — finishing authentication..."));
-        setTimeout(() => loadView("engines", true), 900);
+        setTimeout(() => { void reloadIfSameView("engines", seq); }, 900);
       });
-    }
-    if ($("cancelLoginBtn")) {
-      $("cancelLoginBtn").onclick = () => runAction($("cancelLoginBtn"), async () => {
-        await api("/engines/login/cancel", { method: "POST", body: { jobId: activeJob.jobId } });
+    });
+    document.querySelectorAll("[data-cancel-job]").forEach((b) => {
+      b.onclick = () => runAction(b, async () => {
+        const jobId = b.dataset.cancelJob;
+        const seq = S.viewSeq;
+        await api("/engines/login/cancel", { method: "POST", body: { jobId } });
+        delete S.oauthCodeDrafts[jobId];
         toast(t("已取消该登录任务", "Login job cancelled"));
-        await loadView("engines", true);
+        await reloadIfSameView("engines", seq);
       });
-    }
+    });
     if (S.pollTimer) { clearTimeout(S.pollTimer); S.pollTimer = null; }
-    if (activeJob && (activeJob.status === "starting" || activeJob.status === "awaiting_code")) {
-      S.pollTimer = setTimeout(() => {
-        if (S.view === "engines" && !($("oauthCodeInput") && document.activeElement === $("oauthCodeInput"))) {
-          void loadView("engines", true);
-        }
-      }, 2500);
+    if (activeJobs.length > 0) {
+      const seq = S.viewSeq;
+      const schedulePoll = () => {
+        S.pollTimer = setTimeout(() => {
+          S.pollTimer = null;
+          if (S.view !== "engines") return;
+          const activeEl = document.activeElement;
+          if (activeEl && activeEl.hasAttribute && activeEl.hasAttribute("data-job-code")) {
+            schedulePoll();
+            return;
+          }
+          void reloadIfSameView("engines", seq);
+        }, 2500);
+      };
+      schedulePoll();
     }
   }
 
@@ -3306,11 +3461,26 @@ tbody tr:hover { background: var(--bg-subtle); }
         },
       });
     }
+    const initGlobalForm = {
+      retentionDays: Number(sw.retentionDays || 30),
+      dailyTokenLimit: Number(gq.dailyTokenLimit || 0),
+      monthlyTokenLimit: Number(gq.monthlyTokenLimit || 0),
+      maxTotalConcurrentSessions: Number(gq.maxTotalConcurrentSessions || 0),
+      maxSessionsPerDevice: Number(gq.maxSessionsPerDevice || 0),
+      idleSessionTimeoutMinutes: Number(gq.idleSessionTimeoutMinutes || 30),
+      maxSnapshotsPerKey: Number(gq.maxSnapshotsPerKey || 10),
+    };
     document.querySelectorAll("[data-sw]").forEach((b) => {
       b.onclick = () => runAction(b, async () => {
         const key = b.dataset.sw;
         const next = b.dataset.val !== "true";
         const res = await api("/settings", { method: "PATCH", body: { switches: { [key]: next } } });
+        const effectiveVal = res && res.switches && typeof res.switches[key] === "boolean" ? res.switches[key] : next;
+        if (S.settings?.switches) {
+          S.settings.switches[key] = effectiveVal;
+        }
+        b.dataset.val = String(effectiveVal);
+        b.classList.toggle("on", effectiveVal);
         const nw = res && res.nativeWorkspaces;
         if (nw && nw.failed > 0) {
           toast(
@@ -3330,26 +3500,44 @@ tbody tr:hover { background: var(--bg-subtle); }
         } else {
           toast(t("开关状态已保存", "Switch updated"));
         }
-        await loadView("settings", true);
       });
     });
     $("saveGlobalBtn").onclick = () => runAction($("saveGlobalBtn"), async () => {
-      await api("/settings", {
-        method: "PATCH",
-        body: {
-          switches: { retentionDays: Number($("swRetain").value || 30) },
-          globalQuota: {
-            dailyTokenLimit: Number($("gqDay").value || 0),
-            monthlyTokenLimit: Number($("gqMonth").value || 0),
-            maxTotalConcurrentSessions: Number($("gqMaxTotal").value || 0),
-            maxSessionsPerDevice: Number($("gqMaxDev").value || 0),
-            idleSessionTimeoutMinutes: Number($("gqIdleMin").value || 30),
-            maxSnapshotsPerKey: Number($("gqMaxSnaps").value || 10),
-          },
-        },
-      });
+      const seq = S.viewSeq;
+      const nextRetain = Number($("swRetain").value || 30);
+      const nextGq = {
+        dailyTokenLimit: Number($("gqDay").value || 0),
+        monthlyTokenLimit: Number($("gqMonth").value || 0),
+        maxTotalConcurrentSessions: Number($("gqMaxTotal").value || 0),
+        maxSessionsPerDevice: Number($("gqMaxDev").value || 0),
+        idleSessionTimeoutMinutes: Number($("gqIdleMin").value || 30),
+        maxSnapshotsPerKey: Number($("gqMaxSnaps").value || 10),
+      };
+      const switchesPatch = {};
+      if (nextRetain !== initGlobalForm.retentionDays) {
+        switchesPatch.retentionDays = nextRetain;
+      }
+      const gqPatch = {};
+      if (nextGq.dailyTokenLimit !== initGlobalForm.dailyTokenLimit) gqPatch.dailyTokenLimit = nextGq.dailyTokenLimit;
+      if (nextGq.monthlyTokenLimit !== initGlobalForm.monthlyTokenLimit) gqPatch.monthlyTokenLimit = nextGq.monthlyTokenLimit;
+      if (nextGq.maxTotalConcurrentSessions !== initGlobalForm.maxTotalConcurrentSessions) gqPatch.maxTotalConcurrentSessions = nextGq.maxTotalConcurrentSessions;
+      if (nextGq.maxSessionsPerDevice !== initGlobalForm.maxSessionsPerDevice) gqPatch.maxSessionsPerDevice = nextGq.maxSessionsPerDevice;
+      if (nextGq.idleSessionTimeoutMinutes !== initGlobalForm.idleSessionTimeoutMinutes) gqPatch.idleSessionTimeoutMinutes = nextGq.idleSessionTimeoutMinutes;
+      if (nextGq.maxSnapshotsPerKey !== initGlobalForm.maxSnapshotsPerKey) gqPatch.maxSnapshotsPerKey = nextGq.maxSnapshotsPerKey;
+      const body = {};
+      if (Object.keys(switchesPatch).length > 0) body.switches = switchesPatch;
+      if (Object.keys(gqPatch).length > 0) body.globalQuota = gqPatch;
+      if (Object.keys(body).length === 0) {
+        toast(t("未检测到修改", "No changes to save"));
+        return;
+      }
+      const res = await api("/settings", { method: "PATCH", body });
+      if (S.settings && res) {
+        if (res.switches) S.settings.switches = res.switches;
+        if (res.globalQuota) S.settings.globalQuota = res.globalQuota;
+      }
       toast(t("全局额度、并发与保留策略已保存并生效", "Global quotas, concurrency, and retention saved"));
-      await loadView("settings", true);
+      await reloadIfSameView("settings", seq);
     });
     $("changePwBtn").onclick = () => runAction($("changePwBtn"), async () => {
       const currentPassword = $("curPw").value;
@@ -3442,6 +3630,7 @@ tbody tr:hover { background: var(--bg-subtle); }
     const openSkillModal = (existing) => {
       const isEdit = Boolean(existing);
       const curEng = new Set(existing ? existing.engines : ["codex", "claude", "agy"]);
+      const normalize = (text) => text.replace(/\\r\\n?/g, "\\n");
       openModal({
         title: isEdit ? t("编辑团队共享 Skill", "Edit Shared Skill") : t("新增团队共享 Skill", "New Shared Skill"),
         confirmLabel: t("保存", "Save"),
@@ -3455,18 +3644,28 @@ tbody tr:hover { background: var(--bg-subtle); }
           '<div class="field"><label>' + esc(t("生效引擎", "Target Engines")) + '</label><div style="display:flex;gap:14px;flex-wrap:wrap;padding-top:4px;">' +
             ["codex", "claude", "agy"].map((e) => '<label style="display:inline-flex;align-items:center;gap:6px;font-size:13px;cursor:pointer;"><input type="checkbox" class="skEng" value="' + e + '"' + (curEng.has(e) ? " checked" : "") + ' /> ' + e.toUpperCase() + '</label>').join("") +
           '</div></div>' +
-          '<div class="field" style="margin-bottom:0;"><label>SKILL.md ' + esc(t("正文（Markdown）", "Content (Markdown)")) + '</label><textarea id="skContent" class="textarea mono" style="min-height:180px;">' + esc(existing ? existing.content : "") + '</textarea></div>',
+          '<div class="field" style="margin-bottom:0;"><label>SKILL.md ' + esc(t("正文（Markdown）", "Content (Markdown)")) + '</label><textarea id="skContent" class="textarea mono" style="min-height:180px;"></textarea></div>',
         onConfirm: async () => {
           const engines = [...document.querySelectorAll(".skEng:checked")].map((c) => c.value);
           const payload = {
             slug: $("skSlug").value.trim(),
             name: $("skName").value.trim(),
             description: $("skDesc").value.trim(),
-            content: $("skContent").value,
+            content: normalize($("skContent").value),
             engines,
           };
           if (isEdit) {
-            await api("/catalog/skills/" + encodeURIComponent(existing.id), { method: "PATCH", body: payload });
+            const patch = {};
+            if (payload.slug !== (existing.slug || "")) patch.slug = payload.slug;
+            if (payload.name !== (existing.name || "")) patch.name = payload.name;
+            if (payload.description !== (existing.description || "")) patch.description = payload.description;
+            if (payload.content !== initialContent) patch.content = payload.content;
+            if (!sameStrSet(payload.engines, existing.engines || [])) patch.engines = payload.engines;
+            if (Object.keys(patch).length === 0) {
+              toast(t("未检测到修改", "No changes to save"));
+              return;
+            }
+            await api("/catalog/skills/" + encodeURIComponent(existing.id), { method: "PATCH", body: patch });
           } else {
             await api("/catalog/skills", { method: "POST", body: payload });
           }
@@ -3474,6 +3673,9 @@ tbody tr:hover { background: var(--bg-subtle); }
           await loadView("catalog", true);
         },
       });
+      const editor = $("skContent");
+      editor.value = normalize(existing?.content ?? "");
+      const initialContent = editor.value;
     };
 
     const openMcpModal = (existing) => {
@@ -3499,14 +3701,22 @@ tbody tr:hover { background: var(--bg-subtle); }
           '<div class="field" style="margin-bottom:0;"><label>' + esc(t("请求 Headers（每行一条 Key: Value；保留 *** 表示不修改已有密钥）", "Request Headers (one Key: Value per line; keep *** to preserve existing secret)")) + '</label><textarea id="mcpHeaders" class="textarea mono" style="min-height:96px;" placeholder="Authorization: Bearer sk-...">' + esc(hdrText) + '</textarea></div>',
         onConfirm: async () => {
           const engines = [...document.querySelectorAll(".mcpEng:checked")].map((c) => c.value);
+          const rawHdrText = $("mcpHeaders").value;
           const headers = {};
-          const lines = $("mcpHeaders").value.split(String.fromCharCode(10));
+          const seenHeaderKeys = new Set();
+          const lines = rawHdrText.split(String.fromCharCode(10));
           for (const rawLine of lines) {
             const trimmed = rawLine.replace(String.fromCharCode(13), "").trim();
             if (!trimmed) continue;
             const idx = trimmed.indexOf(":");
             if (idx <= 0) throw new Error(t("Header 格式应为 Key: Value：" + trimmed, "Invalid header line (expected Key: Value): " + trimmed));
-            headers[trimmed.slice(0, idx).trim()] = trimmed.slice(idx + 1).trim();
+            const hKey = trimmed.slice(0, idx).trim();
+            const hKeyLower = hKey.toLowerCase();
+            if (seenHeaderKeys.has(hKeyLower)) {
+              throw new Error(t("Header 名称重复：" + hKey, "Duplicate header key: " + hKey));
+            }
+            seenHeaderKeys.add(hKeyLower);
+            headers[hKey] = trimmed.slice(idx + 1).trim();
           }
           const payload = {
             slug: $("mcpSlug").value.trim(),
@@ -3516,7 +3726,20 @@ tbody tr:hover { background: var(--bg-subtle); }
             engines,
           };
           if (isEdit) {
-            await api("/catalog/mcps/" + encodeURIComponent(existing.id), { method: "PATCH", body: payload });
+            const patch = {};
+            if (payload.slug !== (existing.slug || "")) patch.slug = payload.slug;
+            if (payload.name !== (existing.name || "")) patch.name = payload.name;
+            if (payload.url !== (existing.url || "")) patch.url = payload.url;
+            if (!sameStrSet(payload.engines, existing.engines || [])) patch.engines = payload.engines;
+            const normHdr = (s) => s.split(String.fromCharCode(13)).join("").trim();
+            if (normHdr(rawHdrText) !== normHdr(hdrText)) {
+              patch.headers = payload.headers;
+            }
+            if (Object.keys(patch).length === 0) {
+              toast(t("未检测到修改", "No changes to save"));
+              return;
+            }
+            await api("/catalog/mcps/" + encodeURIComponent(existing.id), { method: "PATCH", body: patch });
           } else {
             await api("/catalog/mcps", { method: "POST", body: payload });
           }

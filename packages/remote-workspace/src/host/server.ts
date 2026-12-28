@@ -97,7 +97,7 @@ import {
   type MediaOpInFlightEntry,
   type PairedDeviceRecord,
   type ProxyReplayFrame,
-  type RemoteWorkspaceHostOptions,
+  type RemoteWorkspaceHostOptions as BaseHostOptions,
   type SideEffectRpcOutcomeEntry,
 } from "./serverTypes.ts";
 import { CodexTurnTracker, codexOutcomeUnconfirmed } from "./codexTurnTracking.ts";
@@ -116,6 +116,8 @@ export {
   type PairedDeviceRecord,
   type RemoteWorkspaceHostOptions,
 };
+
+type RemoteWorkspaceHostOptions = BaseHostOptions & { shutdownGraceMs?: number };
 
 export class RemoteWorkspaceHost {
   readonly hostId = `host_${crypto.randomBytes(6).toString("hex")}`;
@@ -411,12 +413,7 @@ export class RemoteWorkspaceHost {
     if (this.codexCumulativeBaselineByNativeThread.size) this.syncCodexMirror();
 
     this.httpServer = http.createServer((req, res) => {
-      void this.handlePublicHttp(req, res).catch(() => {
-        if (!res.headersSent) {
-          res.writeHead(500, { "content-type": "application/json" });
-          res.end(JSON.stringify({ ok: false, error: "Internal Server Error" }));
-        }
-      });
+      this.sessionLifecycle.handleHttp(res, () => this.handlePublicHttp(req, res));
     });
     this.httpServer.keepAliveTimeout = 60_000;
     this.httpServer.headersTimeout = 65_000;
@@ -623,7 +620,7 @@ export class RemoteWorkspaceHost {
       streamUploadToTempFile: (...args) => this.streamUploadToTempFile(...args),
     });
     this.internalCallbackServer = http.createServer((req, res) => {
-      void this.handleInternalHttp(req, res);
+      this.sessionLifecycle.handleHttp(res, () => this.handleInternalHttp(req, res));
     });
     this.internalCallbackServer.keepAliveTimeout = 60_000;
     this.internalCallbackServer.on("connection", (socket) => {
@@ -1195,6 +1192,14 @@ export class RemoteWorkspaceHost {
   async stop(): Promise<void> {
     // P1-10: Immediately block new connections and invalidate all in-flight open tickets before draining!
     this.stopping = true;
+    await this.sessionLifecycle.stop(
+      [this.httpServer, this.internalCallbackServer],
+      () => this.cleanup(),
+      this.opts.shutdownGraceMs,
+    );
+  }
+
+  private async cleanup(): Promise<void> {
     this.latestOpenTicket.clear();
     this.terminalReplay.clear();
     if (this.idleReaperTimer) {
@@ -1216,18 +1221,7 @@ export class RemoteWorkspaceHost {
       }
       await Promise.allSettled([...liveCloses, ...inFlightOpens, ...inFlightCloses]);
     }
-    let anyLeakedStillAlive = false;
-    for (const [id, leaked] of [...this.leakedClosingRunners.entries()]) {
-      await leaked.runner.close().catch(() => {});
-      if (leaked.runner.isExited && !leaked.runner.isExited()) {
-        // Keep the unref'd background retry timer alive so onRealExit() still fires when this stubborn child exits!
-        anyLeakedStillAlive = true;
-      } else {
-        if (leaked.timer) clearInterval(leaked.timer);
-        this.leakedClosingRunners.delete(id);
-        leaked.onRealExit();
-      }
-    }
+    const anyLeakedStillAlive = await this.sessionLifecycle.retryIncompleteCloses();
     // Drain settled turns before refreshing the legacy projection.
     const lackedJournal = this.adminStore.hasUnpersistedPendingDeltas();
     this.adminStore.flushPendingLedgerDeltas();
@@ -1260,8 +1254,6 @@ export class RemoteWorkspaceHost {
     await this.oauthRefreshManager.dispose().catch(() => {});
     await this.limitsProber.dispose().catch(() => {});
     await new Promise<void>((resolve) => this.wss.close(() => resolve()));
-    await new Promise<void>((resolve) => this.httpServer.close(() => resolve()));
-    await new Promise<void>((resolve) => this.internalCallbackServer.close(() => resolve()));
     if (this.egressGuard) {
       await this.egressGuard.stop().catch(() => {});
     }
@@ -2693,6 +2685,11 @@ export class RemoteWorkspaceHost {
               resumedLeases.push(terminated);
               continue;
             }
+            const closing = this.sessionLifecycle.resumeClosing(ownerId, reqCursor);
+            if (closing) {
+              resumedLeases.push(closing);
+              continue;
+            }
             resumedLeases.push({
               threadId: reqCursor.threadId,
               leaseId: reqCursor.leaseId,
@@ -3207,16 +3204,7 @@ export class RemoteWorkspaceHost {
     }
 
     if (msg.type === "codex.proxy.close") {
-      const lease = this.resolveAuthorizedLease(
-        conn,
-        msg.threadId,
-        msg.leaseId,
-        msg.leaseGeneration,
-      );
-      if (lease && lease.mode === "codex-proxy") {
-        await this.destroyLease(lease);
-      }
-      this.sendControlAck(conn, msg.requestId, true);
+      await this.closeLeaseAndAck(conn, msg, "codex-proxy");
       return;
     }
 
@@ -3226,16 +3214,7 @@ export class RemoteWorkspaceHost {
     }
 
     if (msg.type === "claude.proxy.close") {
-      const lease = this.resolveAuthorizedLease(
-        conn,
-        msg.threadId,
-        msg.leaseId,
-        msg.leaseGeneration,
-      );
-      if (lease && lease.mode === "claude-proxy") {
-        await this.destroyLease(lease);
-      }
-      this.sendControlAck(conn, msg.requestId, true);
+      await this.closeLeaseAndAck(conn, msg, "claude-proxy");
       return;
     }
 
@@ -3343,16 +3322,7 @@ export class RemoteWorkspaceHost {
     }
 
     if (msg.type === "agy.proxy.close") {
-      const lease = this.resolveAuthorizedLease(
-        conn,
-        msg.threadId,
-        msg.leaseId,
-        msg.leaseGeneration,
-      );
-      if (lease && lease.mode === "agy-proxy") {
-        await this.destroyLease(lease);
-      }
-      this.sendControlAck(conn, msg.requestId, true);
+      await this.closeLeaseAndAck(conn, msg, "agy-proxy");
       return;
     }
 
@@ -3375,8 +3345,6 @@ export class RemoteWorkspaceHost {
         const subLines = msg.line.split(/\r?\n/);
         for (const subLine of subLines) {
           if (!subLine) continue;
-          // P1-13: Track outgoing ACP session/set_model & session/set_config_option(model) requests so we snapshot confirmed model!
-          this.observeAgyStdinModelRequest(lease, subLine);
           const promptCheck = this.inspectAgyStdinPrompt(subLine);
           if (promptCheck !== null) {
             const resolvedAgyModel =
@@ -3482,7 +3450,8 @@ export class RemoteWorkspaceHost {
               return;
             }
           }
-          lease.agyProxy.writeStdinLine(subLine);
+          const wireLine = this.observeAgyStdinModelRequest(lease, subLine);
+          lease.agyProxy.writeStdinLine(wireLine);
         }
       }
       if (msg.eof) {
@@ -3675,14 +3644,26 @@ export class RemoteWorkspaceHost {
             : await lease.codexProxy.forwardRequest(msg.method, msg.params);
         onResultSync(result);
         const targetConn = this.getBoundConnection(lease) ?? conn;
-        this.send(targetConn, {
-          type: "codex.rpc.response",
+        const okFrame = {
+          type: "codex.rpc.response" as const,
           rpcId: msg.rpcId,
           leaseId: lease.leaseId,
           leaseGeneration: lease.leaseGeneration,
-          ok: true,
-          result,
-        });
+        };
+        if (
+          !this.send(targetConn, { ...okFrame, ok: true, result }) &&
+          targetConn.socket.readyState === WebSocket.OPEN
+        ) {
+          this.send(targetConn, {
+            ...okFrame,
+            ok: false,
+            error: {
+              code: -32000,
+              message: "RESPONSE_TOO_LARGE: Codex RPC response exceeded wire frame limit",
+              data: { code: "RESPONSE_TOO_LARGE" },
+            },
+          });
+        }
       } catch (err: unknown) {
         if (resumedThreadIdForRollback) {
           this.rollbackCodexThreadResume(lease, resumedThreadIdForRollback);
@@ -3700,22 +3681,35 @@ export class RemoteWorkspaceHost {
             ? (err as { code?: number; message: string; data?: unknown })
             : { code: -32000, message: String(err) };
         const targetConn = this.getBoundConnection(lease) ?? conn;
-        this.send(targetConn, {
-          type: "codex.rpc.response",
+        const errBase = {
+          type: "codex.rpc.response" as const,
           rpcId: msg.rpcId,
           leaseId: lease.leaseId,
           leaseGeneration: lease.leaseGeneration,
-          ok: false,
-          error: {
-            code: typeof errObj.code === "number" ? errObj.code : -32000,
-            message: String(errObj.message),
-            ...(unconfirmed
-              ? { data: { outcomeUnconfirmed: true } }
-              : errObj.data !== undefined
-                ? { data: errObj.data }
-                : {}),
-          },
-        });
+          ok: false as const,
+        };
+        const errCode = typeof errObj.code === "number" ? errObj.code : -32000;
+        const errData = unconfirmed
+          ? { data: { outcomeUnconfirmed: true } }
+          : errObj.data !== undefined
+            ? { data: errObj.data }
+            : {};
+        if (
+          !this.send(targetConn, {
+            ...errBase,
+            error: { code: errCode, message: String(errObj.message), ...errData },
+          }) &&
+          targetConn.socket.readyState === WebSocket.OPEN
+        ) {
+          this.send(targetConn, {
+            ...errBase,
+            error: {
+              code: errCode,
+              message: String(errObj.message).slice(0, 2048),
+              ...(unconfirmed ? { data: { outcomeUnconfirmed: true } } : {}),
+            },
+          });
+        }
       } finally {
         releaseCodexTurnStart?.();
       }
@@ -3982,18 +3976,36 @@ export class RemoteWorkspaceHost {
     }
 
     if (msg.type === "thread.close") {
-      const lease = this.resolveAuthorizedLease(
-        conn,
-        msg.threadId,
-        msg.leaseId,
-        msg.leaseGeneration,
-      );
-      if (lease) {
-        await this.destroyLease(lease);
-      }
-      this.sendControlAck(conn, msg.requestId, true);
+      await this.closeLeaseAndAck(conn, msg);
       return;
     }
+  }
+
+  private async closeLeaseAndAck(
+    conn: ClientConnection,
+    msg: { requestId: string; threadId: string; leaseId: string; leaseGeneration: number },
+    expectedMode?: ActiveLease["mode"],
+  ): Promise<void> {
+    const lease = this.resolveAuthorizedLease(conn, msg.threadId, msg.leaseId, msg.leaseGeneration);
+    const closedRes =
+      lease && (!expectedMode || lease.mode === expectedMode)
+        ? await this.destroyLease(lease)
+        : await this.sessionLifecycle.awaitLeaseCloseStatus(
+            conn.deviceId,
+            msg.threadId,
+            msg.leaseId,
+          );
+    if (!closedRes.closed) {
+      this.sendControlAck(
+        conn,
+        msg.requestId,
+        false,
+        "LEASE_CLOSE_INCOMPLETE",
+        closedRes.error ?? "Process did not exit cleanly",
+      );
+      return;
+    }
+    this.sendControlAck(conn, msg.requestId, true);
   }
 
   private resolveAuthorizedLease(
@@ -4452,8 +4464,8 @@ export class RemoteWorkspaceHost {
     this.turnAccounting.observeClaudeStdoutLine(lease, line);
   }
 
-  private observeAgyStdinModelRequest(lease: ActiveLease, line: string): void {
-    this.turnAccounting.observeAgyStdinModelRequest(lease, line);
+  private observeAgyStdinModelRequest(lease: ActiveLease, line: string): string {
+    return this.turnAccounting.observeAgyStdinModelRequest(lease, line);
   }
 
   private inspectAgyStdinPrompt(
@@ -4462,8 +4474,8 @@ export class RemoteWorkspaceHost {
     return this.turnAccounting.inspectAgyStdinPrompt(line);
   }
 
-  private observeAgyStdoutLine(lease: ActiveLease, line: string): void {
-    this.turnAccounting.observeAgyStdoutLine(lease, line);
+  private observeAgyStdoutLine(lease: ActiveLease, line: string): string | null {
+    return this.turnAccounting.observeAgyStdoutLine(lease, line);
   }
 
   private observeRunnerEvent(lease: ActiveLease, event: AgentEventPayload): void {

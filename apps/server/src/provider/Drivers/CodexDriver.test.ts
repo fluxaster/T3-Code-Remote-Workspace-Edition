@@ -1553,7 +1553,7 @@ it.layer(remoteDriverLayer)("remote driver idle behavior", (it) => {
         } = yield* remoteUsageFixture("remote-claude");
         const first = yield* open;
         const drivers = yield* first.all;
-        const [codex, claude] = drivers;
+        const [codex, claude, agy] = drivers;
         for (const driver of drivers) {
           expect(driver.isRemote).toBe(true);
           yield* driver.snapshot.refresh;
@@ -1579,7 +1579,13 @@ it.layer(remoteDriverLayer)("remote driver idle behavior", (it) => {
         yield* idleDay("failed probes");
         simulation.failProbe = false;
         const completed = Effect.forEach(drivers, (driver) =>
-          driver.onTurnCompleted!({ status: "completed" }),
+          driver.onTurnCompleted!(
+            driver === agy
+              ? ({ status: "completed", account: sessionAccount() } as Parameters<
+                  NonNullable<typeof driver.onTurnCompleted>
+                >[0])
+              : { status: "completed" },
+          ),
         );
         yield* completed;
         expect(limits).toEqual(["codex:true", "claude:true", "agy:true"]);

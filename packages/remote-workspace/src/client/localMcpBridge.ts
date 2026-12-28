@@ -1,5 +1,6 @@
 import * as crypto from "node:crypto";
 import { spawn, type ChildProcess } from "node:child_process";
+import { terminateProxyProcessTree } from "../shared/processTree.ts";
 import type { LocalStdioMcpTargetSpec } from "../protocol/types.ts";
 
 const MAX_STDIO_LINE_BYTES = 8 * 1024 * 1024;
@@ -23,6 +24,11 @@ class LocalStdioMcpSession {
   /** Maps original JSON-RPC requestId -> most recent active wireId for cancellation forwarding (Fixes P2-07) */
   private readonly originalToWireIds = new Map<string, Set<string>>();
   private dead = false;
+  private exited = false;
+  private treeKilled = false;
+  private cleanup?: Promise<void>;
+  private retry?: NodeJS.Timeout;
+  private retryMs = 500;
   private stderrTail = "";
 
   constructor(spec: LocalStdioMcpTargetSpec, fallbackCwd: string, onDead: () => void) {
@@ -35,62 +41,58 @@ class LocalStdioMcpSession {
     return this.dead;
   }
 
+  get exitCleanup(): Promise<void> | undefined {
+    return this.exited ? this.cleanup : undefined;
+  }
+
   private markDead(reason: string): void {
     if (this.dead) return;
     this.dead = true;
     this.rejectAllPending(new Error(reason));
-    const p = this.proc;
-    this.proc = null;
-    this.killProcessTree(p);
-    this.onDead();
+    this.reap();
   }
 
-  private killProcessTree(p: ChildProcess | null): void {
-    if (!p || p.exitCode !== null) return;
-    try {
-      p.stdin?.end();
-    } catch {
-      // ignore
+  private reap(): void {
+    if (this.cleanup) return;
+    clearTimeout(this.retry);
+    const proc = this.proc;
+    if (!proc) {
+      this.onDead();
+      return;
     }
-    const pid = p.pid;
-    if (process.platform === "win32" && typeof pid === "number" && pid > 0) {
-      try {
-        const killer = spawn("taskkill.exe", ["/T", "/F", "/PID", String(pid)], {
-          stdio: "ignore",
-          windowsHide: true,
-        });
-        killer.on("error", () => {
-          try {
-            p.kill("SIGKILL");
-          } catch {
-            // ignore
-          }
-        });
-        killer.unref?.();
-        return;
-      } catch {
-        // fallback below
-      }
-    }
-    try {
-      p.kill("SIGTERM");
-    } catch {
-      // ignore
-    }
-    setTimeout(() => {
-      try {
-        if (p.exitCode === null) p.kill("SIGKILL");
-      } catch {
-        // ignore
-      }
-    }, 1500).unref?.();
+    this.cleanup = terminateProxyProcessTree({
+      proc,
+      isExited: () => this.exited,
+      treeKillConfirmed: this.treeKilled,
+    })
+      .then((result) => {
+        if (this.proc !== proc) return;
+        this.treeKilled = result.treeKilled;
+        if (result.treeKilled && result.exited) {
+          this.proc = null;
+          this.onDead();
+        }
+      })
+      .catch((error: unknown) => {
+        console.warn("[localMcp] process cleanup failed", (error as Error).name);
+      })
+      .finally(() => {
+        delete this.cleanup;
+        if (this.proc !== proc) return;
+        this.retry = setTimeout(() => this.reap(), this.retryMs);
+        this.retry.unref();
+        this.retryMs = Math.min(this.retryMs * 2, 30_000);
+      });
   }
 
   private ensureStarted(): ChildProcess {
     if (this.dead) {
       throw new Error("Local stdio MCP session has terminated; re-initialize required");
     }
-    if (this.proc && this.proc.exitCode === null && !this.proc.killed) {
+    if (this.proc) {
+      if (this.proc.exitCode != null || this.proc.signalCode != null || this.proc.killed) {
+        throw new Error("Local stdio MCP session is closing");
+      }
       return this.proc;
     }
 
@@ -127,6 +129,7 @@ class LocalStdioMcpSession {
       : spawn(command, args, {
           cwd,
           env,
+          detached: process.platform !== "win32",
           stdio: ["pipe", "pipe", "pipe"],
           windowsHide: true,
         });
@@ -207,6 +210,8 @@ class LocalStdioMcpSession {
     // P1-06: Use `close` (after stdout/stderr drain) and bind process lifetime 1:1 with MCP session lifetime!
     proc.on("close", (code, signal) => {
       if (this.procGeneration !== myGen) return;
+      this.exited = true;
+      if (this.dead) this.reap();
       if (lineChunks.length > 0 && lineBytes <= MAX_STDIO_LINE_BYTES) {
         processLineBuffer(Buffer.concat(lineChunks));
         lineChunks = [];
@@ -520,7 +525,8 @@ class LocalStdioMcpSession {
   }
 
   close(): void {
-    this.markDead("Local stdio MCP session closed");
+    if (this.dead) this.reap();
+    else this.markDead("Local stdio MCP session closed");
   }
 }
 
@@ -554,15 +560,11 @@ export class LocalStdioMcpManager {
   }> {
     const key = this.keyOf(input.leaseId, input.routeId);
     let session = this.sessions.get(key);
-    if (session && session.isDead) {
-      this.sessions.delete(key);
-      session = undefined;
-    }
 
     // P1-06: If caller passed an `mcp-session-id` from a dead/restarted process, return HTTP 404
     // (standard MCP Streamable HTTP signal telling client to re-run `initialize`!).
     const incomingSessId = input.mcpSessionId?.trim();
-    if (incomingSessId && (!session || session.sessionId !== incomingSessId)) {
+    if (incomingSessId && (!session || session.isDead || session.sessionId !== incomingSessId)) {
       return {
         ok: false,
         status: 404,
@@ -576,6 +578,13 @@ export class LocalStdioMcpManager {
       };
     }
 
+    if (session?.exitCleanup) {
+      await session.exitCleanup;
+      session = this.sessions.get(key);
+    }
+    if (session?.isDead) {
+      return { ok: false, status: 503, headers: {}, error: "Local stdio MCP cleanup pending" };
+    }
     if (!session) {
       const created = new LocalStdioMcpSession(input.spec, input.fallbackCwd, () => {
         if (this.sessions.get(key) === created) {
@@ -586,33 +595,23 @@ export class LocalStdioMcpManager {
       session = created;
     }
 
-    const res = await session.handleHttpRequest({
+    return session.handleHttpRequest({
       method: input.method,
       ...(input.bodyBuffer !== undefined ? { bodyBuffer: input.bodyBuffer } : {}),
       ...(input.signal ? { signal: input.signal } : {}),
     });
-    if (input.method.toUpperCase() === "DELETE" || session.isDead) {
-      if (this.sessions.get(key) === session) {
-        this.sessions.delete(key);
-      }
-    }
-    return res;
   }
 
   closeLease(leaseId: string): void {
     const prefix = `${leaseId}::`;
     for (const [k, s] of this.sessions.entries()) {
       if (k.startsWith(prefix)) {
-        this.sessions.delete(k);
         s.close();
       }
     }
   }
 
   closeAll(): void {
-    for (const [k, s] of this.sessions.entries()) {
-      this.sessions.delete(k);
-      s.close();
-    }
+    for (const session of this.sessions.values()) session.close();
   }
 }

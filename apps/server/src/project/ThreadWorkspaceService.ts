@@ -22,6 +22,7 @@ import {
   threadHasUnfinishedWork,
 } from "../orchestration-v2/Orchestrator.ts";
 import { userFacingDispatchErrorMessage } from "../orchestration-v2/UserFacingErrors.ts";
+import * as ThreadCommandExecutor from "../orchestration-v2/ThreadCommandExecutor.ts";
 import * as ThreadManagementService from "../orchestration-v2/ThreadManagementService.ts";
 import * as ScheduledTaskService from "../scheduledTasks/ScheduledTaskService.ts";
 import * as ManagedProjectFolders from "./ManagedProjectFolders.ts";
@@ -73,6 +74,37 @@ export class ThreadWorkspaceService extends Context.Service<
   }
 >()("t3/project/ThreadWorkspaceService") {}
 
+// The orchestrator takes this same non-reentrant lock inside each dispatch. Only the
+// fiber holding a workspace transaction may re-enter it, never its forked children.
+const workspaceTopology = Effect.gen(function* () {
+  const executor = yield* ThreadCommandExecutor.ThreadCommandExecutor;
+  const { withDeletionLock } = executor;
+  let owner: number | undefined;
+  const enter: typeof withDeletionLock = (work) =>
+    Effect.withFiber((fiber) => (fiber.id === owner ? work : withDeletionLock(work)));
+  yield* Effect.acquireRelease(
+    Effect.sync(() => Object.assign(executor, { withDeletionLock: enter })),
+    () =>
+      Effect.sync(() => {
+        if (executor.withDeletionLock === enter) Object.assign(executor, { withDeletionLock });
+      }),
+  );
+  const transaction: typeof withDeletionLock = (work) =>
+    withDeletionLock(
+      Effect.acquireUseRelease(
+        Effect.withFiberSucceed((fiber) => {
+          owner = fiber.id;
+        }),
+        () => work,
+        () =>
+          Effect.sync(() => {
+            owner = undefined;
+          }),
+      ),
+    );
+  return transaction;
+});
+
 const make = Effect.gen(function* () {
   const managedFolders = yield* ManagedProjectFolders.ManagedProjectFolders;
   const projects = yield* ProjectService.ProjectService;
@@ -98,10 +130,52 @@ const make = Effect.gen(function* () {
     );
 
   const changes = yield* KeyedLock.make<ThreadId>();
+  const withTopology = yield* workspaceTopology;
   const withWorkspaceChanges = <A, E, R>(ids: Iterable<ThreadId>, effect: Effect.Effect<A, E, R>) =>
     Array.from(new Set(ids))
       .sort()
       .reduceRight((locked, threadId) => changes.withLock(threadId, locked), effect);
+
+  const detach = Effect.fn("ThreadWorkspaceService.detach")(function* (
+    threadId: ThreadId,
+    expectedParentThreadId: ThreadId,
+  ) {
+    const command = {
+      type: "thread.attached-parent.set" as const,
+      commandId: CommandId.make(`workspace-detach:${yield* randomId}`),
+      threadId,
+      expectedParentThreadId,
+      parentThreadId: null,
+    };
+    const read = (id: ThreadId) =>
+      threads.getThreadShell(id).pipe(Effect.mapError(fail("Could not read the thread.")));
+    const parent = yield* read(command.expectedParentThreadId);
+    const child = yield* read(command.threadId);
+    if (
+      !child ||
+      child.deletedAt !== null ||
+      child.attachedParentThreadId !== command.expectedParentThreadId
+    )
+      return;
+    if (parent && parent.deletedAt === null && parent.projectId === child.projectId) return;
+    yield* threads
+      .dispatch(command)
+      .pipe(Effect.mapError(fail("Could not update the thread's parent.")));
+  });
+
+  const reconcileAttachments = Effect.fn("ThreadWorkspaceService.reconcileAttachments")(function* (
+    moved: ReadonlySet<ThreadId>,
+  ) {
+    // A retry may already be at the destination. Its children can still be in any previous project.
+    const snapshot = yield* threads
+      .getShellSnapshot()
+      .pipe(Effect.mapError(fail("Could not read the project's threads.")));
+    for (const shell of [...snapshot.threads, ...snapshot.archivedThreads]) {
+      const parentId = shell.attachedParentThreadId;
+      if (parentId && (moved.has(shell.id) || moved.has(parentId)))
+        yield* detach(shell.id, parentId);
+    }
+  });
 
   const promote: ThreadWorkspaceService["Service"]["promote"] = Effect.fn(
     "ThreadWorkspaceService.promote",
@@ -197,8 +271,9 @@ const make = Effect.gen(function* () {
               Effect.uninterruptible,
             );
         }
+        yield* reconcileAttachments(new Set([thread.id, ...moveSet.keys()]));
         return { projectId };
-      }),
+      }).pipe(withTopology),
     );
   });
 
@@ -414,7 +489,7 @@ const make = Effect.gen(function* () {
         );
     }
     const commandId = CommandId.make(`thread-workspace-move:${yield* randomId}`);
-    yield* Effect.uninterruptible(
+    yield* withTopology(
       Effect.gen(function* () {
         yield* threads
           .dispatch({
@@ -427,8 +502,12 @@ const make = Effect.gen(function* () {
             expectedWorktreePath: thread.worktreePath,
           })
           .pipe(Effect.mapError(workspaceFailure("Could not change the thread's workspace.")));
-        if (thread.projectId !== projectId) yield* scheduledTasks.invalidateThreadBindings;
-      }),
+        if (thread.projectId !== projectId) {
+          yield* scheduledTasks.invalidateThreadBindings;
+        }
+        if (target.type === "project" || target.type === "scratch")
+          yield* reconcileAttachments(new Set([threadId]));
+      }).pipe(Effect.uninterruptible),
     );
     return { projectId, cwd: worktreePath ?? project.workspaceRoot };
   });
@@ -452,4 +531,6 @@ const make = Effect.gen(function* () {
   return ThreadWorkspaceService.of({ promote, moveWorkspace });
 });
 
-export const layer = Layer.effect(ThreadWorkspaceService, make);
+export const layer = Layer.effect(ThreadWorkspaceService, make).pipe(
+  Layer.provide(ThreadCommandExecutor.layer),
+);

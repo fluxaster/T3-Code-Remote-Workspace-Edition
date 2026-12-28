@@ -1,3 +1,4 @@
+import { buildAgyRuntimeProfile } from "./agyRuntimeProfile.ts";
 import { spawn, type ChildProcess } from "node:child_process";
 import * as crypto from "node:crypto";
 import * as fs from "node:fs";
@@ -13,6 +14,10 @@ import {
   getAccountAuthEpoch,
   getAccountCancelEpoch,
   isAccountLoginActive,
+  isValidAgyCredentialPayload,
+  AGY_UNIFIED_MARKER,
+  agyTokenPriority,
+  resolveActiveAgyCredential,
   isValidClaudeSetupToken,
   maskSecretToken,
   redactSecrets,
@@ -64,7 +69,7 @@ interface InternalLoginJob extends HeadlessLoginJob {
   stderrRemainder: string;
   /** True when spawned via wide PTY bridge (`claude setup-token`) requiring `\r` for Enter */
   usesPty: boolean;
-  /** Ephemeral isolated config dir used by `claude setup-token` so it never pollutes authDir */
+  /** Isolated login output, published only after validation under the account lock. */
   ephemeralConfigDir?: string;
   timedOut: boolean;
   finalizing: boolean;
@@ -618,6 +623,149 @@ function killJobProcessTree(job: InternalLoginJob, sig: NodeJS.Signals): void {
   }
 }
 
+/** Publish a verified login under the account lock. Roll back only paths mutated by this job. */
+function publishLoginFiles(
+  targetAuthDir: string,
+  stagedBuffers: ReadonlyMap<string, Buffer>,
+  remove: readonly string[],
+  verify: () => void,
+): void {
+  fs.mkdirSync(targetAuthDir, { recursive: true, mode: 0o700 });
+  const backupTargets = new Set([...stagedBuffers.keys(), ...remove]);
+  const originalBackups = new Map<string, Buffer | null>();
+  // P1-R5-02 + P1-R6-02: ONLY explicit ENOENT may be recorded as null (absent); symlinks,
+  // non-regular files, and ANY non-ENOENT lstat/read error abort BEFORE disk mutation!
+  for (const rel of backupTargets) {
+    const dstFile = path.join(targetAuthDir, rel);
+    try {
+      const st = fs.lstatSync(dstFile);
+      if (st.isSymbolicLink() || !st.isFile()) {
+        throw new Error(`Unsafe OAuth credential target: ${rel}`);
+      }
+      originalBackups.set(rel, fs.readFileSync(dstFile));
+    } catch (err) {
+      if ((err as NodeJS.ErrnoException)?.code === "ENOENT") {
+        originalBackups.set(rel, null);
+      } else {
+        throw err;
+      }
+    }
+  }
+
+  const atomicWriteWithCleanup = (dstPath: string, data: Buffer) => {
+    const tmpFile = `${dstPath}.login.${crypto.randomBytes(6).toString("hex")}.tmp`;
+    let ren = false;
+    try {
+      fs.writeFileSync(tmpFile, data, { mode: 0o600, flag: "wx" });
+      fs.renameSync(tmpFile, dstPath);
+      ren = true;
+      try {
+        fs.chmodSync(dstPath, 0o600);
+      } catch {
+        // ignore on Windows
+      }
+    } finally {
+      if (!ren) {
+        try {
+          if (fs.existsSync(tmpFile)) fs.unlinkSync(tmpFile);
+        } catch {
+          // ignore
+        }
+      }
+    }
+  };
+
+  const unlinkStrictUnlessEnoent = (dstPath: string): boolean => {
+    try {
+      fs.unlinkSync(dstPath);
+      return true;
+    } catch (err) {
+      if ((err as NodeJS.ErrnoException)?.code === "ENOENT") {
+        return false;
+      }
+      throw err;
+    }
+  };
+  const mutated = new Set<string>();
+  try {
+    for (const [rel, data] of stagedBuffers) {
+      atomicWriteWithCleanup(path.join(targetAuthDir, rel), data);
+      mutated.add(rel);
+    }
+    for (const rel of remove) {
+      if (
+        !stagedBuffers.has(rel) &&
+        originalBackups.get(rel) !== null &&
+        unlinkStrictUnlessEnoent(path.join(targetAuthDir, rel))
+      )
+        mutated.add(rel);
+    }
+    verify();
+  } catch (error) {
+    const failures: unknown[] = [error];
+    for (const rel of [...mutated].reverse()) {
+      const original = originalBackups.get(rel)!;
+      const file = path.join(targetAuthDir, rel);
+      try {
+        if (original === null) unlinkStrictUnlessEnoent(file);
+        else atomicWriteWithCleanup(file, original);
+      } catch (rollbackError) {
+        failures.push(rollbackError);
+      }
+    }
+    if (failures.length > 1)
+      throw new AggregateError(failures, "OAuth publication and rollback failed");
+    throw error;
+  }
+}
+
+function agyLoginVersion(dir: string): string | null {
+  const active = resolveActiveAgyCredential(dir);
+  if (!active) return null;
+  return JSON.stringify([
+    active.srcTokenPath,
+    active.hasSourceUnifiedMarker,
+    crypto.createHash("sha256").update(fs.readFileSync(active.srcTokenPath)).digest("hex"),
+  ]);
+}
+
+function publishAgyLogin(staging: string, target: string): void {
+  const active = resolveActiveAgyCredential(staging);
+  const invalid =
+    "Agy login exited successfully but no valid OAuth credential was found in the account directory.";
+  if (!active) throw new Error(invalid);
+  const token = fs.readFileSync(active.srcTokenPath);
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(token.toString("utf8"));
+  } catch (error) {
+    if (error instanceof SyntaxError) throw new Error(invalid);
+    throw error;
+  }
+  if (!isValidAgyCredentialPayload(parsed)) throw new Error(invalid);
+
+  // Use the native ACP directory even when a CLI emits its token at the profile root.
+  const acp = path.join(target, "antigravity-acp");
+  fs.mkdirSync(acp, { recursive: true, mode: 0o700 });
+  if (!fs.lstatSync(acp).isDirectory()) throw new Error("Unsafe Agy login destination");
+  const files = new Map([[active.tokenName, token]]);
+  // Switch the native selector without removing inactive credentials.
+  const useUnified = active.needsShadowUnifiedMarker;
+  const priority = agyTokenPriority(useUnified);
+  const superseded = priority.slice(0, priority.indexOf(active.tokenName));
+  if (useUnified) files.set(AGY_UNIFIED_MARKER, Buffer.alloc(0));
+  else superseded.push(AGY_UNIFIED_MARKER);
+  publishLoginFiles(acp, files, superseded, () => {
+    const selected = resolveActiveAgyCredential(target);
+    if (
+      selected?.srcTokenPath !== path.join(acp, active.tokenName) ||
+      !fs.readFileSync(selected.srcTokenPath).equals(token)
+    ) {
+      throw new Error("Published Agy OAuth identity mismatch");
+    }
+  });
+}
+
 export class EngineLoginManager {
   private readonly jobs = new Map<string, InternalLoginJob>();
   /** Monotonic generation incremented on stopAll() so in-flight starts abort after egress violation (Fixes P0-R2-02!) */
@@ -835,26 +983,24 @@ export class EngineLoginManager {
 
         fs.mkdirSync(input.authDir, { recursive: true, mode: 0o700 });
         const jobId = `login_${crypto.randomBytes(5).toString("hex")}`;
-        const env = buildMinimalLoginEnv(proxyEnv);
+        const agyVersion = input.engine === "agy" ? agyLoginVersion(input.authDir) : null;
+        if (input.engine === "agy")
+          ephemeralConfigDir = fs.mkdtempSync(path.join(os.tmpdir(), "t3-agy-login-"));
+        const env = ephemeralConfigDir
+          ? buildAgyRuntimeProfile(ephemeralConfigDir, proxyEnv)
+          : buildMinimalLoginEnv(proxyEnv);
         const isJsScript = /\.m?js$/i.test(input.executable);
         let cmd = input.executable;
         let args: string[];
         let usesPty = false;
 
         if (input.engine === "agy") {
-          delete env.ALL_PROXY;
-          delete env.all_proxy;
-          env.GEMINI_HOME = input.authDir;
-          env.SSH_CONNECTION = "127.0.0.1 0 127.0.0.1 0";
-          env.AGY_CLI_FORCE_FILE_TOKEN_STORAGE = "1";
-          env.AGY_ACP_FORCE_FILE_STORAGE = "1";
-          env.AGY_CLI_DISABLE_AUTO_UPDATE = "true";
-          env.SSL_CERT_FILE = env.SSL_CERT_FILE || "/etc/ssl/certs/ca-certificates.crt";
+          env.BROWSER = "echo";
           args = [
             "acp",
             "--login",
             "--gemini-dir",
-            input.authDir,
+            env.GEMINI_HOME!,
             "--app-data-dir",
             "antigravity-acp",
           ];
@@ -1106,7 +1252,26 @@ export class EngineLoginManager {
           let finalError = error ? redactSecrets(error) : null;
           let alreadyBumpedEpoch = false;
 
-          if (job.mode === "setup-token") {
+          if (input.engine === "agy" && finalStatus === "completed") {
+            try {
+              await withAccountAuthLock("agy", accountId, () => {
+                if (isCancelledOrInvalid()) {
+                  finalStatus = "cancelled";
+                  return;
+                }
+                if (agyLoginVersion(targetAuthDir) !== agyVersion)
+                  throw new Error("Agy account changed during login");
+                publishAgyLogin(job.ephemeralConfigDir!, targetAuthDir);
+                bumpAccountAuthEpoch("agy", accountId);
+                job.committed = true;
+                alreadyBumpedEpoch = true;
+              });
+            } catch (err) {
+              finalStatus = "failed";
+              finalError = redactSecrets(err instanceof Error ? err.message : String(err));
+              appendSafeStatus(finalError);
+            }
+          } else if (job.mode === "setup-token") {
             const combinedClean =
               setupTokenStdoutAccum + (setupTokenStderrAccum ? `\n${setupTokenStderrAccum}` : "");
             // Immediately drop private accumulators from memory so raw token is never retained!
@@ -1266,63 +1431,6 @@ export class EngineLoginManager {
                   };
                 }
 
-                fs.mkdirSync(targetAuthDir, { recursive: true, mode: 0o700 });
-                const backupTargets = [...filesToCopy, CLAUDE_SETUP_TOKEN_FILE];
-                const originalBackups = new Map<string, Buffer | null>();
-                // P1-R5-02 + P1-R6-02: ONLY explicit ENOENT may be recorded as null (absent); symlinks,
-                // non-regular files, and ANY non-ENOENT lstat/read error abort BEFORE disk mutation!
-                for (const rel of backupTargets) {
-                  const dstFile = path.join(targetAuthDir, rel);
-                  try {
-                    const st = fs.lstatSync(dstFile);
-                    if (st.isSymbolicLink() || !st.isFile()) {
-                      throw new Error(`Unsafe OAuth credential target: ${rel}`);
-                    }
-                    originalBackups.set(rel, fs.readFileSync(dstFile));
-                  } catch (err) {
-                    if ((err as NodeJS.ErrnoException)?.code === "ENOENT") {
-                      originalBackups.set(rel, null);
-                    } else {
-                      throw err;
-                    }
-                  }
-                }
-
-                const atomicWriteWithCleanup = (dstPath: string, data: Buffer) => {
-                  const tmpFile = `${dstPath}.login.${crypto.randomBytes(6).toString("hex")}.tmp`;
-                  let ren = false;
-                  try {
-                    fs.writeFileSync(tmpFile, data, { mode: 0o600, flag: "wx" });
-                    fs.renameSync(tmpFile, dstPath);
-                    ren = true;
-                    try {
-                      fs.chmodSync(dstPath, 0o600);
-                    } catch {
-                      // ignore on Windows
-                    }
-                  } finally {
-                    if (!ren) {
-                      try {
-                        if (fs.existsSync(tmpFile)) fs.unlinkSync(tmpFile);
-                      } catch {
-                        // ignore
-                      }
-                    }
-                  }
-                };
-
-                const unlinkStrictUnlessEnoent = (dstPath: string): boolean => {
-                  try {
-                    fs.unlinkSync(dstPath);
-                    return true;
-                  } catch (err) {
-                    if ((err as NodeJS.ErrnoException)?.code === "ENOENT") {
-                      return false;
-                    }
-                    throw err;
-                  }
-                };
-
                 const extractAccessTokenFromBuf = (buf: Buffer): string => {
                   try {
                     const parsed = JSON.parse(buf.toString("utf8")) as unknown;
@@ -1348,73 +1456,38 @@ export class EngineLoginManager {
                 };
 
                 const expectedAccessToken = [...distinctStagedTokens][0]!;
-                const mutatedRelPaths = new Set<string>();
-                try {
-                  for (const [rel, buf] of stagedBuffers.entries()) {
-                    atomicWriteWithCleanup(path.join(targetAuthDir, rel), buf);
-                    mutatedRelPaths.add(rel);
-                  }
-                  // P1-R5-03 + P1-R6-03: Remove any OTHER historical OAuth credential file based on confirmed
-                  // backup presence (NEVER re-probe with existsSync, and only ignore explicit ENOENT!)
-                  for (const credRel of oauthCredFiles) {
-                    if (!stagedBuffers.has(credRel) && originalBackups.get(credRel) !== null) {
-                      if (unlinkStrictUnlessEnoent(path.join(targetAuthDir, credRel))) {
-                        mutatedRelPaths.add(credRel);
-                      }
+                publishLoginFiles(
+                  targetAuthDir,
+                  stagedBuffers,
+                  [...oauthCredFiles, CLAUDE_SETUP_TOKEN_FILE],
+                  () => {
+                    // P1-R6-03: Verify Host selects the exact newly published OAuth identity (accessToken match!)
+                    const postState = inspectAccountTokenState("claude", targetAuthDir);
+                    if (!postState.authenticated || postState.authMode !== "oauth") {
+                      throw new Error(
+                        "Published Claude OAuth credentials failed post-commit verification",
+                      );
                     }
-                  }
-                  if (originalBackups.get(CLAUDE_SETUP_TOKEN_FILE) !== null) {
-                    if (
-                      unlinkStrictUnlessEnoent(path.join(targetAuthDir, CLAUDE_SETUP_TOKEN_FILE))
-                    ) {
-                      mutatedRelPaths.add(CLAUDE_SETUP_TOKEN_FILE);
-                    }
-                  }
-                  // P1-R6-03: Verify Host selects the exact newly published OAuth identity (accessToken match!)
-                  const postState = inspectAccountTokenState("claude", targetAuthDir);
-                  if (!postState.authenticated || postState.authMode !== "oauth") {
-                    throw new Error(
-                      "Published Claude OAuth credentials failed post-commit verification",
-                    );
-                  }
-                  let activeToken = "";
-                  for (const credRel of oauthCredFiles) {
-                    const p = path.join(targetAuthDir, credRel);
-                    try {
-                      const st = fs.lstatSync(p);
-                      if (!st.isSymbolicLink() && st.isFile()) {
-                        activeToken = extractAccessTokenFromBuf(fs.readFileSync(p));
-                        break;
-                      }
-                    } catch (err) {
-                      if ((err as NodeJS.ErrnoException)?.code !== "ENOENT") throw err;
-                    }
-                  }
-                  if (activeToken !== expectedAccessToken) {
-                    throw new Error("Published Claude OAuth identity mismatch after commit");
-                  }
-                  bumpAccountAuthEpoch("claude", accountId);
-                  return { committed: true as const, error: null as string | null };
-                } catch (pubErr) {
-                  if (mutatedRelPaths.size > 0) {
-                    // P1-R6-02: Only roll back files actually mutated in this transaction!
-                    for (const rel of mutatedRelPaths) {
-                      const origBuf = originalBackups.get(rel) ?? null;
-                      const dstFile = path.join(targetAuthDir, rel);
+                    let activeToken = "";
+                    for (const credRel of oauthCredFiles) {
+                      const p = path.join(targetAuthDir, credRel);
                       try {
-                        if (origBuf !== null) {
-                          atomicWriteWithCleanup(dstFile, origBuf);
-                        } else {
-                          unlinkStrictUnlessEnoent(dstFile);
+                        const st = fs.lstatSync(p);
+                        if (!st.isSymbolicLink() && st.isFile()) {
+                          activeToken = extractAccessTokenFromBuf(fs.readFileSync(p));
+                          break;
                         }
-                      } catch {
-                        // best-effort rollback
+                      } catch (err) {
+                        if ((err as NodeJS.ErrnoException)?.code !== "ENOENT") throw err;
                       }
                     }
-                    bumpAccountAuthEpoch("claude", accountId);
-                  }
-                  throw pubErr;
-                }
+                    if (activeToken !== expectedAccessToken) {
+                      throw new Error("Published Claude OAuth identity mismatch after commit");
+                    }
+                  },
+                );
+                bumpAccountAuthEpoch("claude", accountId);
+                return { committed: true as const, error: null as string | null };
               });
               if (!commitOutcome.committed) {
                 if (commitOutcome.error) {

@@ -1,3 +1,4 @@
+import { buildAgyRuntimeProfile } from "./agyRuntimeProfile.ts";
 import { optionalFields } from "../optionalFields.ts";
 import { spawn, type ChildProcess } from "node:child_process";
 import * as crypto from "node:crypto";
@@ -10,7 +11,7 @@ import {
   commitUpdatedAuthSnapshot,
   getAccountAuthEpoch,
   isAccountLoginActive,
-  isValidAgyCredentialPayload,
+  parseAgyCredential,
   maskSecretToken,
   onAccountAuthEpochBumped,
   prepareAuthSnapshotSync,
@@ -18,7 +19,7 @@ import {
   redactSecrets,
   resolveActiveAgyCredential,
   withAccountAuthCliGate,
-  withAccountAuthLock,
+  prepareAgyCliSnapshot,
   type AuthSyncSnapshot,
 } from "./accountAuthSync.ts";
 
@@ -259,30 +260,8 @@ function computeSemanticTokenFingerprint(engine: AgentEngineKind, authDir: strin
       string,
       unknown
     >;
-    const containers: Array<Record<string, unknown>> = [parsed];
-    for (const k of ["token", "tokens", "oauth", "credentials"] as const) {
-      const v = parsed[k];
-      if (v && typeof v === "object" && !Array.isArray(v))
-        containers.push(v as Record<string, unknown>);
-    }
-    const parts: unknown[] = [];
-    for (const c of containers) {
-      parts.push(
-        typeof c.access_token === "string"
-          ? c.access_token.trim()
-          : typeof c.accessToken === "string"
-            ? c.accessToken.trim()
-            : "",
-        typeof c.refresh_token === "string"
-          ? c.refresh_token.trim()
-          : typeof c.refreshToken === "string"
-            ? c.refreshToken.trim()
-            : "",
-        normalizeEpochMs(
-          c.expiry ?? c.expires_at ?? c.expiresAt ?? c.expiry_date ?? c.expiryDate,
-        ) ?? 0,
-      );
-    }
+    const { access, refresh, id, expiresAt } = parseAgyCredential(parsed);
+    const parts = [access, refresh, id, expiresAt];
     return crypto.createHash("sha256").update(JSON.stringify(parts)).digest("hex");
   } catch {
     return "err";
@@ -529,34 +508,12 @@ export function inspectAccountTokenState(
       string,
       unknown
     >;
-    const containers: Array<Record<string, unknown>> = [parsed];
-    for (const k of ["token", "tokens", "oauth", "credentials"] as const) {
-      const v = parsed[k];
-      if (v && typeof v === "object" && !Array.isArray(v)) {
-        containers.push(v as Record<string, unknown>);
-      }
-    }
-    let hasRefresh = false;
-    let expMs: number | null = null;
-    for (const c of containers) {
-      if (
-        (typeof c.refresh_token === "string" && c.refresh_token.trim()) ||
-        (typeof c.refreshToken === "string" && c.refreshToken.trim())
-      ) {
-        hasRefresh = true;
-      }
-      if (expMs === null) {
-        expMs =
-          normalizeEpochMs(
-            c.expiry ?? c.expires_at ?? c.expiresAt ?? c.expiry_date ?? c.expiryDate,
-          ) ?? parseJwtExpMs(c.access_token ?? c.accessToken ?? c.id_token ?? c.idToken);
-      }
-    }
+    const { valid, refresh, expiresAt: expMs } = parseAgyCredential(parsed);
     return {
       engine,
       authMode: "oauth",
-      authenticated: isValidAgyCredentialPayload(parsed),
-      hasRefreshToken: hasRefresh,
+      authenticated: valid,
+      hasRefreshToken: Boolean(refresh),
       expiresAt: expMs ? new Date(expMs).toISOString() : null,
       expiresAtMs: expMs,
       lastRefreshedAt: st.mtime.toISOString(),
@@ -1504,6 +1461,7 @@ export class OAuthRefreshManager {
       const commitRes = await commitUpdatedAuthSnapshot(authSnapshot, {
         signal: ctx.signal,
         requireAuthIdentityUnchanged: true,
+        onlyIdentityCredentials: true,
       });
       return this.evaluatePostCommitOutcome(input, commitRes, beforeSemanticFp);
     } catch (err) {
@@ -1746,6 +1704,7 @@ export class OAuthRefreshManager {
       const commitRes = await commitUpdatedAuthSnapshot(authSnapshot, {
         signal: ctx.signal,
         requireAuthIdentityUnchanged: true,
+        onlyIdentityCredentials: true,
       });
       return this.evaluatePostCommitOutcome(input, commitRes, beforeSemanticFp);
     } catch (err) {
@@ -1794,39 +1753,17 @@ export class OAuthRefreshManager {
 
     let tmpDir: string | null = null;
     let proc: ChildProcess | null = null;
-    let srcTokenSha256 = "";
-    let shadowCliTokenPath = "";
     let exitCode: number | null = null;
 
     try {
       tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "t3-agy-ref-"));
       const shadowGeminiDir = path.join(tmpDir, ".gemini");
-      const shadowCliDir = path.join(shadowGeminiDir, "antigravity-cli");
-      shadowCliTokenPath = path.join(shadowCliDir, activeToken.tokenName);
-      fs.mkdirSync(shadowCliDir, { recursive: true, mode: 0o700 });
-      const srcBuf = fs.readFileSync(activeToken.srcTokenPath);
-      srcTokenSha256 = crypto.createHash("sha256").update(srcBuf).digest("hex");
-      fs.writeFileSync(shadowCliTokenPath, srcBuf, { mode: 0o600 });
-      try {
-        fs.chmodSync(shadowCliTokenPath, 0o600);
-      } catch {
-        // best-effort on Windows
-      }
-      if (activeToken.needsShadowUnifiedMarker) {
-        fs.writeFileSync(path.join(shadowCliDir, "antigravity-oauth-token-unified-session"), "", {
-          mode: 0o600,
-        });
-      }
-      const instIdSrc = path.join(input.authDir, "installation_id");
-      if (isRegularNonSymlinkFile(instIdSrc)) {
-        try {
-          if (fs.statSync(instIdSrc).size <= 256) {
-            fs.copyFileSync(instIdSrc, path.join(shadowGeminiDir, "installation_id"));
-          }
-        } catch {
-          // best-effort
-        }
-      }
+      const authSnapshot = prepareAgyCliSnapshot(
+        input.accountId,
+        input.authDir,
+        shadowGeminiDir,
+        activeToken,
+      );
 
       if (this.isRunCancelled("agy", input.accountId, ctx)) {
         const after = inspectAccountTokenState("agy", input.authDir);
@@ -1843,16 +1780,7 @@ export class OAuthRefreshManager {
       }
 
       const spec = resolveBinSpawn(input.executable, "agy");
-      const env = buildRefreshEnv(proxyEnv);
-      delete env.ALL_PROXY;
-      delete env.all_proxy;
-      env.HOME = tmpDir;
-      env.USERPROFILE = tmpDir;
-      env.SSH_CONNECTION = "127.0.0.1 0 127.0.0.1 0";
-      env.AGY_CLI_FORCE_FILE_TOKEN_STORAGE = "1";
-      env.AGY_ACP_FORCE_FILE_STORAGE = "1";
-      env.AGY_CLI_DISABLE_AUTO_UPDATE = "true";
-      env.SSL_CERT_FILE = env.SSL_CERT_FILE || "/etc/ssl/certs/ca-certificates.crt";
+      const env = buildAgyRuntimeProfile(shadowGeminiDir, proxyEnv, tmpDir, "antigravity-cli");
 
       let succeeded = false;
       let errMsg = "";
@@ -1945,102 +1873,12 @@ export class OAuthRefreshManager {
           expiresAt: after.expiresAt,
         };
       }
-
-      // Single-file strict CAS commit back to `activeToken.srcTokenPath` (distinguish invalid candidate vs unchanged!)
-      let nextBuf: Buffer | null = null;
-      let candidateInvalid = false;
-      try {
-        const st = fs.lstatSync(shadowCliTokenPath);
-        if (!st.isSymbolicLink() && st.isFile() && st.size >= 16 && st.size <= 512 * 1024) {
-          const candBuf = fs.readFileSync(shadowCliTokenPath);
-          const candHash = crypto.createHash("sha256").update(candBuf).digest("hex");
-          if (candHash !== srcTokenSha256) {
-            const parsed = JSON.parse(candBuf.toString("utf8")) as unknown;
-            if (isValidAgyCredentialPayload(parsed)) {
-              nextBuf = candBuf;
-            } else {
-              candidateInvalid = true;
-            }
-          }
-        } else {
-          candidateInvalid = true;
-        }
-      } catch {
-        candidateInvalid = true;
-      }
-
-      if (candidateInvalid) {
-        const after = inspectAccountTokenState("agy", input.authDir);
-        return {
-          engine: "agy",
-          accountId: input.accountId,
-          trigger: input.trigger,
-          status: "failed",
-          at: new Date().toISOString(),
-          detail:
-            "Antigravity CLI produced malformed credential file; preserved source credentials",
-          updatedAuthFiles: [],
-          expiresAt: after.expiresAt,
-        };
-      }
-
-      let writeErr = "";
-      const commitOutcome = await withAccountAuthLock("agy", input.accountId, () => {
-        if (this.isRunCancelled("agy", input.accountId, ctx)) {
-          return "aborted" as const;
-        }
-        const curActive = resolveActiveAgyCredential(input.authDir);
-        if (
-          !curActive ||
-          curActive.srcTokenPath !== activeToken.srcTokenPath ||
-          curActive.hasSourceUnifiedMarker !== activeToken.hasSourceUnifiedMarker
-        ) {
-          return "conflict" as const;
-        }
-        if (!isRegularNonSymlinkFile(activeToken.srcTokenPath)) return "conflict" as const;
-        const curHash = crypto
-          .createHash("sha256")
-          .update(fs.readFileSync(activeToken.srcTokenPath))
-          .digest("hex");
-        if (curHash !== srcTokenSha256) return "conflict" as const;
-        if (!nextBuf) return "fresh" as const;
-
-        const tmpPath = `${activeToken.srcTokenPath}.sync.${crypto.randomBytes(6).toString("hex")}.tmp`;
-        let renamed = false;
-        try {
-          fs.writeFileSync(tmpPath, nextBuf, { mode: 0o600, flag: "wx" });
-          fs.renameSync(tmpPath, activeToken.srcTokenPath);
-          renamed = true;
-          try {
-            fs.chmodSync(activeToken.srcTokenPath, 0o600);
-          } catch {
-            // best-effort on Windows
-          }
-        } catch (err) {
-          writeErr = redactSecrets(err instanceof Error ? err.message : String(err));
-          return "write_error" as const;
-        } finally {
-          if (!renamed) {
-            try {
-              if (fs.existsSync(tmpPath)) fs.unlinkSync(tmpPath);
-            } catch {
-              // ignore
-            }
-          }
-        }
-        return "refreshed" as const;
+      const commit = await commitUpdatedAuthSnapshot(authSnapshot, {
+        signal: ctx.signal,
+        requireAuthIdentityUnchanged: true,
+        onlyIdentityCredentials: true,
       });
-
-      return this.evaluatePostCommitOutcome(
-        input,
-        {
-          aborted: commitOutcome === "aborted",
-          authIdentityValid: commitOutcome !== "conflict" && commitOutcome !== "write_error",
-          updatedAuthFiles: commitOutcome === "refreshed" ? [activeToken.tokenName] : [],
-          writeErrors: commitOutcome === "write_error" ? [writeErr || "rename failed"] : [],
-        },
-        beforeSemanticFp,
-      );
+      return this.evaluatePostCommitOutcome(input, commit, beforeSemanticFp);
     } catch (err) {
       const after = inspectAccountTokenState("agy", input.authDir);
       return {

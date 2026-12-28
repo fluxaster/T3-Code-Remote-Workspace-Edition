@@ -20,6 +20,7 @@ export type {
 };
 
 export interface McpTaskSnapshot {
+  processStopConfirmed?: boolean;
   taskId: string;
   status: McpTaskStatus;
   statusMessage?: string;
@@ -41,6 +42,7 @@ export interface McpV2026TaskHandle {
 }
 
 export interface McpV2026GetTaskResult {
+  processStopConfirmed?: boolean;
   resultType: "complete";
   taskId: string;
   status: McpTaskStatus;
@@ -158,13 +160,14 @@ interface TrackedMcpTask {
   lastPolledAtMs: number;
   consecutiveTransientErrors: number;
   firstTransientErrorAtMs: number | undefined;
+  pollPausedAtMs?: number;
   logicalCancelled: boolean;
   processStopConfirmed: boolean | undefined;
   result: McpToolCallResult | null;
   errorPayload: McpTaskErrorPayload | null;
   terminalPublished: boolean;
   pollTimer: NodeJS.Timeout | null;
-  pollInFlight: Promise<McpTaskProtocolError | null> | null;
+  pollInFlight: SharedQuery<McpTaskProtocolError | null> | null;
   cancelInFlight: Promise<McpTaskSnapshot> | null;
   cancelling: boolean;
   /** Deferred fast-completion payload so initial response is always `working` (P1-05). */
@@ -239,6 +242,7 @@ function summarizeCommand(args: Record<string, unknown>): string {
 
 function toV2025SnapshotFromFields(
   rec: {
+    processStopConfirmed?: boolean | undefined;
     taskId: string;
     status: McpTaskStatus;
     statusMessage?: string;
@@ -251,6 +255,9 @@ function toV2025SnapshotFromFields(
   return {
     taskId: rec.taskId,
     status: rec.status,
+    ...(rec.processStopConfirmed !== undefined
+      ? { processStopConfirmed: rec.processStopConfirmed }
+      : {}),
     ...(rec.statusMessage ? { statusMessage: rec.statusMessage } : {}),
     createdAt: new Date(rec.createdAtMs).toISOString(),
     lastUpdatedAt: new Date(rec.lastUpdatedAtMs).toISOString(),
@@ -288,6 +295,47 @@ function isRecoverableSpawnFailure(res: WorkspaceRpcResponse): boolean {
   return !NON_RECOVERABLE_SPAWN_ERROR_CODES.has(res.errorCode);
 }
 
+interface SharedQuery<T> {
+  promise: Promise<T>;
+  ctrl: AbortController;
+  waiters: number;
+}
+
+// A caller owns its wait, not the shared read. Release the underlying request
+// synchronously when the sole remaining waiter cancels, even on immediate retry.
+function joinQuery<T>(entry: SharedQuery<T>, signal?: AbortSignal): Promise<T | null> {
+  entry.waiters++;
+  return new Promise((resolve, reject) => {
+    let done = false;
+    const finish = () => {
+      if (done) return false;
+      done = true;
+      signal?.removeEventListener("abort", cancel);
+      entry.ctrl.signal.removeEventListener("abort", cancel);
+      entry.waiters--;
+      return true;
+    };
+    const cancel = () => {
+      if (!finish()) return;
+      if (!entry.waiters) entry.ctrl.abort();
+      resolve(null);
+    };
+    entry.promise.then(
+      (value) => {
+        if (finish()) resolve(value);
+      },
+      (error) => {
+        if (finish()) reject(error);
+      },
+    );
+    if (signal?.aborted || entry.ctrl.signal.aborted) cancel();
+    else {
+      signal?.addEventListener("abort", cancel, { once: true });
+      entry.ctrl.signal.addEventListener("abort", cancel, { once: true });
+    }
+  });
+}
+
 /**
  * Dual-protocol MCP Tasks controller supporting BOTH:
  * - Claude Code 2.1.323+ v2 runtime (`2026-07-28`, `io.modelcontextprotocol/tasks` extension), AND
@@ -299,14 +347,7 @@ function isRecoverableSpawnFailure(res: WorkspaceRpcResponse): boolean {
 export class McpTaskManager {
   private readonly deps: McpTaskManagerDeps;
   private readonly tasks = new Map<string, TrackedMcpTask>();
-  private readonly rehydrateInFlight = new Map<
-    string,
-    {
-      promise: Promise<TrackedMcpTask | null>;
-      ctrl: AbortController;
-      waiters: number;
-    }
-  >();
+  private readonly rehydrateInFlight = new Map<string, SharedQuery<TrackedMcpTask | null>>();
   private readonly activePollOps = new Map<string, AbortController>();
   private readonly pollIntervalMs: number;
   private readonly nowMs: () => number;
@@ -401,6 +442,7 @@ export class McpTaskManager {
     args: Record<string, unknown>,
     nativeThreadId: string | undefined,
     prefix: string,
+    signal: AbortSignal,
   ): Promise<WorkspaceRpcResponse> {
     const opId = this.nextInternalOpId(prefix);
     const ctrl = new AbortController();
@@ -414,7 +456,7 @@ export class McpTaskManager {
           ...(nativeThreadId ? { nativeThreadId } : {}),
           silentIfApprovalRequired: true,
         },
-        ctrl.signal,
+        AbortSignal.any([ctrl.signal, signal]),
       );
     } finally {
       this.activePollOps.delete(opId);
@@ -426,6 +468,12 @@ export class McpTaskManager {
    * terminal state on the bridge (P1-R5-01), deduplicating status notifications, and always draining waiters.
    */
   private applyAuthoritativeRecord(task: TrackedMcpTask, auth: LeaseMcpTaskRecordLike): void {
+    if (
+      auth.taskId !== task.taskId ||
+      auth.opId !== task.opId ||
+      (this.leaseId && auth.leaseId !== this.leaseId)
+    )
+      return;
     // P1-R5-01: Never allow a late non-terminal snapshot (`working`) to overwrite an already-terminal local task!
     if (isTerminalTaskStatus(task.status) || task.logicalCancelled) {
       if (!isTerminalTaskStatus(auth.status)) {
@@ -435,9 +483,18 @@ export class McpTaskManager {
         return;
       }
       if (isTerminalTaskStatus(task.status)) {
-        this.clearPollTimer(task);
-        this.publishTerminalOnce(task);
-        return;
+        // A late stop receipt enriches cancellation without changing its
+        // original finish time or publishing another terminal notification.
+        const refresh =
+          task.status === "cancelled" &&
+          auth.status === "cancelled" &&
+          auth.lastUpdatedAtMs >= task.lastUpdatedAtMs &&
+          (task.processStopConfirmed !== true || auth.processStopConfirmed === true);
+        if (!refresh) {
+          this.clearPollTimer(task);
+          this.publishTerminalOnce(task);
+          return;
+        }
       }
     }
 
@@ -445,8 +502,8 @@ export class McpTaskManager {
     if (auth.statusMessage !== undefined) task.statusMessage = auth.statusMessage;
     else delete task.statusMessage;
     task.lastUpdatedAtMs = auth.lastUpdatedAtMs;
-    task.finishedAtMs = auth.finishedAtMs;
-    task.logicalCancelled = auth.logicalCancelled;
+    task.finishedAtMs ??= auth.finishedAtMs;
+    task.logicalCancelled = auth.logicalCancelled || auth.status === "cancelled";
     task.processStopConfirmed = auth.processStopConfirmed;
     task.errorPayload = auth.errorPayload;
     if (auth.result) {
@@ -614,6 +671,11 @@ export class McpTaskManager {
 
   private async handleTransientPollError(task: TrackedMcpTask, message: string): Promise<void> {
     const now = this.nowMs();
+    if (task.pollPausedAtMs !== undefined) {
+      if (task.firstTransientErrorAtMs !== undefined)
+        task.firstTransientErrorAtMs += now - task.pollPausedAtMs;
+      delete task.pollPausedAtMs;
+    }
     task.consecutiveTransientErrors += 1;
     if (task.firstTransientErrorAtMs === undefined) {
       task.firstTransientErrorAtMs = now;
@@ -637,12 +699,13 @@ export class McpTaskManager {
   private async fetchTailWithRetry(
     task: TrackedMcpTask,
     statusMeta: Record<string, unknown>,
-  ): Promise<TaskTail> {
+    signal: AbortSignal,
+  ): Promise<TaskTail | undefined> {
     const totalOutputBytes =
       typeof statusMeta.totalOutputBytes === "number" ? statusMeta.totalOutputBytes : 0;
     const maxAttempts = 3;
     for (let attempt = 1; attempt <= maxAttempts; attempt += 1) {
-      if (this.closed || task.cancelling) {
+      if (signal.aborted || this.closed || task.cancelling) {
         return { outputText: "", outputTruncated: false, totalOutputBytes, outputIncomplete: true };
       }
       try {
@@ -650,7 +713,9 @@ export class McpTaskManager {
           { action: "tail", taskId: task.clientTaskId, maxBytes: task.maxOutputBytes },
           task.nativeThreadId,
           "mcptask_tail",
+          signal,
         );
+        if (tailRes.errorCode === "CLIENT_DISCONNECTED") return;
         if (
           tailRes.ok &&
           tailRes.result &&
@@ -668,6 +733,7 @@ export class McpTaskManager {
           };
         }
       } catch {
+        if (signal.aborted) return;
         // retry transient error
       }
       if (attempt < maxAttempts) {
@@ -684,7 +750,12 @@ export class McpTaskManager {
 
   private async refreshWorkingTask(
     task: TrackedMcpTask,
-    opts?: { readonly throwOnTransportError?: boolean },
+    opts?: {
+      throwOnTransportError?: boolean;
+      signal?: AbortSignal | undefined;
+      hydratedStatus?: WorkspaceRpcResponse;
+      fromStore?: boolean;
+    },
   ): Promise<void> {
     if (this.closed || isTerminalTaskStatus(task.status) || task.cancelling) return;
     if (this.tasks.get(task.taskId) !== task) return;
@@ -704,21 +775,24 @@ export class McpTaskManager {
       }
       return;
     }
-    if (task.pollInFlight) {
-      const sharedErr = await task.pollInFlight;
+    if (opts?.signal?.aborted) return;
+    if (task.pollInFlight && !task.pollInFlight.ctrl.signal.aborted) {
+      const sharedErr = await joinQuery(task.pollInFlight, opts?.signal);
       if (opts?.throwOnTransportError && sharedErr) {
         throw sharedErr;
       }
       return;
     }
 
+    const ctrl = new AbortController();
     const run = (async (): Promise<McpTaskProtocolError | null> => {
       task.lastPolledAtMs = this.nowMs();
       try {
         // P1-R3-03 + P1-R3-04 + P1-R5-03: When backed by Host lease store, read Host's authoritative state FIRST!
-        if (this.deps.leaseTaskStore) {
-          const authRec = await this.deps.leaseTaskStore.get(task.taskId);
-          if (this.closed || this.tasks.get(task.taskId) !== task) return null;
+        if (this.deps.leaseTaskStore && !opts?.fromStore) {
+          const authRec = await this.deps.leaseTaskStore.get(task.taskId, ctrl.signal);
+          if (ctrl.signal.aborted || this.closed || this.tasks.get(task.taskId) !== task)
+            return null;
           if (!authRec) {
             if (this.deps.leaseTaskStore.cancel) {
               // Full Host mode: explicit null means Host pruned/evicted this task — terminate local observer immediately!
@@ -736,17 +810,31 @@ export class McpTaskManager {
           }
         }
 
-        const statusRes = await this.runTrackedPollRpc(
-          { action: "status", taskId: task.clientTaskId },
-          task.nativeThreadId,
-          "mcptask_status",
-        );
-        if (this.closed || isTerminalTaskStatus(task.status) || task.cancelling) return null;
+        const statusRes =
+          opts?.hydratedStatus ??
+          (await this.runTrackedPollRpc(
+            { action: "status", taskId: task.clientTaskId },
+            task.nativeThreadId,
+            "mcptask_status",
+            ctrl.signal,
+          ));
+        if (
+          ctrl.signal.aborted ||
+          this.closed ||
+          isTerminalTaskStatus(task.status) ||
+          task.cancelling
+        )
+          return null;
         if (this.tasks.get(task.taskId) !== task) return null;
 
         if (!statusRes.ok) {
           const code = statusRes.errorCode ?? "INTERNAL_ERROR";
           const msg = statusRes.errorMessage ?? `Task status check failed (${code})`;
+          if (code === "CLIENT_DISCONNECTED") {
+            task.pollPausedAtMs ??= this.nowMs();
+            this.scheduleNextPoll(task);
+            return null;
+          }
           if (PERMANENT_RPC_ERROR_CODES.has(code)) {
             const committed = await this.settleTask(
               task,
@@ -762,6 +850,7 @@ export class McpTaskManager {
           return null;
         }
 
+        delete task.pollPausedAtMs;
         task.consecutiveTransientErrors = 0;
         task.firstTransientErrorAtMs = undefined;
 
@@ -805,7 +894,12 @@ export class McpTaskManager {
           return null;
         }
 
-        const tail = await this.fetchTailWithRetry(task, r ?? {});
+        const tail = await this.fetchTailWithRetry(task, r ?? {}, ctrl.signal);
+        if (ctrl.signal.aborted) return null;
+        if (!tail) {
+          this.scheduleNextPoll(task);
+          return null;
+        }
         if (this.closed || isTerminalTaskStatus(task.status) || task.cancelling) return null;
         if (this.tasks.get(task.taskId) !== task) return null;
 
@@ -862,6 +956,7 @@ export class McpTaskManager {
         return null;
       } catch (err: unknown) {
         if (
+          !ctrl.signal.aborted &&
           !this.closed &&
           !isTerminalTaskStatus(task.status) &&
           !task.cancelling &&
@@ -882,13 +977,16 @@ export class McpTaskManager {
           }
         }
         return null;
-      } finally {
-        task.pollInFlight = null;
       }
-    })();
+    })().finally(() => {
+      if (task.pollInFlight?.ctrl === ctrl) {
+        task.pollInFlight = null;
+        if (ctrl.signal.aborted) this.scheduleNextPoll(task);
+      }
+    });
 
-    task.pollInFlight = run;
-    const pollErr = await run;
+    task.pollInFlight = { promise: run, ctrl, waiters: 0 };
+    const pollErr = await joinQuery(task.pollInFlight, opts?.signal);
     if (opts?.throwOnTransportError && pollErr) {
       throw pollErr;
     }
@@ -933,8 +1031,10 @@ export class McpTaskManager {
   ): Promise<TrackedMcpTask | null> {
     if (this.closed || signal?.aborted) return null;
     const existing = this.tasks.get(taskId);
-    if (existing) return existing;
-    if (!CLIENT_TASK_ID_RE.test(taskId)) return null;
+    // Reuse the abortable, shared Host read for both tasks/get and tasks/result.
+    const pendingStop = existing?.status === "cancelled" && existing.processStopConfirmed !== true;
+    if (existing && (!pendingStop || !this.deps.leaseTaskStore)) return existing;
+    if (!existing && !CLIENT_TASK_ID_RE.test(taskId)) return null;
 
     // P1-R4-04 + P2-R5-01: Decouple shared rehydration via ref-counted controller and skip aborted entries.
     let entry = this.rehydrateInFlight.get(taskId);
@@ -951,7 +1051,8 @@ export class McpTaskManager {
 
           if (this.deps.leaseTaskStore) {
             const leaseRec = await this.deps.leaseTaskStore.get(taskId, ctrl.signal);
-            if (!leaseRec || this.closed || ctrl.signal.aborted) return null;
+            if (!leaseRec || leaseRec.taskId !== taskId || this.closed || ctrl.signal.aborted)
+              return null;
             if (this.leaseId && leaseRec.leaseId !== this.leaseId) return null;
             const already = this.tasks.get(taskId);
             if (already) {
@@ -962,7 +1063,7 @@ export class McpTaskManager {
             this.tasks.set(taskId, hydrated);
             if (!isTerminalTaskStatus(hydrated.status) && !hydrated.logicalCancelled) {
               if (!this.deps.leaseTaskStore.cancel) {
-                await this.refreshWorkingTask(hydrated);
+                await this.refreshWorkingTask(hydrated, { signal: ctrl.signal, fromStore: true });
               }
             }
             return this.closed ? null : (this.tasks.get(taskId) ?? null);
@@ -972,6 +1073,7 @@ export class McpTaskManager {
             { action: "status", taskId },
             undefined,
             "mcptask_rehydrate",
+            ctrl.signal,
           );
           if (
             this.closed ||
@@ -1022,7 +1124,10 @@ export class McpTaskManager {
             waiters: new Set(),
           };
           this.tasks.set(taskId, rehydrated);
-          await this.refreshWorkingTask(rehydrated);
+          await this.refreshWorkingTask(rehydrated, {
+            signal: ctrl.signal,
+            hydratedStatus: statusRes,
+          });
           return this.closed ? null : (this.tasks.get(taskId) ?? null);
         } catch (err: unknown) {
           if (this.closed || ctrl.signal.aborted) return null;
@@ -1035,64 +1140,11 @@ export class McpTaskManager {
           }
         }
       })();
-      // Prevent unhandled rejection when all callers abort before the underlying promise rejects.
-      promise.catch(() => {});
       entry = { promise, ctrl, waiters: 0 };
       this.rehydrateInFlight.set(taskId, entry);
     }
 
-    const activeEntry = entry;
-    activeEntry.waiters += 1;
-    let released = false;
-    const releaseWaiter = () => {
-      if (released) return;
-      released = true;
-      activeEntry.waiters = Math.max(0, activeEntry.waiters - 1);
-      if (activeEntry.waiters === 0) {
-        // P2-R5-01: Synchronously evict entry by identity BEFORE aborting so immediate retries start fresh!
-        if (this.rehydrateInFlight.get(taskId) === activeEntry) {
-          this.rehydrateInFlight.delete(taskId);
-        }
-        activeEntry.ctrl.abort(new Error("All rehydration waiters cancelled"));
-      }
-    };
-
-    if (!signal) {
-      try {
-        return await activeEntry.promise;
-      } finally {
-        releaseWaiter();
-      }
-    }
-
-    return new Promise<TrackedMcpTask | null>((resolve, reject) => {
-      if (signal.aborted || this.closed) {
-        releaseWaiter();
-        resolve(null);
-        return;
-      }
-      const onAbort = () => {
-        releaseWaiter();
-        resolve(null);
-      };
-      signal.addEventListener("abort", onAbort, { once: true });
-      activeEntry.promise.then(
-        (task) => {
-          signal.removeEventListener("abort", onAbort);
-          releaseWaiter();
-          resolve(signal.aborted ? null : task);
-        },
-        (err: unknown) => {
-          signal.removeEventListener("abort", onAbort);
-          releaseWaiter();
-          if (signal.aborted) {
-            resolve(null);
-          } else {
-            reject(err);
-          }
-        },
-      );
-    });
+    return joinQuery(entry, signal);
   }
 
   /**
@@ -1409,23 +1461,28 @@ export class McpTaskManager {
     v2026: McpV2026GetTaskResult;
   } | null> {
     this.pruneExpired();
+    const cached = this.tasks.has(taskId);
     const task = await this.getOrRehydrateTask(taskId, signal);
     if (!task) return null;
     if (
+      cached &&
       !isTerminalTaskStatus(task.status) &&
       !task.cancelling &&
       (task.pendingFastResult !== null ||
         this.deps.leaseTaskStore !== undefined ||
         this.nowMs() - task.lastPolledAtMs >= 400)
     ) {
-      await this.refreshWorkingTask(task, { throwOnTransportError: true });
-      if (this.tasks.get(taskId) !== task) return null;
+      await this.refreshWorkingTask(task, { throwOnTransportError: true, signal });
+      if (signal?.aborted || this.tasks.get(taskId) !== task) return null;
     }
     const snap = toV2025SnapshotFromFields(task, this.pollIntervalMs);
     const v2026: McpV2026GetTaskResult = {
       resultType: "complete",
       taskId: snap.taskId,
       status: snap.status,
+      ...(snap.processStopConfirmed !== undefined
+        ? { processStopConfirmed: snap.processStopConfirmed }
+        : {}),
       ...(snap.statusMessage ? { statusMessage: snap.statusMessage } : {}),
       createdAt: snap.createdAt,
       lastUpdatedAt: snap.lastUpdatedAt,
@@ -1470,6 +1527,7 @@ export class McpTaskManager {
 
   async getTaskResult(taskId: string, signal: AbortSignal): Promise<McpToolCallResult | null> {
     this.pruneExpired();
+    const cached = this.tasks.has(taskId);
     const task = await this.getOrRehydrateTask(taskId, signal);
     if (!task) return null;
     if (task.result && isTerminalTaskStatus(task.status)) return task.result;
@@ -1478,7 +1536,7 @@ export class McpTaskManager {
       throw new Error("tasks/result request cancelled");
     }
 
-    await this.refreshWorkingTask(task, { throwOnTransportError: true });
+    if (cached) await this.refreshWorkingTask(task, { throwOnTransportError: true, signal });
     if (this.tasks.get(taskId) !== task) return null;
     if (task.result && isTerminalTaskStatus(task.status)) return task.result;
     if (signal.aborted || this.closed) {
@@ -1567,7 +1625,7 @@ export class McpTaskManager {
     const cancelPromise = (async (): Promise<McpTaskSnapshot> => {
       try {
         if (task.pollInFlight) {
-          await task.pollInFlight.catch(() => undefined);
+          await task.pollInFlight.promise.catch(() => undefined);
         }
         if (isTerminalTaskStatus(task.status)) {
           throw new McpTaskProtocolError(
@@ -1665,6 +1723,7 @@ export class McpTaskManager {
     }
     this.rehydrateInFlight.clear();
     for (const task of this.tasks.values()) {
+      task.pollInFlight?.ctrl.abort();
       this.clearPollTimer(task);
       const waiters = [...task.waiters];
       task.waiters.clear();

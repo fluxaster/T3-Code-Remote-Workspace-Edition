@@ -9,12 +9,16 @@ import type {
   UsageLimitSourceSnapshots,
 } from "@t3tools/contracts";
 import { collectProviderUsageLimits, hasProviderUsageLimits } from "@t3tools/shared/usageLimits";
-import { useState } from "react";
+import { useState, useSyncExternalStore } from "react";
+import { usageLimitsClock } from "@t3tools/client-runtime/clock";
+
 import { useStableCallback } from "../../hooks/useStableCallback";
 import { appAtomRegistry } from "../../rpc/atomRegistry";
 import { serverEnvironment } from "../../state/server";
 import { toastManager } from "../ui/toast";
 import { usageLimitsBannerItem } from "./ComposerUsageLimits";
+
+const inactiveClock = () => () => {};
 
 const noLiveProvidersAtom = Atom.make<ReadonlyArray<ServerProvider> | null>(null);
 
@@ -63,13 +67,18 @@ export function useUsageLimitsPanel(input: {
     useAtomValue(
       activePanel !== null && liveProvidersAtom !== null ? liveProvidersAtom : noLiveProvidersAtom,
     ) ?? providers;
+  const clockNow = useSyncExternalStore(
+    activePanel ? usageLimitsClock.subscribe : inactiveClock,
+    usageLimitsClock.getSnapshot,
+    usageLimitsClock.getSnapshot,
+  );
   const report =
     activePanel !== null && providerInstanceId !== null
       ? collectProviderUsageLimits(
           providerInstanceId,
           liveProviders,
           sources,
-          activePanel.now,
+          Math.max(activePanel.now, clockNow),
           model,
         )
       : null;
@@ -97,6 +106,7 @@ export function useUsageLimitsPanel(input: {
         ? collectProviderUsageLimits(providerInstanceId, live, sources, now, model)
         : null;
     if (nextReport && panelKey !== null) {
+      usageLimitsClock.refresh();
       setPanel({ key: panelKey, threadKey, now });
       return true;
     }

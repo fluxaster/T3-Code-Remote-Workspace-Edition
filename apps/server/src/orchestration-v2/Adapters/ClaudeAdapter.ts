@@ -5726,6 +5726,7 @@ interface ActiveClaudeTurnContext {
   // Loaded at turn start; a catalog refresh applies from the next turn.
   readonly modelCatalog: ClaudeModelCatalog;
   readonly autoCompactWindow: string;
+  readonly hasConfirmedRemoteWindow: boolean;
   readonly canPrepareCompaction: Deferred.Deferred<boolean>;
   nativeThreadId: string;
   readonly nativeTurnId: string;
@@ -7619,7 +7620,7 @@ export const makeClaudeAdapter = Effect.fn("makeClaudeAdapter")(function* (
           // arrives after generation, so it leaves the cache expiry unknown.
           if (requestStarted && context.streamUsage !== null) context.streamUsage.requestedAt = now;
           const maxTokens = claudeContextWindow(context.input.modelSelection, context.modelCatalog);
-          const tokenUsage =
+          const baseTokenUsage =
             typeof usage === "number"
               ? {
                   usedTokens: usage,
@@ -7634,6 +7635,10 @@ export const makeClaudeAdapter = Effect.fn("makeClaudeAdapter")(function* (
                   context.autoCompactWindow,
                   context.streamUsage?.requestedAt,
                 );
+          const tokenUsage =
+            context.hasConfirmedRemoteWindow && baseTokenUsage.autoCompactThreshold !== undefined
+              ? { ...baseTokenUsage, thresholdFromRemoteWindow: true as const }
+              : baseTokenUsage;
           if ("inputTokens" in tokenUsage) {
             if (tokenUsage.inputTokens <= 0) return;
             context.compactionTokens = undefined;
@@ -16283,6 +16288,9 @@ export const makeClaudeAdapter = Effect.fn("makeClaudeAdapter")(function* (
               modelCatalog: turnCatalog,
               get autoCompactWindow() {
                 return querySession.effectiveAutoCompactWindow ?? autoCompactWindow;
+              },
+              get hasConfirmedRemoteWindow() {
+                return querySession.effectiveAutoCompactWindow !== undefined;
               },
               canPrepareCompaction: yield* Deferred.make<boolean>(),
               queryPolicy: querySession.queryPolicy,

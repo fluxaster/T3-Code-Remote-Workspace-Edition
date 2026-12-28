@@ -352,6 +352,7 @@ export const OrchestrationV2ProviderTurnTokenUsage = Schema.Struct({
   promptCacheTtlMs: Schema.optional(PositiveInt),
   autoCompactThreshold: Schema.optional(PositiveInt),
   autoCompactThresholdEstimated: Schema.optional(Schema.Literal(true)),
+  thresholdFromRemoteWindow: Schema.optional(Schema.Literal(true)),
   promptCacheExpiresAt: Schema.optional(Schema.String),
   updatedAt: Schema.String,
 });

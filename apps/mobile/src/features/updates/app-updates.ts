@@ -488,28 +488,12 @@ function isAppUpdateUnavailableError(error: unknown): boolean {
   return typeof code === "string" && UPDATE_CHECK_UNAVAILABLE_ERROR_CODES.has(code);
 }
 
-const FOREGROUND_APP_UPDATE_RECHECK_AFTER_MS = 15 * 60 * 1000;
-
-function shouldRecheckAppUpdateOnForeground(
-  backgroundedAtMs: number | null,
-  activeAtMs: number,
-  pendingInstall: boolean,
-): boolean {
-  if (pendingInstall) return false;
-  return (
-    backgroundedAtMs !== null &&
-    activeAtMs - backgroundedAtMs >= FOREGROUND_APP_UPDATE_RECHECK_AFTER_MS
-  );
-}
-
 /**
- * App-lifetime update checks: one at launch, then again when the app returns
- * from a long stay in the background.
+ * Automatic mobile OTA update checks are disabled in T3 Code Remote Workspace Edition.
  */
 export function installAppUpdateChecks(
   _client: AppUpdateClient = Updates,
   _deferral: AppUpdateDeferral = appUpdateDeferral,
 ): () => void {
-  // Automatic mobile OTA update checks are disabled in T3 Code Remote Workspace Edition.
   return () => undefined;
 }

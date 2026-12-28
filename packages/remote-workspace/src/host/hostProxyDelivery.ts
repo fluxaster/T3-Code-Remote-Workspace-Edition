@@ -26,7 +26,7 @@ export interface DeliveryHost {
     opts?: { suppressContextUpdate?: boolean },
   ): void;
   observeClaudeStdoutLine(lease: ActiveLease, line: string): void;
-  observeAgyStdoutLine(lease: ActiveLease, line: string): void;
+  observeAgyStdoutLine(lease: ActiveLease, line: string): string | null;
 }
 
 /** Use one sequence space from process creation through the terminal ACK.
@@ -41,7 +41,7 @@ export class HostProxyDelivery {
   constructor(
     private readonly host: DeliveryHost,
     private readonly leaseId: string,
-    private readonly destroy: (lease: ActiveLease) => void,
+    private readonly destroy: (lease: ActiveLease, flushStatus?: "interrupted" | "error") => void,
   ) {}
 
   checkOpening(): void {
@@ -90,32 +90,50 @@ export class HostProxyDelivery {
     if (this.ended) return;
     const lease = this.host.leasesById.get(this.leaseId);
     if (this.activated && (!lease || lease.destroyed)) return;
+    let normalizedPayload = payload;
+    let agyObserved = false;
+    if (lease && payload.type === "agy.stdio.out" && payload.stream === "stdout") {
+      const translated = this.host.observeAgyStdoutLine(lease, payload.line);
+      if (translated === null) return;
+      agyObserved = true;
+      if (translated !== payload.line) {
+        normalizedPayload = { ...payload, line: translated };
+      }
+    }
     const frame: ProxyReplayFrame = {
-      ...payload,
+      ...normalizedPayload,
       seq: this.buffer.allocateSeq(),
       leaseId: this.leaseId,
       leaseGeneration: lease?.leaseGeneration ?? 1,
     };
     if ("reason" in frame) this.ended = true;
     this.buffer.push(frame);
-    if (lease && this.activated) this.deliver(lease, frame);
+    if (lease && this.activated) this.deliver(lease, frame, agyObserved);
   }
 
-  private deliver(lease: ActiveLease, frame: ProxyReplayFrame): void {
+  private deliver(lease: ActiveLease, frame: ProxyReplayFrame, agyObserved = false): void {
     lease.lastActivityMs = Date.now();
     if (frame.type === "codex.rpc.notify") {
       this.host.observeCodexNotification(lease, frame.method, frame.params);
     } else if (frame.type === "claude.stdio.out" && frame.stream === "stdout") {
       this.host.observeClaudeStdoutLine(lease, frame.line);
-    } else if (frame.type === "agy.stdio.out" && frame.stream === "stdout") {
-      this.host.observeAgyStdoutLine(lease, frame.line);
+    } else if (frame.type === "agy.stdio.out" && frame.stream === "stdout" && !agyObserved) {
+      const translated = this.host.observeAgyStdoutLine(lease, frame.line);
+      if (translated === null) return;
+      if (translated !== frame.line) frame = { ...frame, line: translated };
     }
     const conn = this.host.getBoundConnection(lease);
     const sent = conn && this.host.send(conn, frame);
     if ("reason" in frame) {
       this.host.retainProxyExit(lease, frame);
+      const flushStatus: "interrupted" | "error" = frame.code !== 0 ? "error" : "interrupted";
       if (lease.activeTurn) lease.activeTurn.endReason = "process_exit";
-      this.destroy(lease);
+      if (lease.agyActiveTurnsBySession) {
+        for (const agyTurn of lease.agyActiveTurnsBySession.values()) {
+          if (!agyTurn.flushed) agyTurn.endReason ??= "process_exit";
+        }
+      }
+      this.destroy(lease, flushStatus);
     } else if (conn && !sent && conn.socket.readyState === WebSocket.OPEN && !this.ended) {
       const type =
         lease.engine === "codex"

@@ -1,13 +1,7 @@
 import { AuthSettingsWriteScope, type EnvironmentId } from "@t3tools/contracts";
 import {
-  asksAfterPrompts,
   GITHUB_STAR_PROMPT_DISMISSED_KEY,
-  GITHUB_STAR_PROMPT_IDLE_MS,
-  GITHUB_STAR_PROMPT_SENT_KEY,
-  GITHUB_STAR_PROMPT_URL,
-  githubStarPromptRepository,
   isStarPromptDismissed,
-  isWaitingForServerSettings,
   starPromptServersToStamp,
   type StarPromptServer,
 } from "@t3tools/client-runtime/github-star-prompt";
@@ -16,8 +10,6 @@ import * as Equal from "effect/Equal";
 import * as Option from "effect/Option";
 import { AsyncResult, Atom } from "effect/reactivity";
 import * as Schema from "effect/Schema";
-import { type M, getMessages, msg } from "gt-react";
-import { StarIcon } from "lucide-react";
 
 import { environmentCatalog } from "../connection/catalog";
 import {
@@ -26,24 +18,17 @@ import {
   subscribeLocalStorageKey,
 } from "../hooks/useLocalStorage";
 import {
-  ensureClientSettingsHydrated,
   getClientSettings,
   isClientSettingsHydrated,
   persistClientSettingsUpdate,
   subscribeClientSettings,
   subscribeClientSettingsHydration,
 } from "../hooks/useSettings";
-import { readLocalApi } from "../localApi";
 import { appAtomRegistry } from "../rpc/atomRegistry";
 import { serverEnvironment } from "../state/server";
 import { environmentSession, sessionHasScope } from "../state/session";
-import { sourceControlEnvironment } from "../state/sourceControl";
-import { toastManager } from "./ui/toast";
 
-const SENT_KEY = GITHUB_STAR_PROMPT_SENT_KEY;
 const DISMISSED_KEY = GITHUB_STAR_PROMPT_DISMISSED_KEY;
-// User-driven actions (send, navigate, type, scroll) start with one of these; touch fires pointerdown.
-const ACTIVITY_EVENTS = ["pointerdown", "keydown", "wheel", "focus"] as const;
 
 const starPromptServersAtom = Atom.make((get): ReadonlyArray<StarPromptServer> =>
   [...get(environmentCatalog.catalogValueAtom).entries.keys()].map((environmentId) => ({
@@ -61,11 +46,8 @@ const starPromptServersAtom = Atom.make((get): ReadonlyArray<StarPromptServer> =
   })),
 ).pipe(Atom.withEquality(Equal.equals), Atom.withLabel("web-github-star-prompt-servers"));
 
-let shownThisSession = false;
-let promptCheckInFlight = false;
 // Holds the dismissal when no store can save it.
 let dismissedThisSession = false;
-let activeToastId: string | null = null;
 let clientSettingsWriteInFlight = false;
 // One write per connection: a server too old to know the field accepts the patch and drops it.
 const stampedGenerations = new Map<EnvironmentId, number>();
@@ -121,16 +103,6 @@ function syncDismissal(): void {
       { label: "dismiss GitHub star prompt", reportFailure: false, reportDefect: false },
     );
   }
-  if (activeToastId !== null) {
-    const id = activeToastId;
-    activeToastId = null;
-    toastManager.close(id);
-  }
-}
-
-function dismiss(): void {
-  dismissedThisSession = true;
-  syncDismissal();
 }
 
 /** Keeps a dismissal from any tab, client, or server in sync with the others while the app runs. */
@@ -147,134 +119,10 @@ export function startGitHubStarPromptSync(): () => void {
   };
 }
 
-// Every close path (buttons, swipe, Escape, cross-tab sync) runs `onClose`; `dismiss` is idempotent.
-function showStarPrompt(environmentId: EnvironmentId, m: M) {
-  let closed = false;
-  const close = () => toastManager.close(id);
-  const openInBrowser = () => {
-    close();
-    void readLocalApi()
-      ?.shell.openExternal(GITHUB_STAR_PROMPT_URL)
-      .catch(() => undefined);
-  };
-  const starInPlace = async () => {
-    toastManager.update(id, {
-      actionProps: { children: (await getMessages())(msg("Starring…")), disabled: true },
-    });
-    const starred = await starRepository(environmentId);
-    const m = await getMessages();
-    if (closed) return;
-    if (starred) {
-      if (activeToastId === id) activeToastId = null;
-      // Thank them in place: a closing and opening toast would slide under the confetti.
-      dismiss();
-      toastManager.update(id, {
-        type: "success",
-        title: m(msg("Thanks for the star!")),
-        description: m(msg("It really helps T3 Code grow.")),
-        timeout: 5_000,
-        actionProps: undefined,
-        data: {},
-      });
-      celebrate();
-      return;
-    }
-    // Browsers block new tabs once the click's activation expires; desktop opens through its bridge.
-    if (window.desktopBridge || navigator.userActivation?.isActive !== false)
-      return openInBrowser();
-    toastManager.update(id, {
-      actionProps: { children: m(msg("Open GitHub")), onClick: openInBrowser },
-    });
-  };
-  const id = toastManager.add({
-    title: m(msg("Enjoying T3 Code?")),
-    description: m(msg("Give us a star on GitHub to let us know!")),
-    timeout: 0,
-    onClose: () => {
-      closed = true;
-      if (activeToastId === id) activeToastId = null;
-      dismiss();
-    },
-    actionProps: { children: m(msg("Star on GitHub")), onClick: () => void starInPlace() },
-    data: {
-      actionLayout: "stacked-end",
-      leadingIcon: <StarIcon aria-hidden className="size-4 text-warning-foreground" />,
-      secondaryActionProps: { children: m(msg("Dismiss")), onClick: close },
-      secondaryActionVariant: "ghost",
-    },
-  });
-  activeToastId = id ?? null;
-}
-
-// One burst out of the toast. The library loads only here, and its canvas stops when done.
-function celebrate() {
-  void import("canvas-confetti")
-    .then(({ default: confetti }) =>
-      confetti({
-        particleCount: 160,
-        spread: 360,
-        startVelocity: 38,
-        gravity: 1.6,
-        ticks: 140,
-        origin: { x: 0.83, y: 0.15 },
-        disableForReducedMotion: true,
-      }),
-    )
-    .catch(() => undefined);
-}
-
-// Resolves after IDLE_MS without input while this window has focus.
-function waitForIdle() {
-  return new Promise<void>((resolve) => {
-    let timer: ReturnType<typeof setTimeout> | undefined;
-    const restart = () => {
-      clearTimeout(timer);
-      timer = setTimeout(() => {
-        // Input inside another app or an embedded frame never reaches us; the next focus restarts.
-        if (!document.hasFocus() || document.activeElement?.matches("iframe, webview")) return;
-        for (const type of ACTIVITY_EVENTS) window.removeEventListener(type, restart, true);
-        resolve();
-      }, GITHUB_STAR_PROMPT_IDLE_MS);
-    };
-    for (const type of ACTIVITY_EVENTS) {
-      window.addEventListener(type, restart, { capture: true, passive: true });
-    }
-    restart();
-  });
-}
-
-// The server's GitHub account stands in for the user's; it may not be theirs on a shared server.
-const starInput = (environmentId: EnvironmentId) => ({
-  environmentId,
-  input: githubStarPromptRepository,
-});
-
-async function alreadyStarred(environmentId: EnvironmentId) {
-  const result = await runAtomCommand(
-    appAtomRegistry,
-    sourceControlEnvironment.checkStarred,
-    starInput(environmentId),
-    { label: "check GitHub star", reportFailure: false, reportDefect: false },
-  );
-  return result._tag === "Success" ? result.value : undefined;
-}
-
-async function starRepository(environmentId: EnvironmentId) {
-  const result = await runAtomCommand(
-    appAtomRegistry,
-    sourceControlEnvironment.star,
-    starInput(environmentId),
-    { label: "star on GitHub", reportFailure: false, reportDefect: false },
-  );
-  return result._tag === "Success" && result.value;
-}
-
 /**
- * Counts a sent prompt. After more than five, asks once per session for a star when the user is
- * idle. Never asks once the prompt was dismissed in local storage, client settings, or any server,
- * or once the environment's GitHub account starred the repo.
+ * Counts a sent prompt. Upstream GitHub star prompt counting and repository star queries are
+ * disabled in Remote Workspace Edition.
  */
 export async function recordPromptSent(_environmentId: EnvironmentId): Promise<void> {
-  // Upstream GitHub star prompt counting and repository star queries are disabled in Remote Workspace Edition (fixes P1-11).
   return;
 }

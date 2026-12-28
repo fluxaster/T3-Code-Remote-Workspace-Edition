@@ -7,7 +7,7 @@ import {
 import * as DateTime from "effect/DateTime";
 import { backgroundWorkHoldsCompletion } from "@t3tools/shared/orchestrationV2PendingBackgroundWork";
 import { scopeThreadRef, scopedThreadKey } from "../environment/scoped.ts";
-import { type EnvironmentThreadShell, threadRuntimeIsActive } from "./models.ts";
+import type { EnvironmentThreadShell } from "./models.ts";
 import { hasUnseenRunFailure } from "./threadSettled.ts";
 import { hasUnseenCompletion } from "./threadStatus.ts";
 
@@ -57,7 +57,7 @@ type AttachedTreeThreadInput = AttachedThreadLink &
   Partial<Omit<EnvironmentThreadShell, "attachedParentThreadId" | "projectId">>;
 
 export function resolveAttachedThreadSingleStatus(
-  thread: AttachedTreeThreadInput,
+  thread: Partial<AttachedTreeThreadInput>,
   lastVisitedAt?: string | undefined,
 ): AttachedThreadRollupStatus {
   if (thread.hasPendingApprovals || thread.pendingSubagentRequest === "approval") {
@@ -291,32 +291,21 @@ export type AttachedChildStatus = "waiting" | "running" | "error" | "unread" | "
 
 /** Classifies an attached child session's live status for compact status dots & rollups. */
 export function resolveAttachedChildStatus(
-  thread: Pick<
-    EnvironmentThreadShell,
-    "hasPendingApprovals" | "hasPendingUserInput" | "runtime" | "latestRun" | "lastVisitedAt"
-  >,
+  thread: Partial<EnvironmentThreadShell>,
 ): AttachedChildStatus {
-  if (
-    thread.hasPendingApprovals ||
-    thread.hasPendingUserInput ||
-    thread.runtime?.status === "waiting"
-  ) {
-    return "waiting";
+  switch (resolveAttachedThreadSingleStatus(thread)) {
+    case "approval":
+    case "input":
+      return "waiting";
+    case "working":
+      return "running";
+    case "failed":
+      return "error";
+    case "unread":
+      return "unread";
+    case null:
+      return "idle";
   }
-  if (threadRuntimeIsActive(thread.runtime)) {
-    return "running";
-  }
-  if (thread.runtime?.lastError) {
-    return "error";
-  }
-  const completedAt = thread.latestRun?.completedAt ?? null;
-  if (
-    completedAt !== null &&
-    (thread.lastVisitedAt == null || completedAt > thread.lastVisitedAt)
-  ) {
-    return "unread";
-  }
-  return "idle";
 }
 
 const CHILD_STATUS_PRIORITY: Record<AttachedChildStatus, number> = {

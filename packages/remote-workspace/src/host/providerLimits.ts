@@ -1,3 +1,4 @@
+import { buildAgyRuntimeProfile } from "./agyRuntimeProfile.ts";
 import { optionalFields } from "../optionalFields.ts";
 import { spawn, type ChildProcess } from "node:child_process";
 import * as crypto from "node:crypto";
@@ -17,14 +18,15 @@ import {
   computeClaudeJsonIdentityDigest,
   getAccountAuthEpoch,
   isAccountLoginActive,
-  isValidAgyCredentialPayload,
+  agyAccountFingerprint,
+  parseAgyCredential,
   onAccountAuthEpochBumped,
   prepareAuthSnapshotSync,
   readClaudeSetupToken,
   redactSecrets,
   resolveActiveAgyCredential,
   withAccountAuthCliGate,
-  withAccountAuthLock,
+  prepareAgyCliSnapshot,
   type AuthSyncSnapshot,
 } from "./accountAuthSync.ts";
 
@@ -74,7 +76,11 @@ const BASE_ENV_KEYS = [
 
 function clampPct(v: number): number {
   if (!Number.isFinite(v)) return 0;
-  return Math.max(0, Math.min(100, Math.round(v * 10) / 10));
+  return Math.max(0, Math.min(100, Math.round(v * 100) / 100));
+}
+
+function filterExpiredWindows(windows: RemoteProviderLimitWindow[], nowMs: number) {
+  return windows.filter((w) => !w.resetsAt || !(Date.parse(w.resetsAt) <= nowMs));
 }
 
 function isoFromEpochSeconds(v: unknown): string | undefined {
@@ -197,11 +203,7 @@ export function computeAccountAuthFingerprint(engine: AgentEngineKind, authDir: 
     if (engine === "agy") {
       const active = resolveActiveAgyCredential(authDir);
       if (!active) return "agy:none";
-      const hash = crypto
-        .createHash("sha256")
-        .update(fs.readFileSync(active.srcTokenPath))
-        .digest("hex");
-      return `agy:${active.srcTokenPath}|m=${active.hasSourceUnifiedMarker ? 1 : 0}|${hash}`;
+      return agyAccountFingerprint(active, fs.readFileSync(active.srcTokenPath));
     }
     if (engine === "codex") {
       const f = path.join(authDir, "auth.json");
@@ -269,9 +271,7 @@ export function readLocalAccountEmail(
       const active = resolveActiveAgyCredential(authDir);
       if (!active) return undefined;
       const j = JSON.parse(fs.readFileSync(active.srcTokenPath, "utf8")) as Record<string, unknown>;
-      if (typeof j.id_token_email === "string" && j.id_token_email) return j.id_token_email;
-      if (typeof j.email === "string" && j.email) return j.email;
-      return undefined;
+      return parseAgyCredential(j).email || undefined;
     }
   } catch {
     // ignore malformed auth files
@@ -424,6 +424,106 @@ interface ProbeExecCtx {
   onRefreshedAuthFingerprint?: (fp: string) => void;
 }
 
+// A quota service can fail after the CLI has already redeemed a one-use refresh token.
+function retryableQuotaError(error: unknown): boolean {
+  const message = typeof error === "string" ? error : JSON.stringify(error);
+  return /\b(?:429|5\d\d)\b|too many requests|rate limit|internal server error/i.test(message);
+}
+
+class CredentialCommitError extends Error {}
+
+async function commitProbeCredentials(
+  snapshot: AuthSyncSnapshot,
+  ctx: ProbeExecCtx,
+): Promise<void> {
+  const result = await commitUpdatedAuthSnapshot(snapshot, {
+    signal: ctx.signal,
+    requireAuthIdentityUnchanged: true,
+    onlyIdentityCredentials: true,
+  });
+  if (result.writeErrors.length) {
+    throw new CredentialCommitError("Failed to validate or save refreshed OAuth credentials.");
+  }
+  if (result.aborted || !result.authIdentityValid) ctx.markStale?.();
+  else if (result.committedAuthFingerprint)
+    ctx.onRefreshedAuthFingerprint?.(result.committedAuthFingerprint);
+}
+
+function claudeWindows(limits: Record<string, unknown>): RemoteProviderLimitWindow[] {
+  const windows = new Map<string, RemoteProviderLimitWindow>();
+  function add(id: string, label: string, kind: RemoteProviderLimitWindow["kind"], raw: unknown) {
+    if (!raw || typeof raw !== "object") return;
+    const entry = raw as Record<string, unknown>;
+    if (entry.is_enabled === false || entry.enabled === false) return;
+    let used = entry.utilization;
+    if (
+      kind === "monthly" &&
+      used == null &&
+      typeof entry.used_credits === "number" &&
+      typeof entry.monthly_limit === "number" &&
+      entry.monthly_limit > 0
+    ) {
+      used = (entry.used_credits * 100) / entry.monthly_limit;
+    }
+    if (typeof used !== "number" || !Number.isFinite(used)) return;
+    const resetsAt = isoFromString(entry.resets_at);
+    windows.set(id, {
+      id,
+      label,
+      kind,
+      usedPercent: clampPct(used),
+      windowDurationMins:
+        kind === "session" ? SESSION_MINS : kind === "monthly" ? MONTH_MINS : WEEK_MINS,
+      ...(resetsAt ? { resetsAt } : {}),
+    });
+  }
+  add("five_hour", "Session", "session", limits.five_hour);
+  add("seven_day", "Weekly", "weekly", limits.seven_day);
+  if (Array.isArray(limits.model_scoped)) {
+    for (const entry of limits.model_scoped) {
+      if (typeof entry?.display_name !== "string") continue;
+      const name = entry.display_name.trim();
+      const family = /\b(opus|sonnet)\b/i.exec(name)?.[1] ?? name.replace(/[^a-z0-9]+/gi, "_");
+      add("seven_day_" + family.toLowerCase(), name, "weekly", entry);
+    }
+  }
+  add("seven_day_opus", "Opus", "weekly", limits.seven_day_opus);
+  add("seven_day_sonnet", "Sonnet", "weekly", limits.seven_day_sonnet);
+  add("monthly_spend", "Extra usage", "monthly", limits.monthly_spend ?? limits.extra_usage);
+  return [...windows.values()];
+}
+
+function agyUsedPercent(remaining: number): number {
+  if (remaining <= 0) return 100;
+  if (remaining >= 1) return 0;
+  const used = 100 - remaining * 100;
+  // Remove multiplication noise around whole percentages without rounding away positive balances.
+  const nearest = Math.round(used);
+  if (nearest > 0 && nearest < 100 && Math.abs(used - nearest) <= Number.EPSILON * 100)
+    return nearest;
+  return Math.min(used, 100 - Number.EPSILON * 64);
+}
+
+function agyPlanLabel(data: Record<string, unknown>): string | undefined {
+  for (const field of [
+    data.plan_label,
+    data.plan,
+    data.tier_name,
+    data.tier,
+    data.subscription_tier,
+    data.user_tier,
+  ]) {
+    if (typeof field === "string" && field.trim()) return field.trim();
+    if (field && typeof field === "object") {
+      const tier = field as Record<string, unknown>;
+      for (const label of [tier.display_name, tier.name, tier.id]) {
+        if (typeof label === "string" && label.trim()) return label.trim();
+      }
+    }
+  }
+  return undefined;
+}
+
 async function probeCodexLimits(
   accountId: string,
   authDir: string,
@@ -462,7 +562,7 @@ async function probeCodexLimits(
   let proc: ChildProcess | null = null;
   let unregisterProc: () => void = () => {};
   let cleanupLines: () => void = () => {};
-  let probeSucceeded = false;
+  let mayCommit = false;
   try {
     tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "t3-codex-lim-"));
     const shadowHome = path.join(tmpDir, "home");
@@ -495,10 +595,10 @@ async function probeCodexLimits(
           unavailableMessage: "Codex rate limit probe cancelled.",
         });
       };
-      const done = (snap: RemoteProviderLimitsSnapshot, succeeded = false) => {
+      const done = (snap: RemoteProviderLimitsSnapshot, commitAllowed = false) => {
         if (settled) return;
         settled = true;
-        probeSucceeded = succeeded;
+        mayCommit = commitAllowed;
         if (timer !== undefined) clearTimeout(timer);
         ctx.signal.removeEventListener("abort", onAbort);
         cleanupLines?.();
@@ -539,7 +639,7 @@ async function probeCodexLimits(
       let email = localEmail;
       let planLabel: string | undefined;
       let rateRes: Record<string, unknown> | null = null;
-      let rateRpcError: string | null = null;
+      let rateRpcError: Record<string, unknown> | null = null;
       let gotAccount = false;
       let gotRates = false;
 
@@ -556,21 +656,28 @@ async function probeCodexLimits(
       const finishIfReady = () => {
         if (!gotRates || !gotAccount) return;
         if (rateRpcError) {
-          const isAuthErr = /unauth|login|sign\s*in|401|token/i.test(rateRpcError);
-          done({
-            engine: "codex",
-            accountId,
-            ...(email ? { email } : {}),
-            ...(planLabel ? { planLabel } : {}),
-            checkedAt: new Date().toISOString(),
-            windows: [],
-            unavailableReason: isAuthErr ? "unauthenticated" : "probeFailed",
-            unavailableMessage: classifyLimitsError(
-              "codex",
-              rateRpcError,
-              "Codex account/rateLimits/read failed.",
-            ),
-          });
+          const reason =
+            typeof rateRpcError.message === "string"
+              ? rateRpcError.message
+              : "account/rateLimits/read failed";
+          const isAuthErr = /unauth|login|sign\s*in|401|token/i.test(reason);
+          done(
+            {
+              engine: "codex",
+              accountId,
+              ...(email ? { email } : {}),
+              ...(planLabel ? { planLabel } : {}),
+              checkedAt: new Date().toISOString(),
+              windows: [],
+              unavailableReason: isAuthErr ? "unauthenticated" : "probeFailed",
+              unavailableMessage: classifyLimitsError(
+                "codex",
+                reason,
+                "Codex account/rateLimits/read failed.",
+              ),
+            },
+            retryableQuotaError(rateRpcError),
+          );
           return;
         }
         const byId = rateRes?.rateLimitsByLimitId as
@@ -692,8 +799,7 @@ async function probeCodexLimits(
           gotRates = true;
           if (msg.error) {
             const e = msg.error as Record<string, unknown>;
-            rateRpcError =
-              typeof e.message === "string" ? e.message : "account/rateLimits/read failed";
+            rateRpcError = e;
           } else if (msg.result && typeof msg.result === "object") {
             rateRes = msg.result as Record<string, unknown>;
           }
@@ -752,25 +858,11 @@ async function probeCodexLimits(
     const exited = await killProcessTreeAndWait(proc);
     if (exited || !proc) {
       unregisterProc?.();
-      if (probeSucceeded && !ctx.signal.aborted && authSnapshot) {
-        const commitRes = await commitUpdatedAuthSnapshot(authSnapshot, {
-          signal: ctx.signal,
-          requireAuthIdentityUnchanged: true,
-          onlyIdentityCredentials: true,
-        }).catch(() => null);
-        if (
-          !commitRes ||
-          commitRes.aborted ||
-          !commitRes.authIdentityValid ||
-          commitRes.skippedConflicts.length > 0
-        ) {
-          ctx.markStale?.();
-        } else if (commitRes.updatedAuthFiles.length > 0 && commitRes.committedAuthFingerprint) {
-          ctx.onRefreshedAuthFingerprint?.(commitRes.committedAuthFingerprint);
-        }
-      }
-      if (tmpDir) {
-        await fs.promises.rm(tmpDir, { recursive: true, force: true }).catch(() => {});
+      try {
+        if (mayCommit && !ctx.signal.aborted && authSnapshot)
+          await commitProbeCredentials(authSnapshot, ctx);
+      } finally {
+        if (tmpDir) await fs.promises.rm(tmpDir, { recursive: true, force: true });
       }
     } else if (ctx.retainSlotUntilExit) {
       const cleanupDir = tmpDir;
@@ -842,7 +934,7 @@ async function probeClaudeLimits(
   let proc: ChildProcess | null = null;
   let unregisterProc: () => void = () => {};
   let cleanupLines: () => void = () => {};
-  let probeSucceeded = false;
+  let mayCommit = false;
   try {
     tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "t3-claude-lim-"));
     const shadowHome = path.join(tmpDir, "home");
@@ -892,10 +984,10 @@ async function probeClaudeLimits(
           unavailableMessage: "Claude usage limit probe cancelled.",
         });
       };
-      const done = (snap: RemoteProviderLimitsSnapshot, succeeded = false) => {
+      const done = (snap: RemoteProviderLimitsSnapshot, commitAllowed = false) => {
         if (settled) return;
         settled = true;
-        probeSucceeded = succeeded;
+        mayCommit = commitAllowed;
         if (timer !== undefined) clearTimeout(timer);
         ctx.signal.removeEventListener("abort", onAbort);
         cleanupLines?.();
@@ -1014,20 +1106,23 @@ async function probeClaudeLimits(
               const errMsg =
                 typeof resp.error === "string" ? resp.error : "Claude get_usage failed.";
               const isAuthErr = /unauth|login|sign\s*in|401|token/i.test(errMsg);
-              done({
-                engine: "claude",
-                accountId,
-                ...(email ? { email } : {}),
-                ...(planLabel ? { planLabel } : {}),
-                checkedAt: new Date().toISOString(),
-                windows: [],
-                unavailableReason: isAuthErr ? "unauthenticated" : "probeFailed",
-                unavailableMessage: classifyLimitsError(
-                  "claude",
-                  errMsg,
-                  "Claude get_usage failed.",
-                ),
-              });
+              done(
+                {
+                  engine: "claude",
+                  accountId,
+                  ...(email ? { email } : {}),
+                  ...(planLabel ? { planLabel } : {}),
+                  checkedAt: new Date().toISOString(),
+                  windows: [],
+                  unavailableReason: isAuthErr ? "unauthenticated" : "probeFailed",
+                  unavailableMessage: classifyLimitsError(
+                    "claude",
+                    errMsg,
+                    "Claude get_usage failed.",
+                  ),
+                },
+                retryableQuotaError(resp.error),
+              );
               return;
             }
             const available = payload.rate_limits_available === true;
@@ -1045,59 +1140,7 @@ async function probeClaudeLimits(
               });
               return;
             }
-            const windows: RemoteProviderLimitWindow[] = [];
-            const fiveH = rateLimits.five_hour as Record<string, unknown> | null | undefined;
-            if (
-              fiveH &&
-              typeof fiveH.utilization === "number" &&
-              Number.isFinite(fiveH.utilization)
-            ) {
-              const resetsAt = isoFromString(fiveH.resets_at);
-              windows.push({
-                id: "five_hour",
-                kind: "session",
-                label: "Session",
-                usedPercent: clampPct(fiveH.utilization),
-                windowDurationMins: SESSION_MINS,
-                ...(resetsAt ? { resetsAt } : {}),
-              });
-            }
-            const sevenD = rateLimits.seven_day as Record<string, unknown> | null | undefined;
-            if (
-              sevenD &&
-              typeof sevenD.utilization === "number" &&
-              Number.isFinite(sevenD.utilization)
-            ) {
-              const resetsAt = isoFromString(sevenD.resets_at);
-              windows.push({
-                id: "seven_day",
-                kind: "weekly",
-                label: "Weekly",
-                usedPercent: clampPct(sevenD.utilization),
-                windowDurationMins: WEEK_MINS,
-                ...(resetsAt ? { resetsAt } : {}),
-              });
-            }
-            const modelScoped = Array.isArray(rateLimits.model_scoped)
-              ? (rateLimits.model_scoped as Array<Record<string, unknown>>)
-              : [];
-            for (const entry of modelScoped) {
-              if (
-                typeof entry?.display_name === "string" &&
-                typeof entry.utilization === "number" &&
-                Number.isFinite(entry.utilization)
-              ) {
-                const resetsAt = isoFromString(entry.resets_at);
-                windows.push({
-                  id: `model_${entry.display_name.toLowerCase().replace(/[^a-z0-9]+/g, "_")}`,
-                  kind: "weekly",
-                  label: entry.display_name,
-                  usedPercent: clampPct(entry.utilization),
-                  windowDurationMins: WEEK_MINS,
-                  ...(resetsAt ? { resetsAt } : {}),
-                });
-              }
-            }
+            const windows = claudeWindows(rateLimits);
             done(
               {
                 engine: "claude",
@@ -1166,25 +1209,11 @@ async function probeClaudeLimits(
     const exited = await killProcessTreeAndWait(proc);
     if (exited || !proc) {
       unregisterProc?.();
-      if (probeSucceeded && !ctx.signal.aborted && authSnapshot) {
-        const commitRes = await commitUpdatedAuthSnapshot(authSnapshot, {
-          signal: ctx.signal,
-          requireAuthIdentityUnchanged: true,
-          onlyIdentityCredentials: true,
-        }).catch(() => null);
-        if (
-          !commitRes ||
-          commitRes.aborted ||
-          !commitRes.authIdentityValid ||
-          commitRes.skippedConflicts.length > 0
-        ) {
-          ctx.markStale?.();
-        } else if (commitRes.updatedAuthFiles.length > 0 && commitRes.committedAuthFingerprint) {
-          ctx.onRefreshedAuthFingerprint?.(commitRes.committedAuthFingerprint);
-        }
-      }
-      if (tmpDir) {
-        await fs.promises.rm(tmpDir, { recursive: true, force: true }).catch(() => {});
+      try {
+        if (mayCommit && !ctx.signal.aborted && authSnapshot)
+          await commitProbeCredentials(authSnapshot, ctx);
+      } finally {
+        if (tmpDir) await fs.promises.rm(tmpDir, { recursive: true, force: true });
       }
     } else if (ctx.retainSlotUntilExit) {
       const cleanupDir = tmpDir;
@@ -1250,36 +1279,11 @@ async function probeAgyLimits(
   const spec = resolveBinSpawn(executable, "agy");
   const probeTmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "t3-agy-lim-"));
   const shadowGeminiDir = path.join(probeTmpDir, ".gemini");
-  const shadowCliDir = path.join(shadowGeminiDir, "antigravity-cli");
-  const shadowCliTokenPath = path.join(shadowCliDir, activeToken.tokenName);
-  const startAuthEpoch = getAccountAuthEpoch("agy", accountId);
-  let srcTokenSha256 = "";
+  let authSnapshot: AuthSyncSnapshot;
+  let env: NodeJS.ProcessEnv;
   try {
-    fs.mkdirSync(shadowCliDir, { recursive: true, mode: 0o700 });
-    const srcBuf = fs.readFileSync(activeToken.srcTokenPath);
-    srcTokenSha256 = crypto.createHash("sha256").update(srcBuf).digest("hex");
-    fs.writeFileSync(shadowCliTokenPath, srcBuf, { mode: 0o600 });
-    try {
-      fs.chmodSync(shadowCliTokenPath, 0o600);
-    } catch {
-      // best-effort on Windows
-    }
-    if (activeToken.needsShadowUnifiedMarker) {
-      fs.writeFileSync(path.join(shadowCliDir, "antigravity-oauth-token-unified-session"), "", {
-        mode: 0o600,
-      });
-    }
-    const instIdSrc = path.join(authDir, "installation_id");
-    if (fs.existsSync(instIdSrc)) {
-      try {
-        const st = fs.lstatSync(instIdSrc);
-        if (!st.isSymbolicLink() && st.isFile() && st.size <= 256) {
-          fs.copyFileSync(instIdSrc, path.join(shadowGeminiDir, "installation_id"));
-        }
-      } catch {
-        // best-effort
-      }
-    }
+    env = buildAgyRuntimeProfile(shadowGeminiDir, proxyEnv, probeTmpDir, "antigravity-cli");
+    authSnapshot = prepareAgyCliSnapshot(accountId, authDir, shadowGeminiDir, activeToken);
   } catch (err) {
     fs.rmSync(probeTmpDir, { recursive: true, force: true });
     return {
@@ -1293,117 +1297,9 @@ async function probeAgyLimits(
     };
   }
 
-  const env = buildProbeEnv(proxyEnv);
-  delete env.ALL_PROXY;
-  delete env.all_proxy;
-  env.HOME = probeTmpDir;
-  env.USERPROFILE = probeTmpDir;
-  env.SSH_CONNECTION = "127.0.0.1 0 127.0.0.1 0";
-  env.AGY_CLI_FORCE_FILE_TOKEN_STORAGE = "1";
-  env.AGY_ACP_FORCE_FILE_STORAGE = "1";
-  env.AGY_CLI_DISABLE_AUTO_UPDATE = "true";
-  env.SSL_CERT_FILE = env.SSL_CERT_FILE || "/etc/ssl/certs/ca-certificates.crt";
-
-  let probeSucceeded = false;
-  const verifyAndCommitAgyToken = async (): Promise<boolean> => {
-    // P0-01 + P1-R2-01 + P1-R2-02 + P1-R3-01 + P2-R3-02:
-    // Re-check abort/epoch/login/active-credential/real-marker/SHA-256 INSIDE `withAccountAuthLock` even when no write-back occurs!
-    // Only commit when probe won the single settlement with valid payload, refreshed JSON passes credential schema check,
-    // and strict single-file CAS still matches `srcTokenSha256`. Never touch `sourceDir/antigravity-cli`.
-    if (ctx.signal.aborted) return false;
-    if (
-      getAccountAuthEpoch("agy", accountId) !== startAuthEpoch ||
-      isAccountLoginActive("agy", accountId)
-    ) {
-      return false;
-    }
-
-    let nextBuf: Buffer | null = null;
-    let nextHash = "";
-    if (probeSucceeded) {
-      try {
-        const st = fs.lstatSync(shadowCliTokenPath);
-        if (!st.isSymbolicLink() && st.isFile() && st.size >= 16 && st.size <= 512 * 1024) {
-          const candidateBuf = fs.readFileSync(shadowCliTokenPath);
-          const candidateHash = crypto.createHash("sha256").update(candidateBuf).digest("hex");
-          if (candidateHash !== srcTokenSha256) {
-            const parsed = JSON.parse(candidateBuf.toString("utf8")) as unknown;
-            if (isValidAgyCredentialPayload(parsed)) {
-              nextBuf = candidateBuf;
-              nextHash = candidateHash;
-            }
-          }
-        }
-      } catch {
-        nextBuf = null;
-      }
-    }
-
-    try {
-      return await withAccountAuthLock("agy", accountId, () => {
-        if (
-          ctx.signal.aborted ||
-          getAccountAuthEpoch("agy", accountId) !== startAuthEpoch ||
-          isAccountLoginActive("agy", accountId)
-        ) {
-          return false;
-        }
-        const currentActive = resolveActiveAgyCredential(authDir);
-        if (
-          !currentActive ||
-          currentActive.srcTokenPath !== activeToken.srcTokenPath ||
-          currentActive.hasSourceUnifiedMarker !== activeToken.hasSourceUnifiedMarker
-        ) {
-          return false;
-        }
-        let curHash = "";
-        try {
-          const curSt = fs.lstatSync(activeToken.srcTokenPath);
-          if (curSt.isSymbolicLink() || !curSt.isFile()) return false;
-          curHash = crypto
-            .createHash("sha256")
-            .update(fs.readFileSync(activeToken.srcTokenPath))
-            .digest("hex");
-        } catch {
-          return false;
-        }
-        if (curHash !== srcTokenSha256) return false;
-
-        if (nextBuf && probeSucceeded) {
-          const tmpPath = `${activeToken.srcTokenPath}.sync.${crypto.randomBytes(6).toString("hex")}.tmp`;
-          let renamed = false;
-          try {
-            fs.writeFileSync(tmpPath, nextBuf, { mode: 0o600, flag: "wx" });
-            fs.renameSync(tmpPath, activeToken.srcTokenPath);
-            renamed = true;
-            try {
-              fs.chmodSync(activeToken.srcTokenPath, 0o600);
-            } catch {
-              // best-effort on Windows
-            }
-            ctx.onRefreshedAuthFingerprint?.(
-              `agy:${activeToken.srcTokenPath}|m=${activeToken.hasSourceUnifiedMarker ? 1 : 0}|${nextHash}`,
-            );
-          } finally {
-            if (!renamed) {
-              try {
-                if (fs.existsSync(tmpPath)) fs.unlinkSync(tmpPath);
-              } catch {
-                // ignore
-              }
-            }
-          }
-        }
-        return true;
-      });
-    } catch {
-      return false;
-    }
-  };
-
+  let mayCommit = false;
   let proc: ChildProcess | null = null;
   let unregisterProc: () => void = () => {};
-  let identityConsistent = true;
   let resultSnap: RemoteProviderLimitsSnapshot;
   try {
     resultSnap = await new Promise<RemoteProviderLimitsSnapshot>((resolve) => {
@@ -1420,12 +1316,11 @@ async function probeAgyLimits(
           unavailableMessage: "Antigravity usage limit probe cancelled.",
         });
       };
-      // P1-R3-01: Make probeSucceeded strictly bound to winning the single settlement so a late
-      // `close` after timeout/abort/error can NEVER flip probeSucceeded or trigger write-back.
-      const done = (snap: RemoteProviderLimitsSnapshot, succeeded = false) => {
+      // Timeout and abort must win over any subsequent process close.
+      const done = (snap: RemoteProviderLimitsSnapshot, commitAllowed = false) => {
         if (settled) return;
         settled = true;
-        probeSucceeded = succeeded;
+        mayCommit = commitAllowed;
         if (timer !== undefined) clearTimeout(timer);
         ctx.signal.removeEventListener("abort", onAbort);
         resolve(snap);
@@ -1481,29 +1376,30 @@ async function probeAgyLimits(
         if (code !== 0 || !out.trim()) {
           const errText = errBuf.trim().slice(0, 200);
           const isAuthErr = /unauth|login|sign\s*in|401|not\s*authenticated/i.test(errText);
-          done({
-            engine: "agy",
-            accountId,
-            ...(localEmail ? { email: localEmail } : {}),
-            checkedAt,
-            windows: [],
-            unavailableReason: isAuthErr ? "unauthenticated" : "probeFailed",
-            unavailableMessage: classifyLimitsError(
-              "agy",
-              errText,
-              `agy usage exited (${code})`,
-              code,
-            ),
-          });
+          done(
+            {
+              engine: "agy",
+              accountId,
+              ...(localEmail ? { email: localEmail } : {}),
+              checkedAt,
+              windows: [],
+              unavailableReason: isAuthErr ? "unauthenticated" : "probeFailed",
+              unavailableMessage: classifyLimitsError(
+                "agy",
+                errText,
+                `agy usage exited (${code})`,
+                code,
+              ),
+            },
+            retryableQuotaError(errBuf) || retryableQuotaError(out),
+          );
           return;
         }
         try {
           const parsed = JSON.parse(out.trim()) as {
             status?: unknown;
             command?: {
-              data?: {
-                groups?: unknown;
-              };
+              data?: Record<string, unknown>;
             };
           };
           if (
@@ -1511,18 +1407,22 @@ async function probeAgyLimits(
             !parsed.command?.data ||
             !Array.isArray(parsed.command.data.groups)
           ) {
-            done({
-              engine: "agy",
-              accountId,
-              ...(localEmail ? { email: localEmail } : {}),
-              checkedAt: new Date().toISOString(),
-              windows: [],
-              unavailableReason: "probeFailed",
-              unavailableMessage: "Antigravity usage returned invalid payload.",
-            });
+            done(
+              {
+                engine: "agy",
+                accountId,
+                ...(localEmail ? { email: localEmail } : {}),
+                checkedAt: new Date().toISOString(),
+                windows: [],
+                unavailableReason: "probeFailed",
+                unavailableMessage: "Antigravity usage returned invalid payload.",
+              },
+              parsed.status !== "SUCCESS" && retryableQuotaError(out),
+            );
             return;
           }
           // P2-R3-01: Strictly validate inner group and bucket structure before accepting as success.
+          const planLabel = agyPlanLabel(parsed.command.data);
           const rawGroups = parsed.command.data.groups as unknown[];
           const windows: RemoteProviderLimitWindow[] = [];
           for (const rawGroup of rawGroups) {
@@ -1621,7 +1521,10 @@ async function probeAgyLimits(
                 id,
                 kind: winKind,
                 label,
-                usedPercent: clampPct((1 - bucket.remaining_fraction) * 100),
+                usedPercent: agyUsedPercent(bucket.remaining_fraction),
+                ...optionalFields({
+                  disabled: typeof bucket.disabled === "boolean" ? bucket.disabled : undefined,
+                }),
                 ...(resetsAt ? { resetsAt } : {}),
                 ...(mins !== undefined ? { windowDurationMins: mins } : {}),
               });
@@ -1633,6 +1536,7 @@ async function probeAgyLimits(
               accountId,
               ...(localEmail ? { email: localEmail } : {}),
               checkedAt: new Date().toISOString(),
+              ...optionalFields({ planLabel }),
               windows,
               ...(windows.length === 0
                 ? {
@@ -1660,30 +1564,22 @@ async function probeAgyLimits(
     const exited = await killProcessTreeAndWait(proc);
     if (exited || !proc) {
       unregisterProc?.();
-      identityConsistent = await verifyAndCommitAgyToken();
-      fs.rmSync(probeTmpDir, { recursive: true, force: true });
+      try {
+        if (mayCommit && !ctx.signal.aborted) await commitProbeCredentials(authSnapshot, ctx);
+      } finally {
+        fs.rmSync(probeTmpDir, { recursive: true, force: true });
+      }
     } else if (ctx.retainSlotUntilExit) {
       // P1-R3-01: A stubborn process that did not exit before we return probeFailed MUST NEVER
       // commit auth state later; delayed cleanup only unregisters proc, removes tmpDir, and frees slot.
-      identityConsistent = false;
+      ctx.markStale?.();
       ctx.retainSlotUntilExit(proc, () => {
         unregisterProc?.();
         fs.rmSync(probeTmpDir, { recursive: true, force: true });
       });
     } else {
-      identityConsistent = false;
+      ctx.markStale?.();
     }
-  }
-  if (!identityConsistent) {
-    ctx.markStale?.();
-    return {
-      engine: "agy",
-      accountId,
-      checkedAt: new Date().toISOString(),
-      windows: [],
-      unavailableReason: "probeFailed",
-      unavailableMessage: "Antigravity account credentials changed while probing limits.",
-    };
   }
   return resultSnap;
 }
@@ -1921,14 +1817,6 @@ export class ProviderLimitsProber {
     return inFailureBackoff(hit, this.getActivityVersion(engine, accountId), Date.now());
   }
 
-  private hasExpiredResetWindow(snap: RemoteProviderLimitsSnapshot, now: number): boolean {
-    return snap.windows.some((w) => {
-      if (!w.resetsAt) return false;
-      const ms = Date.parse(w.resetsAt);
-      return Number.isFinite(ms) && ms <= now;
-    });
-  }
-
   private collectActiveAuthSecrets(engine: AgentEngineKind, authDir: string | undefined): string[] {
     if (!authDir || !fs.existsSync(authDir)) return [];
     const secrets = new Set<string>();
@@ -2022,11 +1910,10 @@ export class ProviderLimitsProber {
           ? scrubText(email)
           : undefined;
     const safePlan = snap.planLabel ? scrubText(snap.planLabel) : undefined;
-    const safeWindows = snap.windows.map((w) => ({
-      ...w,
-      id: scrubText(w.id),
-      label: scrubText(w.label),
-    }));
+    // A label containing credentials cannot safely identify a model, including via its derived slug.
+    const safeWindows = snap.windows.filter(
+      (w) => scrubText(w.label) === w.label && scrubText(w.id) === w.id,
+    );
     return {
       ...fields,
       ...(safeEmail !== undefined ? { email: safeEmail } : {}),
@@ -2058,15 +1945,11 @@ export class ProviderLimitsProber {
     now: number,
   ): RemoteProviderLimitsSnapshot | null {
     const idleUnchanged = activityVersion === hit.activityVersion;
-    // P1-R3-04: Check expired reset window FIRST (even inside the 90s TTL!) so reset quotas never stay stale!
-    if (this.hasExpiredResetWindow(hit.snapshot, now)) {
+    const windows = filterExpiredWindows(hit.snapshot.windows, now);
+    if (hit.snapshot.windows.length && !windows.length) {
       if (!idleUnchanged) return null;
       return {
-        engine: hit.snapshot.engine,
-        accountId: hit.snapshot.accountId,
-        ...(hit.snapshot.email ? { email: hit.snapshot.email } : {}),
-        ...(hit.snapshot.planLabel ? { planLabel: hit.snapshot.planLabel } : {}),
-        checkedAt: hit.snapshot.checkedAt,
+        ...hit.snapshot,
         windows: [],
         unavailableReason: "unavailable",
         unavailableMessage:
@@ -2078,7 +1961,9 @@ export class ProviderLimitsProber {
         return null;
       }
     }
-    return hit.snapshot;
+    return windows.length === hit.snapshot.windows.length
+      ? hit.snapshot
+      : { ...hit.snapshot, windows };
   }
 
   async probe(
@@ -2231,9 +2116,10 @@ export class ProviderLimitsProber {
         if (email) snap = { ...snap, email };
       }
       const safeSnap = this.sanitizeSnapshot(snap, input.authDir);
-      if (stage === "unbound") return safeSnap;
-      const ttl = safeSnap.windows.length > 0 ? CACHE_TTL_MS : 20_000;
       const nowStamp = Date.now();
+      if (stage === "unbound")
+        return { ...safeSnap, windows: filterExpiredWindows(safeSnap.windows, nowStamp) };
+      const ttl = safeSnap.windows.length > 0 ? CACHE_TTL_MS : 20_000;
       let failure = recovery;
       if (safeSnap.unavailableReason === "probeFailed") {
         // The full delay starts after timeout and cleanup, at publication. Never chain failed retries.
@@ -2247,7 +2133,7 @@ export class ProviderLimitsProber {
         };
         this.lastFailure.set(key, failure);
       }
-      this.cache.set(key, {
+      const entry: CachedLimits = {
         createdAtMs: nowStamp,
         expiresAtMs: nowStamp + ttl,
         activityVersion: startActivityVersion,
@@ -2256,8 +2142,9 @@ export class ProviderLimitsProber {
         authFingerprint: endAuthFingerprint,
         ...optionalFields({ failure }),
         snapshot: safeSnap,
-      });
-      return safeSnap;
+      };
+      this.cache.set(key, entry);
+      return this.visibleSnapshot(entry, startActivityVersion, nowStamp)!;
     };
 
     const task = (async (): Promise<RemoteProviderLimitsSnapshot> => {
@@ -2437,6 +2324,9 @@ export class ProviderLimitsProber {
             return probeAgyLimits(cleanId, input.authDir, input.executable, proxyEnv, ctx);
           });
         }
+      } catch (error) {
+        if (!(error instanceof CredentialCommitError)) throw error;
+        snap = failed(error.message);
       } finally {
         if (!slotRetainedByStubbornProc) {
           this.releaseSlot();

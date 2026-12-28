@@ -46,7 +46,9 @@ interface ConversationUsageInput {
 function modelIdentity(turn: OrchestrationV2ProviderTurn, selection: ModelSelection) {
   return JSON.stringify([
     turn.model ?? selection.model,
-    selection.options?.filter((option) => /context|window|1m/i.test(option.id)) ?? [],
+    selection.options?.filter((option) =>
+      /context|window|1m|effort|thinking|reasoning/i.test(option.id),
+    ) ?? [],
   ]);
 }
 
@@ -105,13 +107,39 @@ function currentConversation(projection: ThreadStructure) {
       boundary = Math.max(boundary, entry.turn.ordinal);
     }
   }
-  // A contextUsage row has no model or native-session stamp. Do not carry it over a boundary.
+  const currentTurns = roots.filter(({ turn }) => turn.ordinal > boundary);
+  const owner = newest && {
+    providerThreadId: newest.turn.providerThreadId,
+    nativeId: newest.nativeId ?? null,
+    model: newest.model,
+    turnId: newest.turn.id,
+  };
+  // ACP publishes usage on the provider thread, independently of per-turn counters.
+  const sample = providerThread?.contextUsage;
+  const sampledAt = Date.parse(sample?.sampledAt ?? "");
+  const currentModel = newest?.turn.model ?? newest?.selection.model;
+  const foreignSample =
+    sample?.sampledModel != null && currentModel != null && sample.sampledModel !== currentModel;
+  const freshContext =
+    providerThread &&
+    sample &&
+    newest?.turn.startedAt &&
+    sampledAt >= DateTime.toEpochMillis(newest.turn.startedAt) &&
+    sample.sampledTurnId === newest.turn.id &&
+    sample.sampledModel === currentModel &&
+    !projection.runs.some(
+      (run) =>
+        run.status === "rolled_back" &&
+        run.providerThreadId === providerThread.id &&
+        run.ordinal >= (providerThread.lastRunOrdinal ?? 0),
+    );
   return {
     providerThread:
-      generationChanged && providerThread
+      providerThread && (foreignSample || (generationChanged && !freshContext))
         ? { ...providerThread, contextUsage: null }
         : providerThread,
-    turns: roots.filter(({ turn }) => turn.ordinal > boundary).map(({ turn }) => turn),
+    owner: newest?.turn.tokenUsage || freshContext ? owner : null,
+    turns: currentTurns.map(({ turn }) => turn),
     newest,
     generationChanged,
   };
@@ -191,6 +219,7 @@ function turnTiming(
       return;
     if (item.providerThreadId != null && item.providerThreadId !== turn.providerThreadId) return;
     const type = "type" in item ? item.type : item.kind;
+    if (type === "subagent") return;
     if ("deferredWork" in item && item.deferredWork) untimedWait = true;
     const output =
       type === "reasoning" ||
@@ -203,7 +232,6 @@ function turnTiming(
       type === "file_change" ||
       type === "web_search" ||
       type === "file_search" ||
-      type === "subagent" ||
       type === "approval_request" ||
       type === "user_input_request";
     if (!output && !wait) return;
@@ -233,12 +261,14 @@ function turnTiming(
     if (range) waiting.push(range);
     else untimedWait = true;
   }
+  // A tool wrapping a parallel child can overlap the parent's entire response.
   const waits = mergeRanges(waiting);
   const waited = waits.reduce((total, [start, end]) => total + end - start, 0);
-  const missingWait = untimedWait || (turn.turnTokenUsage?.hasSubagents && !waited);
+  const parallel = turn.turnTokenUsage?.hasSubagents === true;
+  const missingWait = untimedWait && !parallel;
   if (endMs === undefined) {
     return {
-      workStartedAtMs: startMs + waited,
+      workStartedAtMs: parallel ? startMs : startMs + waited,
       latestTurnDurationMs: null,
       waitingForTool:
         !!missingWait || (waited > 0 && turn.turnTokenUsage?.usageStatus !== "complete"),
@@ -249,7 +279,7 @@ function turnTiming(
   const measured =
     missingWait || untimedOutput || incomplete || uncounted || turn.status !== "completed"
       ? null
-      : completeGenerationMs(startMs, endMs, generating, waits);
+      : completeGenerationMs(startMs, endMs, generating, parallel ? [] : waits);
   return {
     workStartedAtMs: startMs,
     elapsedMs: endMs - startMs,
@@ -283,12 +313,12 @@ export function deriveThreadThroughput(input: {
     output <= 0 ||
     !turn.startedAt ||
     turn.turnTokenUsage?.localCommand ||
-    !turn.tokenUsage
+    (!turn.tokenUsage && !turn.completedAt)
   )
     return null;
   const startMs = DateTime.toEpochMillis(turn.startedAt);
-  const reportedMs = Date.parse(turn.tokenUsage.updatedAt);
   const endMs = turn.completedAt ? DateTime.toEpochMillis(turn.completedAt) : undefined;
+  const reportedMs = turn.tokenUsage ? Date.parse(turn.tokenUsage.updatedAt) : endMs!;
   if (!Number.isFinite(reportedMs) || reportedMs < startMs) return null;
   if (isWorking) {
     if (
@@ -339,25 +369,37 @@ export function deriveConversationUsage(input: ConversationUsageInput) {
       liveUsage: null,
       interactive: false,
     };
-  const { providerThread, turns, newest, generationChanged } = currentConversation(projection);
+  const { providerThread, turns, newest, generationChanged, owner } =
+    currentConversation(projection);
   const instanceId =
     providerThread?.providerInstanceId ?? projection.thread.modelSelection.instanceId;
   const reports = turns.filter((turn) => turn.tokenUsage !== undefined);
+  const latestReport = reports.length
+    ? reports.reduce((latest, turn) => (turn.ordinal >= latest.ordinal ? turn : latest))
+    : null;
   const liveUsage = latestProviderTurnTokenUsage(
-    reports.length > 0
-      ? [reports.reduce((latest, turn) => (turn.ordinal >= latest.ordinal ? turn : latest))]
-      : [],
+    latestReport ? [latestReport] : [],
     generationChanged || newest !== null ? null : projection,
     providerThread,
   );
   let lastMax = -1;
   let lastThreshold = -1;
+  let lastConfirmedRemoteThreshold = -1;
   let previousMaxTokens = null;
   let previousReportedThreshold = null;
+  let previousConfirmedRemoteThreshold = null;
   for (const { tokenUsage, ordinal } of reports) {
     if (tokenUsage?.maxTokens && ordinal >= lastMax) {
       lastMax = ordinal;
       previousMaxTokens = tokenUsage.maxTokens;
+    }
+    if (
+      tokenUsage?.autoCompactThreshold &&
+      tokenUsage.thresholdFromRemoteWindow === true &&
+      ordinal >= lastConfirmedRemoteThreshold
+    ) {
+      lastConfirmedRemoteThreshold = ordinal;
+      previousConfirmedRemoteThreshold = tokenUsage.autoCompactThreshold;
     }
     if (
       tokenUsage?.autoCompactThreshold &&
@@ -396,14 +438,27 @@ export function deriveConversationUsage(input: ConversationUsageInput) {
   const retainedRuns = new Set(
     projection.runs.filter((run) => run.status !== "rolled_back").map((run) => run.id),
   );
+  const currentTurnIds = new Set(turns.map((turn) => turn.id));
+  const currentAttemptIds = new Set(turns.map((turn) => turn.runAttemptId));
+  const currentRunIds = new Set(
+    projection.attempts
+      .filter((attempt) => currentAttemptIds.has(attempt.id))
+      .map((attempt) => attempt.runId),
+  );
   const entries = input.entries.filter(
     ({ item }) =>
       item.type === "compaction" &&
       (item.runId == null || retainedRuns.has(item.runId)) &&
-      (providerThread !== undefined || item.providerThreadId == null),
+      (providerThread !== undefined || item.providerThreadId == null) &&
+      (!generationChanged ||
+        (item.providerTurnId != null && currentTurnIds.has(item.providerTurnId)) ||
+        (item.runId != null && currentRunIds.has(item.runId))),
   );
   const options = {
     ...previous,
+    previousConfirmedRemoteThreshold:
+      driver === "claudeAgent" ? previousConfirmedRemoteThreshold : null,
+    owner: owner && latestReport ? { ...owner, turnId: latestReport.id } : (owner ?? undefined),
     fallbackAutoCompactThreshold,
     claudeWindow:
       driver === "claudeAgent" ? resolveClaudeCompactWindow(settings, instanceId) : undefined,
@@ -413,15 +468,36 @@ export function deriveConversationUsage(input: ConversationUsageInput) {
     liveUsage,
     contextUsage: providerThread?.contextUsage,
   });
-  const snapshot = deriveLatestContextWindowSnapshot(entries, liveUsage, providerThread, options);
-  const telemetry =
-    snapshot?.updatedAt === newest?.turn.tokenUsage?.updatedAt && snapshot != null
-      ? deriveThreadThroughput({
-          ...input,
-          nodes: projection.nodes,
-          threadId: projection.thread.id,
-          current: newest,
-        })
-      : null;
+  const context = deriveLatestContextWindowSnapshot(entries, liveUsage, providerThread, options);
+  const ledger = newest?.turn.turnTokenUsage;
+  const currentReport =
+    context != null &&
+    newest != null &&
+    context.owner?.turnId === newest.turn.id &&
+    (newest.turn.tokenUsage
+      ? context.updatedAt === newest.turn.tokenUsage.updatedAt
+      : !liveUsage &&
+        providerThread?.contextUsage != null &&
+        context.updatedAt === providerThread.contextUsage.sampledAt);
+  const snapshot =
+    currentReport &&
+    ledger?.usageStatus === "complete" &&
+    !ledger.localCommand &&
+    (driver === "antigravity" || context.inputTokens === null)
+      ? {
+          ...context,
+          inputTokens: ledger.inputTokens,
+          cachedInputTokens: ledger.cachedInputTokens ?? null,
+          outputTokens: ledger.outputTokens,
+        }
+      : context;
+  const telemetry = currentReport
+    ? deriveThreadThroughput({
+        ...input,
+        nodes: projection.nodes,
+        threadId: projection.thread.id,
+        current: newest,
+      })
+    : null;
   return { snapshot, bounds, liveUsage, telemetry, interactive: interactiveRunActive(input) };
 }

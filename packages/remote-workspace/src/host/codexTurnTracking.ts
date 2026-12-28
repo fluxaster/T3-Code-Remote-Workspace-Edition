@@ -26,7 +26,7 @@ import {
   type RecentCompletedCodexTurn,
 } from "./serverTypes.ts";
 
-import { hasCodexWork, isCodexWorkItem } from "./codexStartRecovery.ts";
+import { codexRpcFailure, hasCodexWork, isCodexWorkItem } from "./codexStartRecovery.ts";
 export { codexOutcomeUnconfirmed } from "./codexStartRecovery.ts";
 
 export type CodexState = Pick<
@@ -640,6 +640,13 @@ export class CodexTurnTracker<State extends CodexState = ActiveLease> {
     }
   }
 
+  private alreadyClaimed(lease: State, turn: ActiveTurnTracker, id: string): boolean {
+    return (
+      (lease.activeTurn !== turn && lease.activeTurn?.nativeTurnId === id) ||
+      this.isSettledCodexTurnId(lease, id)
+    );
+  }
+
   resolveStart(
     lease: State,
     turn: ActiveTurnTracker,
@@ -651,8 +658,12 @@ export class CodexTurnTracker<State extends CodexState = ActiveLease> {
       if (turn.codexSubmission === "preparing") turn.codexSubmission = outcome;
       return;
     }
-    turn.codexSubmission = outcome;
     if (outcome === "not_submitted") {
+      // A failure delivering a confirmed result cannot revoke its billing owner.
+      if (turn.codexSubmission === "confirmed") return;
+      turn.codexSubmission = outcome;
+      turn.codexStartRecovery?.stop();
+      delete turn.codexStartRecovery;
       if (lease.pendingCodexTurn === turn) delete lease.pendingCodexTurn;
       if (lease.activeTurn === turn) delete lease.activeTurn;
       if (turn.billableTurnId) this.host.adminStore.cancelBillableTurn(turn.billableTurnId);
@@ -664,13 +675,21 @@ export class CodexTurnTracker<State extends CodexState = ActiveLease> {
       return;
     }
     if (outcome === "unconfirmed" && !nativeId) {
+      turn.codexSubmission = outcome;
+      // Recovery probes deliberately ignore retired IDs. An actual reply
+      // for this RPC is decisive evidence that the new claim must be revoked.
+      lease.codexProxy?.rejectDuplicateLateStart?.((id) => {
+        if (turn.nativeTurnId || !this.alreadyClaimed(lease, turn, id)) return false;
+        this.resolveStart(lease, turn, "not_submitted");
+        return true;
+      });
       const candidates = [...(lease.unattributedCodexTurnBuffer?.values() ?? [])].filter(
         (slot) =>
           (!slot.threadId || !turn.primaryThreadId || slot.threadId === turn.primaryThreadId) &&
           (!slot.turnId ||
-            (!lease.historicalCodexTurnIds?.has(slot.turnId) &&
-              !lease.deferredHistoricalCodexTurnIds?.has(slot.turnId) &&
-              !this.isSettledCodexTurnId(lease, slot.turnId))) &&
+            (!this.alreadyClaimed(lease, turn, slot.turnId) &&
+              !lease.historicalCodexTurnIds?.has(slot.turnId) &&
+              !lease.deferredHistoricalCodexTurnIds?.has(slot.turnId))) &&
           (slot.startedParams ||
             slot.hasActualWorkEvidence ||
             slot.hasTotal ||
@@ -687,6 +706,17 @@ export class CodexTurnTracker<State extends CodexState = ActiveLease> {
         unique.hasActualWorkEvidence || unique.itemTexts.size,
       );
     }
+    if (nativeId && this.alreadyClaimed(lease, turn, nativeId)) {
+      this.resolveStart(lease, turn, "not_submitted");
+      if (outcome === "confirmed") {
+        throw codexRpcFailure(
+          { code: -32009, message: "TURN_ID_CONFLICT: Codex returned an already claimed turn ID" },
+          "submitted",
+        );
+      }
+      return;
+    }
+    turn.codexSubmission = outcome;
     if (nativeId) lease.historicalCodexTurnIds?.delete(nativeId);
     if (turn.primaryThreadId)
       this.clearForkedCodexThreadAwaitingNewTurn(lease, turn.primaryThreadId);

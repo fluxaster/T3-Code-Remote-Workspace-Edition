@@ -174,13 +174,20 @@ export function SidebarUsageRing({ onOpenUsage }: { readonly onOpenUsage: () => 
   const activity = useSyncExternalStore(policy.subscribe, policy.activity);
   const ref = useThreadRouteRef();
   const selection = useQuietThreadShellSelector(ref, (shell) => shell?.modelSelection);
+  const projectId = useQuietThreadShellSelector(ref, (shell) => shell?.projectId);
   const showUsed = useClientSettings((settings) => settings.usageLimitsShowUsed);
   const now = useUsageLimitsNow();
-  const ordered = environments.toSorted(
-    (a, b) =>
-      Number(b.environmentId === ref?.environmentId) -
-      Number(a.environmentId === ref?.environmentId),
-  );
+  const ordered = environments
+    .map((environment) =>
+      environment.environmentId === ref?.environmentId
+        ? { ...environment, projectId: projectId ?? null }
+        : environment,
+    )
+    .toSorted(
+      (a, b) =>
+        Number(b.environmentId === ref?.environmentId) -
+        Number(a.environmentId === ref?.environmentId),
+    );
   const entries = ordered.flatMap((environment) => {
     const active = environment.environmentId === ref?.environmentId;
     return resolveProviderLimitSummaries({

@@ -29,6 +29,9 @@ export function isToolLifecycleItemType(value: string): value is ToolLifecycleIt
 
 export const ThreadTokenUsageSnapshot = Schema.Struct({
   usedTokens: NonNegativeInt,
+  sampledAt: Schema.optional(Schema.String),
+  sampledModel: Schema.optional(TrimmedNonEmptyString),
+  sampledTurnId: Schema.optional(TrimmedNonEmptyString),
   totalProcessedTokens: Schema.optional(NonNegativeInt),
   maxTokens: Schema.optional(PositiveInt),
   inputTokens: Schema.optional(NonNegativeInt),
