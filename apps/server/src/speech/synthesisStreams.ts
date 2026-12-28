@@ -3,6 +3,7 @@ import {
   SpeechSynthesisError,
   type ServerSettingsError,
   type SpeechSynthesisLevel,
+  type SpeechSynthesisPlayback,
   type SpeechSynthesisProvider,
   type SpeechSynthesisRequest,
   type SpeechSynthesisTimings,
@@ -55,6 +56,8 @@ function joined(chunks: ReadonlyArray<Uint8Array>) {
 }
 
 type Job = {
+  readonly owner: string | undefined;
+  readonly playing: SubscriptionRef.SubscriptionRef<number> | undefined;
   readonly chunks: Uint8Array[];
   readonly words: SpeechSynthesisWord[];
   readonly levels: SpeechSynthesisLevel[];
@@ -82,7 +85,9 @@ export class SpeechSynthesisStreams extends Context.Service<
     readonly start: (
       provider: SpeechSynthesisProvider,
       request: SpeechSynthesisRequest,
+      owner?: string,
     ) => Effect.Effect<string, SpeechSynthesisError | ServerSettingsError>;
+    readonly playback: (event: SpeechSynthesisPlayback, owner?: string) => Effect.Effect<void>;
     /**
      * The audio from its start, or from the frame playing at `at` seconds, then live as it is
      * produced; `undefined` once expired or before that audio exists.
@@ -116,7 +121,7 @@ const make = Effect.gen(function* () {
     const generation = ++job.idle;
     const { done } = yield* SubscriptionRef.get(job.progress);
     yield* Effect.sleep(done ? FINISHED_RETENTION : job.everRead ? RECONNECT_GRACE : UNREAD_GRACE);
-    if (job.idle !== generation || job.readers > 0) return;
+    if (job.idle !== generation || job.readers > 0 || jobs.get(token) !== job) return;
     jobs.delete(token);
     if (job.fiber) yield* Fiber.interrupt(job.fiber);
     if (job.alignment) yield* Fiber.interrupt(job.alignment);
@@ -125,13 +130,27 @@ const make = Effect.gen(function* () {
   const start = Effect.fn("SpeechSynthesisStreams.start")(function* (
     provider: SpeechSynthesisProvider,
     request: SpeechSynthesisRequest,
+    owner?: string,
   ) {
+    const playing =
+      provider === "doubao" && request.paced ? yield* SubscriptionRef.make(0) : undefined;
+    const beforeSegment = playing
+      ? (index: number) =>
+          SubscriptionRef.changes(playing).pipe(
+            Stream.filter((current) => index <= current + 1),
+            Stream.runHead,
+            Effect.asVoid,
+          )
+      : undefined;
     const source: Stream.Stream<
       CloudSpeech.SpeechSynthesisPart,
       SpeechSynthesisError | ServerSettingsError
-    > = provider === "local" ? local.stream(request) : cloud.stream(provider, request);
+    > =
+      provider === "local" ? local.stream(request) : cloud.stream(provider, request, beforeSegment);
     const first = yield* Deferred.make<void, SpeechSynthesisError | ServerSettingsError>();
     const job: Job = {
+      owner,
+      playing,
       chunks: [],
       words: [],
       levels: [],
@@ -288,7 +307,10 @@ const make = Effect.gen(function* () {
     );
     job.fiber = yield* source.pipe(
       Stream.runForEach((part) => {
-        if ("pcm" in part) return addLevels(part).pipe(Effect.andThen(Queue.offer(pcm, part)));
+        if ("pcm" in part)
+          return part.alignmentMode === "provider"
+            ? addLevels(part)
+            : addLevels(part).pipe(Effect.andThen(Queue.offer(pcm, part)));
         if (!(part instanceof Uint8Array)) return addWords(part.words);
         return addChunk(part);
       }),
@@ -359,7 +381,7 @@ const make = Effect.gen(function* () {
         }),
         () =>
           Effect.suspend(() =>
-            --job.readers === 0
+            --job.readers === 0 && jobs.get(token) === job
               ? expireWhenIdle(token, job).pipe(Effect.forkIn(scope), Effect.asVoid)
               : Effect.void,
           ),
@@ -412,7 +434,23 @@ const make = Effect.gen(function* () {
     };
   });
 
-  return SpeechSynthesisStreams.of({ start, read, timings });
+  const playback = Effect.fn("SpeechSynthesisStreams.playback")(function* (
+    event: SpeechSynthesisPlayback,
+    owner?: string,
+  ) {
+    const job = jobs.get(event.token);
+    if (!job || job.owner !== owner) return;
+    if (event.action === "advance") {
+      if (job.playing)
+        yield* SubscriptionRef.update(job.playing, (current) => Math.max(current, event.segment));
+      return;
+    }
+    jobs.delete(event.token);
+    if (job.fiber) yield* Fiber.interrupt(job.fiber);
+    if (job.alignment) yield* Fiber.interrupt(job.alignment);
+  });
+
+  return SpeechSynthesisStreams.of({ start, read, timings, playback });
 });
 
 export const layer = Layer.effect(SpeechSynthesisStreams, make);

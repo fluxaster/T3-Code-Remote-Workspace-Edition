@@ -45,6 +45,12 @@ export const TimelinePendingApprovalRow = memo(function TimelinePendingApprovalR
       role="group"
       aria-label={m(label)}
       data-v2-item-type="approval_request"
+      data-attached-request={approval.requestId}
+      tabIndex={-1}
+      onFocus={(event) => {
+        if (event.currentTarget === event.target)
+          event.currentTarget.scrollIntoView({ block: "nearest" });
+      }}
       className="my-1.5 flex min-w-0 flex-col gap-2.5 rounded-xl border border-border/60 bg-card p-3 text-xs"
     >
       <div className="flex min-w-0 flex-wrap items-start gap-x-2 gap-y-1">

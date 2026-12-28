@@ -1,7 +1,19 @@
+import { optionalFields } from "../optionalFields.ts";
+import { workspacePrompt } from "./workspacePrompt.ts";
+import { StandaloneCodexMeter, type CodexRunnerMeter } from "./codexRunnerMeter.ts";
+import { codexChildDeclaration } from "./codexChildTurns.ts";
+import {
+  codexOutcomeUnconfirmed,
+  CodexStartRecovery,
+  hasCodexWork,
+  identifySubmittedTurn,
+} from "./codexStartRecovery.ts";
+import type { AgentRunner } from "./runnerTypes.ts";
+import type { UsageAmendment } from "./usageLedgerJournal.ts";
 import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
-import * as readline from "node:readline";
+import { guardChildPipes } from "./childPipes.ts";
 import { spawn, type ChildProcess } from "node:child_process";
 import type {
   AgentEventPayload,
@@ -40,27 +52,13 @@ export interface RunnerStartOptions {
   /** Allow direct egress only when explicitly enabled and no egressGuard is configured */
   allowDirectEgress?: boolean;
   onEvent: (event: AgentEventPayload) => void;
+  codexMeter?: CodexRunnerMeter;
+  onUsageCorrection?: (amendments: readonly UsageAmendment[]) => void;
   /** Notifies Host immediately when the underlying process dies so the dead lease is never cached */
   onUnexpectedExit?: (reason: string) => void;
 }
 
-export interface AgentRunner {
-  readonly engine: "codex" | "claude";
-  readonly providerThreadId: string;
-  startTurn(input: { turnId: string; text: string; model?: string; reasoningEffort?: string }): Promise<void>;
-  steerTurn(input: { turnId: string; text: string }): Promise<void>;
-  interruptTurn(input: { turnId?: string; subagentThreadId?: string }): Promise<void>;
-  respondApproval(input: {
-    approvalId: string;
-    decision: "accept" | "acceptForSession" | "decline" | "cancel";
-  }): Promise<void>;
-  getCurrentTurnUsage?():
-    | { inputTokens: number; outputTokens: number; cachedInputTokens: number; cacheWriteTokens?: number }
-    | undefined;
-  isExited?(): boolean;
-  waitForExit?(): Promise<void>;
-  close(): Promise<void>;
-}
+export type { AgentRunner };
 
 interface PendingRpc {
   resolve: (result: unknown) => void;
@@ -72,25 +70,9 @@ interface TrackedTurn {
   logicalTurnId: string;
   nativeThreadId: string;
   nativeTurnId: string;
+  startRpcId?: number;
+  recovery?: CodexStartRecovery;
   settled: boolean;
-}
-
-function buildRemoteWorkspaceInstructions(opts: {
-  clientCaps: ClientCapabilities;
-  roots: ReadonlyArray<WorkspaceRootDescriptor>;
-  projectInstructions?: string;
-}): string {
-  const rootsDesc = opts.roots
-    .map((r) => `${r.id} (${r.displayName}${r.readOnly ? ", read-only" : ""})`)
-    .join(", ");
-  const lines = [
-    `You are operating on the user's bound remote client workspace (OS: ${opts.clientCaps.platform}/${opts.clientCaps.arch}, defaultShell: ${opts.clientCaps.defaultShell}, availableShells: [${opts.clientCaps.shells.join(", ")}], roots: ${rootsDesc}).`,
-    `CRITICAL: Main agent and ALL subagents MUST ONLY use the \`workspace\` MCP tools (workspace_info, workspace_list_dir, workspace_stat, workspace_mkdir, workspace_move, workspace_delete, workspace_read_file, workspace_write_file, workspace_edit_file, workspace_view_image, workspace_glob, workspace_grep, workspace_exec, workspace_task_control) for every file, image, search, Git, and command action. Never attempt host-local filesystem/shell access. Use POSIX relative paths (e.g. 'src/app.ts' or '.'); pass expectedVersion on edits when available; write commands matching the client OS (${opts.clientCaps.platform}). If any workspace tool reports CLIENT_DISCONNECTED or PERMISSION_DENIED, stop immediately and explain.`,
-  ];
-  if (opts.projectInstructions?.trim()) {
-    lines.push(`Client project instructions:\n${opts.projectInstructions.trim().slice(0, 12_000)}`);
-  }
-  return lines.join("\n");
 }
 
 function extractWorkspacePath(args: Record<string, unknown> | undefined): string | undefined {
@@ -153,7 +135,16 @@ function buildMinimalRunnerEnv(
   if (egressProxyEnv) {
     Object.assign(env, egressProxyEnv);
   } else if (allowHostProxyFallback) {
-    for (const k of ["HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "NO_PROXY", "http_proxy", "https_proxy", "all_proxy", "no_proxy"]) {
+    for (const k of [
+      "HTTP_PROXY",
+      "HTTPS_PROXY",
+      "ALL_PROXY",
+      "NO_PROXY",
+      "http_proxy",
+      "https_proxy",
+      "all_proxy",
+      "no_proxy",
+    ]) {
       if (process.env[k] !== undefined) env[k] = process.env[k];
     }
   } else {
@@ -192,21 +183,23 @@ export class CodexAppServerRunner implements AgentRunner {
   private readonly pendingRpcs = new Map<number, PendingRpc>();
   /** Root active turn record created BEFORE sending turn/start (fixes P0-C & P0-D!) */
   private activeRootTurn: TrackedTurn | null = null;
-  private readonly turnsByNativeId = new Map<string, TrackedTurn>();
+  private readonly activeByNativeId = new Map<string, TrackedTurn>();
+  private readonly recentByNativeId = new Map<string, TrackedTurn>();
+  private readonly meter: CodexRunnerMeter;
   /** Native turn tracking for both root and subagents */
   private readonly activeNativeTurnByThread = new Map<string, string>();
-  /** Monotonic per-thread cumulative token baselines for accurate per-turn usage (Fixes P0-03!) */
-  private readonly lastCumulativeTokensByThread = new Map<
-    string,
-    { input: number; output: number; cached: number }
-  >();
-  private readonly evictedSubagentThreads = new Set<string>();
-  private turnUsageAccum = { input: 0, output: 0, cached: 0, seen: false };
   private closed = false;
 
   constructor(opts: RunnerStartOptions) {
     this.opts = opts;
-    const safeHost = (opts.hostId ?? `pid_${process.pid}`).replace(/[^a-zA-Z0-9_-]/g, "_").slice(0, 32);
+    this.meter =
+      opts.codexMeter ??
+      new StandaloneCodexMeter(opts.accountId ?? "default", (items) =>
+        opts.onUsageCorrection?.(items),
+      );
+    const safeHost = (opts.hostId ?? `pid_${process.pid}`)
+      .replace(/[^a-zA-Z0-9_-]/g, "_")
+      .slice(0, 32);
     const safeDevice = opts.deviceId.replace(/[^a-zA-Z0-9_-]/g, "_").slice(0, 32);
     const safeLease = opts.leaseId.replace(/[^a-zA-Z0-9_-]/g, "_").slice(0, 48);
     // Scoped per-hostId so starting a second Host NEVER touches another Host's live sessions! (Fixes P0-A!)
@@ -235,7 +228,9 @@ export class CodexAppServerRunner implements AgentRunner {
 
       const srcAuth = path.join(this.opts.codexAuthSourceDir, "auth.json");
       if (!fs.existsSync(srcAuth)) {
-        throw new Error(`Codex auth.json not found in host auth dir: ${this.opts.codexAuthSourceDir}`);
+        throw new Error(
+          `Codex auth.json not found in host auth dir: ${this.opts.codexAuthSourceDir}`,
+        );
       }
       this.authSnapshot = prepareAuthSnapshotSync({
         engine: "codex",
@@ -275,6 +270,7 @@ export class CodexAppServerRunner implements AgentRunner {
         `T3_RW_LEASE_ID = ${JSON.stringify(this.opts.leaseId)}`,
         `T3_RW_CLIENT_PLATFORM = ${JSON.stringify(this.opts.clientCaps.platform)}`,
         `T3_RW_CLIENT_SHELL = ${JSON.stringify(this.opts.clientCaps.defaultShell)}`,
+        `T3_RW_SUPPORTS_TASK_QUERY_WAIT = ${JSON.stringify(this.opts.clientCaps.supportsTaskQueryWait === true ? "1" : "0")}`,
         "",
       ].join("\n");
 
@@ -302,11 +298,19 @@ export class CodexAppServerRunner implements AgentRunner {
       this.proc = proc;
       this.procExited = false;
 
+      let pipeError: string | undefined;
+      const readLines = guardChildPipes(proc, (stream, error) => {
+        if (this.proc !== proc || this.closed) return;
+        pipeError = `${stream} pipe error: ${(error as NodeJS.ErrnoException).code ?? error.name}`;
+        proc.stdin?.end();
+        proc.kill("SIGKILL");
+      });
       this.procClosedPromise = new Promise<void>((resolve) => {
         proc.once("close", (code, signal) => {
+          if (this.proc !== proc) return;
           this.procExited = true;
           this.proc = null;
-          this.handleUnexpectedExit(code, signal);
+          this.handleUnexpectedExit(code, pipeError ?? signal);
           resolve();
         });
         proc.on("error", (err) => {
@@ -321,7 +325,7 @@ export class CodexAppServerRunner implements AgentRunner {
         });
       });
 
-      const rl = readline.createInterface({ input: proc.stdout!, crlfDelay: Infinity });
+      const rl = readLines("stdout");
       rl.on("line", (line) => {
         const trimmed = line.trim();
         if (!trimmed) return;
@@ -333,7 +337,7 @@ export class CodexAppServerRunner implements AgentRunner {
         }
       });
 
-      const errRl = readline.createInterface({ input: proc.stderr!, crlfDelay: Infinity });
+      const errRl = readLines("stderr");
       errRl.on("line", (line) => {
         if (line.includes("ERROR") && !this.closed) {
           // Emit categorized notice without leaking host paths
@@ -341,7 +345,9 @@ export class CodexAppServerRunner implements AgentRunner {
             kind: "session.notice",
             level: "warn",
             code: "CODEX_RUNTIME_ERROR",
-            message: line.replace(/([A-Za-z]:\\|\/tmp\/|\/opt\/|\/root\/)\S+/g, "<host-path>").slice(0, 240),
+            message: line
+              .replace(/([A-Za-z]:\\|\/tmp\/|\/opt\/|\/root\/)\S+/g, "<host-path>")
+              .slice(0, 240),
           });
         }
       });
@@ -359,11 +365,7 @@ export class CodexAppServerRunner implements AgentRunner {
         approvalsReviewer: "user",
         ephemeral: false,
         ...(this.opts.model ? { model: this.opts.model } : {}),
-        developerInstructions: buildRemoteWorkspaceInstructions({
-          clientCaps: this.opts.clientCaps,
-          roots: this.opts.roots,
-          projectInstructions: this.opts.projectInstructions,
-        }),
+        developerInstructions: workspacePrompt("codex-runner", this.opts),
       })) as { thread?: { id?: string } };
 
       const tid = threadRes?.thread?.id;
@@ -384,7 +386,8 @@ export class CodexAppServerRunner implements AgentRunner {
     model?: string;
     reasoningEffort?: string;
   }): Promise<void> {
-    if (this.closed) throw new Error("Runner is closed");
+    if (this.closed)
+      throw Object.assign(new Error("Runner is closed"), { outcomeUnconfirmed: false });
     if (this.activeRootTurn && !this.activeRootTurn.settled) {
       throw new Error(
         `A turn is already active on this thread (${this.activeRootTurn.logicalTurnId}). Use steer or wait for completion.`,
@@ -400,24 +403,28 @@ export class CodexAppServerRunner implements AgentRunner {
       settled: false,
     };
     this.activeRootTurn = tracked;
+    this.meter.begin?.(input.turnId, this._providerThreadId, input.model ?? this.opts.model ?? "");
 
     try {
-      const res = (await this.rpcCall("turn/start", {
-        threadId: this._providerThreadId,
-        ...(input.model ? { model: input.model } : {}),
-        ...(input.reasoningEffort || this.opts.reasoningEffort
-          ? { effort: input.reasoningEffort ?? this.opts.reasoningEffort }
-          : {}),
-        input: [{ type: "text", text: input.text }],
-      })) as { turn?: { id?: string } };
+      const res = (await this.rpcCall(
+        "turn/start",
+        {
+          threadId: this._providerThreadId,
+          ...(input.model ? { model: input.model } : {}),
+          ...(input.reasoningEffort || this.opts.reasoningEffort
+            ? { effort: input.reasoningEffort ?? this.opts.reasoningEffort }
+            : {}),
+          input: [{ type: "text", text: input.text }],
+        },
+        45_000,
+        (id) => {
+          tracked.startRpcId = id;
+        },
+      )) as { turn?: { id?: string } };
 
       const nativeTurnId = res?.turn?.id ?? "";
-      if (nativeTurnId && !tracked.nativeTurnId) {
-        tracked.nativeTurnId = nativeTurnId;
-        this.turnsByNativeId.set(nativeTurnId, tracked);
-        if (!tracked.settled) {
-          this.activeNativeTurnByThread.set(this._providerThreadId, nativeTurnId);
-        }
+      if (nativeTurnId && !tracked.nativeTurnId && !tracked.settled) {
+        this.bindNativeTurn(tracked, nativeTurnId);
       }
 
       // Only emit turn.started if not already settled by an early turn/completed notification!
@@ -429,11 +436,62 @@ export class CodexAppServerRunner implements AgentRunner {
         });
       }
     } catch (err) {
-      if (this.activeRootTurn === tracked) {
-        tracked.settled = true;
+      if (this.activeRootTurn === tracked && !tracked.settled) {
+        const current = this.meter.current();
+        if (!this.closed && tracked.startRpcId !== undefined && codexOutcomeUnconfirmed(err)) {
+          if (hasCodexWork(current)) throw err;
+          tracked.recovery = new CodexStartRecovery(
+            () => this.expireUnconfirmed(tracked),
+            () => this.checkUnconfirmed(tracked),
+          );
+          if (current) {
+            current.codexSubmission = "unconfirmed";
+            current.codexStartRecovery = tracked.recovery;
+          }
+        } else {
+          this.retireTurn(tracked);
+        }
       }
       throw err;
     }
+  }
+
+  private async checkUnconfirmed(turn: TrackedTurn): Promise<void> {
+    if (this.closed || this.activeRootTurn !== turn || !turn.recovery) return;
+    const threadId = turn.nativeThreadId;
+    const result = await this.rpcCall("thread/read", { threadId, includeTurns: true }, 5_000);
+    if (this.closed || this.activeRootTurn !== turn || !turn.recovery) return;
+    const found = identifySubmittedTurn(result, threadId, turn.nativeTurnId, this.recentByNativeId);
+    if (!found) return;
+    if (found.status === "inProgress") {
+      // The read confirms an identity, not a healthy event stream. Keep the
+      // deadline until the actual turn produces a matching notification.
+      this.bindNativeTurn(turn, found.id);
+    } else if (
+      this.getCurrentTurnUsage() &&
+      ["completed", "interrupted", "failed"].includes(found.status)
+    ) {
+      this.handleCodexMessage({ method: "turn/completed", params: { threadId, turn: found } });
+    }
+  }
+
+  private expireUnconfirmed(turn: TrackedTurn): void {
+    if (this.closed || this.activeRootTurn !== turn || turn.settled || this.resumeWorkingTurn(turn))
+      return;
+    const usage = this.getCurrentTurnUsage();
+    this.retireTurn(turn);
+    this.meter.complete?.("failed");
+    this.opts.onEvent({
+      kind: "turn.completed",
+      turnId: turn.logicalTurnId,
+      status: "failed",
+      endReason: "unreconciled",
+      errorMessage: "TURN_OUTCOME_UNRECONCILED",
+      ...(usage ? { usage } : {}),
+    });
+    // A future unlabelled frame must never attach to a successor on this channel.
+    if (this.opts.onUnexpectedExit) this.opts.onUnexpectedExit("TURN_OUTCOME_UNRECONCILED");
+    else void this.close().catch((error) => console.warn("[codex] runner close failed", error));
   }
 
   async steerTurn(input: { turnId: string; text: string }): Promise<void> {
@@ -494,7 +552,9 @@ export class CodexAppServerRunner implements AgentRunner {
   }
 
   isExited(): boolean {
-    return this.procExited || !this.proc || this.proc.exitCode !== null || this.proc.signalCode !== null;
+    return (
+      this.procExited || !this.proc || this.proc.exitCode !== null || this.proc.signalCode !== null
+    );
   }
 
   waitForExit(): Promise<void> {
@@ -502,6 +562,7 @@ export class CodexAppServerRunner implements AgentRunner {
   }
 
   async close(): Promise<void> {
+    this.activeRootTurn?.recovery?.stop();
     if (this.closed && this.isExited()) {
       await commitUpdatedAuthSnapshot(this.authSnapshot).catch(() => {});
       this.authSnapshot = null;
@@ -535,10 +596,7 @@ export class CodexAppServerRunner implements AgentRunner {
         } catch {
           // ignore
         }
-        await Promise.race([
-          this.procClosedPromise,
-          new Promise<void>((r) => setTimeout(r, 1000)),
-        ]);
+        await Promise.race([this.procClosedPromise, new Promise<void>((r) => setTimeout(r, 1000))]);
       }
     }
 
@@ -573,12 +631,60 @@ export class CodexAppServerRunner implements AgentRunner {
   getCurrentTurnUsage():
     | { inputTokens: number; outputTokens: number; cachedInputTokens: number }
     | undefined {
-    if (!this.turnUsageAccum.seen) return undefined;
+    const turn = this.meter.current();
+    if (!turn || (!turn.codexUsageFrameCount && !turn.totalTokens)) return;
     return {
-      inputTokens: this.turnUsageAccum.input,
-      outputTokens: this.turnUsageAccum.output,
-      cachedInputTokens: this.turnUsageAccum.cached,
+      inputTokens: turn.inputTokens,
+      outputTokens: turn.outputTokens,
+      cachedInputTokens: turn.cachedTokens,
     };
+  }
+
+  private resumeWorkingTurn(turn: TrackedTurn): boolean {
+    const current = this.meter.current();
+    if (!turn.recovery || !current || !hasCodexWork(current)) return false;
+    turn.recovery.stop();
+    if (current.codexStartRecovery === turn.recovery) delete current.codexStartRecovery;
+    delete turn.recovery;
+    current.codexSubmission = "confirmed";
+    return true;
+  }
+
+  private bindNativeTurn(turn: TrackedTurn, nativeId: string): void {
+    if (turn.settled || this.recentByNativeId.has(nativeId)) return;
+    if (turn.nativeTurnId && turn.nativeTurnId !== nativeId) return;
+    const notify = !turn.nativeTurnId || this.meter.current()?.codexSubmission === "unconfirmed";
+    turn.nativeTurnId = nativeId;
+    this.activeByNativeId.set(nativeId, turn);
+    this.activeNativeTurnByThread.set(turn.nativeThreadId, nativeId);
+    this.meter.observe("turn/started", { threadId: turn.nativeThreadId, turn: { id: nativeId } });
+    if (turn.recovery) {
+      const active = this.meter.current();
+      if (active) active.codexSubmission = "confirmed";
+      if (notify)
+        this.opts.onEvent({
+          kind: "turn.started",
+          turnId: turn.logicalTurnId,
+          providerTurnId: nativeId,
+        });
+    }
+  }
+
+  private retireTurn(turn: TrackedTurn): void {
+    turn.recovery?.stop();
+    delete turn.recovery;
+    turn.settled = true;
+    if (this.activeRootTurn === turn) this.activeRootTurn = null;
+    const id = turn.nativeTurnId;
+    if (!id) return;
+    this.activeByNativeId.delete(id);
+    if (this.activeNativeTurnByThread.get(turn.nativeThreadId) === id) {
+      this.activeNativeTurnByThread.delete(turn.nativeThreadId);
+    }
+    this.recentByNativeId.set(id, turn);
+    if (this.recentByNativeId.size > 256) {
+      this.recentByNativeId.delete(this.recentByNativeId.keys().next().value!);
+    }
   }
 
   private handleUnexpectedExit(code: number | null, signal: NodeJS.Signals | string | null): void {
@@ -589,15 +695,19 @@ export class CodexAppServerRunner implements AgentRunner {
     this.pendingRpcs.clear();
 
     if (!this.closed) {
-      const inFlight = this.activeRootTurn && !this.activeRootTurn.settled ? this.activeRootTurn : null;
+      const inFlight =
+        this.activeRootTurn && !this.activeRootTurn.settled ? this.activeRootTurn : null;
       if (inFlight) {
-        inFlight.settled = true;
         const usageSnapshot = this.getCurrentTurnUsage();
-        this.turnUsageAccum = { input: 0, output: 0, cached: 0, seen: false };
+        const unresolved =
+          inFlight.recovery || (inFlight.startRpcId !== undefined && !inFlight.nativeTurnId);
+        this.retireTurn(inFlight);
+        this.meter.complete?.("failed");
         this.opts.onEvent({
           kind: "turn.completed",
           turnId: inFlight.logicalTurnId,
           status: "failed",
+          endReason: unresolved && !usageSnapshot ? "unreconciled" : "process_exit",
           errorMessage: `Codex runtime exited unexpectedly (code=${code ?? "null"}, signal=${signal ?? "none"})`,
           ...(usageSnapshot ? { usage: usageSnapshot } : {}),
         });
@@ -612,7 +722,12 @@ export class CodexAppServerRunner implements AgentRunner {
     }
   }
 
-  private rpcCall(method: string, params: Record<string, unknown>, timeoutMs = 45_000): Promise<unknown> {
+  private rpcCall(
+    method: string,
+    params: Record<string, unknown>,
+    timeoutMs = 45_000,
+    submitted?: (id: number) => void,
+  ): Promise<unknown> {
     if (!this.proc?.stdin?.writable) {
       return Promise.reject(new Error("Codex app-server stdin not writable"));
     }
@@ -621,10 +736,23 @@ export class CodexAppServerRunner implements AgentRunner {
     return new Promise((resolve, reject) => {
       const timer = setTimeout(() => {
         this.pendingRpcs.delete(id);
-        reject(new Error(`Codex RPC timeout: ${method}`));
+        reject(
+          Object.assign(new Error(`Codex RPC timeout: ${method}`), { outcomeUnconfirmed: true }),
+        );
       }, timeoutMs);
       this.pendingRpcs.set(id, { resolve, reject, timer });
-      this.proc!.stdin!.write(payload, "utf8");
+      try {
+        this.proc!.stdin!.write(payload, "utf8");
+        submitted?.(id);
+      } catch (error) {
+        clearTimeout(timer);
+        this.pendingRpcs.delete(id);
+        reject(
+          Object.assign(error instanceof Error ? error : new Error(String(error)), {
+            outcomeUnconfirmed: false,
+          }),
+        );
+      }
     });
   }
 
@@ -640,7 +768,8 @@ export class CodexAppServerRunner implements AgentRunner {
 
   private resolveLogicalTurnId(nativeTurnId?: string): string {
     if (nativeTurnId) {
-      const mapped = this.turnsByNativeId.get(nativeTurnId);
+      const mapped =
+        this.activeByNativeId.get(nativeTurnId) ?? this.recentByNativeId.get(nativeTurnId);
       if (mapped) return mapped.logicalTurnId;
     }
     return this.activeRootTurn?.logicalTurnId ?? "";
@@ -652,12 +781,29 @@ export class CodexAppServerRunner implements AgentRunner {
 
     if (id !== undefined && !method) {
       const pending = this.pendingRpcs.get(Number(id));
-      if (!pending) return;
+      if (!pending) {
+        const turn = this.activeRootTurn;
+        const lateId = (msg.result as { turn?: { id?: string } } | undefined)?.turn?.id;
+        if (
+          !this.closed &&
+          turn?.recovery &&
+          turn.startRpcId === Number(id) &&
+          typeof lateId === "string" &&
+          lateId
+        ) {
+          this.bindNativeTurn(turn, lateId);
+        }
+        return;
+      }
       this.pendingRpcs.delete(Number(id));
       clearTimeout(pending.timer);
       if (msg.error) {
         const errObj = msg.error as { message?: string };
-        pending.reject(new Error(errObj.message ?? JSON.stringify(msg.error)));
+        pending.reject(
+          Object.assign(new Error(errObj.message ?? JSON.stringify(msg.error)), {
+            outcomeUnconfirmed: codexOutcomeUnconfirmed(errObj),
+          }),
+        );
       } else {
         pending.resolve(msg.result);
       }
@@ -692,97 +838,48 @@ export class CodexAppServerRunner implements AgentRunner {
       typeof params.turnId === "string"
         ? params.turnId
         : typeof (params.turn as { id?: unknown } | undefined)?.id === "string"
-          ? ((params.turn as { id: string }).id)
+          ? (params.turn as { id: string }).id
           : undefined;
 
-    if (method === "turn/started" && notifThreadId && notifTurnId) {
-      this.activeNativeTurnByThread.set(notifThreadId, notifTurnId);
-      if (!isSubagent && this.activeRootTurn && !this.activeRootTurn.settled && !this.activeRootTurn.nativeTurnId) {
-        this.activeRootTurn.nativeTurnId = notifTurnId;
-        this.turnsByNativeId.set(notifTurnId, this.activeRootTurn);
-        this.turnUsageAccum = { input: 0, output: 0, cached: 0, seen: false };
+    if (method === "turn/started" && notifTurnId) {
+      if (isSubagent && notifThreadId) {
+        this.activeNativeTurnByThread.set(notifThreadId, notifTurnId);
+        this.meter.observe(method, params);
+      } else if (this.activeRootTurn) {
+        this.bindNativeTurn(this.activeRootTurn, notifTurnId);
       }
       return;
     }
-
-    if (method === "thread/tokenUsage/updated") {
-      const tu = (params.tokenUsage ?? params.token_usage ?? params) as Record<string, unknown>;
-      const total = (tu.total ?? tu.total_token_usage) as Record<string, unknown> | undefined;
-      const last = (tu.last ?? tu.last_token_usage) as Record<string, unknown> | undefined;
-      const readN = (obj: Record<string, unknown> | undefined, ...keys: string[]): number => {
-        if (!obj) return 0;
-        for (const k of keys) {
-          const v = obj[k];
-          if (typeof v === "number" && Number.isFinite(v)) return Math.max(0, Math.floor(v));
-        }
-        return 0;
-      };
-      // P1-R3-01: Ignore late token updates from an older root turn!
-      if (!isSubagent && this.activeRootTurn?.nativeTurnId && notifTurnId && this.activeRootTurn.nativeTurnId !== notifTurnId) {
-        return;
-      }
-      const primaryKey = this._providerThreadId || "root";
-      const threadKey = notifThreadId || primaryKey;
-      // P1-R3-01 + P1-R4-01: Never evict primary thread baseline; track evicted subagents so reappearance re-baselines (delta=0)!
-      if (!this.lastCumulativeTokensByThread.has(threadKey) && this.lastCumulativeTokensByThread.size >= 64) {
-        for (const k of this.lastCumulativeTokensByThread.keys()) {
-          if (k !== primaryKey) {
-            this.lastCumulativeTokensByThread.delete(k);
-            if (this.evictedSubagentThreads.size >= 1024) {
-              const oldestEvicted = this.evictedSubagentThreads.values().next().value;
-              if (oldestEvicted !== undefined) this.evictedSubagentThreads.delete(oldestEvicted);
-            }
-            this.evictedSubagentThreads.add(k);
-            break;
-          }
-        }
-      }
-      if (total) {
-        const curIn = readN(total, "inputTokens", "input_tokens");
-        const curOut = readN(total, "outputTokens", "output_tokens");
-        const curCached = readN(total, "cachedInputTokens", "cached_input_tokens", "cachedTokens");
-        if (!this.lastCumulativeTokensByThread.has(threadKey) && this.evictedSubagentThreads.has(threadKey)) {
-          this.evictedSubagentThreads.delete(threadKey);
-          this.lastCumulativeTokensByThread.set(threadKey, {
-            input: curIn,
-            output: curOut,
-            cached: curCached,
-          });
-          return;
-        }
-        const prev = this.lastCumulativeTokensByThread.get(threadKey) ?? { input: 0, output: 0, cached: 0 };
-        const dIn = Math.max(0, curIn - prev.input);
-        const dOut = Math.max(0, curOut - prev.output);
-        const dCached = Math.max(0, curCached - prev.cached);
-        this.lastCumulativeTokensByThread.set(threadKey, {
-          input: Math.max(prev.input, curIn),
-          output: Math.max(prev.output, curOut),
-          cached: Math.max(prev.cached, curCached),
-        });
-        this.turnUsageAccum.input += dIn;
-        this.turnUsageAccum.output += dOut;
-        this.turnUsageAccum.cached += dCached;
-        this.turnUsageAccum.seen = true;
-      } else if (last) {
-        const lIn = readN(last, "inputTokens", "input_tokens");
-        const lOut = readN(last, "outputTokens", "output_tokens");
-        const lCached = readN(last, "cachedInputTokens", "cached_input_tokens", "cachedTokens");
-        // P1-R5-01: Keep evictedSubagentThreads flag intact until the first `total` re-establishes cumulative baseline!
-        if (!this.evictedSubagentThreads.has(threadKey)) {
-          const prev = this.lastCumulativeTokensByThread.get(threadKey) ?? { input: 0, output: 0, cached: 0 };
-          // P1-R2-02: Advance cumulative baseline when `last` arrives without `total` so a subsequent `total` never double-counts!
-          this.lastCumulativeTokensByThread.set(threadKey, {
-            input: prev.input + lIn,
-            output: prev.output + lOut,
-            cached: prev.cached + lCached,
-          });
-        }
-        this.turnUsageAccum.input += lIn;
-        this.turnUsageAccum.output += lOut;
-        this.turnUsageAccum.cached += lCached;
-        this.turnUsageAccum.seen = true;
-      }
+    if (
+      !isSubagent &&
+      notifTurnId &&
+      this.recentByNativeId.has(notifTurnId) &&
+      method !== "thread/tokenUsage/updated"
+    ) {
+      if (codexChildDeclaration(params)) this.meter.observe(method, params);
       return;
+    }
+    // A dedicated runner serves a single root turn. Output can precede the
+    // start notification and the RPC response can be lost altogether.
+    if (
+      !isSubagent &&
+      notifTurnId &&
+      this.activeRootTurn &&
+      (!this.activeRootTurn.nativeTurnId || this.activeRootTurn.recovery) &&
+      !this.recentByNativeId.has(notifTurnId) &&
+      (method === "thread/tokenUsage/updated" || method.startsWith("item/"))
+    ) {
+      this.bindNativeTurn(this.activeRootTurn, notifTurnId);
+    }
+    if (
+      method === "thread/tokenUsage/updated" ||
+      method === "thread/started" ||
+      method === "error" ||
+      method.startsWith("item/")
+    ) {
+      this.meter.observe(method, params);
+      if (this.activeRootTurn?.recovery) this.resumeWorkingTurn(this.activeRootTurn);
+      if (method === "thread/tokenUsage/updated") return;
     }
 
     const logicalTurnId = this.resolveLogicalTurnId(isSubagent ? undefined : notifTurnId);
@@ -795,7 +892,7 @@ export class CodexAppServerRunner implements AgentRunner {
           turnId: logicalTurnId,
           itemId: String(params.itemId ?? "msg"),
           delta,
-          subagentThreadId,
+          ...optionalFields({ subagentThreadId }),
         });
       }
       return;
@@ -815,8 +912,8 @@ export class CodexAppServerRunner implements AgentRunner {
           turnId: logicalTurnId,
           itemId,
           text,
-          phase,
-          subagentThreadId,
+          ...(phase !== undefined ? { phase } : {}),
+          ...optionalFields({ subagentThreadId }),
         });
       } else if (itype === "mcpToolCall") {
         const toolName = String(item.tool ?? "workspace");
@@ -829,8 +926,7 @@ export class CodexAppServerRunner implements AgentRunner {
             itemId,
             toolName,
             arguments: args,
-            workspacePath,
-            subagentThreadId,
+            ...optionalFields({ workspacePath, subagentThreadId }),
           });
         } else {
           const statusRaw = String(item.status ?? "completed");
@@ -842,13 +938,21 @@ export class CodexAppServerRunner implements AgentRunner {
           // Distinguish real execution failure (e.g. exitCode != 0 or isError) on tool card!
           let execFailed = statusRaw === "failed" || Boolean(resultObj?.isError);
           if (!execFailed && toolName === "workspace_exec" && outText) {
-            try {
-              const parsed = JSON.parse(outText) as { status?: string; exitCode?: number };
-              if (parsed.status === "failed" || parsed.status === "timed_out" || (typeof parsed.exitCode === "number" && parsed.exitCode !== 0)) {
-                execFailed = true;
+            if (/^exit=(?:-?[1-9]\d*\b|unknown\b[^\n]*\b(?:failed|timed_out)\b)/.test(outText)) {
+              execFailed = true;
+            } else if (outText.startsWith("{")) {
+              try {
+                const parsed = JSON.parse(outText) as { status?: string; exitCode?: number };
+                if (
+                  parsed.status === "failed" ||
+                  parsed.status === "timed_out" ||
+                  (typeof parsed.exitCode === "number" && parsed.exitCode !== 0)
+                ) {
+                  execFailed = true;
+                }
+              } catch {
+                // ignore non-json
               }
-            } catch {
-              // ignore non-json
             }
           }
           const status =
@@ -859,10 +963,12 @@ export class CodexAppServerRunner implements AgentRunner {
             itemId,
             toolName,
             status,
-            output: outText?.slice(0, 8000),
-            workspacePath,
-            durationMs: typeof item.durationMs === "number" ? item.durationMs : undefined,
-            subagentThreadId,
+            ...optionalFields({
+              output: outText?.slice(0, 8000),
+              workspacePath,
+              durationMs: typeof item.durationMs === "number" ? item.durationMs : undefined,
+              subagentThreadId,
+            }),
           });
         }
       } else if (itype === "subAgentActivity") {
@@ -882,7 +988,7 @@ export class CodexAppServerRunner implements AgentRunner {
           kind: "subagent.updated",
           turnId: logicalTurnId,
           subagentThreadId: childId,
-          agentPath: typeof item.agentPath === "string" ? item.agentPath : undefined,
+          ...(typeof item.agentPath === "string" ? { agentPath: item.agentPath } : {}),
           status,
         });
       }
@@ -901,7 +1007,11 @@ export class CodexAppServerRunner implements AgentRunner {
       const errObj = turn.error as { message?: string } | null | undefined;
 
       // Conditional delete: only delete activeNativeTurnByThread if it STILL points to this exact notifTurnId!
-      if (notifThreadId && notifTurnId && this.activeNativeTurnByThread.get(notifThreadId) === notifTurnId) {
+      if (
+        notifThreadId &&
+        notifTurnId &&
+        this.activeNativeTurnByThread.get(notifThreadId) === notifTurnId
+      ) {
         this.activeNativeTurnByThread.delete(notifThreadId);
       }
 
@@ -918,32 +1028,30 @@ export class CodexAppServerRunner implements AgentRunner {
 
       // Match exact TrackedTurn by nativeTurnId so a late completion for an older turn NEVER settles a newer turn! (Fixes P0-C!)
       const matchedTurn =
-        (notifTurnId ? this.turnsByNativeId.get(notifTurnId) : undefined) ??
-        (this.activeRootTurn && (!this.activeRootTurn.nativeTurnId || this.activeRootTurn.nativeTurnId === notifTurnId)
+        (notifTurnId ? this.activeByNativeId.get(notifTurnId) : undefined) ??
+        (this.activeRootTurn &&
+        (!this.activeRootTurn.nativeTurnId || this.activeRootTurn.nativeTurnId === notifTurnId)
           ? this.activeRootTurn
           : undefined);
 
       if (!matchedTurn || matchedTurn.settled) {
         return;
       }
-      if (notifTurnId && !matchedTurn.nativeTurnId) {
-        matchedTurn.nativeTurnId = notifTurnId;
-        this.turnsByNativeId.set(notifTurnId, matchedTurn);
-      }
-      matchedTurn.settled = true;
-      const usageSnapshot = this.turnUsageAccum.seen
-        ? {
-            inputTokens: this.turnUsageAccum.input,
-            outputTokens: this.turnUsageAccum.output,
-            cachedInputTokens: this.turnUsageAccum.cached,
-          }
-        : undefined;
-      this.turnUsageAccum = { input: 0, output: 0, cached: 0, seen: false };
+      if (notifTurnId && !matchedTurn.nativeTurnId) this.bindNativeTurn(matchedTurn, notifTurnId);
+      const usageSnapshot = this.getCurrentTurnUsage();
+      this.retireTurn(matchedTurn);
+      this.meter.complete?.(status);
       this.opts.onEvent({
         kind: "turn.completed",
         turnId: matchedTurn.logicalTurnId,
         status,
-        errorMessage: errObj?.message,
+        endReason:
+          status === "interrupted"
+            ? "user_interrupt"
+            : status === "failed"
+              ? "provider_error"
+              : "completed",
+        ...optionalFields({ errorMessage: errObj?.message }),
         ...(usageSnapshot ? { usage: usageSnapshot } : {}),
       });
     }

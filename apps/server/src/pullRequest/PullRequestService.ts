@@ -1,3 +1,4 @@
+import { previewFields } from "./pullRequestPreview.ts";
 import { isSshRemoteUrl } from "@t3tools/shared/sourceControl";
 import { parseDiffFilePaths } from "@t3tools/source-control-core/server/diffFileRevisions";
 import * as Cache from "effect/Cache";
@@ -2466,26 +2467,19 @@ const make = Effect.gen(function* () {
       ),
     );
 
-  const previewFields = (value: PullRequestPreview): PullRequestPreview => ({
-    projectId: value.projectId,
-    repository: value.repository,
-    number: value.number,
-    title: value.title,
-    url: value.url,
-    author: value.author,
-    state: value.state,
-    isDraft: value.isDraft,
-    createdAt: value.createdAt,
-  });
   const previewUncached: PullRequestService["Service"]["preview"] = (input) =>
     requireProject(input).pipe(
-      Effect.flatMap((project) =>
-        (project.api.getChangeRequestPreview ?? project.api.getChangeRequest)({
+      Effect.flatMap((project) => {
+        const preview: Effect.Effect<
+          Omit<PullRequestPreview, "projectId" | "repository">,
+          PullRequestProviderError
+        > = (project.api.getChangeRequestPreview ?? project.api.getChangeRequest)({
           cwd: project.project.workspaceRoot,
           repository: project.repository,
           host: project.host,
           number: input.number,
-        }).pipe(
+        });
+        return preview.pipe(
           Effect.mapError(toPullRequestError("preview")),
           Effect.map((value) =>
             previewFields({
@@ -2494,8 +2488,8 @@ const make = Effect.gen(function* () {
               repository: project.repository,
             }),
           ),
-        ),
-      ),
+        );
+      }),
     );
 
   const activityUncached: PullRequestService["Service"]["activity"] = (input, mode) =>

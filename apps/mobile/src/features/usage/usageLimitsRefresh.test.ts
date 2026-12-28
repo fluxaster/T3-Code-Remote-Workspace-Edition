@@ -14,8 +14,11 @@ const state = vi.hoisted(() => ({
 }));
 vi.mock("../../state/server", async () => {
   const Effect = await import("effect/Effect");
+  const { Atom } = await import("effect/reactivity");
+  const { DEFAULT_SERVER_SETTINGS } = await import("@t3tools/contracts");
   return {
     serverEnvironment: {
+      configValueAtom: () => Atom.make({ providers: [], settings: DEFAULT_SERVER_SETTINGS }),
       refreshProviders: {
         label: "refresh providers",
         run: (

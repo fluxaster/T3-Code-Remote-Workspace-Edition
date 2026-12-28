@@ -1,4 +1,4 @@
-import { useState, type ReactNode } from "react";
+import { Fragment, useState, type ReactNode } from "react";
 import * as Option from "effect/Option";
 import * as Schema from "effect/Schema";
 import {
@@ -14,11 +14,12 @@ import {
   type SecretReference,
 } from "@t3tools/contracts";
 import { mSource, msg, T, useGT, useMessages, type Msg } from "gt-react";
-import { PlusIcon, XIcon } from "lucide-react";
+import { ChevronDownIcon, PlusIcon, XIcon } from "lucide-react";
 
 import type { MessageResolver } from "../../i18n/messages";
 import { cn } from "../../lib/utils";
 import { Button, InlineButton } from "../ui/button";
+import { Collapsible, CollapsiblePanel, CollapsibleTrigger } from "../ui/collapsible";
 import { DraftInput } from "../ui/draft-input";
 import { Input } from "../ui/input";
 import { SecretInput } from "./SecretInput";
@@ -27,6 +28,10 @@ import { Select, SelectItem, SelectPopup, SelectTrigger, SelectValue } from "../
 import { Switch } from "../ui/switch";
 import { Textarea } from "../ui/textarea";
 import type { ProviderClientDefinition } from "@t3tools/provider-core/client";
+import {
+  groupProviderSettingsFields,
+  type ProviderSettingsGroupId,
+} from "./providerSettingsGroups";
 
 export type SettingsFormDefinition = Pick<ProviderClientDefinition, "settingsSchema"> & {
   readonly driverKind?: ProviderClientDefinition["driverKind"];
@@ -112,6 +117,7 @@ const PACKAGE_FIELD_TEXT: ReadonlyMap<string, string | Msg> = new Map([
   ["CLAUDE_CONFIG_DIR path", msg("CLAUDE_CONFIG_DIR path")],
   ["Auto-compact after", msg("Auto-compact after")],
   ["Compact idle threads", msg("Compact idle threads")],
+  ["Idle compaction threshold", msg("Idle compaction threshold")],
   ["Sign-in method", msg("Sign-in method")],
   ["API key", msg("API key")],
   ["GCP project", msg("GCP project")],
@@ -154,13 +160,19 @@ const PACKAGE_FIELD_TEXT: ReadonlyMap<string, string | Msg> = new Map([
     msg("Additional CLI arguments passed on session start."),
   ],
   [
-    "Compact after 100,000 to 1,000,000 tokens. Leave empty to use Claude's default.",
-    msg("Compact after 100,000 to 1,000,000 tokens. Leave empty to use Claude's default."),
+    "Compact after 100,000 to 1,000,000 tokens. Leave empty to use the provider's default.",
+    msg("Compact after 100,000 to 1,000,000 tokens. Leave empty to use the provider's default."),
   ],
   [
-    "When to compact an idle thread over 200,000 tokens: after you return, just before its prompt cache expires, or never. Overrides the default in Providers > Advanced.",
+    "When to compact an idle thread over the idle compaction threshold (default 600,000 tokens): after you return, just before its prompt cache expires, or never. Overrides the default in Providers > Advanced.",
     msg(
-      "When to compact an idle thread over 200,000 tokens: after you return, just before its prompt cache expires, or never. Overrides the default in Providers > Advanced.",
+      "When to compact an idle thread over the idle compaction threshold (default 600,000 tokens): after you return, just before its prompt cache expires, or never. Overrides the default in Providers > Advanced.",
+    ),
+  ],
+  [
+    "Minimum context tokens before compacting an idle thread (100,000 to 1,000,000). Leave empty to inherit the default in Providers > Advanced (default 600,000).",
+    msg(
+      "Minimum context tokens before compacting an idle thread (100,000 to 1,000,000). Leave empty to inherit the default in Providers > Advanced (default 600,000).",
     ),
   ],
   [
@@ -285,6 +297,35 @@ const PACKAGE_FIELD_TEXT: ReadonlyMap<string, string | Msg> = new Map([
     ),
   ],
   ["Auto-generated per device", msg("Auto-generated per device")],
+  ["Remote account ID", msg("Remote account ID")],
+  [
+    "Optional account profile on your Remote Workspace Host (e.g. default, work, pro2). Leave empty to use the host's default account for this engine.",
+    msg(
+      "Optional account profile on your Remote Workspace Host (e.g. default, work, pro2). Leave empty to use the host's default account for this engine.",
+    ),
+  ],
+  ["Sync local skills", msg("Sync local skills")],
+  [
+    "Sync this engine's own local skills directory from your machine into the remote session sandbox. Strictly isolated per engine and never mixed across Claude, Codex, and Antigravity.",
+    msg(
+      "Sync this engine's own local skills directory from your machine into the remote session sandbox. Strictly isolated per engine and never mixed across Claude, Codex, and Antigravity.",
+    ),
+  ],
+  ["Custom local skills path", msg("Custom local skills path")],
+  [
+    "Optional local directory override for syncing this engine's skills. Leave empty to use this engine's native default skills directory.",
+    msg(
+      "Optional local directory override for syncing this engine's skills. Leave empty to use this engine's native default skills directory.",
+    ),
+  ],
+  ["Default engine skills directory", msg("Default engine skills directory")],
+  ["Bridge local hooks", msg("Bridge local hooks")],
+  [
+    "Forward this engine's remote lifecycle hook events back to your computer to run locally configured hooks. Hook commands remain strictly on your machine and are never sent to the remote host.",
+    msg(
+      "Forward this engine's remote lifecycle hook events back to your computer to run locally configured hooks. Hook commands remain strictly on your machine and are never sent to the remote host.",
+    ),
+  ],
 ]);
 
 function packageFieldText(text: string, resolve: MessageResolver): string {
@@ -314,9 +355,49 @@ function hasConfiguredValue(config: unknown, key: string): boolean {
   return value !== undefined && value !== "";
 }
 
+function isProviderFieldVisible(
+  key: string,
+  fields: SettingsFormDefinition["settingsSchema"]["fields"],
+  value: unknown,
+  visiting: Set<string>,
+): boolean {
+  if (visiting.has(key)) return true;
+  const fieldSchema = fields[key];
+  if (!fieldSchema) return false;
+  const formAnnotation = readProviderSettingsFormAnnotation(fieldSchema);
+  if (formAnnotation.hidden) return false;
+  const visibleWhen = formAnnotation.visibleWhen;
+  if (visibleWhen === undefined) return true;
+
+  visiting.add(key);
+  const controllerVisible =
+    fields[visibleWhen.field] === undefined
+      ? true
+      : isProviderFieldVisible(visibleWhen.field, fields, value, visiting);
+  visiting.delete(key);
+  if (!controllerVisible) return false;
+
+  const controller = fields[visibleWhen.field];
+  const controllerVal = readSelectValue(
+    value,
+    visibleWhen.field,
+    controller && readProviderSettingsFormAnnotation(controller).options,
+  );
+  const matchesController = visibleWhen.values.includes(controllerVal);
+  // For explicit remoteExecutionMode, hide opposite-mode fields cleanly even when historical
+  // values remain stored so switching back restores them without cluttering the active mode.
+  if (
+    !matchesController &&
+    (visibleWhen.field === "remoteExecutionMode" || !hasConfiguredValue(value, key))
+  ) {
+    return false;
+  }
+  return true;
+}
+
 /**
- * Without a `value`, lists every field. With one, a `visibleWhen` field is hidden only while empty:
- * a leftover value still reaches the server, so it stays visible and clearable.
+ * Without a `value`, lists every non-hidden field. With one, applies `visibleWhen`
+ * transitively so mode-scoped fields stay isolated between Local CLI and Remote Host.
  */
 export function deriveProviderSettingsFields(
   definition: SettingsFormDefinition,
@@ -344,24 +425,11 @@ export function deriveProviderSettingsFields(
       const fieldSchema = definition.settingsSchema.fields[key]!;
       const formAnnotation = readProviderSettingsFormAnnotation(fieldSchema);
       if (formAnnotation.hidden) return [];
-      const visibleWhen = formAnnotation.visibleWhen;
-      const controller =
-        visibleWhen === undefined ? undefined : definition.settingsSchema.fields[visibleWhen.field];
-      if (visibleWhen !== undefined && value !== undefined) {
-        const controllerVal = readSelectValue(
-          value,
-          visibleWhen.field,
-          controller && readProviderSettingsFormAnnotation(controller).options,
-        );
-        const matchesController = visibleWhen.values.includes(controllerVal);
-        // For explicit remoteExecutionMode, hide remote-only fields cleanly when switched back to Local CLI
-        // even if previously saved remote URL/key values remain stored for convenient switching back.
-        if (
-          !matchesController &&
-          (visibleWhen.field === "remoteExecutionMode" || !hasConfiguredValue(value, key))
-        ) {
-          return [];
-        }
+      if (
+        value !== undefined &&
+        !isProviderFieldVisible(key, definition.settingsSchema.fields, value, new Set())
+      ) {
+        return [];
       }
       if (isLocalAcp && key !== "source" && key !== "commandPath") return [];
 
@@ -618,11 +686,19 @@ interface ProviderSettingsFormProps {
   readonly value: unknown;
   readonly idPrefix: string;
   readonly variant: "card" | "dialog" | "settings";
-  readonly onChange: (nextConfig: Record<string, unknown> | undefined) => void;
+  readonly onChange: (
+    nextConfig: Record<string, unknown> | undefined,
+  ) => Promise<boolean> | boolean | void;
   /** Config keys an administrator's policy pins, shown inert with the reason. */
   readonly managed?: { readonly keys: ReadonlySet<string>; readonly reason: string } | undefined;
   /** Where the secret providers offered for `SettingsSecretValue` fields are configured. */
   readonly environmentId?: EnvironmentId | undefined;
+  /** True when the unified Remote Workspace Host above is already configured with host URL and key. */
+  readonly hasUnifiedRemoteHost?: boolean | undefined;
+  /** Normalized or display URL of the unified Remote Workspace Host above (R17-P2-09). */
+  readonly unifiedRemoteHostUrl?: string | undefined;
+  /** Optional allowlist of field keys to render (e.g. showing only compaction controls for managed Codex). */
+  readonly onlyKeys?: ReadonlySet<string> | undefined;
 }
 
 function SecretSettingsControl({
@@ -1025,6 +1101,26 @@ function ProviderSettingsFieldRow({
   );
 }
 
+const PROVIDER_SETTINGS_GROUP_LABELS: Record<ProviderSettingsGroupId, string | Msg> = {
+  execution: msg("Execution"),
+  remoteConnection: msg("Remote connection"),
+  localCli: msg("Local CLI"),
+  contextCompaction: msg("Context & compaction"),
+  localExtensions: msg("Local extensions"),
+  general: msg("Other"),
+};
+
+function ProviderSettingsGroupHeader({ title }: { readonly title: string }) {
+  return (
+    <div
+      data-slot="provider-settings-group-header"
+      className="bg-muted/25 px-3 py-1.5 text-2xs font-medium tracking-wide text-muted-foreground sm:px-4"
+    >
+      {title}
+    </div>
+  );
+}
+
 export function ProviderSettingsForm({
   definition,
   value,
@@ -1033,10 +1129,20 @@ export function ProviderSettingsForm({
   onChange,
   managed,
   environmentId,
+  hasUnifiedRemoteHost,
+  unifiedRemoteHostUrl,
+  onlyKeys,
 }: ProviderSettingsFormProps) {
+  const gt = useGT();
   const resolve = useMessages();
-  const fields = deriveProviderSettingsFields(definition, value ?? {}, resolve);
+  const [remoteOverridesOpen, setRemoteOverridesOpen] = useState(false);
+
+  const derivedFields = deriveProviderSettingsFields(definition, value ?? {}, resolve);
+  const fields = onlyKeys
+    ? derivedFields.filter((field) => onlyKeys.has(field.key))
+    : derivedFields;
   const isLocalAcp =
+    !onlyKeys &&
     definition.driverKind === "acpRegistry" &&
     readProviderConfigString(value, "source") === "local";
 
@@ -1044,20 +1150,66 @@ export function ProviderSettingsForm({
     return null;
   }
 
+  const renderFieldRow = (field: ProviderSettingsFieldModel) => (
+    <ProviderSettingsFieldRow
+      key={field.key}
+      field={field}
+      value={value}
+      idPrefix={idPrefix}
+      variant={variant}
+      onChange={onChange}
+      managedReason={managed?.keys.has(field.key) ? managed.reason : undefined}
+      environmentId={environmentId}
+    />
+  );
+
+  const grouped =
+    variant === "settings" && !onlyKeys
+      ? groupProviderSettingsFields(fields, value ?? {}, {
+          hasUnifiedRemoteHost,
+          unifiedRemoteHostUrl,
+        })
+      : null;
+
   return (
     <>
-      {fields.map((field) => (
-        <ProviderSettingsFieldRow
-          key={field.key}
-          field={field}
-          value={value}
-          idPrefix={idPrefix}
-          variant={variant}
-          onChange={onChange}
-          managedReason={managed?.keys.has(field.key) ? managed.reason : undefined}
-          environmentId={environmentId}
-        />
-      ))}
+      {grouped !== null
+        ? grouped.map((group) => {
+            const title = resolve(PROVIDER_SETTINGS_GROUP_LABELS[group.id]);
+            if (group.collapsibleRemoteOverride) {
+              return (
+                <Collapsible
+                  key={`group-${group.id}`}
+                  open={remoteOverridesOpen}
+                  onOpenChange={setRemoteOverridesOpen}
+                  data-provider-settings-group={group.id}
+                >
+                  <CollapsibleTrigger
+                    type="button"
+                    className="group/remote-override flex w-full cursor-pointer items-center justify-between gap-2 bg-muted/25 px-3 py-2 text-start text-xs font-medium text-muted-foreground transition-colors hover:bg-muted/45 hover:text-foreground focus-visible:outline-hidden focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring sm:px-4"
+                  >
+                    <span>{gt`Per-instance connection overrides (using shared host above)`}</span>
+                    <ChevronDownIcon
+                      aria-hidden="true"
+                      className="size-3.5 shrink-0 -rotate-90 transition-transform group-aria-expanded/remote-override:rotate-0"
+                    />
+                  </CollapsibleTrigger>
+                  <CollapsiblePanel>
+                    <div className="divide-y divide-border/50 border-t border-border/50">
+                      {group.fields.map(renderFieldRow)}
+                    </div>
+                  </CollapsiblePanel>
+                </Collapsible>
+              );
+            }
+            return (
+              <Fragment key={`group-${group.id}`}>
+                <ProviderSettingsGroupHeader title={title} />
+                {group.fields.map(renderFieldRow)}
+              </Fragment>
+            );
+          })
+        : fields.map(renderFieldRow)}
       {isLocalAcp ? (
         <ProviderCommandArguments
           value={value}

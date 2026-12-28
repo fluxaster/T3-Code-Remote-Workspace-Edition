@@ -12,6 +12,7 @@ import {
   throwIfVoiceTranscriptionAborted,
   transcribeEnvironmentPcm,
   type VoiceInputFailure,
+  type DoubaoDestination,
   VoiceTranscriptionError,
   type VoiceTranscriptionOptions,
 } from "@t3tools/client-runtime/voice-input";
@@ -35,6 +36,7 @@ const isVoiceTranscriptionError = Schema.is(VoiceTranscriptionError);
 export function createBrowserVoiceInputPlatform(input: {
   readonly prepared: PreparedConnection;
   readonly cloudProvider?: CloudSpeechProvider | undefined;
+  readonly doubao?: DoubaoDestination | undefined;
   /** The exact OpenRouter model the grant names; required with that provider. */
   readonly cloudModel?: CloudSpeechModelId | undefined;
   readonly hasAudioConsent: () => boolean;
@@ -50,7 +52,10 @@ export function createBrowserVoiceInputPlatform(input: {
 }) {
   return createBrowserPcmCapture(input, async (options, canStream, recording) => {
     const onStatus = input.getStatusListener?.();
-    const recordingOptions = input.getTranscriptionOptions();
+    const recordingOptions = {
+      ...input.getTranscriptionOptions(),
+      ...(input.doubao?.bindingId ? { doubaoBindingId: input.doubao.bindingId } : {}),
+    };
     const streamingEnabled = input.getStreamingEnabled();
     const transcribeRecording = async (
       uri: string,
@@ -59,6 +64,11 @@ export function createBrowserVoiceInputPlatform(input: {
       try {
         const response = await fetch(uri, { signal: transcriptionSignal });
         const recording = await response.arrayBuffer();
+        if (input.doubao?.mode === "realtime") {
+          const session = await realtime(transcriptionSignal);
+          session.feed(new Float32Array(recording));
+          return await session.finish();
+        }
         // PCM16 halves the upload; older environments only take the recorder's Float32.
         const pcm = input.prepared.descriptor?.capabilities.voicePcm16
           ? { s16le: encodeSpeechPcm16(new Float32Array(recording)) }
@@ -95,6 +105,22 @@ export function createBrowserVoiceInputPlatform(input: {
         });
       }
     };
+    const realtime = async (signal: AbortSignal) => {
+      const url = await runEnvironmentSpeech(getEnvironmentSpeechStreamUrl(input.prepared), {
+        signal,
+      });
+      signal.throwIfAborted();
+      return openSpeechStream({
+        url,
+        provider: "doubao",
+        canSend: input.hasAudioConsent,
+        options: recordingOptions,
+        partialText: input.getPartialText?.() ?? true,
+        signal,
+        onText: input.onText,
+        onError: (error) => input.onError(messageFromError(error)),
+      });
+    };
     if (input.cloudProvider) {
       if (input.cloudProvider === "openrouter" && !input.cloudModel)
         throw new VoiceTranscriptionError({
@@ -106,10 +132,17 @@ export function createBrowserVoiceInputPlatform(input: {
         options,
       );
       throwIfVoiceTranscriptionAborted(options.signal);
-      return {
+      const batch = {
         locale: effectiveSpeechLanguage(cloudSpeechLanguages, recordingOptions.speechLanguage),
         transcribe: transcribeRecording,
       };
+      if (input.doubao?.mode !== "realtime") return batch;
+      await recording;
+      if (!canStream()) return batch;
+      const streaming = await realtime(options.signal);
+      if (canStream()) return { ...batch, streaming };
+      streaming.cancel();
+      return batch;
     }
     const status = await runEnvironmentSpeech(getEnvironmentSpeechStatus(input.prepared), options);
     throwIfVoiceTranscriptionAborted(options.signal);

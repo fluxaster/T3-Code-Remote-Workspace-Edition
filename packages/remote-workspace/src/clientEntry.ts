@@ -15,10 +15,17 @@ export {
   type RemoteSyncClientConfig,
 } from "./client/syncClient.ts";
 export { WorkspacePathMapper } from "./workspace/pathMapper.ts";
+export {
+  discoverLocalHooksForEngine,
+  discoverLocalSkillsForEngine,
+  type LocalHookCommandSpec,
+} from "./workspace/localExtensions.ts";
 export type {
   AgentEngineKind,
   FilesystemScope,
+  LocalHookDescriptor,
   LocalMcpTargetSpec,
+  LocalSkillPayload,
   RemoteAccountSummary,
   RemoteProviderLimitWindow,
   RemoteProviderLimitsSnapshot,

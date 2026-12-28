@@ -5,7 +5,7 @@ const HISTORY_SIZE = 64;
 const HISTORY_MASK = HISTORY_SIZE - 1;
 const PHASES = 64;
 
-// Browsers can deliver microphone samples slightly past ±1; the server rejects those.
+// Some devices deliver microphone samples slightly past ±1; the server rejects those.
 const clamp = (sample: number) => (sample < -1 ? -1 : sample > 1 ? 1 : sample);
 
 /**

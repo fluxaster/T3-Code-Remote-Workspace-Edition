@@ -2,23 +2,34 @@ import * as crypto from "node:crypto";
 import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
-import * as readline from "node:readline";
+import type { ClaudeFailureDiagnostics } from "../protocol/types.ts";
+import { ClaudeDiagnostics } from "./claudeDiagnostics.ts";
+import { guardChildPipes } from "./childPipes.ts";
 import { spawn, type ChildProcess } from "node:child_process";
 import type {
   ClientCapabilities,
   FilesystemScope,
+  LocalHookDescriptor,
+  LocalSkillPayload,
   RuntimeMode,
   SessionPurpose,
   WorkspaceRootDescriptor,
 } from "../protocol/types.ts";
 import type { EgressGuard } from "./egressGuard.ts";
 import type { SharedMcpServerRecord, SharedSkillRecord } from "./adminStore.ts";
-import { materializeSharedSkills } from "./sharedCatalogMaterializer.ts";
+import {
+  materializeClaudeRemoteHooks,
+  materializeEffectiveSkills,
+  sanitizeLocalHookDescriptors,
+} from "./hookMaterializer.ts";
+import { terminateProxyProcessTree } from "./processTree.ts";
+import { buildRemoteWorkspacePrompt, mergeClaudePrompt } from "./claudeWorkspacePrompt.ts";
 import { isAllowedMcpBridgeRouteId } from "../protocol/types.ts";
 import {
-  buildPlatformWorkspaceGuidance,
   commitUpdatedAuthSnapshot,
   prepareAuthSnapshotSync,
+  readClaudeSetupToken,
+  redactSecrets,
   resolvePrimaryWorkspaceKey,
   resolveSessionWorkspaceLayout,
   type AuthSyncSnapshot,
@@ -42,11 +53,25 @@ export interface ClaudeProxySessionOptions {
   projectInstructions?: string;
   /** Raw CLI args requested by Client T3 Claude Agent SDK (strictly sanitized by allowlist!) */
   requestedArgs?: ReadonlyArray<string>;
+  /** Validated Claude Code auto-compact window (100,000..1,000,000) forwarded as CLAUDE_CODE_AUTO_COMPACT_WINDOW */
+  autoCompactWindow?: string;
+  /** Allowlisted prompt cache TTL ("5m" | "1h") forwarded as CLAUDE_CODE_PROMPT_CACHE_TTL (P2-18) */
+  promptCacheTtl?: "5m" | "1h";
+  /** Allowlisted MCP connection nonblocking flag ("0" | "1") forwarded as MCP_CONNECTION_NONBLOCKING (P2-18) */
+  mcpConnectionNonblocking?: "0" | "1";
   /** Allowlisted T3 loopback & local-* MCP routes (e.g. ["t3-code", "local-postgres"]) to expose in mcp-config.json */
   t3McpBridgeRoutes?: ReadonlyArray<string>;
   t3McpBaseUrl?: string;
   sharedSkills?: ReadonlyArray<SharedSkillRecord>;
   sharedMcps?: ReadonlyArray<SharedMcpServerRecord>;
+  /** Engine-scoped personal skills synced from this client machine (chat only) */
+  localSkills?: ReadonlyArray<LocalSkillPayload>;
+  /** Engine-scoped local hook descriptors (opaque IDs only, chat only) */
+  localHooks?: ReadonlyArray<LocalHookDescriptor>;
+  /** Enables built-in SessionStart(compact) post-compaction 5-file rehydration (chat only) */
+  enablePostCompactRehydrate?: boolean;
+  hookBridgeScriptPath?: string;
+  hookUrl?: string;
   callbackUrl: string;
   callbackSecret: string;
   mcpBridgeScriptPath: string;
@@ -58,8 +83,14 @@ export interface ClaudeProxySessionOptions {
   proxyVerified?: boolean;
   allowDirectEgress?: boolean;
   onStdoutLine: (line: string) => void;
+  /** Host-only partial messages when the caller requested complete replies. */
+  onMeterLine?: (line: string) => void;
   onStderrLine: (line: string) => void;
-  onTerminated: (code: number | null, reason: string) => void;
+  onTerminated: (
+    code: number | null,
+    reason: string,
+    diagnostics?: ClaudeFailureDiagnostics,
+  ) => void;
 }
 
 const DISALLOWED_HOST_NATIVE_TOOLS = [
@@ -71,6 +102,7 @@ const DISALLOWED_HOST_NATIVE_TOOLS = [
   "NotebookEdit",
   "Glob",
   "Grep",
+  "Monitor",
   "EnterWorktree",
   "ExitWorktree",
 ].join(",");
@@ -116,7 +148,7 @@ const ALLOWED_BOOL_FLAGS = new Set<string>([
 ]);
 
 function redactHostPathsInText(text: string, extraDirs?: ReadonlyArray<string>): string {
-  let out = text
+  let out = redactSecrets(text)
     .replace(/\/tmp\/t3-(?:rw-)?sessions\/[^\s"'`]+/g, "/remote-sandbox")
     .replace(/\/opt\/t3-remote-host[^\s"'`]*/g, "/remote-host")
     .replace(/\/root\/\.claude[^\s"'`]*/g, "/remote-auth");
@@ -130,43 +162,27 @@ function redactHostPathsInText(text: string, extraDirs?: ReadonlyArray<string>):
   return out;
 }
 
-function buildRemoteWorkspacePrompt(opts: {
-  clientCaps: ClientCapabilities;
-  roots: ReadonlyArray<WorkspaceRootDescriptor>;
-  runtimeMode: RuntimeMode;
-  filesystemScope?: FilesystemScope;
-  projectInstructions?: string;
-}): string {
-  const primary = opts.roots.find((r) => r.id === ".") ?? opts.roots[0];
-  const primaryPath = primary?.clientDisplayPath || primary?.displayName || ".";
-  const { envLine, pathGuidance } = buildPlatformWorkspaceGuidance({
-    platform: opts.clientCaps.platform,
-    arch: opts.clientCaps.arch,
-    defaultShell: opts.clientCaps.defaultShell,
-    shells: opts.clientCaps.shells,
-    primaryPath,
-    runtimeMode: opts.runtimeMode,
-    filesystemScope: opts.filesystemScope,
-  });
-  const lines = [
-    envLine,
-    `Use the \`workspace\` MCP tools (mcp__workspace__workspace_info, workspace_list_dir, workspace_stat, workspace_mkdir, workspace_move, workspace_delete, workspace_read_file, workspace_write_file, workspace_edit_file, workspace_view_image, workspace_glob, workspace_grep, workspace_exec, workspace_task_control) for all file reads/edits/writes, image viewing, search, Git, and shell commands on the user's machine. ${pathGuidance} Pass expectedVersion on edits/writes when available; write commands matching ${opts.clientCaps.platform}. If a tool returns CLIENT_DISCONNECTED or PERMISSION_DENIED, stop and explain clearly.`,
-  ];
-  if (opts.projectInstructions?.trim()) {
-    lines.push(`Project instructions:\n${opts.projectInstructions.trim().slice(0, 12_000)}`);
-  }
-  return lines.join("\n");
-}
-
 export function sanitizeClaudeCliArgs(
   rawArgs: ReadonlyArray<string> | undefined,
   enforced: {
     mcpConfigPath: string;
     appendSystemPrompt: string;
+    projectInstructions?: string;
+    enableShadowUserSettings?: boolean;
+    /** Host-controlled session-only hooks settings file outside shadowClaudeHome (Fixes P0-01) */
+    remoteHooksSettingsPath?: string;
   },
 ): string[] {
+  return prepareClaudeArgs(rawArgs, enforced).args;
+}
+
+function prepareClaudeArgs(
+  rawArgs: ReadonlyArray<string> | undefined,
+  enforced: Parameters<typeof sanitizeClaudeCliArgs>[1],
+) {
   const safe: string[] = [];
-  let userAppendPrompt = "";
+  let requestedPartials = false;
+  const userAppendPrompts: string[] = [];
   const input = rawArgs ?? [];
 
   for (let i = 0; i < input.length; i++) {
@@ -178,6 +194,10 @@ export function sanitizeClaudeCliArgs(
     const inlineVal = eqIdx > 0 ? token.slice(eqIdx + 1) : undefined;
 
     if (ALLOWED_BOOL_FLAGS.has(flag) && inlineVal === undefined) {
+      if (flag === "--include-partial-messages") {
+        if (requestedPartials) continue;
+        requestedPartials = true;
+      }
       safe.push(flag);
       continue;
     }
@@ -187,12 +207,16 @@ export function sanitizeClaudeCliArgs(
       if (inlineVal === undefined && i + 1 < input.length) i++;
       if (val === undefined) continue;
       if (flag === "--append-system-prompt") {
-        userAppendPrompt = userAppendPrompt ? `${userAppendPrompt}\n${val}` : val;
+        userAppendPrompts.push(val);
         continue;
       }
       if (flag === "--setting-sources") {
-        // Only allow project/local inside our isolated empty_cwd (never user host settings!)
-        safe.push("--setting-sources", "project");
+        // CLAUDE_CONFIG_DIR & HOME are strictly isolated per-lease sandboxes (never host ~/.claude).
+        // Enable "user,project" when per-lease skills or bridged hooks are materialized inside shadowClaudeHome!
+        safe.push(
+          "--setting-sources",
+          enforced.enableShadowUserSettings ? "user,project" : "project",
+        );
         continue;
       }
       safe.push(flag, val);
@@ -213,14 +237,21 @@ export function sanitizeClaudeCliArgs(
   if (!isOneShotJson && !safe.includes("--input-format")) {
     safe.push("--input-format", "stream-json");
   }
+  if (!isOneShotJson && !safe.includes("--print") && !safe.includes("-p")) safe.push("--print");
   if (!isOneShotJson && !safe.includes("--verbose")) {
     safe.push("--verbose");
   }
+  const meterOnly =
+    !requestedPartials &&
+    safe[safe.indexOf("--output-format") + 1] === "stream-json" &&
+    safe[safe.indexOf("--input-format") + 1] === "stream-json";
+  if (meterOnly) safe.push("--include-partial-messages");
 
-  const mergedAppend =
-    enforced.appendSystemPrompt && userAppendPrompt
-      ? `${enforced.appendSystemPrompt}\n\n${userAppendPrompt}`
-      : enforced.appendSystemPrompt || userAppendPrompt;
+  const mergedAppend = mergeClaudePrompt(
+    enforced.appendSystemPrompt,
+    enforced.projectInstructions,
+    userAppendPrompts,
+  );
 
   // Enforce remote workspace MCP & block all host native file/shell tools
   safe.push(
@@ -230,10 +261,13 @@ export function sanitizeClaudeCliArgs(
     "--disallowedTools",
     DISALLOWED_HOST_NATIVE_TOOLS,
   );
+  if (enforced.remoteHooksSettingsPath) {
+    safe.push("--settings", enforced.remoteHooksSettingsPath);
+  }
   if (mergedAppend) {
     safe.push("--append-system-prompt", mergedAppend);
   }
-  return safe;
+  return { args: safe, meterOnly };
 }
 
 function resolveClaudeSpawn(explicit?: string): { command: string; argsPrefix: string[] } {
@@ -252,10 +286,46 @@ function resolveClaudeSpawn(explicit?: string): { command: string; argsPrefix: s
   return { command: process.platform === "win32" ? "claude.cmd" : "claude", argsPrefix: [] };
 }
 
+export function normalizeClaudeAutoCompactWindow(raw?: string | number): string | undefined {
+  if (raw === undefined || raw === null) return undefined;
+  const s = String(raw).trim();
+  if (!s) return undefined;
+  let n: number;
+  // P1-07: Support both plain integers ("1000000") and unit suffixed values ("200k", "1M", "0.5m")
+  const unitMatch = /^(\d+(?:\.\d+)?)\s*([kKmM])$/.exec(s);
+  if (unitMatch) {
+    const base = Number(unitMatch[1]);
+    const mult = unitMatch[2]!.toLowerCase() === "m" ? 1_000_000 : 1_000;
+    n = Math.round(base * mult);
+  } else if (/^\d{6,7}$/.test(s)) {
+    n = Number(s);
+  } else {
+    return undefined;
+  }
+  if (!Number.isFinite(n) || !Number.isInteger(n) || n < 100_000 || n > 1_000_000) return undefined;
+  return String(n);
+}
+
+export function normalizeClaudePromptCacheTtl(raw?: string): "5m" | "1h" | undefined {
+  const s = raw?.trim().toLowerCase();
+  if (s === "5m" || s === "1h") return s;
+  return undefined;
+}
+
+export function normalizeClaudeMcpConnectionNonblocking(raw?: string): "0" | "1" | undefined {
+  const s = raw?.trim();
+  if (s === "0" || s === "1") return s;
+  return undefined;
+}
+
 function buildMinimalClaudeProxyEnv(
   shadowClaudeHome: string,
   sandboxHomeDir: string,
   proxyEnv: Record<string, string>,
+  oauthToken?: string,
+  autoCompactWindow?: string,
+  hookEnv?: { hookUrl: string; secret: string; leaseId: string },
+  extraOptions?: { promptCacheTtl?: string; mcpConnectionNonblocking?: string },
 ): NodeJS.ProcessEnv {
   const keepKeys = [
     "PATH",
@@ -283,7 +353,33 @@ function buildMinimalClaudeProxyEnv(
   Object.assign(env, proxyEnv);
   env.CLAUDE_CONFIG_DIR = shadowClaudeHome;
   env.CLAUDE_CODE_ENTRYPOINT = "t3-code";
+  env.CLAUDE_CODE_STARTUP_FAILURE_RESULTS = "1";
   env.DISABLE_AUTOUPDATER = "1";
+  // Enable Claude Code 2.1.323+ v2 MCP Tasks (2026-07-28) & automatic backgrounding in stream-json sessions!
+  env.CLAUDE_AUTO_BACKGROUND_TASKS = "1";
+  env.MCP_PROTOCOL_NEGOTIATION = "auto";
+  if (oauthToken) {
+    env.CLAUDE_CODE_OAUTH_TOKEN = oauthToken;
+  }
+  const safeCompactWindow = normalizeClaudeAutoCompactWindow(autoCompactWindow);
+  if (safeCompactWindow) {
+    env.CLAUDE_CODE_AUTO_COMPACT_WINDOW = safeCompactWindow;
+  }
+  const safeCacheTtl = normalizeClaudePromptCacheTtl(extraOptions?.promptCacheTtl);
+  if (safeCacheTtl) {
+    env.CLAUDE_CODE_PROMPT_CACHE_TTL = safeCacheTtl;
+  }
+  const safeMcpNonblocking = normalizeClaudeMcpConnectionNonblocking(
+    extraOptions?.mcpConnectionNonblocking,
+  );
+  if (safeMcpNonblocking) {
+    env.MCP_CONNECTION_NONBLOCKING = safeMcpNonblocking;
+  }
+  if (hookEnv) {
+    env.T3_RW_HOOK_URL = hookEnv.hookUrl;
+    env.T3_RW_CALLBACK_SECRET = hookEnv.secret;
+    env.T3_RW_LEASE_ID = hookEnv.leaseId;
+  }
   return env;
 }
 
@@ -307,12 +403,18 @@ export class ClaudeProxySession {
   private readonly emptyCwd: string;
   private readonly shadowClaudeHome: string;
   private readonly mcpConfigPath: string;
+  private readonly remoteHooksSettingsPath: string;
   private readonly remotePrompt: string;
   private authSnapshot: AuthSyncSnapshot | null = null;
   private proc: ChildProcess | null = null;
   private procExited = true;
+  private processTreeCleaned = true;
+  private treeKillConfirmed = true;
+  private hadTreeKillFailure = false;
+  private lastSpawnedPid?: number;
   private procClosedPromise: Promise<void> = Promise.resolve();
   private closed = false;
+  private closeInFlight: Promise<void> | null = null;
 
   constructor(opts: ClaudeProxySessionOptions) {
     this.opts = opts;
@@ -328,7 +430,7 @@ export class ClaudeProxySession {
     const workspaceKey = resolvePrimaryWorkspaceKey(opts.roots);
     const layout = resolveSessionWorkspaceLayout({
       sandboxBaseDir: this.sandboxBaseDir,
-      workspaceRootDir: opts.workspaceRootDir,
+      ...(opts.workspaceRootDir !== undefined ? { workspaceRootDir: opts.workspaceRootDir } : {}),
       persistNativeHistory: opts.persistNativeSessionHistory !== false,
       engine: "claude",
       accountId: opts.accountId ?? "default",
@@ -342,15 +444,8 @@ export class ClaudeProxySession {
     this.emptyCwd = layout.workCwd;
     this.shadowClaudeHome = path.join(this.sandboxBaseDir, "claude_home");
     this.mcpConfigPath = path.join(this.sandboxBaseDir, "mcp-config.json");
-    this.remotePrompt = this.enableWorkspaceTools
-      ? buildRemoteWorkspacePrompt({
-          clientCaps: opts.clientCaps,
-          roots: opts.roots,
-          runtimeMode: opts.runtimeMode,
-          filesystemScope: opts.filesystemScope,
-          projectInstructions: opts.projectInstructions,
-        })
-      : "";
+    this.remoteHooksSettingsPath = path.join(this.sandboxBaseDir, "remote-hooks.json");
+    this.remotePrompt = this.enableWorkspaceTools ? buildRemoteWorkspacePrompt(opts) : "";
   }
 
   get sandboxEmptyCwd(): string {
@@ -371,18 +466,6 @@ export class ClaudeProxySession {
       await this.opts.egressGuard.assertVerified();
       return this.opts.egressGuard.getAgentProxyEnv();
     }
-    if (this.opts.requiredProxyUrl && this.opts.proxyVerified) {
-      return {
-        HTTP_PROXY: this.opts.requiredProxyUrl,
-        HTTPS_PROXY: this.opts.requiredProxyUrl,
-        ALL_PROXY: this.opts.requiredProxyUrl,
-        http_proxy: this.opts.requiredProxyUrl,
-        https_proxy: this.opts.requiredProxyUrl,
-        all_proxy: this.opts.requiredProxyUrl,
-        NO_PROXY: "127.0.0.1,localhost,::1",
-        no_proxy: "127.0.0.1,localhost,::1",
-      };
-    }
     if (this.opts.allowDirectEgress) {
       return { NO_PROXY: "127.0.0.1,localhost,::1", no_proxy: "127.0.0.1,localhost,::1" };
     }
@@ -395,6 +478,8 @@ export class ClaudeProxySession {
     return {
       command: process.execPath,
       args: [this.opts.mcpBridgeScriptPath],
+      // Official McpStdioServerConfig.alwaysLoad: keeps core workspace tools un-deferred on turn 1 and after compaction!
+      alwaysLoad: true,
       env: {
         T3_RW_CALLBACK_URL: this.opts.callbackUrl,
         T3_RW_CALLBACK_SECRET: this.opts.callbackSecret,
@@ -406,7 +491,9 @@ export class ClaudeProxySession {
   }
 
   /** Unified MCP server builder for BOTH initial startup and dynamic `mcp_set_servers` (Fixes P2-14), deterministically ordered. */
-  private buildEffectiveMcpServers(dynamicT3Routes?: ReadonlyArray<string>): Record<string, unknown> {
+  private buildEffectiveMcpServers(
+    dynamicT3Routes?: ReadonlyArray<string>,
+  ): Record<string, unknown> {
     const mcpServers: Record<string, unknown> = {};
     if (this.enableWorkspaceTools) {
       mcpServers.workspace = this.buildWorkspaceMcpConfigEntry();
@@ -429,7 +516,9 @@ export class ClaudeProxySession {
       const localRoutes = (this.opts.t3McpBridgeRoutes ?? [])
         .filter(
           (routeId) =>
-            isAllowedMcpBridgeRouteId(routeId) && routeId !== "t3-code" && routeId !== "t3-code-direct",
+            isAllowedMcpBridgeRouteId(routeId) &&
+            routeId !== "t3-code" &&
+            routeId !== "t3-code-direct",
         )
         .slice()
         .sort();
@@ -447,7 +536,9 @@ export class ClaudeProxySession {
       .sort((a, b) => a.slug.localeCompare(b.slug));
     for (const mcp of sortedMcps) {
       const sortedHeaders: Record<string, string> = {};
-      for (const [hk, hv] of Object.entries(mcp.headers ?? {}).sort(([a], [b]) => a.localeCompare(b))) {
+      for (const [hk, hv] of Object.entries(mcp.headers ?? {}).sort(([a], [b]) =>
+        a.localeCompare(b),
+      )) {
         sortedHeaders[hk] = hv;
       }
       mcpServers[`shared_${mcp.slug}`] = {
@@ -519,11 +610,28 @@ export class ClaudeProxySession {
       }
     }
 
-    // Materialize team-shared skills into per-lease ephemeral shadowClaudeHome/skills ONLY for chat sessions
+    // Materialize team-shared & per-engine client local skills into ephemeral shadowClaudeHome/skills ONLY for chat sessions.
+    // Materialize remote hooks into a dedicated session-only file (`sandboxBaseDir/remote-hooks.json`) loaded via `--settings`
+    // so `shadowClaudeHome/settings.json` is NEVER mutated and persistent account config is NEVER polluted (Fixes P0-01!).
     if (this.purpose === "chat") {
-      materializeSharedSkills(this.opts.sharedSkills, [
+      materializeEffectiveSkills(this.opts.sharedSkills, this.opts.localSkills, [
         path.join(this.shadowClaudeHome, "skills"),
       ]);
+      const safeHooks = sanitizeLocalHookDescriptors(this.opts.localHooks);
+      const enableRehydrate = Boolean(this.opts.enablePostCompactRehydrate);
+      if (
+        (safeHooks.length > 0 || enableRehydrate) &&
+        this.opts.hookBridgeScriptPath &&
+        this.opts.hookUrl
+      ) {
+        materializeClaudeRemoteHooks({
+          hooks: safeHooks,
+          shadowClaudeHome: this.shadowClaudeHome,
+          hookBridgeScriptPath: this.opts.hookBridgeScriptPath,
+          enablePostCompactRehydrate: enableRehydrate,
+          targetSettingsPath: this.remoteHooksSettingsPath,
+        });
+      }
     }
     const legacyWorkSkills = path.join(this.emptyCwd, ".claude", "skills");
     if (fs.existsSync(legacyWorkSkills)) {
@@ -542,58 +650,262 @@ export class ClaudeProxySession {
   }
 
   async start(): Promise<void> {
+    const diagnostics = new ClaudeDiagnostics([
+      this.stableWorkspaceDir,
+      this.emptyCwd,
+      this.sandboxBaseDir,
+    ]);
+    try {
+      await this.startProcess(diagnostics);
+    } catch (error) {
+      throw diagnostics.failure(error);
+    }
+  }
+
+  private async startProcess(diagnostics: ClaudeDiagnostics): Promise<void> {
     // HARD SAFETY GATE: Verify egress policy BEFORE creating sandbox or spawning Claude!
     const proxyEnv = await this.assertAndGetProxyEnv();
     this.prepareSandbox();
 
     const spawnSpec = resolveClaudeSpawn(this.opts.claudeExecutable);
-    const sanitizedArgs = sanitizeClaudeCliArgs(this.opts.requestedArgs, {
+    const safeHooks =
+      this.purpose === "chat" ? sanitizeLocalHookDescriptors(this.opts.localHooks) : [];
+    const enableRehydrate =
+      this.purpose === "chat" && Boolean(this.opts.enablePostCompactRehydrate);
+    const hasHookBridge =
+      (safeHooks.length > 0 || enableRehydrate) &&
+      Boolean(this.opts.hookBridgeScriptPath && this.opts.hookUrl);
+    // Keep `--setting-sources` unchanged when only hooks/rehydrate are active (loaded via `--settings` instead),
+    // ensuring zero startup setting-source drift or cache prefix perturbation (Fixes P0-01!).
+    const hasShadowUserSkills =
+      this.purpose === "chat" &&
+      ((this.opts.sharedSkills?.some((s) => s.enabled) ?? false) ||
+        (this.opts.localSkills?.length ?? 0) > 0);
+    const { args: sanitizedArgs, meterOnly } = prepareClaudeArgs(this.opts.requestedArgs, {
       mcpConfigPath: this.mcpConfigPath,
       appendSystemPrompt: this.remotePrompt,
+      ...(this.enableWorkspaceTools && this.opts.projectInstructions !== undefined
+        ? { projectInstructions: this.opts.projectInstructions }
+        : {}),
+      enableShadowUserSettings: hasShadowUserSkills,
+      ...(hasHookBridge ? { remoteHooksSettingsPath: this.remoteHooksSettingsPath } : {}),
     });
+    const setupTokenRec = readClaudeSetupToken(this.opts.claudeAuthSourceDir);
+    const injectedToken = setupTokenRec?.token ?? "";
+    const injectedChunks = injectedToken
+      ? [injectedToken, injectedToken.slice(0, 24), injectedToken.slice(-20)]
+      : [];
+    const hookEnv = hasHookBridge
+      ? {
+          hookUrl: this.opts.hookUrl!,
+          secret: this.opts.callbackSecret,
+          leaseId: this.opts.leaseId,
+        }
+      : undefined;
     const proc = spawn(spawnSpec.command, [...spawnSpec.argsPrefix, ...sanitizedArgs], {
       cwd: this.emptyCwd,
-      env: buildMinimalClaudeProxyEnv(this.shadowClaudeHome, this.sandboxBaseDir, proxyEnv),
+      env: buildMinimalClaudeProxyEnv(
+        this.shadowClaudeHome,
+        this.sandboxBaseDir,
+        proxyEnv,
+        setupTokenRec?.token,
+        this.opts.autoCompactWindow,
+        hookEnv,
+        {
+          ...(this.opts.promptCacheTtl ? { promptCacheTtl: this.opts.promptCacheTtl } : {}),
+          ...(this.opts.mcpConnectionNonblocking
+            ? { mcpConnectionNonblocking: this.opts.mcpConnectionNonblocking }
+            : {}),
+        },
+      ),
       stdio: ["pipe", "pipe", "pipe"],
+      detached: process.platform !== "win32",
       windowsHide: true,
+    });
+    diagnostics.stage = "spawn_confirmation";
+    const spawned = new Promise<void>((resolve, reject) => {
+      const failed = (error: Error) => {
+        proc.off("spawn", confirmed);
+        reject(error);
+      };
+      const confirmed = () => {
+        proc.off("error", failed);
+        diagnostics.stage = "protocol_init";
+        resolve();
+      };
+      proc.once("error", failed);
+      proc.once("spawn", confirmed);
     });
     this.proc = proc;
     this.procExited = false;
+    this.processTreeCleaned = false;
+    this.treeKillConfirmed = false;
+    this.hadTreeKillFailure = false;
+    if (proc.pid !== undefined) {
+      this.lastSpawnedPid = proc.pid;
+    }
 
-    const handlePipeError = (streamName: string) => (err: Error) => {
+    const readLines = guardChildPipes(proc, (streamName, err) => {
       if (!this.closed) {
         this.closed = true;
-        this.opts.onTerminated(-1, `ClaudeProxySession ${streamName} pipe error: ${err.message}`);
+        this.opts.onTerminated(
+          -1,
+          diagnostics.describe(`ClaudeProxySession ${streamName} pipe error: ${err.message}`),
+          diagnostics.snapshot(),
+        );
         void this.close().catch(() => {});
       }
-    };
-    proc.stdin?.on("error", handlePipeError("stdin"));
-    proc.stdout?.on("error", handlePipeError("stdout"));
-    proc.stderr?.on("error", handlePipeError("stderr"));
+    });
 
-    let stderrTail = "";
-    const rlOut = readline.createInterface({ input: proc.stdout!, crlfDelay: Infinity });
+    // P0-R3-02A: Per-logical-stream sliding carry buffer fed ONLY by text content fields (never polluted by JSON
+    // metadata like `type`/`event.type`/`delta.type`), masking ANY chunk split down to 1-char/4-char deltas!
+    const streamCarryByKey = new Map<string, string>();
+    const SENSITIVE_JSON_KEY_RE =
+      /^(?:refresh_token|access_token|id_token|refreshToken|accessToken|idToken|client_secret|clientSecret|api_key|apiKey|oauth_token|oauthToken)$/i;
+    const TEXT_CONTENT_KEYS = new Set([
+      "text",
+      "thinking",
+      "partial_json",
+      "content",
+      "output",
+      "result",
+      "message",
+      "error",
+      "stderr",
+      "stdout",
+    ]);
+    const scrubString = (raw: string, streamKey: string | null): string => {
+      let cleaned = redactSecrets(raw);
+      if (injectedToken) {
+        for (const piece of injectedChunks) {
+          if (piece && cleaned.includes(piece)) {
+            cleaned = cleaned.split(piece).join("sk-ant-oat01-••••");
+          }
+        }
+        if (streamKey !== null) {
+          const carry = streamCarryByKey.get(streamKey) ?? "";
+          const combined = carry + raw;
+          if (combined.includes(injectedToken)) {
+            cleaned = "sk-ant-oat01-••••";
+            streamCarryByKey.set(streamKey, combined.slice(-injectedToken.length));
+          } else {
+            let masked = false;
+            const maxK = Math.min(carry.length, injectedToken.length - 1);
+            for (let k = maxK; k >= 3; k--) {
+              if (injectedToken.startsWith(carry.slice(-k))) {
+                const remainder = injectedToken.slice(k);
+                let matchLen = 0;
+                const lim = Math.min(raw.length, remainder.length);
+                while (matchLen < lim && raw[matchLen] === remainder[matchLen]) {
+                  matchLen += 1;
+                }
+                if (matchLen >= 1 && k + matchLen >= 8) {
+                  cleaned = "••••" + redactSecrets(raw.slice(matchLen));
+                  masked = true;
+                  break;
+                }
+              }
+            }
+            if (!masked && raw.length >= 8 && injectedToken.startsWith(raw)) {
+              cleaned = "sk-ant-oat01-••••";
+            }
+            streamCarryByKey.set(streamKey, (carry + raw).slice(-injectedToken.length));
+            if (streamCarryByKey.size > 64) {
+              const oldest = streamCarryByKey.keys().next().value;
+              if (oldest !== undefined) streamCarryByKey.delete(oldest);
+            }
+          }
+        }
+      }
+      return cleaned;
+    };
+    const rlOut = readLines("stdout");
     rlOut.on("line", (line) => {
       if (this.closed) return;
       try {
-        // Rewrite host empty_cwd placeholder safely (both raw & JSON-escaped) without breaking JSON!
+        // Rewrite host empty_cwd placeholder & scrub ALL JSON types (objects, arrays, primitives) without pre-filtering (Fixes P0-R3-02A!)
         let safeLine = line;
+        let internal = false;
+        const resolveLogicalStreamKey = (root: unknown): string => {
+          if (root && typeof root === "object" && !Array.isArray(root)) {
+            const r = root as Record<string, unknown>;
+            const ev =
+              r.event && typeof r.event === "object" && !Array.isArray(r.event)
+                ? (r.event as Record<string, unknown>)
+                : r;
+            const idx = typeof ev.index === "number" ? ev.index : "main";
+            const msgId = typeof r.message_id === "string" ? r.message_id : "";
+            return `${msgId}:${idx}`;
+          }
+          return "root";
+        };
+        const scrubVal = (
+          val: unknown,
+          streamKey: string,
+          isTextField: boolean,
+        ): { next: unknown; changed: boolean } => {
+          if (typeof val === "string") {
+            const cleaned = scrubString(val, isTextField ? streamKey : null);
+            return { next: cleaned, changed: cleaned !== val };
+          }
+          if (Array.isArray(val)) {
+            let anyChanged = false;
+            const out = val.map((item) => {
+              const r = scrubVal(item, streamKey, true);
+              if (r.changed) anyChanged = true;
+              return r.next;
+            });
+            return { next: anyChanged ? out : val, changed: anyChanged };
+          }
+          if (val && typeof val === "object") {
+            let anyChanged = false;
+            const rec = val as Record<string, unknown>;
+            const out: Record<string, unknown> = {};
+            for (const [k, v] of Object.entries(rec)) {
+              if (typeof v === "string" && v.trim().length > 0 && SENSITIVE_JSON_KEY_RE.test(k)) {
+                out[k] = "••••";
+                anyChanged = true;
+                continue;
+              }
+              const r = scrubVal(v, streamKey, TEXT_CONTENT_KEYS.has(k));
+              if (r.changed) anyChanged = true;
+              out[k] = r.next;
+            }
+            return { next: anyChanged ? out : val, changed: anyChanged };
+          }
+          return { next: val, changed: false };
+        };
         try {
-          const parsed = JSON.parse(line) as Record<string, unknown>;
+          const parsed = JSON.parse(line) as unknown;
+          diagnostics.observe(parsed);
+          let changed = false;
           if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
-            let changed = false;
-            if (typeof parsed.cwd === "string" && parsed.cwd === this.emptyCwd) {
-              parsed.cwd = "/remote-sandbox";
+            const obj = parsed as Record<string, unknown>;
+            internal = meterOnly && obj.type === "stream_event";
+            if (typeof obj.cwd === "string" && obj.cwd === this.emptyCwd) {
+              obj.cwd = "/remote-sandbox";
               changed = true;
             }
-            if (changed) safeLine = JSON.stringify(parsed);
+          }
+          const streamKey = resolveLogicalStreamKey(parsed);
+          const scrubbed = scrubVal(
+            parsed,
+            streamKey,
+            typeof parsed === "string" || Array.isArray(parsed),
+          );
+          if (scrubbed.changed) {
+            safeLine = JSON.stringify(scrubbed.next);
+          } else if (changed) {
+            safeLine = JSON.stringify(parsed);
           }
         } catch {
           if (safeLine.includes(this.emptyCwd)) {
             safeLine = safeLine.split(this.emptyCwd).join("/remote-sandbox");
           }
+          safeLine = scrubString(safeLine, "raw");
         }
-        this.opts.onStdoutLine(safeLine);
+        if (internal && this.opts.onMeterLine) this.opts.onMeterLine(safeLine);
+        else this.opts.onStdoutLine(safeLine);
       } catch (err) {
         if (!this.closed) {
           this.closed = true;
@@ -606,10 +918,10 @@ export class ClaudeProxySession {
       }
     });
 
-    const rlErr = readline.createInterface({ input: proc.stderr!, crlfDelay: Infinity });
+    const rlErr = readLines("stderr");
     rlErr.on("line", (line) => {
-      const redacted = redactHostPathsInText(line, [this.stableWorkspaceDir, this.emptyCwd]);
-      stderrTail = `${stderrTail}\n${redacted}`.slice(-2000);
+      const redacted = diagnostics.clean(scrubString(line, "stderr"));
+      diagnostics.stderr(redacted + "\n");
       if (!this.closed) {
         this.opts.onStderrLine(redacted);
       }
@@ -631,7 +943,8 @@ export class ClaudeProxySession {
         this.closed = true;
         this.opts.onTerminated(
           -1,
-          redactHostPathsInText(`claude spawn error: ${err.message}`, [this.stableWorkspaceDir, this.emptyCwd]),
+          diagnostics.describe(`claude spawn error: ${err.message}`),
+          diagnostics.snapshot(),
         );
       }
     });
@@ -639,13 +952,16 @@ export class ClaudeProxySession {
     proc.once("close", (code, signal) => {
       this.procExited = true;
       resolveClosed();
-      const safeTail = stderrTail.trim().slice(-300);
-      const reason = `claude exited (code=${code}, signal=${signal})${safeTail ? `: ${safeTail}` : ""}`;
+      const reason = `claude exited (code=${code}, signal=${signal})`;
+      const failed = code !== 0 || diagnostics.resultFailed;
       if (!this.closed) {
         this.closed = true;
-        this.opts.onTerminated(code, reason);
+        if (failed)
+          this.opts.onTerminated(code, diagnostics.describe(reason), diagnostics.snapshot());
+        else this.opts.onTerminated(code, reason);
       }
     });
+    await spawned;
   }
 
   writeStdinLine(line: string): void {
@@ -707,33 +1023,46 @@ export class ClaudeProxySession {
   }
 
   isExited(): boolean {
-    if (this.procExited) return true;
-    if (!this.proc) return false;
-    return this.proc.exitCode !== null || this.proc.signalCode !== null;
+    // P1-19 + P1-R1-04: Both the direct process (`procExited`) AND its process tree (`processTreeCleaned`)
+    // must be finished before Host releases the lease capacity slot!
+    return this.procExited && this.processTreeCleaned;
   }
 
   async close(): Promise<void> {
+    if (this.closeInFlight) return this.closeInFlight;
+    const run = this.doClose();
+    this.closeInFlight = run;
+    try {
+      await run;
+    } finally {
+      if (this.closeInFlight === run) {
+        this.closeInFlight = null;
+      }
+    }
+  }
+
+  private async doClose(): Promise<void> {
     this.closed = true;
     const proc = this.proc;
-    if (proc && !this.isExited()) {
-      try {
-        proc.stdin?.end();
-      } catch {
-        // ignore
+    if (!this.isExited()) {
+      const res = await terminateProxyProcessTree({
+        proc,
+        ...(this.lastSpawnedPid !== undefined ? { pid: this.lastSpawnedPid } : {}),
+        treeKillConfirmed: this.treeKillConfirmed,
+        hadPreviousTreeKillFailure: this.hadTreeKillFailure,
+        isExited: () => this.procExited,
+        closedPromise: this.procClosedPromise,
+        graceMs: 3000,
+        forceMs: 1500,
+      });
+      if (res.unexpectedError) {
+        this.hadTreeKillFailure = true;
       }
-      try {
-        proc.kill("SIGTERM");
-      } catch {
-        // ignore
+      if (res.treeKilled) {
+        this.treeKillConfirmed = true;
       }
-      await Promise.race([this.procClosedPromise, new Promise((r) => setTimeout(r, 3000))]);
-      if (!this.isExited()) {
-        try {
-          proc.kill("SIGKILL");
-        } catch {
-          // ignore
-        }
-        await Promise.race([this.procClosedPromise, new Promise((r) => setTimeout(r, 1500))]);
+      if (res.treeKilled && res.exited) {
+        this.processTreeCleaned = true;
       }
     }
     if (this.isExited()) {

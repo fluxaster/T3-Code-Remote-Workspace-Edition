@@ -1,3 +1,4 @@
+import { providerRefreshConcurrency } from "./usageLimitsRefreshPolicy.ts";
 import {
   errorI18nMessage,
   type MarkedText,
@@ -1902,19 +1903,7 @@ export function createServerEnvironmentAtoms<R, E>(
         }
         return result;
       }),
-      concurrency: {
-        mode: "singleFlight",
-        key: ({ environmentId, input }) =>
-          JSON.stringify([
-            environmentId,
-            input.instanceId ?? null,
-            input.cwd ?? null,
-            input.fresh ?? false,
-            input.refreshModels ?? false,
-            input.modelCatalogOnly ?? false,
-            input.limitsOnly ?? false,
-          ]),
-      },
+      concurrency: providerRefreshConcurrency(configValueAtom),
     }),
     updateProvider: createEnvironmentRpcCommand(runtime, {
       label: "environment-data:server:update-provider",

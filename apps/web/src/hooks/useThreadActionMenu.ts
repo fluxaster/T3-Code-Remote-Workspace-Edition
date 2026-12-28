@@ -5,7 +5,7 @@ import {
   useSetThreadGroups,
 } from "../components/ThreadGroupDialog";
 import { thrownErrorMessage } from "@t3tools/client-runtime/errors";
-import { scopeProjectRef } from "@t3tools/client-runtime/environment";
+import { scopedThreadKey, scopeProjectRef } from "@t3tools/client-runtime/environment";
 import { requestCustomSnooze } from "../components/customSnoozeDialogStore";
 import { openGuestShareDialog } from "../components/chat/guestShareDialogState";
 import {
@@ -28,7 +28,10 @@ import { pickSnoozePreset, resolveSnoozePresets } from "../components/Sidebar.sn
 import {
   buildThreadActionMenuItems,
   canMarkLatestRunUnread,
+  getAttachedThreadDepth,
   isThreadTriageAction,
+  listAttachableParentCandidates,
+  MAX_ATTACHED_PARENT_DEPTH,
   threadActionRequiresOperate,
   type ThreadActionMenuId,
   type ThreadActionMenuState,
@@ -46,12 +49,16 @@ import { openThreadHandoffDialog, readCanMoveThreads } from "../state/threadHand
 import { threadEnvironment } from "../state/threads";
 import { threadTriagePermitted, useOrchestrationCommand } from "../state/use-orchestration-command";
 import { readEnvironmentScope } from "../state/session";
+import * as EntitiesState from "../state/entities";
 import {
   readEnvironmentServerConfigLoaded,
   readEnvironmentSupportsAutoSettleOptOut,
   readProjects,
   readThreadShell,
 } from "../state/entities";
+import { useUiStateStore } from "../uiStateStore";
+import { buildAttachedThreadIndex } from "@t3tools/client-runtime/state/attached-threads";
+import { toggleAttachedChildren } from "../lib/toggleAttachedChildren";
 import { usePrimaryEnvironmentId } from "../state/environments";
 import { readLocalApi } from "../localApi";
 import { settleAndAdvance, snoozeAndAdvance } from "../settleAndAdvance";
@@ -110,6 +117,9 @@ export function useThreadActionMenu(input: {
   const regenerateThreadTitle = useOrchestrationCommand(threadEnvironment.regenerateTitle, {
     reportFailure: false,
   });
+  const setAttachedParent = useOrchestrationCommand(threadEnvironment.setAttachedParent, {
+    reportFailure: false,
+  });
   const handleNewThread = useNewThreadHandler();
   const confirmThreadDelete = useClientSettings((s) => s.confirmThreadDelete);
   const confirmThreadArchive = useClientSettings((s) => s.confirmThreadArchive);
@@ -149,6 +159,25 @@ export function useThreadActionMenu(input: {
     const groups = joinableGroups([thread]);
     // The menu item the user reads decides the action, also when the pop-out closes meanwhile.
     const wasPoppedOut = isThreadPoppedOut(threadRef);
+    let allShells: ReturnType<typeof EntitiesState.readThreadShells> = [];
+    try {
+      allShells = EntitiesState.readThreadShells();
+    } catch {
+      allShells = [];
+    }
+    const threadKey = scopedThreadKey(threadRef);
+    const attachableParents = listAttachableParentCandidates({
+      thread,
+      candidates: allShells,
+    });
+    const attachedChildCount = allShells.filter(
+      (candidate) =>
+        candidate.archivedAt === null &&
+        candidate.environmentId === thread.environmentId &&
+        candidate.attachedParentThreadId === thread.id,
+    ).length;
+    const attachedChildrenCollapsed =
+      useUiStateStore.getState?.()?.attachedThreadCollapsedById?.[threadKey] === true;
     const items = buildThreadActionMenuItems(
       {
         canOperate: readEnvironmentScope(threadRef.environmentId, AuthOrchestrationOperateScope),
@@ -175,6 +204,16 @@ export function useThreadActionMenu(input: {
         canContinueElsewhere:
           threadCanStartHandoff(thread.handoff) && readCanMoveThreads(threadRef.environmentId),
         canTurnIntoProject: canTurnThreadIntoProject(threadRef),
+        canAttachSession: true,
+        canCreateAttachedChild:
+          thread.lineage.relationshipToParent !== "subagent" &&
+          thread.lineage.sideChat !== true &&
+          getAttachedThreadDepth(allShells, thread.id, thread.environmentId) <
+            MAX_ATTACHED_PARENT_DEPTH,
+        attachedParentThreadId: thread.attachedParentThreadId ?? null,
+        attachableParents,
+        attachedChildCount,
+        attachedChildrenCollapsed,
         ...(shortcutLabel ? { shortcutLabel } : {}),
       },
       m,
@@ -217,6 +256,24 @@ export function useThreadActionMenu(input: {
         // Read again: a group can be renamed or removed while the menu is open.
         const group = joinableGroups([thread])?.find((g) => g.id === action.slice("group:".length));
         if (group) void setThreadGroups([{ thread, group }]);
+        return;
+      }
+      if (action.startsWith("attach-parent:")) {
+        const parentThreadId = action.slice("attach-parent:".length) as ThreadId;
+        const result = await setAttachedParent({
+          environmentId: threadRef.environmentId,
+          input: { threadId: threadRef.threadId, parentThreadId },
+        });
+        if (result._tag === "Failure" && !isAtomCommandInterrupted(result)) {
+          failureToast(m(msg("Failed to attach session")), squashAtomCommandFailure(result), m);
+        } else if (result._tag === "Success") {
+          useUiStateStore
+            .getState?.()
+            ?.setAttachedThreadExpanded?.(
+              scopedThreadKey({ environmentId: threadRef.environmentId, threadId: parentThreadId }),
+              true,
+            );
+        }
         return;
       }
       const reportFailure = async (
@@ -270,6 +327,33 @@ export function useThreadActionMenu(input: {
             to: "/projects/$projectKey",
             params: { projectKey },
           });
+          return;
+        }
+        case "new-attached-session": {
+          const result = await settlePromise(() =>
+            handleNewThread(scopeProjectRef(threadRef.environmentId, thread.projectId), {
+              attachedParentThreadId: thread.id,
+            }),
+          );
+          if (result._tag === "Failure") {
+            failureToast(
+              m(msg("Could not create attached session")),
+              squashAtomCommandFailure(result),
+              m,
+            );
+          }
+          return;
+        }
+        case "detach-parent":
+          await reportFailure(m(msg("Failed to move session to top level")), () =>
+            setAttachedParent({
+              environmentId: threadRef.environmentId,
+              input: { threadId: threadRef.threadId, parentThreadId: null },
+            }),
+          );
+          return;
+        case "toggle-attached-children": {
+          toggleAttachedChildren(threadKey, buildAttachedThreadIndex(allShells));
           return;
         }
         case "new-thread-on-branch": {

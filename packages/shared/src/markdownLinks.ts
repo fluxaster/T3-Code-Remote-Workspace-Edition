@@ -5,6 +5,8 @@
 import type { ElementContent } from "hast";
 import type { PhrasingContent } from "mdast";
 import { decodeString } from "micromark-util-decode-string";
+// oxlint-disable-next-line unicorn/require-module-specifiers -- Include the mdast math augmentation in desktop's type program without loading the plugin.
+import type {} from "remark-math";
 import type { mediaKindFromPath } from "./mediaPreview.ts";
 import {
   isHostPath,
@@ -1404,5 +1406,5 @@ export function absoluteFilePathMatches(
   return paths;
 }
 
-// A drive path that has not reached whitespace yet: `C:`, `C:\Users\me`, `C:/work`.
+// A drive letter with an optional path that has not reached whitespace yet.
 export const UNFINISHED_DRIVE_PATH = /(?:^|\W)[A-Za-z]:(?:[\\/]\S*)?$/;

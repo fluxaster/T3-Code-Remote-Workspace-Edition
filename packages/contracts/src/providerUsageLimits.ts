@@ -43,6 +43,13 @@ export const ServerProviderResetCredits = Schema.Struct({
 });
 export type ServerProviderResetCredits = typeof ServerProviderResetCredits.Type;
 
+/** Retained windows keep their own read time. Only the Host issues a cache recovery stamp. */
+export const ServerProviderUsageFailure = Schema.Struct({
+  origin: Schema.Literals(["host", "transport", "authChanged"]),
+  checkedAt: IsoDateTime,
+});
+export type ServerProviderUsageFailure = typeof ServerProviderUsageFailure.Type;
+
 /** Clear bars for unavailable accounts; retain last good bars after a failed probe. */
 export const ServerProviderUsageLimits = Schema.Struct({
   checkedAt: IsoDateTime,
@@ -61,7 +68,9 @@ export const ServerProviderUsageLimits = Schema.Struct({
   needsUsageAccess: Schema.optional(Schema.Literal(true)),
   unavailable: Schema.optional(
     Schema.Struct({
-      reason: Schema.Literals(["unsupported", "probeFailed"]),
+      reason: Schema.Literals(["unsupported", "probeFailed", "resetPending"]),
+      failure: Schema.optional(ServerProviderUsageFailure),
+      remoteSignInRequired: Schema.optional(Schema.Literal(true)),
       message: Schema.optional(TrimmedNonEmptyString),
     }),
   ),

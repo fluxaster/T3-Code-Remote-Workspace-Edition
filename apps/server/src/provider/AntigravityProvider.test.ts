@@ -154,7 +154,9 @@ const makeHarness = Effect.fn("makeAntigravityProviderHarness")(function* (
     readonly auth?: { readonly type: string; readonly label: string };
     readonly enabled?: boolean;
     readonly safe?: boolean;
-    readonly probeUsage?: Effect.Effect<ServerProviderUsageLimits>;
+    readonly probeUsage?:
+      | Effect.Effect<ServerProviderUsageLimits>
+      | ((options?: { readonly fresh?: boolean }) => Effect.Effect<ServerProviderUsageLimits>);
     readonly readAccountEmail?: Effect.Effect<string | undefined>;
     readonly usageAccess?: Effect.Effect<boolean>;
     readonly rememberedRuntimeModes?: ReadonlyArray<RuntimeMode>;
@@ -869,7 +871,10 @@ it.layer(layerTest)("Antigravity provider snapshots", (it) => {
         });
         yield* harness.provider.snapshot.refresh;
         yield* Deferred.await(failedReadApplied);
-        expect((yield* harness.provider.snapshot.getSnapshot).usageLimits).toEqual(limits);
+        expect((yield* harness.provider.snapshot.getSnapshot).usageLimits).toEqual({
+          ...limits,
+          unavailable: { reason: "probeFailed" },
+        });
         // Refreshes are serialized: this one waits out the failed read's republish, so only
         // sign-out itself can clear the published limits below.
         yield* harness.provider.snapshot.refresh;
@@ -1004,18 +1009,70 @@ it.layer(layerTest)("Antigravity provider snapshots", (it) => {
         (snapshot) => snapshot.usageLimits?.windows[0]?.usedPercent === 100,
       );
       // Concurrent user refreshes share one read, and a later one joins it while it runs.
-      yield* Effect.all([refreshUsage({ fresh: true }), refreshUsage({ fresh: true })], {
-        concurrency: "unbounded",
-      });
+      const pair = yield* Effect.all(
+        [refreshUsage({ fresh: true }), refreshUsage({ fresh: true })],
+        {
+          concurrency: "unbounded",
+        },
+      ).pipe(Effect.forkChild);
       yield* Deferred.await(readStarted);
-      yield* refreshUsage({ fresh: true });
+      const joined = yield* refreshUsage({ fresh: true }).pipe(
+        Effect.forkChild({ startImmediately: true }),
+      );
       yield* expectReads(2);
       yield* Deferred.succeed(readResult, limits(100));
+      yield* Fiber.join(pair);
+      yield* Fiber.join(joined);
       expect((yield* refreshed)?.usageLimits).toEqual(limits(100));
       // Failed turns and health checks keep the interval after the user's read.
       yield* refreshUsage();
       yield* harness.provider.snapshot.refresh;
       yield* expectReads(2);
+    }),
+  );
+
+  it.effect("upgrades an active Antigravity read and waits for the single fresh result", () =>
+    Effect.gen(function* () {
+      const reads: boolean[] = [];
+      const ordinaryStarted = yield* Deferred.make<void>();
+      const releaseOrdinary = yield* Deferred.make<void>();
+      const freshStarted = yield* Deferred.make<void>();
+      const releaseFresh = yield* Deferred.make<void>();
+      const harness = yield* makeHarness({
+        probeUsage: ({ fresh = false } = {}) =>
+          Effect.gen(function* () {
+            reads.push(fresh);
+            yield* Deferred.succeed(fresh ? freshStarted : ordinaryStarted, undefined);
+            yield* Deferred.await(fresh ? releaseFresh : releaseOrdinary);
+            return {
+              checkedAt: fresh ? "2026-10-09T12:01:00.000Z" : "2026-10-09T12:00:00.000Z",
+              windows: [
+                {
+                  id: "weekly",
+                  kind: "weekly" as const,
+                  label: "Weekly",
+                  usedPercent: fresh ? 25 : 75,
+                },
+              ],
+            };
+          }),
+      });
+      yield* harness.initialize;
+      yield* Deferred.await(ordinaryStarted);
+      const refresh = harness.provider.snapshot.refreshUsage!;
+      const first = yield* Effect.forkChild(refresh({ fresh: true }), { startImmediately: true });
+      const second = yield* Effect.forkChild(refresh({ fresh: true }), { startImmediately: true });
+      yield* Deferred.succeed(releaseOrdinary, undefined);
+      yield* Deferred.await(freshStarted);
+      expect(first.pollUnsafe()).toBeUndefined();
+      expect(second.pollUnsafe()).toBeUndefined();
+      yield* Deferred.succeed(releaseFresh, undefined);
+      yield* Fiber.join(first);
+      yield* Fiber.join(second);
+      expect(reads).toEqual([false, true]);
+      expect(
+        (yield* harness.provider.snapshot.getSnapshot).usageLimits?.windows[0]?.usedPercent,
+      ).toBe(25);
     }),
   );
 

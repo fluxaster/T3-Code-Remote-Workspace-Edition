@@ -164,6 +164,29 @@ describe("uiStateStore persistence", () => {
     });
   });
 
+  it("merges attachment collapse by scoped thread and preserves other windows' view changes", async () => {
+    const tab = Object.assign(new EventTarget(), { localStorage: localStorageStub });
+    vi.stubGlobal("window", tab);
+    vi.resetModules();
+    const { useUiStateStore } = await import("./uiStateStore");
+    const local = useUiStateStore.getState();
+    const load = () =>
+      parsePersistedState(JSON.parse(localStorageStub.getItem(PERSISTED_STATE_KEY)!));
+    local.setAttachedThreadExpanded("one:parent", false);
+    local.setSidebarViewMode("inbox");
+    persistState(makeUiState({ attachedThreadCollapsedById: { "two:parent": true } }));
+    tab.dispatchEvent(new Event("beforeunload"));
+    expect(load()).toMatchObject({
+      attachedThreadCollapsedById: { "one:parent": true, "two:parent": true },
+      sidebarViewMode: "inbox",
+    });
+    local.setAttachedThreadExpanded("one:parent", true);
+    persistState({ ...load(), sidebarViewMode: "projects" });
+    tab.dispatchEvent(new Event("beforeunload"));
+    expect(load().attachedThreadCollapsedById).toEqual({ "two:parent": true });
+    expect(load().sidebarViewMode).toBe("projects");
+  });
+
   it("persists raw UI preferences including thread visit markers", () => {
     const state = makeUiState({
       sidebarExcludedEnvironmentIds: [EnvironmentId.make("studio")],

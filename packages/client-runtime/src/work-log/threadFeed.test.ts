@@ -22,6 +22,7 @@ import { mergeOlderHistoryIntoProjection } from "../state/threadHistoryMerge.ts"
 import { summarizeToolGroup } from "./presentation.ts";
 import { getQuestionAnswerHistory } from "./userInput.ts";
 import * as DateTime from "effect/DateTime";
+import { mSource, type M } from "gt-i18n";
 import { describe, expect, it, vi } from "vite-plus/test";
 
 import {
@@ -43,6 +44,69 @@ import {
 const threadId = ThreadId.make("thread-1");
 const sourceThreadId = ThreadId.make("thread-source");
 const runId = RunId.make("run-1");
+
+const resolve: M = (item, options) => {
+  const text = mSource(item, options);
+  return `[${text}]` as typeof text;
+};
+
+it("localizes the default provider error header while preserving the failure verbatim", () => {
+  const message = "Claude Code process exited with code 4009.";
+  const error = (title: string): OrchestrationV2TurnItem => ({
+    ...base("error", "2026-08-29T00:00:00.000Z", 1),
+    type: "error",
+    status: "failed",
+    title,
+    failure: { class: "provider_error", message, code: null, retryable: false },
+  });
+  const activity = (title: string) =>
+    buildThreadFeed([projected(error(title), 0)], { resolve }).flatMap((entry) =>
+      entry.type === "activity-group" ? entry.activities : [],
+    )[0];
+  expect(activity("Provider error")).toMatchObject({
+    summary: "[Provider error]",
+    detail: message,
+  });
+  expect(activity("Custom failure")).toMatchObject({ summary: "Custom failure", detail: message });
+});
+
+it.each([
+  ["workspace_exec", "Workspace Exec", "[Command]"],
+  ["mcp__workspace__workspace_view_image", "Workspace View Image", "[Preview image]"],
+  ["workspace.workspace_exec", "My script", "My script"],
+] as const)("keeps a localized timeline label for %s", (toolName, title, expected) => {
+  const item: OrchestrationV2TurnItem = {
+    ...base("tool", "2026-08-29T00:00:00.000Z", 1),
+    type: "dynamic_tool",
+    toolName,
+    title,
+    status: "completed",
+    input: {},
+    output: {},
+  };
+  const activity = buildThreadFeed([projected(item, 0)], { resolve }).flatMap((entry) =>
+    entry.type === "activity-group" ? entry.activities : [],
+  )[0];
+  expect(activity?.summary).toBe(expected);
+});
+
+it("localizes restart and cancellation notices without translating command output", () => {
+  const notice = base("notice", "2026-08-29T00:00:00.000Z", 1);
+  const summary = (item: OrchestrationV2TurnItem) =>
+    buildThreadFeed([projected(item, 0)], { resolve }).flatMap((entry) =>
+      entry.type === "activity-group" ? entry.activities : [],
+    )[0]?.summary;
+  const message = "Cancelled because the server restarted before the provider work completed.";
+  expect(summary({ ...notice, type: "system_notice", message })).toBe(`[${message}]`);
+  const resumed = {
+    ...notice,
+    type: "notification",
+    outcome: "updated",
+    summary: "T3 Code restarted and resumed this turn",
+  } as const;
+  expect(summary({ ...resumed, source: { kind: "system" } })).toBe(`[${resumed.summary}]`);
+  expect(summary({ ...resumed, source: { kind: "command" } })).toBe(resumed.summary);
+});
 
 it.each(["info", "warning", "error", undefined] as const)(
   "renders %s system notice severity",

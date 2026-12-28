@@ -1,6 +1,8 @@
 // oxlint-disable effecttsgo/global-timers -- imperative WebSocket callbacks own and clear their response deadline.
 import { msg } from "gt-i18n";
-import { translatableError } from "../errors/translatable.ts";
+import { translatableError, translatableMessage } from "../errors/translatable.ts";
+import { VoiceTranscriptionError } from "./transcription.ts";
+import { doubaoErrorCopy } from "./doubao.ts";
 import {
   SPEECH_STREAM_MAX_CHUNK_BYTES,
   type SpeechAudioEncoding,
@@ -9,6 +11,7 @@ import {
   type SpeechTranscriptionOptions,
 } from "@t3tools/contracts";
 import * as Schema from "effect/Schema";
+import type * as Socket from "effect/socket/Socket";
 import { encodeSpeechPcm16 } from "@t3tools/shared/speech";
 
 const decodeEvent = Schema.decodeUnknownSync(Schema.fromJsonString(SpeechStreamEvent));
@@ -17,6 +20,7 @@ const decodeEvent = Schema.decodeUnknownSync(Schema.fromJsonString(SpeechStreamE
 export function openSpeechStream(input: {
   readonly url: string;
   readonly options: SpeechTranscriptionOptions;
+  readonly provider?: "doubao";
   /** PCM16 only when the environment's speech status advertises `supportsStreamPcm16`. */
   readonly audioEncoding?: SpeechAudioEncoding;
   /** False asks the environment to acknowledge audio without transcript text. */
@@ -25,7 +29,7 @@ export function openSpeechStream(input: {
   readonly canSend: () => boolean;
   readonly onText: (text: SpeechStreamText) => void;
   readonly onError: (error: Error) => void;
-  readonly createSocket?: (url: string) => WebSocket;
+  readonly createSocket?: ((url: string) => Socket.WebSocketLike) | undefined;
 }) {
   input.signal.throwIfAborted();
   const socket = (input.createSocket ?? ((url) => new WebSocket(url)))(input.url);
@@ -46,6 +50,9 @@ export function openSpeechStream(input: {
   let closed = false;
   let isReady = false;
   let revision = -1;
+  let acknowledged = 0;
+  const realtime = input.provider === "doubao";
+  const pcm16 = realtime || input.audioEncoding === "pcm16";
   let timer: ReturnType<typeof setTimeout>;
   const cleanup = () => {
     clearTimeout(timer);
@@ -117,9 +124,9 @@ export function openSpeechStream(input: {
     if (!closed)
       socket.send(
         JSON.stringify({
-          type: "start",
+          type: realtime ? "start-doubao" : "start",
           options: input.options,
-          ...(input.audioEncoding === "pcm16" ? { audioEncoding: "pcm16" } : {}),
+          ...(pcm16 ? { audioEncoding: "pcm16" } : {}),
           ...(input.partialText === false ? { partialText: false } : {}),
         }),
       );
@@ -137,7 +144,7 @@ export function openSpeechStream(input: {
           pump();
           break;
         case "update":
-          if (!inFlight.length || message.revision < revision)
+          if (realtime || !inFlight.length || message.revision < revision)
             throw translatableError(msg("Unexpected speech stream response."));
           revision = message.revision;
           inFlight.shift();
@@ -146,6 +153,23 @@ export function openSpeechStream(input: {
           pump();
           if (inFlight.length || finishSent) armTimeout();
           break;
+        case "ack":
+          if (!realtime || !inFlight.length || message.sequence !== acknowledged + 1)
+            throw translatableError(msg("Unexpected speech stream response."));
+          acknowledged = message.sequence;
+          inFlight.shift();
+          clearTimeout(timer);
+          pump();
+          if (inFlight.length || finishSent) armTimeout();
+          break;
+        case "transcript":
+          if (!realtime || !isReady)
+            throw translatableError(msg("Unexpected speech stream response."));
+          if (message.revision > revision) {
+            revision = message.revision;
+            input.onText(message.text);
+          }
+          break;
         case "finished":
           if (!finishSent) throw translatableError(msg("Unexpected speech stream response."));
           closed = true;
@@ -153,8 +177,18 @@ export function openSpeechStream(input: {
           resolveFinal(message.text);
           socket.close();
           break;
-        case "error":
-          fail(new Error(message.message));
+        case "error": {
+          const copy = realtime && message.reason && doubaoErrorCopy(message.reason);
+          fail(
+            realtime
+              ? new VoiceTranscriptionError({
+                  code: "transcription-failed",
+                  ...(copy ? translatableMessage(copy) : { message: message.message }),
+                })
+              : new Error(message.message),
+          );
+          break;
+        }
       }
     } catch (error) {
       fail(
@@ -174,11 +208,12 @@ export function openSpeechStream(input: {
   return {
     feed: (pcm: Float32Array) => {
       if (closed || finishing) return;
-      const bytes =
-        input.audioEncoding === "pcm16"
-          ? encodeSpeechPcm16(pcm)
-          : new Uint8Array(pcm.buffer, pcm.byteOffset, pcm.byteLength).slice();
+      const bytes = pcm16
+        ? encodeSpeechPcm16(pcm)
+        : new Uint8Array(pcm.buffer, pcm.byteOffset, pcm.byteLength).slice();
       if (bytes.byteLength > 0) {
+        if (realtime && pendingBytes + bytes.byteLength > 16_000 * 2 * 30)
+          return fail(translatableError(msg("Live transcription stopped responding.")));
         pending.push(bytes);
         pendingBytes += bytes.byteLength;
       }

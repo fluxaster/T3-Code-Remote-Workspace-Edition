@@ -1,22 +1,69 @@
+import {
+  buildUsageAnalytics,
+  exportHistoryWindow,
+  filterUsage,
+  keyUsageRates,
+  pricedUsage,
+  readInterval,
+  resolveAnalyticsWindow,
+  RpcDayCache,
+  sessionMetrics,
+  type UsageFilter,
+} from "./usageAnalytics.ts";
+import {
+  amendUsageDetail,
+  commitUsageJournal,
+  prepareAmendments,
+  publishedUsageDay,
+  stageBatch,
+  recoveredDetails,
+  replayCodexReview,
+  reviewIntent,
+  stagedParents,
+  type JournalIntent,
+  type PendingLedgerDelta,
+  type PendingUsageAmendment,
+  type QuotaLedgerFile,
+  type UsageAmendment,
+} from "./usageLedgerJournal.ts";
+import {
+  cloneLedger,
+  makeEmptyLedger,
+  parseCodexCheckpoints,
+  parseQuotaLedger,
+  rolloverLedgerIfNeeded,
+  parseStagedUsage,
+  type CodexCheckpoints,
+  type StagedCodexUsage,
+} from "./quotaLedgerFormat.ts";
+import { codexBaselineStatus, LegacyCodexBaselines, reviewCount } from "./legacyCodexBaselines.ts";
+import type {
+  GlobalQuotaConfig,
+  RpcLatencyRecord,
+  SessionTranscriptEntry,
+  UsageRecord,
+  UsageTimeRangeQuery,
+} from "./usageTypes.ts";
+import type { CloudSyncSnapshotMeta } from "../protocol/cloudSync.ts";
+export type {
+  GlobalQuotaConfig,
+  RpcLatencyRecord,
+  SessionTranscriptEntry,
+  UsageRecord,
+  UsageTimeRangeQuery,
+};
+import type { ClaudeCheckpoint } from "./claudeUsageTracking.ts";
 import * as crypto from "node:crypto";
 import * as fs from "node:fs";
 import * as net from "node:net";
 import * as path from "node:path";
-import * as readline from "node:readline";
 import { Transform, Writable } from "node:stream";
 import { pipeline } from "node:stream/promises";
 import * as zlib from "node:zlib";
 import type { AgentEngineKind } from "../protocol/types.ts";
 import { REMOTE_API_KEY_PREFIX } from "../protocol/accessKey.ts";
-import { priceUsageRecord } from "./pricing.ts";
-
-export interface UsageTimeRangeQuery {
-  range?: string;
-  days?: number;
-  from?: number;
-  to?: number;
-  tzOffsetMin?: number;
-}
+import { redactSecrets } from "./accountAuthSync.ts";
+import { RATE_VERSION, priceUsageRecord } from "./pricing.ts";
 
 export interface AdminSwitches {
   recordAuditLogs: boolean;
@@ -24,6 +71,8 @@ export interface AdminSwitches {
   recordConversationTranscripts: boolean;
   /** Controls whether native CLI session history (Codex sessions, Claude projects, Agy ACP DB) persists across leases */
   persistNativeSessionHistory: boolean;
+  /** Controls whether Host runs on-demand single-flight OAuth pre-refresh before launching sessions */
+  autoRefreshOAuthTokens: boolean;
   enableCloudSync: boolean;
   allowClientLocalMcpBridge: boolean;
   enforceIpPolicy: boolean;
@@ -32,22 +81,7 @@ export interface AdminSwitches {
   retentionDays: number;
 }
 
-export interface CloudSyncSnapshotMeta {
-  snapshotId: string;
-  seq?: number;
-  keyId: string;
-  keyName: string;
-  clientId: string;
-  deviceName: string;
-  createdAt: string;
-  sizeBytes: number;
-  sha256: string;
-  threadCount: number;
-  messageCount: number;
-  note: string;
-  /** Structured backup kind so automatic pruning NEVER deletes manual snapshots (P0-06) */
-  kind?: "manual" | "auto";
-}
+export type { CloudSyncSnapshotMeta };
 
 export interface IpRule {
   id: string;
@@ -60,19 +94,6 @@ export interface IpPolicyConfig {
   mode: "blacklist" | "whitelist";
   blacklist: IpRule[];
   whitelist: IpRule[];
-}
-
-export interface GlobalQuotaConfig {
-  dailyTokenLimit: number;
-  monthlyTokenLimit: number;
-  /** 0 = use host CLI startup default; 1..64 = live runtime cap across all devices */
-  maxTotalConcurrentSessions: number;
-  /** 0 = use host CLI startup default; 1..32 = live runtime cap per client device */
-  maxSessionsPerDevice: number;
-  /** Max cloud backup snapshots retained per API key (1..30) */
-  maxSnapshotsPerKey: number;
-  /** Idle session auto-reap threshold in minutes (5..240) */
-  idleSessionTimeoutMinutes: number;
 }
 
 export interface EngineAccountProfile {
@@ -133,31 +154,6 @@ export interface AdminConfigFile {
   sharedMcps?: SharedMcpServerRecord[];
 }
 
-interface QuotaLedgerFile {
-  version: 1;
-  commitSeq: number;
-  day: string;
-  month: string;
-  globalDayTokens: number;
-  globalDayRequests: number;
-  globalMonthTokens: number;
-  globalMonthRequests: number;
-  byKeyDay: Record<string, number>;
-  byKeyMonth: Record<string, number>;
-  byKeyTotal: Record<string, { totalTokens: number; totalRequests: number }>;
-}
-
-interface PendingLedgerDelta {
-  id: string;
-  turnId?: string;
-  targetCommitSeq: number;
-  keyId: string;
-  day: string;
-  month: string;
-  totalTokens: number;
-  requests: number;
-}
-
 export interface ApiKeyRecord {
   keyId: string;
   name: string;
@@ -209,62 +205,6 @@ export interface PublicApiKeyView {
   totalRequests: number;
 }
 
-export interface UsageRecord {
-  id: string;
-  ts: string;
-  day: string;
-  month: string;
-  keyId: string;
-  keyName: string;
-  clientId: string;
-  deviceName: string;
-  clientIp: string;
-  engine: AgentEngineKind;
-  accountId?: string;
-  model: string;
-  threadId: string;
-  leaseId: string;
-  inputTokens: number;
-  outputTokens: number;
-  cachedTokens: number;
-  /** Prompt cache creation/write tokens (e.g. Claude cache_creation_input_tokens, billed at 1.25x input) */
-  cacheWriteTokens?: number;
-  totalTokens: number;
-  /** True last-API-call context window occupancy (separate from cumulative multi-step inputTokens). */
-  contextTokens?: number;
-  durationMs: number;
-  status: "ok" | "error" | "interrupted";
-}
-
-export interface SessionTranscriptEntry {
-  id: string;
-  ts: string;
-  keyId: string;
-  keyName: string;
-  clientId: string;
-  deviceName: string;
-  clientIp: string;
-  engine: AgentEngineKind;
-  accountId?: string;
-  model: string;
-  threadId: string;
-  leaseId: string;
-  promptPreview: string;
-  responsePreview: string;
-  toolsUsed: string[];
-  inputTokens: number;
-  outputTokens: number;
-  cachedTokens: number;
-  /** Prompt cache creation/write tokens (e.g. Claude cache_creation_input_tokens, billed at 1.25x input) */
-  cacheWriteTokens?: number;
-  totalTokens: number;
-  contextTokens?: number;
-  durationMs: number;
-  status: "ok" | "error" | "interrupted";
-  transcriptRecorded: boolean;
-  truncated?: boolean;
-}
-
 export interface AuditLogEntry {
   id: string;
   ts: string;
@@ -299,6 +239,7 @@ const DEFAULT_SWITCHES: AdminSwitches = {
   recordUsageMetrics: true,
   recordConversationTranscripts: true,
   persistNativeSessionHistory: true,
+  autoRefreshOAuthTokens: true,
   enableCloudSync: true,
   allowClientLocalMcpBridge: true,
   enforceIpPolicy: true,
@@ -365,9 +306,30 @@ function deriveSafeAccountId(
 function defaultAccountSeed(): EngineAccountProfile[] {
   const now = new Date().toISOString();
   return [
-    { accountId: "default", engine: "codex", label: "Default", enabled: true, createdAt: now, note: "" },
-    { accountId: "default", engine: "claude", label: "Default", enabled: true, createdAt: now, note: "" },
-    { accountId: "default", engine: "agy", label: "Default", enabled: true, createdAt: now, note: "" },
+    {
+      accountId: "default",
+      engine: "codex",
+      label: "Default",
+      enabled: true,
+      createdAt: now,
+      note: "",
+    },
+    {
+      accountId: "default",
+      engine: "claude",
+      label: "Default",
+      enabled: true,
+      createdAt: now,
+      note: "",
+    },
+    {
+      accountId: "default",
+      engine: "agy",
+      label: "Default",
+      enabled: true,
+      createdAt: now,
+      note: "",
+    },
   ];
 }
 
@@ -378,7 +340,10 @@ function normalizeAccountsList(raw: unknown): EngineAccountProfile[] {
     for (const item of raw) {
       if (!item || typeof item !== "object") continue;
       const rec = item as Record<string, unknown>;
-      const engine = typeof rec.engine === "string" && VALID_ENGINE_SET.has(rec.engine) ? (rec.engine as AgentEngineKind) : null;
+      const engine =
+        typeof rec.engine === "string" && VALID_ENGINE_SET.has(rec.engine)
+          ? (rec.engine as AgentEngineKind)
+          : null;
       const accountId = typeof rec.accountId === "string" ? rec.accountId.trim().toLowerCase() : "";
       if (!engine || !isValidAccountId(accountId)) continue;
       const key = `${engine}:${accountId}`;
@@ -387,9 +352,17 @@ function normalizeAccountsList(raw: unknown): EngineAccountProfile[] {
       out.push({
         accountId,
         engine,
-        label: typeof rec.label === "string" && rec.label.trim() ? rec.label.trim().slice(0, 64) : accountId === "default" ? "Default" : accountId,
+        label:
+          typeof rec.label === "string" && rec.label.trim()
+            ? rec.label.trim().slice(0, 64)
+            : accountId === "default"
+              ? "Default"
+              : accountId,
         enabled: typeof rec.enabled === "boolean" ? rec.enabled : true,
-        createdAt: typeof rec.createdAt === "string" && rec.createdAt ? rec.createdAt : new Date().toISOString(),
+        createdAt:
+          typeof rec.createdAt === "string" && rec.createdAt
+            ? rec.createdAt
+            : new Date().toISOString(),
         note: typeof rec.note === "string" ? rec.note.trim().slice(0, 200) : "",
       });
     }
@@ -404,7 +377,9 @@ function normalizeAccountsList(raw: unknown): EngineAccountProfile[] {
   return out;
 }
 
-function sanitizeKeyAllowedAccounts(raw: unknown): Partial<Record<AgentEngineKind, string[]>> | undefined {
+function sanitizeKeyAllowedAccounts(
+  raw: unknown,
+): Partial<Record<AgentEngineKind, string[]>> | undefined {
   if (raw === undefined || raw === null) return undefined;
   if (typeof raw !== "object" || Array.isArray(raw)) {
     throw new Error("allowedAccounts must be an object mapping engine -> accountId[]");
@@ -418,7 +393,8 @@ function sanitizeKeyAllowedAccounts(raw: unknown): Partial<Record<AgentEngineKin
     for (const item of val) {
       const id = String(item).trim().toLowerCase();
       if (!id) continue;
-      if (!isValidAccountId(id)) throw new Error(`Invalid accountId in allowedAccounts.${eng}: "${id}"`);
+      if (!isValidAccountId(id))
+        throw new Error(`Invalid accountId in allowedAccounts.${eng}: "${id}"`);
       if (!ids.includes(id)) ids.push(id);
     }
     // P1-02: Preserve explicit empty array `[]` (meaning NO accounts allowed for this engine!) instead of collapsing to undefined.
@@ -427,7 +403,9 @@ function sanitizeKeyAllowedAccounts(raw: unknown): Partial<Record<AgentEngineKin
   return Object.keys(out).length > 0 ? out : undefined;
 }
 
-function sanitizeKeyDefaultAccounts(raw: unknown): Partial<Record<AgentEngineKind, string>> | undefined {
+function sanitizeKeyDefaultAccounts(
+  raw: unknown,
+): Partial<Record<AgentEngineKind, string>> | undefined {
   if (raw === undefined || raw === null) return undefined;
   if (typeof raw !== "object" || Array.isArray(raw)) {
     throw new Error("defaultAccounts must be an object mapping engine -> accountId");
@@ -437,7 +415,8 @@ function sanitizeKeyDefaultAccounts(raw: unknown): Partial<Record<AgentEngineKin
     if (!VALID_ENGINE_SET.has(eng)) throw new Error(`Invalid engine in defaultAccounts: "${eng}"`);
     if (val === undefined || val === null || val === "") continue;
     const id = String(val).trim().toLowerCase();
-    if (!isValidAccountId(id)) throw new Error(`Invalid accountId in defaultAccounts.${eng}: "${id}"`);
+    if (!isValidAccountId(id))
+      throw new Error(`Invalid accountId in defaultAccounts.${eng}: "${id}"`);
     out[eng as AgentEngineKind] = id;
   }
   return Object.keys(out).length > 0 ? out : undefined;
@@ -451,14 +430,6 @@ const MAX_OBSERVED_IPS = 1024;
 const MAX_SYNC_SNAPSHOT_BYTES = 64 * 1024 * 1024;
 const MAX_SYNC_UNCOMPRESSED_BYTES = 192 * 1024 * 1024;
 const MAX_GLOBAL_SYNC_STORAGE_BYTES = 2 * 1024 * 1024 * 1024; // 2 GiB cap on Remote Workspace Host
-
-function todayUtc(): string {
-  return new Date().toISOString().slice(0, 10);
-}
-
-function monthUtc(): string {
-  return new Date().toISOString().slice(0, 7);
-}
 
 function hashApiKey(rawKey: string): string {
   return crypto.createHash("sha256").update(rawKey, "utf8").digest("hex");
@@ -500,7 +471,9 @@ export function isDirectLoopbackRequest(req: {
   socket?: { remoteAddress?: string | undefined };
 }): boolean {
   if (!isLoopbackSocketAddress(req.socket?.remoteAddress)) return false;
-  return !Boolean(req.headers["x-forwarded-for"] || req.headers["x-real-ip"] || req.headers.forwarded);
+  return !Boolean(
+    req.headers["x-forwarded-for"] || req.headers["x-real-ip"] || req.headers.forwarded,
+  );
 }
 
 export function resolveHttpClientIp(req: {
@@ -594,7 +567,7 @@ export function ipMatchesCidr(rawIp: string, rawRule: string): boolean {
     if (ipBig === null || baseBig === null) return false;
     if (bits === 0) return true;
     const shift = BigInt(128 - bits);
-    return (ipBig >> shift) === (baseBig >> shift);
+    return ipBig >> shift === baseBig >> shift;
   }
   return false;
 }
@@ -614,16 +587,44 @@ export function isValidIpOrCidr(raw: string): boolean {
   return false;
 }
 
+function renameSyncWithWinRetry(tmp: string, filePath: string): void {
+  const maxAttempts = process.platform === "win32" ? 6 : 1;
+  let lastErr: unknown;
+  for (let attempt = 0; attempt < maxAttempts; attempt += 1) {
+    try {
+      fs.renameSync(tmp, filePath);
+      return;
+    } catch (err: unknown) {
+      const code = (err as NodeJS.ErrnoException)?.code;
+      if (
+        process.platform === "win32" &&
+        (code === "EPERM" || code === "EBUSY" || code === "EACCES") &&
+        attempt < maxAttempts - 1
+      ) {
+        lastErr = err;
+        try {
+          Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 10 * (attempt + 1));
+        } catch {
+          // ignore
+        }
+        continue;
+      }
+      throw err;
+    }
+  }
+  throw lastErr;
+}
+
 function writeFileAtomic(filePath: string, content: string | Buffer, mode = 0o600): void {
   fs.mkdirSync(path.dirname(filePath), { recursive: true, mode: 0o700 });
   const tmp = `${filePath}.tmp.${crypto.randomBytes(4).toString("hex")}`;
   try {
     if (typeof content === "string") {
-      fs.writeFileSync(tmp, content, { encoding: "utf8", mode });
+      fs.writeFileSync(tmp, content, { encoding: "utf8", mode, flush: true });
     } else {
-      fs.writeFileSync(tmp, content, { mode });
+      fs.writeFileSync(tmp, content, { mode, flush: true });
     }
-    fs.renameSync(tmp, filePath);
+    renameSyncWithWinRetry(tmp, filePath);
   } catch (err) {
     try {
       if (fs.existsSync(tmp)) fs.unlinkSync(tmp);
@@ -634,9 +635,33 @@ function writeFileAtomic(filePath: string, content: string | Buffer, mode = 0o60
   }
 }
 
-function appendJsonl(filePath: string, obj: unknown): void {
+function appendJsonl(filePath: string, obj: unknown): number {
   fs.mkdirSync(path.dirname(filePath), { recursive: true, mode: 0o700 });
-  fs.appendFileSync(filePath, `${JSON.stringify(obj)}\n`, { encoding: "utf8", mode: 0o600 });
+  // P1-R5-02: Repair truncated trailing JSONL line boundary (missing `\n` from prior partial write EIO)
+  // in the same atomic append payload so the new valid JSON line is NEVER concatenated onto a broken tail!
+  let prefix = "";
+  if (fs.existsSync(filePath)) {
+    const st = fs.statSync(filePath);
+    if (st.size > 0) {
+      const fd = fs.openSync(filePath, "r");
+      try {
+        const lastByte = Buffer.allocUnsafe(1);
+        const n = fs.readSync(fd, lastByte, 0, 1, st.size - 1);
+        if (n === 1 && lastByte[0] !== 0x0a) {
+          prefix = "\n";
+        }
+      } finally {
+        fs.closeSync(fd);
+      }
+    }
+  }
+  const line = `${prefix}${JSON.stringify(obj)}\n`;
+  fs.appendFileSync(filePath, line, {
+    encoding: "utf8",
+    mode: 0o600,
+    flush: path.basename(filePath).startsWith("usage-"),
+  });
+  return Buffer.byteLength(line);
 }
 
 /**
@@ -727,6 +752,8 @@ function validateNonNegativeInt(raw: unknown, fieldName: string): number {
   return Math.floor(raw);
 }
 
+type InflightMarker = { keyId?: string; startedAt?: string };
+
 export class AdminStore {
   private readonly dataDir: string;
   private readonly configPath: string;
@@ -739,29 +766,49 @@ export class AdminStore {
   private readonly syncDir: string;
   private config: AdminConfigFile;
   private ledger: QuotaLedgerFile;
+  private readonly codexMirror: LegacyCodexBaselines;
   private ledgerWriteFailed = false;
+  /** P0-R2-01: True when in-memory pendingLedgerDeltas failed to persist to quota-ledger.pending.json */
+  private pendingDeltasPersistFailed = false;
   /** P0-R3-01 + P0-R4-01 + P0-R5-01: Uncommitted per-turn usage deltas with targetCommitSeq & turnId for idempotent recovery */
   private pendingLedgerDeltas: PendingLedgerDelta[] = [];
   /** P0-R4-01 + P0-R5-01: Active billable turn markers persisted to quota-ledger.inflight.json */
-  private readonly trackedInflightTurns = new Map<string, { keyId: string; startedAt: string }>();
+  private readonly trackedInflightTurns = new Map<string, InflightMarker>();
   /** P0-R5-01: Unknown unreconciled inflight turnIds left from a crash/full-disk restart (no matching pending delta) */
-  private readonly unreconciledTurnIds = new Set<string>();
+  private unreconciledTurns = new Map<string, InflightMarker>();
   private keys = new Map<string, ApiKeyRecord>();
   private keyIdByHash = new Map<string, string>();
 
   // Bounded display caches (NEVER used for quota enforcement!)
   private usageRecordsCache: UsageRecord[] = [];
+  /** P2-06: Per-day merged usage file cache keyed by filePath + (size, mtimeMs, ctimeMs, ino) */
+  private readonly usageDayCache = new Map<
+    string,
+    {
+      size: number;
+      mtimeMs: number;
+      ctimeMs: number;
+      ino: number;
+      records: UsageRecord[];
+      byId: Map<string, UsageRecord>;
+      amendmentIds: Set<string>;
+    }
+  >();
+  private readonly rpcDays = new RpcDayCache();
   private sessionRecordsCache: SessionTranscriptEntry[] = [];
   private sessionCacheBytes = 0;
   private auditLogsCache: AuditLogEntry[] = [];
   private observedIps = new Map<string, ObservedIpInfo>();
 
   // Admin web session tokens (cookie -> expiresAtMs) + login brute-force tracker (bounded)
-  private adminSessions = new Map<string, { createdAtMs: number; expiresAtMs: number; ip: string }>();
+  private adminSessions = new Map<
+    string,
+    { createdAtMs: number; expiresAtMs: number; ip: string }
+  >();
   private loginFailuresByIp = new Map<string, { count: number; resetAtMs: number }>();
   private snapshotSeq = 0;
 
-  readonly initialGeneratedPassword?: string;
+  readonly initialGeneratedPassword: string | undefined;
 
   constructor(dataDir: string, explicitAdminPassword?: string) {
     this.dataDir = dataDir;
@@ -784,6 +831,18 @@ export class AdminStore {
     // P0-R3-01: Bootstrap/migrate QuotaLedger BEFORE pruning expired usage files so short retentionDays
     // never erases current billing-cycle usage on first-time migration!
     this.ledger = this.loadOrBootstrapLedger();
+    this.codexMirror = new LegacyCodexBaselines(dataDir);
+    if (this.codexMirror.migrate(this.ledger)) {
+      try {
+        this.persistLedgerPreserveSeq(this.ledger);
+      } catch (error) {
+        this.ledgerWriteFailed = true;
+        console.warn(
+          "[quota] Codex migration pending persistence",
+          (error as NodeJS.ErrnoException).code,
+        );
+      }
+    }
     // P0-R4-01: Recover any persisted pending ledger deltas & check for unreconciled crash/ENOSPC turns!
     this.recoverPendingLedgerStateOnBoot();
     // P1-R2-06: Prune expired log files BEFORE loading recent display caches into memory!
@@ -839,7 +898,10 @@ export class AdminStore {
           monthlyTokenLimit: Math.max(0, Number(parsed.globalQuota?.monthlyTokenLimit ?? 0) || 0),
           maxTotalConcurrentSessions: Math.min(
             64,
-            Math.max(0, Math.floor(Number(parsed.globalQuota?.maxTotalConcurrentSessions ?? 0) || 0)),
+            Math.max(
+              0,
+              Math.floor(Number(parsed.globalQuota?.maxTotalConcurrentSessions ?? 0) || 0),
+            ),
           ),
           maxSessionsPerDevice: Math.min(
             32,
@@ -851,7 +913,10 @@ export class AdminStore {
           ),
           idleSessionTimeoutMinutes: Math.min(
             240,
-            Math.max(5, Math.floor(Number(parsed.globalQuota?.idleSessionTimeoutMinutes ?? 30) || 30)),
+            Math.max(
+              5,
+              Math.floor(Number(parsed.globalQuota?.idleSessionTimeoutMinutes ?? 30) || 30),
+            ),
           ),
         },
         accounts: normalizeAccountsList(parsed.accounts),
@@ -897,7 +962,7 @@ export class AdminStore {
     if (!chosen) {
       writeFileAtomic(path.join(this.dataDir, "admin-initial-password.txt"), `${pw}\n`, 0o600);
     }
-    return { config: fresh, initialPassword: chosen ? undefined : pw };
+    return chosen ? { config: fresh } : { config: fresh, initialPassword: pw };
   }
 
   private saveConfig(nextConfig: AdminConfigFile = this.config): void {
@@ -929,130 +994,8 @@ export class AdminStore {
     writeFileAtomic(this.keysPath, JSON.stringify(records, null, 2));
   }
 
-  private makeEmptyLedger(): QuotaLedgerFile {
-    return {
-      version: 1,
-      commitSeq: 0,
-      day: todayUtc(),
-      month: monthUtc(),
-      globalDayTokens: 0,
-      globalDayRequests: 0,
-      globalMonthTokens: 0,
-      globalMonthRequests: 0,
-      byKeyDay: {},
-      byKeyMonth: {},
-      byKeyTotal: {},
-    };
-  }
-
-  private rolloverLedgerIfNeeded(ledger: QuotaLedgerFile): boolean {
-    const today = todayUtc();
-    const month = monthUtc();
-    let changed = false;
-    if (ledger.month !== month) {
-      ledger.month = month;
-      ledger.globalMonthTokens = 0;
-      ledger.globalMonthRequests = 0;
-      ledger.byKeyMonth = {};
-      changed = true;
-    }
-    if (ledger.day !== today) {
-      ledger.day = today;
-      ledger.globalDayTokens = 0;
-      ledger.globalDayRequests = 0;
-      ledger.byKeyDay = {};
-      changed = true;
-    }
-    return changed;
-  }
-
   private parseStrictLedgerFile(filePath: string): QuotaLedgerFile {
-    const raw = JSON.parse(fs.readFileSync(filePath, "utf8")) as unknown;
-    if (!raw || typeof raw !== "object" || Array.isArray(raw)) {
-      throw new Error("Quota ledger must be a JSON object");
-    }
-    const p = raw as Record<string, unknown>;
-    if (
-      p.version !== 1 ||
-      typeof p.day !== "string" ||
-      !/^\d{4}-\d{2}-\d{2}$/.test(p.day) ||
-      typeof p.month !== "string" ||
-      !/^\d{4}-\d{2}$/.test(p.month) ||
-      typeof p.globalDayTokens !== "number" ||
-      !Number.isFinite(p.globalDayTokens) ||
-      p.globalDayTokens < 0 ||
-      typeof p.globalMonthTokens !== "number" ||
-      !Number.isFinite(p.globalMonthTokens) ||
-      p.globalMonthTokens < 0 ||
-      !p.byKeyDay ||
-      typeof p.byKeyDay !== "object" ||
-      Array.isArray(p.byKeyDay) ||
-      !p.byKeyMonth ||
-      typeof p.byKeyMonth !== "object" ||
-      Array.isArray(p.byKeyMonth) ||
-      !p.byKeyTotal ||
-      typeof p.byKeyTotal !== "object" ||
-      Array.isArray(p.byKeyTotal)
-    ) {
-      throw new Error("Quota ledger schema validation failed");
-    }
-    const byKeyDay: Record<string, number> = {};
-    for (const [k, v] of Object.entries(p.byKeyDay as Record<string, unknown>)) {
-      if (typeof v !== "number" || !Number.isFinite(v) || v < 0) {
-        throw new Error(`Invalid byKeyDay entry for ${k}`);
-      }
-      byKeyDay[k] = Math.floor(v);
-    }
-    const byKeyMonth: Record<string, number> = {};
-    for (const [k, v] of Object.entries(p.byKeyMonth as Record<string, unknown>)) {
-      if (typeof v !== "number" || !Number.isFinite(v) || v < 0) {
-        throw new Error(`Invalid byKeyMonth entry for ${k}`);
-      }
-      byKeyMonth[k] = Math.floor(v);
-    }
-    const byKeyTotal: Record<string, { totalTokens: number; totalRequests: number }> = {};
-    for (const [k, v] of Object.entries(p.byKeyTotal as Record<string, unknown>)) {
-      if (!v || typeof v !== "object" || Array.isArray(v)) {
-        throw new Error(`Invalid byKeyTotal entry for ${k}`);
-      }
-      const obj = v as Record<string, unknown>;
-      if (
-        typeof obj.totalTokens !== "number" ||
-        !Number.isFinite(obj.totalTokens) ||
-        obj.totalTokens < 0 ||
-        typeof obj.totalRequests !== "number" ||
-        !Number.isFinite(obj.totalRequests) ||
-        obj.totalRequests < 0
-      ) {
-        throw new Error(`Invalid byKeyTotal counters for ${k}`);
-      }
-      byKeyTotal[k] = {
-        totalTokens: Math.floor(obj.totalTokens),
-        totalRequests: Math.floor(obj.totalRequests),
-      };
-    }
-    const commitSeq =
-      p.commitSeq === undefined
-        ? 0
-        : typeof p.commitSeq === "number" && Number.isFinite(p.commitSeq) && p.commitSeq >= 0
-          ? Math.floor(p.commitSeq)
-          : -1;
-    if (commitSeq < 0) {
-      throw new Error("Invalid commitSeq in quota ledger");
-    }
-    return {
-      version: 1,
-      commitSeq,
-      day: p.day,
-      month: p.month,
-      globalDayTokens: Math.floor(p.globalDayTokens),
-      globalDayRequests: Math.max(0, Math.floor(Number(p.globalDayRequests ?? 0) || 0)),
-      globalMonthTokens: Math.floor(p.globalMonthTokens),
-      globalMonthRequests: Math.max(0, Math.floor(Number(p.globalMonthRequests ?? 0) || 0)),
-      byKeyDay,
-      byKeyMonth,
-      byKeyTotal,
-    };
+    return parseQuotaLedger(JSON.parse(fs.readFileSync(filePath, "utf8")));
   }
 
   /**
@@ -1063,29 +1006,28 @@ export class AdminStore {
     if (!fs.existsSync(filePath)) return;
     const fd = fs.openSync(filePath, "r");
     const chunkBuf = Buffer.allocUnsafe(64 * 1024);
+    const decoder = new TextDecoder();
+    const consume = (line: string) => {
+      if (!line.trim()) return;
+      let item: T;
+      try {
+        item = JSON.parse(line) as T;
+      } catch (error) {
+        if (error instanceof SyntaxError) return; // A torn JSONL line is not a sample.
+        throw error;
+      }
+      onItem(item);
+    };
     let remainder = "";
     try {
       let bytesRead = 0;
       while ((bytesRead = fs.readSync(fd, chunkBuf, 0, chunkBuf.length, null)) > 0) {
-        const text = remainder + chunkBuf.subarray(0, bytesRead).toString("utf8");
+        const text = remainder + decoder.decode(chunkBuf.subarray(0, bytesRead), { stream: true });
         const lines = text.split(/\r?\n/);
-        remainder = lines.pop() ?? "";
-        for (const line of lines) {
-          if (!line.trim()) continue;
-          try {
-            onItem(JSON.parse(line) as T);
-          } catch {
-            // skip malformed JSONL line
-          }
-        }
+        remainder = lines.pop()!;
+        for (const line of lines) consume(line);
       }
-      if (remainder.trim()) {
-        try {
-          onItem(JSON.parse(remainder) as T);
-        } catch {
-          // skip malformed trailing line
-        }
-      }
+      consume(remainder + decoder.decode());
     } finally {
       fs.closeSync(fd);
     }
@@ -1112,6 +1054,43 @@ export class AdminStore {
     const serialized = JSON.stringify(ledger, null, 2);
     writeFileAtomic(this.ledgerBackupPath, serialized);
     writeFileAtomic(this.ledgerPath, serialized);
+  }
+
+  /** P2-02: Backward-compatible backfill of per-key day/month request counts when loading pre-upgrade ledgers */
+  private seedMissingKeyRequestCounts(ledger: QuotaLedgerFile): void {
+    if (ledger.byKeyDayRequests !== undefined && ledger.byKeyMonthRequests !== undefined) {
+      return;
+    }
+    const dayReqs: Record<string, number> = ledger.byKeyDayRequests
+      ? { ...ledger.byKeyDayRequests }
+      : {};
+    const monthReqs: Record<string, number> = ledger.byKeyMonthRequests
+      ? { ...ledger.byKeyMonthRequests }
+      : {};
+    if (
+      (ledger.globalMonthRequests > 0 || ledger.globalDayRequests > 0) &&
+      fs.existsSync(this.logsDir)
+    ) {
+      const prefix = `usage-${ledger.month}-`;
+      const monthFiles = fs
+        .readdirSync(this.logsDir)
+        .filter((f) => f.startsWith(prefix) && /^usage-\d{4}-\d{2}-\d{2}\.jsonl$/.test(f))
+        .sort();
+      for (const f of monthFiles) {
+        // P0-R2-02: Strict read so transient EIO aborts backfill instead of persisting miscounted request totals!
+        const recs = this.readMergedUsageDayFile(path.join(this.logsDir, f), { strict: true });
+        for (const u of recs) {
+          if (u.month === ledger.month && ledger.byKeyMonthRequests === undefined) {
+            monthReqs[u.keyId] = (monthReqs[u.keyId] ?? 0) + 1;
+          }
+          if (u.day === ledger.day && ledger.byKeyDayRequests === undefined) {
+            dayReqs[u.keyId] = (dayReqs[u.keyId] ?? 0) + 1;
+          }
+        }
+      }
+    }
+    ledger.byKeyDayRequests = dayReqs;
+    ledger.byKeyMonthRequests = monthReqs;
   }
 
   private loadOrBootstrapLedger(): QuotaLedgerFile {
@@ -1144,7 +1123,8 @@ export class AdminStore {
       if (primary && backup) {
         // Choose whichever verified copy has the newer commitSeq (handles crash between .bak and primary writes)
         const chosen = backup.commitSeq > primary.commitSeq ? backup : primary;
-        const rolled = this.rolloverLedgerIfNeeded(chosen);
+        const rolled = rolloverLedgerIfNeeded(chosen);
+        this.seedMissingKeyRequestCounts(chosen);
         if (rolled || backup.commitSeq !== primary.commitSeq) {
           // P0-R6-01: Preserve commitSeq across rollover/mirroring AND degrade gracefully on write failure!
           try {
@@ -1157,7 +1137,8 @@ export class AdminStore {
       }
       if (primary) {
         // Primary valid, backup missing or corrupt -> mirror/rollover WITHOUT advancing commitSeq!
-        this.rolloverLedgerIfNeeded(primary);
+        rolloverLedgerIfNeeded(primary);
+        this.seedMissingKeyRequestCounts(primary);
         try {
           this.persistLedgerPreserveSeq(primary);
         } catch {
@@ -1167,7 +1148,8 @@ export class AdminStore {
       }
       if (backup) {
         // P0-R3-01 + P0-R6-01: Restore primary from valid backup WITHOUT advancing commitSeq!
-        this.rolloverLedgerIfNeeded(backup);
+        rolloverLedgerIfNeeded(backup);
+        this.seedMissingKeyRequestCounts(backup);
         try {
           this.persistLedgerPreserveSeq(backup);
         } catch {
@@ -1178,25 +1160,36 @@ export class AdminStore {
 
       const detail =
         (primaryErr instanceof Error ? primaryErr.message : primaryErr ? String(primaryErr) : "") ||
-        (backupErr instanceof Error ? backupErr.message : backupErr ? String(backupErr) : "corrupt");
+        (backupErr instanceof Error
+          ? backupErr.message
+          : backupErr
+            ? String(backupErr)
+            : "corrupt");
       throw new Error(
         `Corrupted quota-ledger.json and no valid quota-ledger.json.bak available; refusing to zero out quotas (${detail})`,
       );
     }
 
-    // First-time upgrade migration: neither primary nor .bak exists -> scan ALL usage-*.jsonl in full!
-    const ledger = this.makeEmptyLedger();
+    // First-time upgrade migration: neither primary nor .bak exists -> scan ALL usage-*.jsonl in full (folding amendments)!
+    const ledger = makeEmptyLedger();
     if (fs.existsSync(this.logsDir)) {
       const usageFiles = fs
         .readdirSync(this.logsDir)
         .filter((f) => /^usage-\d{4}-\d{2}-\d{2}\.jsonl$/.test(f))
         .sort();
       for (const f of usageFiles) {
-        this.scanJsonlFileLines<UsageRecord>(path.join(this.logsDir, f), (u) => {
-          if (u && typeof u.keyId === "string" && typeof u.day === "string" && typeof u.month === "string") {
+        // P0-R2-02: Strict read so transient EIO aborts first-time migration instead of creating an empty ledger!
+        const merged = this.readMergedUsageDayFile(path.join(this.logsDir, f), { strict: true });
+        for (const u of merged) {
+          if (
+            u &&
+            typeof u.keyId === "string" &&
+            typeof u.day === "string" &&
+            typeof u.month === "string"
+          ) {
             this.applyUsageToLedger(ledger, u.keyId, u.day, u.month, u.totalTokens, 1);
           }
-        });
+        }
       }
     }
     this.persistLedgerWithBackup(ledger);
@@ -1211,47 +1204,146 @@ export class AdminStore {
     totalTokens: number,
     requests = 1,
   ): void {
-    this.rolloverLedgerIfNeeded(ledger);
-    const tok = Math.max(0, Math.floor(totalTokens || 0));
-    const reqs = Math.max(1, Math.floor(requests || 1));
+    rolloverLedgerIfNeeded(ledger);
+    // P1-R2-03: Support signed token deltas (positive or negative amendments) while clamping buckets at >= 0
+    const tok =
+      typeof totalTokens === "number" && Number.isFinite(totalTokens) ? Math.trunc(totalTokens) : 0;
+    // P1-04: Preserve requests === 0 for late token amendments instead of forcing 0 -> 1!
+    const reqs = Math.max(
+      0,
+      Math.floor(typeof requests === "number" && Number.isFinite(requests) ? requests : 0),
+    );
     // P0-R2-01: Always allocate a fresh object so failed writes NEVER mutate the old in-memory ledger!
     const prevTotal = ledger.byKeyTotal[keyId];
     ledger.byKeyTotal[keyId] = {
-      totalTokens: (prevTotal?.totalTokens ?? 0) + tok,
-      totalRequests: (prevTotal?.totalRequests ?? 0) + reqs,
+      totalTokens: Math.max(0, (prevTotal?.totalTokens ?? 0) + tok),
+      totalRequests: Math.max(0, (prevTotal?.totalRequests ?? 0) + reqs),
     };
     if (month === ledger.month) {
-      ledger.globalMonthTokens += tok;
-      ledger.globalMonthRequests += reqs;
-      ledger.byKeyMonth[keyId] = (ledger.byKeyMonth[keyId] ?? 0) + tok;
+      ledger.globalMonthTokens = Math.max(0, ledger.globalMonthTokens + tok);
+      ledger.globalMonthRequests = Math.max(0, ledger.globalMonthRequests + reqs);
+      ledger.byKeyMonth[keyId] = Math.max(0, (ledger.byKeyMonth[keyId] ?? 0) + tok);
+      if (!ledger.byKeyMonthRequests) ledger.byKeyMonthRequests = {};
+      ledger.byKeyMonthRequests[keyId] = Math.max(
+        0,
+        (ledger.byKeyMonthRequests[keyId] ?? 0) + reqs,
+      );
     }
     if (day === ledger.day) {
-      ledger.globalDayTokens += tok;
-      ledger.globalDayRequests += reqs;
-      ledger.byKeyDay[keyId] = (ledger.byKeyDay[keyId] ?? 0) + tok;
+      ledger.globalDayTokens = Math.max(0, ledger.globalDayTokens + tok);
+      ledger.globalDayRequests = Math.max(0, ledger.globalDayRequests + reqs);
+      ledger.byKeyDay[keyId] = Math.max(0, (ledger.byKeyDay[keyId] ?? 0) + tok);
+      if (!ledger.byKeyDayRequests) ledger.byKeyDayRequests = {};
+      ledger.byKeyDayRequests[keyId] = Math.max(0, (ledger.byKeyDayRequests[keyId] ?? 0) + reqs);
     }
   }
 
-  private queuePendingLedgerDelta(delta: PendingLedgerDelta): void {
-    // Preserve per-turnId & targetCommitSeq for idempotent reconciliation; cap extreme growth safely
-    if (this.pendingLedgerDeltas.length < 4096) {
-      this.pendingLedgerDeltas.push({ ...delta });
-    } else {
-      const existing = this.pendingLedgerDeltas.find(
-        (d) => !d.turnId && d.keyId === delta.keyId && d.day === delta.day && d.month === delta.month,
-      );
-      if (existing) {
-        existing.totalTokens += delta.totalTokens;
-        existing.requests += delta.requests;
-        existing.targetCommitSeq = Math.max(existing.targetCommitSeq, delta.targetCommitSeq);
-      } else {
-        this.pendingLedgerDeltas.push({ ...delta });
-      }
-    }
-    this.persistPendingDeltasFileBestEffort();
+  hasPendingLedgerDeltas(): boolean {
+    return this.pendingLedgerDeltas.length > 0;
   }
 
-  private persistPendingDeltasFileBestEffort(): void {
+  /**
+   * P0-R4-02: True ONLY when pending entries exist whose quota accounting has NOT yet been durably committed
+   * to `this.ledger` (targetCommitSeq > ledger.commitSeq) or unknown unreconciled turns exist.
+   * Detail-only JSONL retry entries (`targetCommitSeq <= ledger.commitSeq`) do NOT block Codex baseline saves!
+   */
+  hasUncommittedQuotaDeltas(): boolean {
+    if (this.unreconciledTurns.size > 0) return true;
+    return this.pendingLedgerDeltas.some((p) => p.targetCommitSeq > this.ledger.commitSeq);
+  }
+
+  hasUnpersistedPendingDeltas(): boolean {
+    return (
+      this.pendingDeltasPersistFailed &&
+      this.pendingLedgerDeltas.some((p) => p.targetCommitSeq > this.ledger.commitSeq)
+    );
+  }
+
+  getClaudeBaseline(key: string): ClaudeCheckpoint | undefined {
+    return structuredClone(this.ledger.claudeBaselines?.find((entry) => entry.key === key));
+  }
+
+  getCodexBaselines(): CodexCheckpoints {
+    return structuredClone(this.ledger.codexBaselines ?? {});
+  }
+
+  stageCodexChild(row: StagedCodexUsage): void {
+    if (row.recovery?.details) {
+      const { details, ...identity } = row.recovery;
+      const recovery = this.config.switches.recordUsageMetrics
+        ? { ...identity, details: { ...details, clientIp: normalizeClientIp(details.clientIp) } }
+        : identity;
+      row = { ...row, recovery };
+    }
+    this.commitJournal([reviewIntent(row)]);
+  }
+
+  codexCheckpoint(key: string) {
+    const row = this.ledger.codexBaselines?.[key];
+    return row && { ...row };
+  }
+
+  codexBaselineStatus(key: string) {
+    return codexBaselineStatus(this.ledger, key);
+  }
+
+  /** Legacy readers get a projection of the ledger, never live observations. */
+  exportCodexBaselines(): void {
+    this.codexMirror.export(this.ledger, writeFileAtomic);
+  }
+
+  recordCodexAnchor(codexCheckpoints: CodexCheckpoints): void {
+    const day = new Date().toISOString().slice(0, 10);
+    this.commitJournal([
+      {
+        id: `base_${crypto.randomBytes(8).toString("hex")}`,
+        keyId: "",
+        day,
+        month: day.slice(0, 7),
+        requests: 0,
+        totalTokens: 0,
+        codexCheckpoints: parseCodexCheckpoints(codexCheckpoints),
+      },
+    ]);
+  }
+
+  private commitJournal(batch: JournalIntent[]): void {
+    stageBatch(this.pendingLedgerDeltas, this.ledger.commitSeq, batch);
+    try {
+      const retained = commitUsageJournal(cloneLedger(this.ledger), this.pendingLedgerDeltas, {
+        writeAhead: () => this.persistPendingDeltasFileBestEffort(),
+        addUsage: (ledger, item) =>
+          this.applyUsageToLedger(
+            ledger,
+            item.keyId,
+            item.day,
+            item.month,
+            item.totalTokens,
+            item.requests,
+          ),
+        publish: (next, target) => {
+          this.persistLedgerWithBackup(next, target);
+          this.ledger = next;
+        },
+        appendRecord: (record) => this.reconcileSingleRecoveredUsageRecord(record),
+        appendAmendment: (item) => this.reconcileSingleRecoveredUsageAmendment(item),
+        clearInflight: (ids) => {
+          if (!ids.length) return;
+          for (const id of ids) this.trackedInflightTurns.delete(id);
+          this.persistInflightTurns();
+        },
+      });
+      this.pendingLedgerDeltas = retained;
+      if (!this.persistPendingDeltasFileBestEffort())
+        throw new Error("Cannot acknowledge usage journal");
+      this.ledgerWriteFailed = this.unreconciledTurns.size !== 0;
+    } catch (error) {
+      this.ledgerWriteFailed = true;
+      throw error;
+    }
+  }
+
+  private persistPendingDeltasFileBestEffort(): boolean {
     try {
       if (this.pendingLedgerDeltas.length === 0) {
         if (fs.existsSync(this.ledgerPendingPath)) fs.unlinkSync(this.ledgerPendingPath);
@@ -1265,21 +1357,156 @@ export class AdminStore {
           ),
         );
       }
+      this.pendingDeltasPersistFailed = false;
+      return true;
     } catch {
       // If disk is completely full, ledgerInflightPath (written before turn start) keeps fail-closed protection across restart!
+      this.pendingDeltasPersistFailed = this.pendingLedgerDeltas.length > 0;
+      return false;
     }
   }
 
-  private persistInflightTurns(): void {
-    const combinedEntries: Array<{ turnId: string; keyId: string; startedAt: string }> = [];
-    for (const [turnId, v] of this.trackedInflightTurns.entries()) {
-      combinedEntries.push({ turnId, keyId: v.keyId, startedAt: v.startedAt });
+  /**
+   * P2-R6-01: Inserts or updates a merged UsageRecord inside the bounded in-memory `usageRecordsCache`
+   * while maintaining chronological `ts` order so recent listings, 24h cache hit rate, and last-turn
+   * cache hit rate reflect recovered records immediately without requiring a restart.
+   */
+  private upsertUsageRecordsCache(rec: UsageRecord): void {
+    const cloned: UsageRecord = { ...rec };
+    const idx = this.usageRecordsCache.findIndex((r) => r.id === rec.id);
+    if (idx >= 0) {
+      this.usageRecordsCache[idx] = cloned;
+      return;
     }
-    for (const turnId of this.unreconciledTurnIds) {
-      if (!this.trackedInflightTurns.has(turnId)) {
-        combinedEntries.push({ turnId, keyId: "unknown", startedAt: new Date().toISOString() });
+    let pos = this.usageRecordsCache.length;
+    while (pos > 0 && this.usageRecordsCache[pos - 1]!.ts > cloned.ts) {
+      pos -= 1;
+    }
+    this.usageRecordsCache.splice(pos, 0, cloned);
+    if (this.usageRecordsCache.length > 10_000) {
+      this.usageRecordsCache.shift();
+    }
+  }
+
+  /**
+   * P1-R2-04 + P1-R3-02 + P2-R6-01: Idempotently verifies or appends a single recovered UsageRecord to its daily JSONL log.
+   * Returns true ONLY when the record is confirmed present on disk (or newly appended without error);
+   * returns false on any filesystem read/append failure so the caller retains its pending entry for retry!
+   */
+  private reconcileSingleRecoveredUsageRecord(rec: UsageRecord): boolean {
+    // The capture policy was applied before staging. A later settings change
+    // cannot acknowledge an unappended part of an already committed batch.
+    if (!rec || typeof rec.id !== "string" || !rec.id || typeof rec.day !== "string" || !rec.day)
+      return true;
+    const dayFile = path.join(this.logsDir, `usage-${rec.day}.jsonl`);
+    try {
+      if (fs.existsSync(dayFile)) {
+        const dayState = this.readMergedUsageDayFileDetailed(dayFile, { strict: true });
+        const existingRec = dayState.byId.get(rec.id);
+        if (existingRec) {
+          // P2-R6-01: Sync already-persisted merged record back into running in-memory cache!
+          this.upsertUsageRecordsCache(existingRec);
+          return true;
+        }
       }
+      appendJsonl(dayFile, rec);
+      this.upsertUsageRecordsCache(rec);
+      const cachedDay = this.usageDayCache.get(dayFile);
+      if (cachedDay) {
+        try {
+          const st = fs.statSync(dayFile);
+          const cloned: UsageRecord = { ...rec };
+          // P2-R7-01: Insert recovered record into day cache in chronological `ts` order (matching usageRecordsCache)
+          let pos = cachedDay.records.length;
+          while (pos > 0 && cachedDay.records[pos - 1]!.ts > cloned.ts) {
+            pos -= 1;
+          }
+          cachedDay.records.splice(pos, 0, cloned);
+          cachedDay.byId.set(cloned.id, cloned);
+          cachedDay.size = st.size;
+          cachedDay.mtimeMs = st.mtimeMs;
+          cachedDay.ctimeMs = st.ctimeMs;
+          cachedDay.ino = st.ino;
+        } catch {
+          this.usageDayCache.delete(dayFile);
+        }
+      }
+      return true;
+    } catch {
+      this.usageDayCache.delete(dayFile);
+      return false;
     }
+  }
+
+  /**
+   * P1-R4-01 + P1-R5-02 + P1-R6-02 + P2-R6-01: Idempotently verifies or appends a signed detail amendment line
+   * (`amendmentId` + `amendmentForId`) to its daily JSONL log. Uses strictly parsed `amendmentIds` (never raw
+   * substring matching) for both hot and cold historical files, and refreshes `usageRecordsCache` on hit or append!
+   */
+  private reconcileSingleRecoveredUsageAmendment(amd: PendingUsageAmendment): boolean {
+    if (!amd || !amd.amendmentId || !amd.amendmentForId || !amd.day) return true;
+    const dayFile = path.join(this.logsDir, `usage-${amd.day}.jsonl`);
+    try {
+      let existingDayState: {
+        records: UsageRecord[];
+        byId: Map<string, UsageRecord>;
+        amendmentIds: Set<string>;
+      } | null = null;
+      if (fs.existsSync(dayFile)) {
+        existingDayState = this.readMergedUsageDayFileDetailed(dayFile, { strict: true });
+        if (existingDayState.amendmentIds.has(amd.amendmentId)) {
+          // P2-R6-01: Sync merged parent back into running in-memory cache on idempotent hit!
+          const existingParent = existingDayState.byId.get(amd.amendmentForId);
+          if (existingParent) {
+            this.upsertUsageRecordsCache(existingParent);
+          }
+          return true;
+        }
+      }
+      const { day, ...change } = amd;
+      appendJsonl(dayFile, change);
+      const cachedDay = this.usageDayCache.get(dayFile);
+      if (cachedDay) {
+        try {
+          const parent = cachedDay.byId.get(amd.amendmentForId);
+          if (parent && !cachedDay.amendmentIds.has(amd.amendmentId)) {
+            cachedDay.amendmentIds.add(amd.amendmentId);
+            const merged = amendUsageDetail(parent, amd);
+            const position = cachedDay.records.indexOf(parent);
+            if (position === -1) throw new Error("Missing usage parent in daily snapshot");
+            cachedDay.records[position] = merged;
+            cachedDay.byId.set(merged.id, merged);
+            const st = fs.statSync(dayFile);
+            cachedDay.size = st.size;
+            cachedDay.mtimeMs = st.mtimeMs;
+            cachedDay.ctimeMs = st.ctimeMs;
+            cachedDay.ino = st.ino;
+            this.upsertUsageRecordsCache(merged);
+          } else {
+            this.usageDayCache.delete(dayFile);
+          }
+        } catch {
+          this.usageDayCache.delete(dayFile);
+        }
+      } else if (existingDayState) {
+        const coldParent = existingDayState.byId.get(amd.amendmentForId);
+        if (coldParent) {
+          const mergedParent = amendUsageDetail(coldParent, amd);
+          if (this.usageRecordsCache.some((r) => r.id === mergedParent.id)) {
+            this.upsertUsageRecordsCache(mergedParent);
+          }
+        }
+      }
+      return true;
+    } catch {
+      this.usageDayCache.delete(dayFile);
+      return false;
+    }
+  }
+
+  private persistInflightTurns(unresolved = this.unreconciledTurns): void {
+    const combined = new Map([...unresolved, ...this.trackedInflightTurns]);
+    const combinedEntries = Array.from(combined, ([turnId, marker]) => ({ turnId, ...marker }));
     if (combinedEntries.length === 0) {
       if (fs.existsSync(this.ledgerInflightPath)) {
         fs.unlinkSync(this.ledgerInflightPath);
@@ -1288,7 +1515,11 @@ export class AdminStore {
     }
     writeFileAtomic(
       this.ledgerInflightPath,
-      JSON.stringify({ version: 1, updatedAt: new Date().toISOString(), turns: combinedEntries }, null, 2),
+      JSON.stringify(
+        { version: 1, updatedAt: new Date().toISOString(), turns: combinedEntries },
+        null,
+        2,
+      ),
     );
   }
 
@@ -1310,7 +1541,8 @@ export class AdminStore {
 
   /** Clears a turn-start marker ONLY after its usage has been durably committed to the ledger! */
   completeBillableTurn(turnId: string): void {
-    const changed = this.trackedInflightTurns.delete(turnId) || this.unreconciledTurnIds.delete(turnId);
+    const changed =
+      this.trackedInflightTurns.delete(turnId) || this.unreconciledTurns.delete(turnId);
     if (!changed) return;
     try {
       this.persistInflightTurns();
@@ -1322,6 +1554,18 @@ export class AdminStore {
   /** P0-R5-01: Rolls back a turn-start marker when upstream explicitly rejected starting the turn! */
   cancelBillableTurn(turnId: string): void {
     this.completeBillableTurn(turnId);
+  }
+
+  markTurnUnreconciled(turnId: string): void {
+    // The original inflight marker already survives a restart. Transfer it
+    // to the same review queue used by boot recovery, without a zero charge.
+    const marker = this.trackedInflightTurns.get(turnId);
+    if (marker) {
+      this.trackedInflightTurns.delete(turnId);
+      this.unreconciledTurns.set(turnId, marker);
+      this.ledgerWriteFailed = true;
+    }
+    this.safeRecordAudit("quota", "quota.turn_unreconciled", "warn", "system", "127.0.0.1", turnId);
   }
 
   private recoverPendingLedgerStateOnBoot(): void {
@@ -1344,35 +1588,57 @@ export class AdminStore {
             typeof d.day !== "string" ||
             typeof d.month !== "string" ||
             typeof d.totalTokens !== "number" ||
-            !Number.isFinite(d.totalTokens) ||
-            d.totalTokens < 0
+            !Number.isFinite(d.totalTokens)
           ) {
             continue;
           }
+          const reqs = Math.max(
+            0,
+            Math.floor(
+              typeof d.requests === "number" && Number.isFinite(d.requests) ? d.requests : 1,
+            ),
+          );
+          if (reqs > 0 && d.totalTokens < 0) continue;
           const targetSeq =
             typeof d.targetCommitSeq === "number" && Number.isFinite(d.targetCommitSeq)
               ? Math.floor(d.targetCommitSeq)
               : this.ledger.commitSeq + 1;
           const turnId = typeof d.turnId === "string" && d.turnId ? d.turnId : undefined;
-          // P0-R5-01: Idempotent check! If `.bak` succeeded with commitSeq >= targetSeq before crash, DO NOT double-bill!
+          const { usageRecord, usageAmendment } = recoveredDetails(d);
+          // P0-R5-01 + P1-R3-02 + P1-R4-01: Idempotent check! If `.bak` succeeded with commitSeq >= targetSeq before crash,
+          // DO NOT double-bill quota, but DO keep entries carrying `usageRecord` or `usageAmendment` in pendingLedgerDeltas
+          // so `flushPendingLedgerDeltas()` reconciles (and retries on failure!) their detail JSONL line!
           if (targetSeq <= this.ledger.commitSeq) {
             if (turnId) alreadyCommittedTurnIds.add(turnId);
-            continue;
+            if (!usageRecord && !usageAmendment) continue;
+          } else if (turnId) {
+            pendingCoveredTurnIds.add(turnId);
           }
-          if (turnId) pendingCoveredTurnIds.add(turnId);
           this.pendingLedgerDeltas.push({
-            id: typeof d.id === "string" && d.id ? d.id : `pd_${crypto.randomBytes(5).toString("hex")}`,
+            id:
+              typeof d.id === "string" && d.id
+                ? d.id
+                : `pd_${crypto.randomBytes(5).toString("hex")}`,
             ...(turnId ? { turnId } : {}),
             targetCommitSeq: targetSeq,
+            ...(d.stagedChild ? { stagedChild: parseStagedUsage(d.stagedChild) } : {}),
+            ...(d.acknowledgeReview === true ? { acknowledgeReview: true } : {}),
+            ...(d.claudeCheckpoint ? { claudeCheckpoint: d.claudeCheckpoint } : {}),
+            ...(d.codexCheckpoints
+              ? { codexCheckpoints: parseCodexCheckpoints(d.codexCheckpoints) }
+              : {}),
             keyId: d.keyId,
             day: d.day,
             month: d.month,
-            totalTokens: Math.floor(d.totalTokens),
-            requests: Math.max(1, Math.floor(Number(d.requests ?? 1) || 1)),
+            totalTokens: Math.trunc(d.totalTokens),
+            // P1-04: Preserve requests === 0 for pending late amendments during boot recovery!
+            requests: reqs,
+            ...(usageRecord ? { usageRecord } : {}),
+            ...(usageAmendment ? { usageAmendment } : {}),
           });
         }
       } catch {
-        this.unreconciledTurnIds.add("corrupt_pending_file");
+        this.unreconciledTurns.set("corrupt_pending_file", {});
         this.ledgerWriteFailed = true;
       }
     }
@@ -1380,7 +1646,7 @@ export class AdminStore {
     // 2. Load inflight markers and classify EACH turnId individually:
     //    - alreadyCommittedTurnIds -> already inside chosen ledger (.bak), safe to clear!
     //    - pendingCoveredTurnIds -> tracked in trackedInflightTurns and will be cleared when pendingLedgerDeltas flushes!
-    //    - anything else -> genuinely unknown/unreconciled turn -> stays in unreconciledTurnIds until admin clears!
+    //    - unmatched markers retain their original billing identity until admin recovery.
     if (fs.existsSync(this.ledgerInflightPath)) {
       try {
         const parsed = JSON.parse(fs.readFileSync(this.ledgerInflightPath, "utf8")) as {
@@ -1390,29 +1656,44 @@ export class AdminStore {
           throw new Error("Invalid quota-ledger.inflight.json format");
         }
         for (const t of parsed.turns) {
-          const tid = typeof t?.turnId === "string" && t.turnId ? t.turnId : `unknown_${crypto.randomBytes(4).toString("hex")}`;
+          const tid =
+            typeof t?.turnId === "string" && t.turnId
+              ? t.turnId
+              : `unknown_${crypto.randomBytes(4).toString("hex")}`;
           if (alreadyCommittedTurnIds.has(tid)) {
             continue;
           }
-          if (pendingCoveredTurnIds.has(tid)) {
-            this.trackedInflightTurns.set(tid, {
-              keyId: typeof t?.keyId === "string" ? t.keyId : "unknown",
-              startedAt: typeof t?.startedAt === "string" ? t.startedAt : new Date().toISOString(),
-            });
-          } else {
-            this.unreconciledTurnIds.add(tid);
-          }
+          const markers = pendingCoveredTurnIds.has(tid)
+            ? this.trackedInflightTurns
+            : this.unreconciledTurns;
+          markers.set(tid, {
+            ...(typeof t?.keyId === "string" ? { keyId: t.keyId } : {}),
+            ...(typeof t?.startedAt === "string" ? { startedAt: t.startedAt } : {}),
+          });
         }
       } catch {
-        this.unreconciledTurnIds.add("corrupt_inflight_file");
+        this.unreconciledTurns.set("corrupt_inflight_file", {});
       }
     }
 
-    if (this.unreconciledTurnIds.size > 0) {
-      this.ledgerWriteFailed = true;
+    // Only boot can recover a parent from staged evidence alone (e.g. quotas disabled).
+    // Persist the missing marker before a replay can consume the staged identity.
+    let restored = false;
+    for (const [id, { keyId, startedAt }] of stagedParents(this.ledger, this.pendingLedgerDeltas)) {
+      const marker = this.unreconciledTurns.get(id);
+      if (
+        alreadyCommittedTurnIds.has(id) ||
+        pendingCoveredTurnIds.has(id) ||
+        (marker?.keyId && marker.startedAt)
+      )
+        continue;
+      this.unreconciledTurns.set(id, { keyId, startedAt, ...marker });
+      restored = true;
     }
+    if (restored) this.persistInflightTurns();
+    if (this.unreconciledTurns.size) this.ledgerWriteFailed = true;
 
-    // 3. Reconcile pending deltas independently (even if another unknown turn exists in unreconciledTurnIds!)
+    // 3. Reconcile pending deltas independently of unknown turns.
     if (this.pendingLedgerDeltas.length > 0 || alreadyCommittedTurnIds.size > 0) {
       this.flushPendingLedgerDeltas();
       // Persist cleaned inflight/pending files best-effort
@@ -1426,107 +1707,76 @@ export class AdminStore {
   }
 
   /**
-   * P0-R4-01 + P0-R5-01: Independently flushes known pending deltas (filtering by commitSeq for idempotency)
-   * and clears ONLY their matched `turnId`s from inflight. Returns true ONLY when both pending deltas AND
-   * unknown unreconciled turns are empty and storage is healthy!
+   * P0-R4-01 + P0-R5-01 + P1-R2-04 + P1-R3-02: Independently flushes known pending deltas (filtering by commitSeq
+   * for idempotency), reconciles persisted UsageRecord details idempotently, and retains any pending entry whose
+   * detail JSONL append failed (with targetCommitSeq <= ledger.commitSeq so quota is never double-counted on retry).
+   * Returns true ONLY when pending deltas AND unknown unreconciled turns are both empty and storage is healthy!
    */
   flushPendingLedgerDeltas(): boolean {
-    // 1. Always attempt to flush known pending deltas even if unreconciledTurnIds is non-empty!
+    if (!this.flushKnownDeltas(!this.unreconciledTurns.size)) return false;
+    this.ledgerWriteFailed = this.unreconciledTurns.size > 0;
+    return !this.ledgerWriteFailed;
+  }
+
+  private flushKnownDeltas(probe: boolean): boolean {
     if (this.pendingLedgerDeltas.length > 0) {
-      const nextLedger: QuotaLedgerFile = {
-        ...this.ledger,
-        byKeyDay: { ...this.ledger.byKeyDay },
-        byKeyMonth: { ...this.ledger.byKeyMonth },
-        byKeyTotal: { ...this.ledger.byKeyTotal },
-      };
-      const turnIdsToClear: string[] = [];
-      let appliedAny = false;
-      let maxTargetSeq = this.ledger.commitSeq;
-      for (const pending of this.pendingLedgerDeltas) {
-        if (pending.turnId) turnIdsToClear.push(pending.turnId);
-        if (pending.targetCommitSeq <= this.ledger.commitSeq) {
-          continue; // already committed in selected ledger!
-        }
-        appliedAny = true;
-        maxTargetSeq = Math.max(maxTargetSeq, pending.targetCommitSeq);
-        this.applyUsageToLedger(
-          nextLedger,
-          pending.keyId,
-          pending.day,
-          pending.month,
-          pending.totalTokens,
-          pending.requests,
-        );
-      }
       try {
-        if (appliedAny || this.ledgerWriteFailed) {
-          this.persistLedgerWithBackup(nextLedger, Math.max(this.ledger.commitSeq + 1, maxTargetSeq));
-          this.ledger = nextLedger;
-        }
-        this.pendingLedgerDeltas = [];
-        for (const tid of turnIdsToClear) {
-          this.trackedInflightTurns.delete(tid);
-        }
-        this.persistPendingDeltasFileBestEffort();
-        try {
-          this.persistInflightTurns();
-        } catch {
-          // ignore
-        }
+        this.commitJournal([]);
+        if (this.pendingLedgerDeltas.length) return false;
       } catch {
-        this.ledgerWriteFailed = true;
-        this.persistPendingDeltasFileBestEffort();
         return false;
       }
-    } else if (this.ledgerWriteFailed && this.unreconciledTurnIds.size === 0) {
+    } else if (this.ledgerWriteFailed && probe) {
       // P0-R6-01: Storage probe preserves existing commitSeq so it never consumes a usage commit sequence!
       try {
-        const copy: QuotaLedgerFile = {
-          ...this.ledger,
-          byKeyDay: { ...this.ledger.byKeyDay },
-          byKeyMonth: { ...this.ledger.byKeyMonth },
-          byKeyTotal: { ...this.ledger.byKeyTotal },
-        };
-        this.rolloverLedgerIfNeeded(copy);
+        const copy = cloneLedger(this.ledger);
+        rolloverLedgerIfNeeded(copy);
         this.persistLedgerPreserveSeq(copy);
         this.ledger = copy;
-        this.persistPendingDeltasFileBestEffort();
+        if (!this.persistPendingDeltasFileBestEffort()) return false;
       } catch {
         return false;
       }
     }
 
-    if (this.unreconciledTurnIds.size > 0) {
-      this.ledgerWriteFailed = true;
-      return false;
-    }
-    this.ledgerWriteFailed = false;
     return true;
   }
 
-  /** P1-R6-01: Transactional admin override — restores unreconciledTurnIds & lock if disk cleanup/flush fails! */
+  /** Publish evidence before replacing any unresolved markers, including on retry. */
   acknowledgeUnreconciledInflight(actorIp = "127.0.0.1"): boolean {
-    const saved = new Set(this.unreconciledTurnIds);
-    this.unreconciledTurnIds.clear();
+    const initial = this.ledger.codexBaselineReview;
+    const keep = new Map(this.unreconciledTurns);
+    const parents = stagedParents(this.ledger, this.pendingLedgerDeltas);
+    for (const id of keep.keys()) if (!parents.has(id)) keep.delete(id);
+    if (!this.flushKnownDeltas(!initial || !!initial.acknowledged)) return false;
     try {
-      this.persistInflightTurns();
-    } catch {
-      for (const id of saved) this.unreconciledTurnIds.add(id);
-      this.ledgerWriteFailed = true;
-      return false;
-    }
-    const ok = this.flushPendingLedgerDeltas();
-    if (!ok) {
-      for (const id of saved) this.unreconciledTurnIds.add(id);
-      this.ledgerWriteFailed = true;
-      try {
-        this.persistInflightTurns();
-      } catch {
-        // ignore
+      const review = this.ledger.codexBaselineReview;
+      if (review && !review.acknowledged) {
+        if (review.staged?.some((row) => !row.receipt && !keep.has(row.parent))) return false;
+        this.commitJournal(
+          replayCodexReview(this.ledger, this.config.switches.recordUsageMetrics, keep),
+        );
+        if (this.pendingLedgerDeltas.length) return false;
       }
+      this.persistInflightTurns(keep);
+      this.unreconciledTurns = keep;
+      this.ledgerWriteFailed = keep.size > 0;
+    } catch (error) {
+      this.ledgerWriteFailed = true;
+      console.warn(
+        "[quota] Cannot acknowledge quota recovery",
+        (error as NodeJS.ErrnoException).code ?? String(error),
+      );
       return false;
     }
-    this.safeRecordAudit("quota", "quota.unreconciled_cleared", "warn", "admin", normalizeClientIp(actorIp), "Cleared unreconciled inflight turn lock");
+    this.safeRecordAudit(
+      "quota",
+      "quota.unreconciled_cleared",
+      "warn",
+      "admin",
+      normalizeClientIp(actorIp),
+      `Quota recovery committed, ${keep.size} unresolved parent turns`,
+    );
     return true;
   }
 
@@ -1540,7 +1790,10 @@ export class AdminStore {
     ) {
       const evicted = this.sessionRecordsCache.shift();
       if (evicted) {
-        this.sessionCacheBytes = Math.max(0, this.sessionCacheBytes - estimateSessionEntryBytes(evicted));
+        this.sessionCacheBytes = Math.max(
+          0,
+          this.sessionCacheBytes - estimateSessionEntryBytes(evicted),
+        );
       }
     }
   }
@@ -1550,12 +1803,18 @@ export class AdminStore {
     const usageFiles = files.filter((f) => /^usage-\d{4}-\d{2}-\d{2}\.jsonl$/.test(f)).slice(-31);
     const usage: UsageRecord[] = [];
     for (const f of usageFiles) {
-      usage.push(...readJsonlTailBounded<UsageRecord>(path.join(this.logsDir, f), 2000, 2 * 1024 * 1024));
+      // P1-05 + P2-06: Merge append-only amendments per day and clone into recent cache (never store raw amendment lines!)
+      const merged = this.readMergedUsageDayFile(path.join(this.logsDir, f));
+      for (const r of merged) {
+        usage.push({ ...r });
+      }
     }
     this.usageRecordsCache = usage.slice(-10_000);
 
     // Load rotated daily sessions-YYYY-MM-DD.jsonl (plus legacy sessions.jsonl if present) under strict byte budget!
-    const sessionFiles = files.filter((f) => /^sessions-\d{4}-\d{2}-\d{2}\.jsonl$/.test(f)).slice(-14);
+    const sessionFiles = files
+      .filter((f) => /^sessions-\d{4}-\d{2}-\d{2}\.jsonl$/.test(f))
+      .slice(-14);
     if (files.includes("sessions.jsonl")) {
       sessionFiles.unshift("sessions.jsonl");
     }
@@ -1575,7 +1834,9 @@ export class AdminStore {
     const auditFiles = files.filter((f) => /^audit-\d{4}-\d{2}-\d{2}\.jsonl$/.test(f)).slice(-7);
     const audits: AuditLogEntry[] = [];
     for (const f of auditFiles) {
-      audits.push(...readJsonlTailBounded<AuditLogEntry>(path.join(this.logsDir, f), 500, 1024 * 1024));
+      audits.push(
+        ...readJsonlTailBounded<AuditLogEntry>(path.join(this.logsDir, f), 500, 1024 * 1024),
+      );
     }
     this.auditLogsCache = audits.slice(-1000);
   }
@@ -1585,13 +1846,18 @@ export class AdminStore {
     const cutoff = Date.now() - days * 24 * 60 * 60 * 1000;
     let removed = 0;
     if (!fs.existsSync(this.logsDir)) return 0;
+    const pendingDays = new Set(this.pendingLedgerDeltas.map((entry) => entry.day));
     for (const name of fs.readdirSync(this.logsDir)) {
-      const m = /^(?:usage|audit|sessions)-(\d{4}-\d{2}-\d{2})\.jsonl$/.exec(name);
+      const m = /^(?:usage|audit|sessions|rpc)-(\d{4}-\d{2}-\d{2})\.jsonl$/.exec(name);
       if (m) {
+        if (name.startsWith("usage-") && pendingDays.has(m[1]!)) continue;
         const fileTime = Date.parse(`${m[1]}T00:00:00Z`);
         if (Number.isFinite(fileTime) && fileTime < cutoff) {
           try {
-            fs.unlinkSync(path.join(this.logsDir, name));
+            const fullPath = path.join(this.logsDir, name);
+            fs.unlinkSync(fullPath);
+            this.usageDayCache.delete(fullPath);
+            this.rpcDays.delete(fullPath);
             removed += 1;
           } catch {
             // ignore
@@ -1679,14 +1945,25 @@ export class AdminStore {
     this.pruneSecurityMaps(now);
     const fail = this.loginFailuresByIp.get(ip);
     if (fail && now < fail.resetAtMs && fail.count >= 8) {
-      return { ok: false, status: 429, error: "Too many failed login attempts. Try again in 10 minutes." };
+      return {
+        ok: false,
+        status: 429,
+        error: "Too many failed login attempts. Try again in 10 minutes.",
+      };
     }
 
     const candidateHash = hashAdminPassword(password, this.config.adminPasswordSalt);
     if (!timingSafeHexEqual(candidateHash, this.config.adminPasswordHash)) {
       const nextCount = fail && now < fail.resetAtMs ? fail.count + 1 : 1;
       this.loginFailuresByIp.set(ip, { count: nextCount, resetAtMs: now + 10 * 60 * 1000 });
-      this.safeRecordAudit("admin", "admin.login_failed", "warn", "admin", ip, `Failed admin login (${nextCount})`);
+      this.safeRecordAudit(
+        "admin",
+        "admin.login_failed",
+        "warn",
+        "admin",
+        ip,
+        `Failed admin login (${nextCount})`,
+      );
       return { ok: false, status: 401, error: "Invalid administrator password" };
     }
 
@@ -1744,7 +2021,14 @@ export class AdminStore {
         // ignore
       }
     }
-    this.safeRecordAudit("admin", "admin.password_changed", "info", "admin", normalizeClientIp(actorIp), "Administrator password updated");
+    this.safeRecordAudit(
+      "admin",
+      "admin.password_changed",
+      "info",
+      "admin",
+      normalizeClientIp(actorIp),
+      "Administrator password updated",
+    );
   }
 
   // ---------- Switches, IP Policy & Quotas ----------
@@ -1771,9 +2055,13 @@ export class AdminStore {
     const nextSwitches: AdminSwitches = swPatch
       ? {
           recordAuditLogs:
-            typeof swPatch.recordAuditLogs === "boolean" ? swPatch.recordAuditLogs : prev.recordAuditLogs,
+            typeof swPatch.recordAuditLogs === "boolean"
+              ? swPatch.recordAuditLogs
+              : prev.recordAuditLogs,
           recordUsageMetrics:
-            typeof swPatch.recordUsageMetrics === "boolean" ? swPatch.recordUsageMetrics : prev.recordUsageMetrics,
+            typeof swPatch.recordUsageMetrics === "boolean"
+              ? swPatch.recordUsageMetrics
+              : prev.recordUsageMetrics,
           recordConversationTranscripts:
             typeof swPatch.recordConversationTranscripts === "boolean"
               ? swPatch.recordConversationTranscripts
@@ -1782,14 +2070,22 @@ export class AdminStore {
             typeof swPatch.persistNativeSessionHistory === "boolean"
               ? swPatch.persistNativeSessionHistory
               : prev.persistNativeSessionHistory !== false,
+          autoRefreshOAuthTokens:
+            typeof swPatch.autoRefreshOAuthTokens === "boolean"
+              ? swPatch.autoRefreshOAuthTokens
+              : prev.autoRefreshOAuthTokens !== false,
           enableCloudSync:
-            typeof swPatch.enableCloudSync === "boolean" ? swPatch.enableCloudSync : prev.enableCloudSync,
+            typeof swPatch.enableCloudSync === "boolean"
+              ? swPatch.enableCloudSync
+              : prev.enableCloudSync,
           allowClientLocalMcpBridge:
             typeof swPatch.allowClientLocalMcpBridge === "boolean"
               ? swPatch.allowClientLocalMcpBridge
               : prev.allowClientLocalMcpBridge,
           enforceIpPolicy:
-            typeof swPatch.enforceIpPolicy === "boolean" ? swPatch.enforceIpPolicy : prev.enforceIpPolicy,
+            typeof swPatch.enforceIpPolicy === "boolean"
+              ? swPatch.enforceIpPolicy
+              : prev.enforceIpPolicy,
           enforceQuotas:
             typeof swPatch.enforceQuotas === "boolean" ? swPatch.enforceQuotas : prev.enforceQuotas,
           enginesEnabled: {
@@ -1808,7 +2104,13 @@ export class AdminStore {
           },
           retentionDays:
             swPatch.retentionDays !== undefined
-              ? Math.max(1, Math.min(365, validateNonNegativeInt(swPatch.retentionDays, "retentionDays") || 1))
+              ? Math.max(
+                  1,
+                  Math.min(
+                    365,
+                    validateNonNegativeInt(swPatch.retentionDays, "retentionDays") || 1,
+                  ),
+                )
               : prev.retentionDays,
         }
       : { ...prev, enginesEnabled: { ...prev.enginesEnabled } };
@@ -1816,7 +2118,10 @@ export class AdminStore {
     const nextQuota: GlobalQuotaConfig = { ...DEFAULT_GLOBAL_QUOTA, ...this.config.globalQuota };
     if (input.globalQuota) {
       if (input.globalQuota.dailyTokenLimit !== undefined) {
-        nextQuota.dailyTokenLimit = validateNonNegativeInt(input.globalQuota.dailyTokenLimit, "dailyTokenLimit");
+        nextQuota.dailyTokenLimit = validateNonNegativeInt(
+          input.globalQuota.dailyTokenLimit,
+          "dailyTokenLimit",
+        );
       }
       if (input.globalQuota.monthlyTokenLimit !== undefined) {
         nextQuota.monthlyTokenLimit = validateNonNegativeInt(
@@ -1841,7 +2146,10 @@ export class AdminStore {
         nextQuota.maxSessionsPerDevice = v;
       }
       if (input.globalQuota.maxSnapshotsPerKey !== undefined) {
-        const v = validateNonNegativeInt(input.globalQuota.maxSnapshotsPerKey, "maxSnapshotsPerKey");
+        const v = validateNonNegativeInt(
+          input.globalQuota.maxSnapshotsPerKey,
+          "maxSnapshotsPerKey",
+        );
         if (v < 1 || v > 30) throw new Error("maxSnapshotsPerKey must be between 1 and 30");
         nextQuota.maxSnapshotsPerKey = v;
       }
@@ -1850,7 +2158,8 @@ export class AdminStore {
           input.globalQuota.idleSessionTimeoutMinutes,
           "idleSessionTimeoutMinutes",
         );
-        if (v < 5 || v > 240) throw new Error("idleSessionTimeoutMinutes must be between 5 and 240");
+        if (v < 5 || v > 240)
+          throw new Error("idleSessionTimeoutMinutes must be between 5 and 240");
         nextQuota.idleSessionTimeoutMinutes = v;
       }
     }
@@ -1862,7 +2171,14 @@ export class AdminStore {
     };
     this.saveConfig(nextConfig);
     this.config = nextConfig;
-    this.safeRecordAudit("admin", "settings.updated", "info", "admin", normalizeClientIp(actorIp), JSON.stringify({ switches: nextSwitches, globalQuota: nextQuota }));
+    this.safeRecordAudit(
+      "admin",
+      "settings.updated",
+      "info",
+      "admin",
+      normalizeClientIp(actorIp),
+      JSON.stringify({ switches: nextSwitches, globalQuota: nextQuota }),
+    );
     return { switches: this.getSwitches(), globalQuota: this.getGlobalQuota() };
   }
 
@@ -1874,10 +2190,21 @@ export class AdminStore {
     return { ...DEFAULT_GLOBAL_QUOTA, ...this.config.globalQuota };
   }
 
-  getQuotaLedgerHealth(): { degraded: boolean; unreconciledCount: number; pendingCount: number } {
+  getQuotaLedgerHealth() {
+    const pendingDetails = this.pendingLedgerDeltas.filter(
+      (delta) =>
+        delta.targetCommitSeq <= this.ledger.commitSeq &&
+        (delta.usageAmendment || delta.usageRecord),
+    ).length;
+    const codexBaselineReviews = reviewCount(this.ledger);
+    const ledgerDegraded = this.ledgerWriteFailed || codexBaselineReviews > 0;
     return {
-      degraded: this.ledgerWriteFailed,
-      unreconciledCount: this.unreconciledTurnIds.size,
+      degraded: ledgerDegraded || pendingDetails > 0,
+      ledgerDegraded,
+      codexBaselineReviews,
+      detailSyncDegraded: pendingDetails > 0,
+      pendingDetails,
+      unreconciledCount: this.unreconciledTurns.size + codexBaselineReviews,
       pendingCount: this.pendingLedgerDeltas.length,
     };
   }
@@ -1902,16 +2229,30 @@ export class AdminStore {
     };
     this.saveConfig(nextConfig);
     this.config = nextConfig;
-    this.safeRecordAudit("ip", "ip.mode_changed", "info", "admin", normalizeClientIp(actorIp), `IP mode -> ${nextMode}`);
+    this.safeRecordAudit(
+      "ip",
+      "ip.mode_changed",
+      "info",
+      "admin",
+      normalizeClientIp(actorIp),
+      `IP mode -> ${nextMode}`,
+    );
     return this.getIpPolicy();
   }
 
-  addIpRule(list: "blacklist" | "whitelist", cidr: string, note = "", actorIp = "127.0.0.1"): IpRule {
+  addIpRule(
+    list: "blacklist" | "whitelist",
+    cidr: string,
+    note = "",
+    actorIp = "127.0.0.1",
+  ): IpRule {
     const clean = cidr.trim();
     if (!isValidIpOrCidr(clean)) {
       throw new Error(`Invalid IP or CIDR: "${cidr}"`);
     }
-    const nextList = [...(list === "whitelist" ? this.config.ipPolicy.whitelist : this.config.ipPolicy.blacklist)];
+    const nextList = [
+      ...(list === "whitelist" ? this.config.ipPolicy.whitelist : this.config.ipPolicy.blacklist),
+    ];
     const existingIdx = nextList.findIndex((r) => r.cidr === clean);
     let rule: IpRule;
     if (existingIdx >= 0) {
@@ -1935,12 +2276,20 @@ export class AdminStore {
     };
     this.saveConfig(nextConfig);
     this.config = nextConfig;
-    this.safeRecordAudit("ip", `ip.${list}_added`, "info", "admin", normalizeClientIp(actorIp), `${clean} (${rule.note || "no note"})`);
+    this.safeRecordAudit(
+      "ip",
+      `ip.${list}_added`,
+      "info",
+      "admin",
+      normalizeClientIp(actorIp),
+      `${clean} (${rule.note || "no note"})`,
+    );
     return rule;
   }
 
   removeIpRule(list: "blacklist" | "whitelist", ruleId: string, actorIp = "127.0.0.1"): boolean {
-    const curList = list === "whitelist" ? this.config.ipPolicy.whitelist : this.config.ipPolicy.blacklist;
+    const curList =
+      list === "whitelist" ? this.config.ipPolicy.whitelist : this.config.ipPolicy.blacklist;
     const idx = curList.findIndex((r) => r.id === ruleId);
     if (idx < 0) return false;
     const removed = curList[idx];
@@ -1954,7 +2303,14 @@ export class AdminStore {
     };
     this.saveConfig(nextConfig);
     this.config = nextConfig;
-    this.safeRecordAudit("ip", `ip.${list}_removed`, "info", "admin", normalizeClientIp(actorIp), removed?.cidr ?? ruleId);
+    this.safeRecordAudit(
+      "ip",
+      `ip.${list}_removed`,
+      "info",
+      "admin",
+      normalizeClientIp(actorIp),
+      removed?.cidr ?? ruleId,
+    );
     return true;
   }
 
@@ -1982,7 +2338,10 @@ export class AdminStore {
     return { allowed: true };
   }
 
-  observeIp(rawIp: string, opts: { authFailure?: boolean; keyName?: string; deviceName?: string } = {}): void {
+  observeIp(
+    rawIp: string,
+    opts: { authFailure?: boolean; keyName?: string; deviceName?: string } = {},
+  ): void {
     const ip = normalizeClientIp(rawIp);
     const now = new Date().toISOString();
     let rec = this.observedIps.get(ip);
@@ -2102,7 +2461,14 @@ export class AdminStore {
     };
     this.saveConfig(nextConfig);
     this.config = nextConfig;
-    this.safeRecordAudit("engine", "account.created", "info", "admin", normalizeClientIp(actorIp), `Created ${input.engine} account "${cleanId}" (${created.label})`);
+    this.safeRecordAudit(
+      "engine",
+      "account.created",
+      "info",
+      "admin",
+      normalizeClientIp(actorIp),
+      `Created ${input.engine} account "${cleanId}" (${created.label})`,
+    );
     return { ...created };
   }
 
@@ -2119,7 +2485,7 @@ export class AdminStore {
     const cur = list[idx]!;
     const updated: EngineAccountProfile = {
       ...cur,
-      label: patch.label !== undefined ? (patch.label.trim().slice(0, 64) || cur.label) : cur.label,
+      label: patch.label !== undefined ? patch.label.trim().slice(0, 64) || cur.label : cur.label,
       note: patch.note !== undefined ? patch.note.trim().slice(0, 200) : cur.note,
       enabled: typeof patch.enabled === "boolean" ? patch.enabled : cur.enabled,
     };
@@ -2127,7 +2493,14 @@ export class AdminStore {
     const nextConfig: AdminConfigFile = { ...this.config, accounts: nextList };
     this.saveConfig(nextConfig);
     this.config = nextConfig;
-    this.safeRecordAudit("engine", "account.updated", "info", "admin", normalizeClientIp(actorIp), `Updated ${engine} account "${cleanId}" (enabled=${updated.enabled})`);
+    this.safeRecordAudit(
+      "engine",
+      "account.updated",
+      "info",
+      "admin",
+      normalizeClientIp(actorIp),
+      `Updated ${engine} account "${cleanId}" (enabled=${updated.enabled})`,
+    );
     return { ...updated };
   }
 
@@ -2155,14 +2528,22 @@ export class AdminStore {
       if (rec.defaultAccounts?.[engine] === cleanId) {
         const nextDefaults = { ...rec.defaultAccounts };
         delete nextDefaults[engine];
-        rec.defaultAccounts = Object.keys(nextDefaults).length > 0 ? nextDefaults : undefined;
+        if (Object.keys(nextDefaults).length > 0) rec.defaultAccounts = nextDefaults;
+        else delete rec.defaultAccounts;
         keysChanged = true;
       }
     }
     if (keysChanged) {
       this.saveKeys();
     }
-    this.safeRecordAudit("engine", "account.deleted", "warn", "admin", normalizeClientIp(actorIp), `Deleted ${engine} account "${cleanId}"`);
+    this.safeRecordAudit(
+      "engine",
+      "account.deleted",
+      "warn",
+      "admin",
+      normalizeClientIp(actorIp),
+      `Deleted ${engine} account "${cleanId}"`,
+    );
     return true;
   }
 
@@ -2230,9 +2611,15 @@ export class AdminStore {
       allowedEngines,
       ...(allowedAccounts ? { allowedAccounts } : {}),
       ...(defaultAccounts ? { defaultAccounts } : {}),
-      ...(input.allowSharedSkills !== undefined ? { allowSharedSkills: Boolean(input.allowSharedSkills) } : {}),
-      ...(input.allowSharedMcps !== undefined ? { allowSharedMcps: Boolean(input.allowSharedMcps) } : {}),
-      ...(input.allowLocalMcpBridge !== undefined ? { allowLocalMcpBridge: Boolean(input.allowLocalMcpBridge) } : {}),
+      ...(input.allowSharedSkills !== undefined
+        ? { allowSharedSkills: Boolean(input.allowSharedSkills) }
+        : {}),
+      ...(input.allowSharedMcps !== undefined
+        ? { allowSharedMcps: Boolean(input.allowSharedMcps) }
+        : {}),
+      ...(input.allowLocalMcpBridge !== undefined
+        ? { allowLocalMcpBridge: Boolean(input.allowLocalMcpBridge) }
+        : {}),
       maxConcurrentSessions,
       dailyTokenLimit,
       monthlyTokenLimit,
@@ -2243,7 +2630,14 @@ export class AdminStore {
     this.saveKeys(nextList);
     this.keys.set(rec.keyId, rec);
     this.keyIdByHash.set(rec.keyHash, rec.keyId);
-    this.safeRecordAudit("key", "key.created", "info", "admin", normalizeClientIp(actorIp), `Created API Key "${rec.name}" (${rec.keyId})`);
+    this.safeRecordAudit(
+      "key",
+      "key.created",
+      "info",
+      "admin",
+      normalizeClientIp(actorIp),
+      `Created API Key "${rec.name}" (${rec.keyId})`,
+    );
     return { record: this.toPublicKeyView(rec), apiKey: rawKey };
   }
 
@@ -2316,25 +2710,34 @@ export class AdminStore {
       else delete draft.defaultAccounts;
     }
     if (patch.allowSharedSkills !== undefined) {
-      if (typeof patch.allowSharedSkills !== "boolean") throw new Error("allowSharedSkills must be boolean");
+      if (typeof patch.allowSharedSkills !== "boolean")
+        throw new Error("allowSharedSkills must be boolean");
       draft.allowSharedSkills = patch.allowSharedSkills;
     }
     if (patch.allowSharedMcps !== undefined) {
-      if (typeof patch.allowSharedMcps !== "boolean") throw new Error("allowSharedMcps must be boolean");
+      if (typeof patch.allowSharedMcps !== "boolean")
+        throw new Error("allowSharedMcps must be boolean");
       draft.allowSharedMcps = patch.allowSharedMcps;
     }
     if (patch.allowLocalMcpBridge !== undefined) {
-      if (typeof patch.allowLocalMcpBridge !== "boolean") throw new Error("allowLocalMcpBridge must be boolean");
+      if (typeof patch.allowLocalMcpBridge !== "boolean")
+        throw new Error("allowLocalMcpBridge must be boolean");
       draft.allowLocalMcpBridge = patch.allowLocalMcpBridge;
     }
     if (patch.maxConcurrentSessions !== undefined) {
-      draft.maxConcurrentSessions = validateNonNegativeInt(patch.maxConcurrentSessions, "maxConcurrentSessions");
+      draft.maxConcurrentSessions = validateNonNegativeInt(
+        patch.maxConcurrentSessions,
+        "maxConcurrentSessions",
+      );
     }
     if (patch.dailyTokenLimit !== undefined) {
       draft.dailyTokenLimit = validateNonNegativeInt(patch.dailyTokenLimit, "dailyTokenLimit");
     }
     if (patch.monthlyTokenLimit !== undefined) {
-      draft.monthlyTokenLimit = validateNonNegativeInt(patch.monthlyTokenLimit, "monthlyTokenLimit");
+      draft.monthlyTokenLimit = validateNonNegativeInt(
+        patch.monthlyTokenLimit,
+        "monthlyTokenLimit",
+      );
     }
     if (patch.allowedIps !== undefined) {
       if (!Array.isArray(patch.allowedIps)) throw new Error("allowedIps must be an array");
@@ -2348,7 +2751,14 @@ export class AdminStore {
     const nextList = [...this.keys.values()].map((k) => (k.keyId === keyId ? draft : k));
     this.saveKeys(nextList);
     this.keys.set(keyId, draft);
-    this.safeRecordAudit("key", "key.updated", "info", "admin", normalizeClientIp(actorIp), `Updated API Key "${draft.name}" (${draft.keyId})`);
+    this.safeRecordAudit(
+      "key",
+      "key.updated",
+      "info",
+      "admin",
+      normalizeClientIp(actorIp),
+      `Updated API Key "${draft.name}" (${draft.keyId})`,
+    );
     return this.toPublicKeyView(draft);
   }
 
@@ -2359,7 +2769,14 @@ export class AdminStore {
     const nextList = [...this.keys.values()].map((k) => (k.keyId === keyId ? draft : k));
     this.saveKeys(nextList);
     this.keys.set(keyId, draft);
-    this.safeRecordAudit("key", "key.revoked", "warn", "admin", normalizeClientIp(actorIp), `Revoked API Key "${draft.name}" (${draft.keyId})`);
+    this.safeRecordAudit(
+      "key",
+      "key.revoked",
+      "warn",
+      "admin",
+      normalizeClientIp(actorIp),
+      `Revoked API Key "${draft.name}" (${draft.keyId})`,
+    );
     return true;
   }
 
@@ -2370,7 +2787,14 @@ export class AdminStore {
     this.saveKeys(nextList);
     this.keys.delete(keyId);
     this.keyIdByHash.delete(existing.keyHash);
-    this.safeRecordAudit("key", "key.deleted", "warn", "admin", normalizeClientIp(actorIp), `Deleted API Key "${existing.name}" (${existing.keyId})`);
+    this.safeRecordAudit(
+      "key",
+      "key.deleted",
+      "warn",
+      "admin",
+      normalizeClientIp(actorIp),
+      `Deleted API Key "${existing.name}" (${existing.keyId})`,
+    );
     return true;
   }
 
@@ -2399,12 +2823,20 @@ export class AdminStore {
       return { ok: false, code: "KEY_REVOKED", message: `API Key "${rec.name}" has been revoked` };
     }
     if (!rec.enabled) {
-      return { ok: false, code: "KEY_DISABLED", message: `API Key "${rec.name}" is currently disabled` };
+      return {
+        ok: false,
+        code: "KEY_DISABLED",
+        message: `API Key "${rec.name}" is currently disabled`,
+      };
     }
     if (rec.expiresAt) {
       const exp = Date.parse(rec.expiresAt);
       if (Number.isFinite(exp) && Date.now() > exp) {
-        return { ok: false, code: "KEY_EXPIRED", message: `API Key "${rec.name}" expired at ${rec.expiresAt}` };
+        return {
+          ok: false,
+          code: "KEY_EXPIRED",
+          message: `API Key "${rec.name}" expired at ${rec.expiresAt}`,
+        };
       }
     }
     if (this.config.switches.enforceIpPolicy && rec.allowedIps.length > 0 && !isDirectLoopback) {
@@ -2463,14 +2895,14 @@ export class AdminStore {
   }
 
   listApiKeys(): PublicApiKeyView[] {
-    this.rolloverLedgerIfNeeded(this.ledger);
+    rolloverLedgerIfNeeded(this.ledger);
     return [...this.keys.values()]
       .map((rec) => this.toPublicKeyView(rec))
       .sort((a, b) => b.createdAt.localeCompare(a.createdAt));
   }
 
   private toPublicKeyView(rec: ApiKeyRecord): PublicApiKeyView {
-    this.rolloverLedgerIfNeeded(this.ledger);
+    rolloverLedgerIfNeeded(this.ledger);
     const tot = this.ledger.byKeyTotal[rec.keyId] ?? { totalTokens: 0, totalRequests: 0 };
     return {
       keyId: rec.keyId,
@@ -2505,6 +2937,7 @@ export class AdminStore {
    * Reads persistent QuotaLedger (NEVER bounded display cache!).
    */
   checkQuotaAndEngineAllowed(input: {
+    codexThreadKey?: string;
     keyId?: string | null;
     isStandardKey?: boolean;
     clientIp?: string;
@@ -2522,14 +2955,21 @@ export class AdminStore {
     }
 
     let keyRec: ApiKeyRecord | undefined;
-    if (input.isStandardKey || (typeof input.keyId === "string" && input.keyId.startsWith("key_"))) {
+    if (
+      input.isStandardKey ||
+      (typeof input.keyId === "string" && input.keyId.startsWith("key_"))
+    ) {
       if (!input.keyId) {
-        return { allowed: false, code: "KEY_REVOKED", message: "Missing standard API Key identity" };
+        return {
+          allowed: false,
+          code: "KEY_REVOKED",
+          message: "Missing standard API Key identity",
+        };
       }
       const status = this.verifyActiveApiKeyStatus(
         input.keyId,
         input.clientIp ?? "127.0.0.1",
-        input.isDirectLoopback ?? (input.clientIp === undefined),
+        input.isDirectLoopback ?? input.clientIp === undefined,
       );
       if (!status.ok) {
         return { allowed: false, code: status.code, message: status.message };
@@ -2561,6 +3001,17 @@ export class AdminStore {
       }
     }
 
+    if (
+      input.engine === "codex" &&
+      input.codexThreadKey !== undefined &&
+      this.codexBaselineStatus(input.codexThreadKey) === "pending"
+    ) {
+      return {
+        allowed: false,
+        code: "QUOTA_LEDGER_ERROR",
+        message: "Codex thread baseline pending admin recovery",
+      };
+    }
     if (!this.config.switches.enforceQuotas) return { allowed: true };
 
     // P0-R2-01 + P0-R4-01 + P0-R5-01: Attempt automatic self-heal flush of known pending deltas; fail-closed if degraded or unknown unreconciled turns exist!
@@ -2570,27 +3021,33 @@ export class AdminStore {
           allowed: false,
           code: "QUOTA_LEDGER_ERROR",
           message:
-            this.unreconciledTurnIds.size > 0
-              ? `Unreconciled billable turns (${this.unreconciledTurnIds.size}) detected after storage failure/restart; quotas paused pending admin recovery (POST /admin/api/quota/recover)`
+            this.unreconciledTurns.size > 0
+              ? `Unreconciled billable turns (${this.unreconciledTurns.size}) detected after storage failure/restart; quotas paused pending admin recovery (POST /admin/api/quota/recover)`
               : "Quota ledger persistence failed; new turns paused until host storage recovers",
         };
       }
     }
 
-    this.rolloverLedgerIfNeeded(this.ledger);
+    rolloverLedgerIfNeeded(this.ledger);
     const globalDay = this.ledger.globalDayTokens;
     const globalMonth = this.ledger.globalMonthTokens;
     const keyDay = keyRec ? (this.ledger.byKeyDay[keyRec.keyId] ?? 0) : 0;
     const keyMonth = keyRec ? (this.ledger.byKeyMonth[keyRec.keyId] ?? 0) : 0;
 
-    if (this.config.globalQuota.dailyTokenLimit > 0 && globalDay >= this.config.globalQuota.dailyTokenLimit) {
+    if (
+      this.config.globalQuota.dailyTokenLimit > 0 &&
+      globalDay >= this.config.globalQuota.dailyTokenLimit
+    ) {
       return {
         allowed: false,
         code: "QUOTA_EXCEEDED",
         message: `Global daily token quota exceeded (${globalDay}/${this.config.globalQuota.dailyTokenLimit})`,
       };
     }
-    if (this.config.globalQuota.monthlyTokenLimit > 0 && globalMonth >= this.config.globalQuota.monthlyTokenLimit) {
+    if (
+      this.config.globalQuota.monthlyTokenLimit > 0 &&
+      globalMonth >= this.config.globalQuota.monthlyTokenLimit
+    ) {
       return {
         allowed: false,
         code: "QUOTA_EXCEEDED",
@@ -2621,6 +3078,8 @@ export class AdminStore {
     input: Omit<UsageRecord, "id" | "ts" | "day" | "month" | "totalTokens"> & {
       totalTokens?: number;
       billableTurnId?: string;
+      claudeCheckpoint?: ClaudeCheckpoint;
+      codexCheckpoints?: CodexCheckpoints;
     },
   ): UsageRecord | null {
     const now = new Date();
@@ -2631,96 +3090,306 @@ export class AdminStore {
     const outputTokens = Math.max(0, Math.floor(input.outputTokens || 0));
     const cachedTokens = Math.max(0, Math.floor(input.cachedTokens || 0));
     const cacheWriteTokens = Math.max(0, Math.floor(input.cacheWriteTokens || 0));
+    const cacheWrite1hTokens = Math.min(
+      cacheWriteTokens,
+      Math.max(0, Math.floor(input.cacheWrite1hTokens || 0)),
+    );
     const totalTokens = Math.max(0, Math.floor(input.totalTokens ?? inputTokens + outputTokens));
 
-    // P0-02 + P0-R3-01 + P0-R5-01: Assign deterministic targetCommitSeq BEFORE writing so partial (.bak-ok, primary-fail)
-    // crashes are 100% idempotent on restart and NEVER double-bill!
-    const nextLedger: QuotaLedgerFile = {
-      ...this.ledger,
-      byKeyDay: { ...this.ledger.byKeyDay },
-      byKeyMonth: { ...this.ledger.byKeyMonth },
-      byKeyTotal: { ...this.ledger.byKeyTotal },
-    };
-    const turnIdsToClear: string[] = [];
-    let maxPendingSeq = this.ledger.commitSeq;
-    for (const pending of this.pendingLedgerDeltas) {
-      if (pending.turnId) turnIdsToClear.push(pending.turnId);
-      if (pending.targetCommitSeq <= this.ledger.commitSeq) continue;
-      maxPendingSeq = Math.max(maxPendingSeq, pending.targetCommitSeq);
-      this.applyUsageToLedger(nextLedger, pending.keyId, pending.day, pending.month, pending.totalTokens, pending.requests);
-    }
-    if (input.billableTurnId) turnIdsToClear.push(input.billableTurnId);
-    const targetCommitSeq = Math.max(this.ledger.commitSeq, maxPendingSeq) + 1;
-    this.applyUsageToLedger(nextLedger, input.keyId, day, month, totalTokens, 1);
+    // P1-R2-04: Construct UsageRecord BEFORE ledger write so failed commits preserve stable ID & full metrics in pending!
+    const rec: UsageRecord | null = this.config.switches.recordUsageMetrics
+      ? {
+          id: `usg_${crypto.randomBytes(8).toString("hex")}`,
+          rateVersion: RATE_VERSION,
+          pricingSource: priceUsageRecord(input).pricingSource,
+          endReason: input.endReason ?? (input.status === "ok" ? "completed" : "unknown"),
+          timingQuality: input.timingQuality ?? (input.durationMs > 0 ? "legacy" : "unavailable"),
+          ...(input.stepSamples?.length ? { stepSamples: input.stepSamples } : {}),
+          ...(input.mainUsage ? { mainUsage: input.mainUsage } : {}),
+          ...(input.usageScope ? { usageScope: input.usageScope } : {}),
+          ...(input.unfinishedRpcCount !== undefined
+            ? { unfinishedRpcCount: input.unfinishedRpcCount }
+            : {}),
+          ts,
+          day,
+          month,
+          keyId: input.keyId,
+          keyName: input.keyName,
+          clientId: input.clientId,
+          deviceName: input.deviceName,
+          clientIp: normalizeClientIp(input.clientIp),
+          engine: input.engine,
+          ...(input.accountId ? { accountId: input.accountId } : {}),
+          model: input.model || "unknown",
+          threadId: input.threadId,
+          leaseId: input.leaseId,
+          inputTokens,
+          outputTokens,
+          cachedTokens,
+          ...(cacheWriteTokens > 0 ? { cacheWriteTokens } : {}),
+          ...(cacheWrite1hTokens > 0 ? { cacheWrite1hTokens } : {}),
+          ...(Array.isArray(input.modelUsageBreakdown) && input.modelUsageBreakdown.length > 0
+            ? { modelUsageBreakdown: input.modelUsageBreakdown }
+            : {}),
+          totalTokens,
+          ...(input.contextTokens !== undefined &&
+          Number.isFinite(input.contextTokens) &&
+          input.contextTokens > 0
+            ? { contextTokens: Math.floor(input.contextTokens) }
+            : {}),
+          durationMs: Math.max(0, Math.floor(input.durationMs || 0)),
+          ...(input.toolRpcWallMs !== undefined && Number.isFinite(input.toolRpcWallMs)
+            ? { toolRpcWallMs: Math.max(0, Math.floor(input.toolRpcWallMs)) }
+            : {}),
+          ...(input.toolRpcCount !== undefined && input.toolRpcCount >= 0
+            ? {
+                toolRpcCount: Math.floor(input.toolRpcCount),
+                toolRpcSumMs: Math.max(0, Math.floor(input.toolRpcSumMs || 0)),
+                toolClientExecMs: Math.max(0, Math.floor(input.toolClientExecMs || 0)),
+                toolTransportMs: Math.max(0, Math.floor(input.toolTransportMs || 0)),
+                toolPayloadBytes: Math.max(0, Math.floor(input.toolPayloadBytes || 0)),
+              }
+            : {}),
+          status: input.status,
+        }
+      : null;
+
     try {
-      this.persistLedgerWithBackup(nextLedger, targetCommitSeq);
-      this.ledger = nextLedger;
-      this.pendingLedgerDeltas = [];
-      for (const tid of turnIdsToClear) {
-        this.trackedInflightTurns.delete(tid);
+      this.commitJournal([
+        {
+          id: input.billableTurnId || `pd_${crypto.randomBytes(8).toString("hex")}`,
+          ...(input.billableTurnId ? { turnId: input.billableTurnId } : {}),
+          ...(input.claudeCheckpoint ? { claudeCheckpoint: input.claudeCheckpoint } : {}),
+          ...(input.codexCheckpoints
+            ? { codexCheckpoints: structuredClone(input.codexCheckpoints) }
+            : {}),
+          keyId: input.keyId,
+          day,
+          month,
+          totalTokens,
+          requests: 1,
+          ...(rec ? { usageRecord: structuredClone(rec) } : {}),
+        },
+      ]);
+    } catch (error) {
+      if (rec && error instanceof Error) {
+        Object.assign(error, { usageRecordId: rec.id, usageRecordDay: rec.day });
       }
-      if (this.unreconciledTurnIds.size === 0) {
-        this.ledgerWriteFailed = false;
-      }
-      this.persistPendingDeltasFileBestEffort();
-      try {
-        this.persistInflightTurns();
-      } catch {
-        // non-fatal
-      }
+      throw error;
+    }
+    return rec;
+  }
+
+  amendUsageRecordsBatch(inputs: readonly UsageAmendment[]): { ok: boolean; durable: boolean } {
+    const batch = prepareAmendments(inputs, this.config.switches.recordUsageMetrics);
+    if (!batch.length) return { ok: false, durable: true };
+    try {
+      this.commitJournal(batch);
+      return { ok: true, durable: true };
+    } catch {
+      // A durable intent can be replayed after a failed quota commit.
+      return { ok: true, durable: !this.hasUnpersistedPendingDeltas() };
+    }
+  }
+
+  amendUsageRecord(input: UsageAmendment): { ok: boolean; durable: boolean } {
+    return this.amendUsageRecordsBatch([input]);
+  }
+
+  private readMergedUsageDayFileDetailed(
+    filePath: string,
+    opts?: { strict?: boolean },
+  ): { records: UsageRecord[]; byId: Map<string, UsageRecord>; amendmentIds: Set<string> } {
+    let st: fs.Stats;
+    try {
+      st = fs.statSync(filePath);
     } catch (err) {
-      this.queuePendingLedgerDelta({
-        id: input.billableTurnId || `pd_${crypto.randomBytes(5).toString("hex")}`,
-        ...(input.billableTurnId ? { turnId: input.billableTurnId } : {}),
-        targetCommitSeq,
-        keyId: input.keyId,
-        day,
-        month,
-        totalTokens,
-        requests: 1,
-      });
-      this.ledgerWriteFailed = true;
-      throw err;
+      this.usageDayCache.delete(filePath);
+      if (opts?.strict) throw err;
+      return { records: [], byId: new Map(), amendmentIds: new Set() };
+    }
+    const cached = this.usageDayCache.get(filePath);
+    if (
+      cached &&
+      cached.size === st.size &&
+      cached.mtimeMs === st.mtimeMs &&
+      cached.ctimeMs === st.ctimeMs &&
+      cached.ino === st.ino
+    ) {
+      return { records: cached.records, byId: cached.byId, amendmentIds: cached.amendmentIds };
     }
 
-    if (!this.config.switches.recordUsageMetrics) return null;
+    let raw: string;
+    try {
+      raw = fs.readFileSync(filePath, "utf8");
+    } catch (err) {
+      this.usageDayCache.delete(filePath);
+      if (opts?.strict) throw err;
+      return { records: [], byId: new Map(), amendmentIds: new Set() };
+    }
 
-    const rec: UsageRecord = {
-      id: `usg_${crypto.randomBytes(5).toString("hex")}`,
+    const records: UsageRecord[] = [];
+    const byId = new Map<string, UsageRecord>();
+    const amendmentIds = new Set<string>();
+    const lines = raw.split(/\r?\n/);
+    for (const rawLine of lines) {
+      const line = rawLine.trim();
+      if (!line) continue;
+      let parsed: Record<string, unknown>;
+      try {
+        parsed = JSON.parse(line) as Record<string, unknown>;
+      } catch {
+        continue;
+      }
+      if (typeof parsed.amendmentForId === "string" && parsed.amendmentForId) {
+        if (typeof parsed.amendmentId === "string" && parsed.amendmentId) {
+          if (amendmentIds.has(parsed.amendmentId)) continue;
+          amendmentIds.add(parsed.amendmentId);
+        }
+        const parent = byId.get(parsed.amendmentForId);
+        if (parent) {
+          Object.assign(parent, amendUsageDetail(parent, parsed));
+        }
+        continue;
+      }
+      if (typeof parsed.id === "string" && typeof parsed.ts === "string") {
+        const rec = parsed as unknown as UsageRecord;
+        if (byId.has(rec.id)) continue;
+        records.push(rec);
+        byId.set(rec.id, rec);
+      }
+    }
+
+    // P2-R7-01: Maintain chronological `ts` order even when recovered records were appended after later records!
+    let outOfOrder = false;
+    for (let i = 1; i < records.length; i += 1) {
+      if (records[i - 1]!.ts > records[i]!.ts) {
+        outOfOrder = true;
+        break;
+      }
+    }
+    if (outOfOrder) {
+      records.sort((a, b) => (a.ts < b.ts ? -1 : a.ts > b.ts ? 1 : 0));
+    }
+
+    const MAX_USAGE_DAY_CACHE = 90;
+    if (!this.usageDayCache.has(filePath) && this.usageDayCache.size >= MAX_USAGE_DAY_CACHE) {
+      const incomingName = path.basename(filePath);
+      let oldestKey: string | undefined;
+      let oldestName: string | undefined;
+      for (const k of this.usageDayCache.keys()) {
+        const name = path.basename(k);
+        if (oldestName === undefined || name < oldestName) {
+          oldestName = name;
+          oldestKey = k;
+        }
+      }
+      if (oldestName !== undefined && incomingName <= oldestName) {
+        // P2-R2-05 + P1-R6-02: Cold historical day older than the 90-day hot cache -> return full parsed state without thrashing cache!
+        return { records, byId, amendmentIds };
+      }
+      if (oldestKey !== undefined) {
+        this.usageDayCache.delete(oldestKey);
+      }
+    }
+    this.usageDayCache.set(filePath, {
+      size: st.size,
+      mtimeMs: st.mtimeMs,
+      ctimeMs: st.ctimeMs,
+      ino: st.ino,
+      records,
+      byId,
+      amendmentIds,
+    });
+    return { records, byId, amendmentIds };
+  }
+
+  private readMergedUsageDayFile(filePath: string, opts?: { strict?: boolean }): UsageRecord[] {
+    return this.readMergedUsageDayFileDetailed(filePath, opts).records;
+  }
+
+  private publishedDay(day: string) {
+    const file = path.join(this.logsDir, `usage-${day}.jsonl`);
+    const disk = this.readMergedUsageDayFileDetailed(file);
+    return publishedUsageDay(disk, this.pendingLedgerDeltas, this.ledger.commitSeq, day);
+  }
+
+  /**
+   * P1-15 + P1-11 + P2-06: Reads complete merged usage records from disk `usage-YYYY-MM-DD.jsonl`
+   * files covering `[startMs, endMs]` using the per-day merged cache (no 2,000-line / 2 MiB / 31-day truncation).
+   */
+  private readUsageRecordsInWindow(startMs: number, endMs: number): UsageRecord[] {
+    if (!fs.existsSync(this.logsDir)) {
+      return this.usageRecordsCache;
+    }
+    const days = new Set(
+      fs
+        .readdirSync(this.logsDir)
+        .filter((f) => /^usage-\d{4}-\d{2}-\d{2}\.jsonl$/.test(f))
+        .map((f) => f.slice(6, 16)),
+    );
+    for (const delta of this.pendingLedgerDeltas) {
+      if (delta.targetCommitSeq <= this.ledger.commitSeq && delta.usageRecord) days.add(delta.day);
+    }
+    if (!days.size) {
+      return this.usageRecordsCache;
+    }
+    const startDayStr = Number.isFinite(startMs)
+      ? new Date(startMs - 86_400_000).toISOString().slice(0, 10)
+      : "0000-00-00";
+    const endDayStr = Number.isFinite(endMs)
+      ? new Date(endMs + 86_400_000).toISOString().slice(0, 10)
+      : "9999-99-99";
+
+    const records: UsageRecord[] = [];
+    for (const dayPart of [...days].sort()) {
+      if (dayPart < startDayStr || dayPart > endDayStr) continue;
+      const dayRecords = this.publishedDay(dayPart).records;
+      for (let i = 0; i < dayRecords.length; i += 1) {
+        records.push(dayRecords[i]!);
+      }
+    }
+    return records;
+  }
+
+  recordRpcLatency(input: Omit<RpcLatencyRecord, "id" | "ts" | "day">): RpcLatencyRecord | null {
+    if (!this.config.switches.recordUsageMetrics) return null;
+    const now = new Date();
+    const ts = now.toISOString();
+    const day = ts.slice(0, 10);
+    const rpcTotalMs = Math.max(0, Math.round(input.rpcTotalMs || 0));
+    const clientExecMs =
+      input.clientExecMs !== null && Number.isFinite(input.clientExecMs)
+        ? Math.max(0, Math.round(input.clientExecMs))
+        : null;
+    const transportMs =
+      input.transportMs !== null && Number.isFinite(input.transportMs)
+        ? Math.max(0, Math.round(input.transportMs))
+        : clientExecMs !== null
+          ? Math.max(0, rpcTotalMs - clientExecMs)
+          : null;
+    const rec: RpcLatencyRecord = {
+      id: `rpc_${crypto.randomBytes(5).toString("hex")}`,
       ts,
       day,
-      month,
       keyId: input.keyId,
       keyName: input.keyName,
       clientId: input.clientId,
       deviceName: input.deviceName,
-      clientIp: normalizeClientIp(input.clientIp),
       engine: input.engine,
-      ...(input.accountId ? { accountId: input.accountId } : {}),
-      model: input.model || "unknown",
       threadId: input.threadId,
       leaseId: input.leaseId,
-      inputTokens,
-      outputTokens,
-      cachedTokens,
-      ...(cacheWriteTokens > 0 ? { cacheWriteTokens } : {}),
-      totalTokens,
-      ...(input.contextTokens !== undefined && Number.isFinite(input.contextTokens) && input.contextTokens > 0
-        ? { contextTokens: Math.floor(input.contextTokens) }
-        : {}),
-      durationMs: Math.max(0, Math.floor(input.durationMs || 0)),
-      status: input.status,
+      tool: input.tool,
+      ok: Boolean(input.ok),
+      ...(input.errorCode ? { errorCode: input.errorCode } : {}),
+      rpcTotalMs,
+      clientExecMs,
+      transportMs,
+      reqBytes: Math.max(0, Math.floor(input.reqBytes || 0)),
+      resBytes: Math.max(0, Math.floor(input.resBytes || 0)),
     };
-    // Write detail log independently from quota ledger (P0-R2-01)
-    try {
-      appendJsonl(path.join(this.logsDir, `usage-${day}.jsonl`), rec);
-      this.usageRecordsCache.push(rec);
-      if (this.usageRecordsCache.length > 10_000) {
-        this.usageRecordsCache.shift();
-      }
-    } catch {
-      // detail log failure does not invalidate already-committed quota ledger
-    }
+    const file = path.join(this.logsDir, `rpc-${day}.jsonl`);
+    this.rpcDays.append(file, rec, appendJsonl);
     return rec;
   }
 
@@ -2740,9 +3409,14 @@ export class AdminStore {
     const maxPrompt = 64 * 1024;
     const maxResp = 128 * 1024;
     const truncated =
-      keepText && (input.promptPreview.length > maxPrompt || input.responsePreview.length > maxResp);
+      keepText &&
+      (Boolean(input.truncated) ||
+        input.promptPreview.length > maxPrompt ||
+        input.responsePreview.length > maxResp);
 
     const entry: SessionTranscriptEntry = {
+      ...(keepMetrics && input.usageRef ? { usageRef: { ...input.usageRef } } : {}),
+      ...(input.timingQuality ? { timingQuality: input.timingQuality } : {}),
       id: `trn_${crypto.randomBytes(5).toString("hex")}`,
       ts,
       keyId: input.keyId,
@@ -2755,8 +3429,12 @@ export class AdminStore {
       model: input.model || "unknown",
       threadId: input.threadId,
       leaseId: input.leaseId,
-      promptPreview: keepText ? input.promptPreview.slice(0, maxPrompt) : "[Transcript recording disabled]",
-      responsePreview: keepText ? input.responsePreview.slice(0, maxResp) : "[Transcript recording disabled]",
+      promptPreview: keepText
+        ? input.promptPreview.slice(0, maxPrompt)
+        : "[Transcript recording disabled]",
+      responsePreview: keepText
+        ? input.responsePreview.slice(0, maxResp)
+        : "[Transcript recording disabled]",
       toolsUsed: input.toolsUsed.slice(0, 100),
       inputTokens: Math.max(0, Math.floor(input.inputTokens || 0)),
       outputTokens: Math.max(0, Math.floor(input.outputTokens || 0)),
@@ -2766,11 +3444,26 @@ export class AdminStore {
       input.cacheWriteTokens > 0
         ? { cacheWriteTokens: Math.floor(input.cacheWriteTokens) }
         : {}),
+      ...(input.cacheWrite1hTokens !== undefined &&
+      Number.isFinite(input.cacheWrite1hTokens) &&
+      input.cacheWrite1hTokens > 0
+        ? { cacheWrite1hTokens: Math.floor(input.cacheWrite1hTokens) }
+        : {}),
       totalTokens: Math.max(0, Math.floor(input.totalTokens || 0)),
-      ...(input.contextTokens !== undefined && Number.isFinite(input.contextTokens) && input.contextTokens > 0
+      ...(input.contextTokens !== undefined &&
+      Number.isFinite(input.contextTokens) &&
+      input.contextTokens > 0
         ? { contextTokens: Math.floor(input.contextTokens) }
         : {}),
       durationMs: Math.max(0, Math.floor(input.durationMs || 0)),
+      ...(input.toolRpcCount && input.toolRpcCount > 0
+        ? {
+            toolRpcCount: Math.floor(input.toolRpcCount),
+            toolRpcWallMs: Math.max(0, Math.floor(input.toolRpcWallMs || 0)),
+            toolClientExecMs: Math.max(0, Math.floor(input.toolClientExecMs || 0)),
+            toolTransportMs: Math.max(0, Math.floor(input.toolTransportMs || 0)),
+          }
+        : {}),
       status: input.status,
       transcriptRecorded: keepText,
       ...(truncated ? { truncated: true } : {}),
@@ -2782,7 +3475,10 @@ export class AdminStore {
     return entry;
   }
 
-  private readonly auditDedupWindow = new Map<string, { lastRecordedMs: number; suppressed: number }>();
+  private readonly auditDedupWindow = new Map<
+    string,
+    { lastRecordedMs: number; suppressed: number }
+  >();
 
   recordAudit(
     category: AuditLogEntry["category"],
@@ -2794,7 +3490,7 @@ export class AdminStore {
   ): void {
     if (!this.config.switches.recordAuditLogs) return;
     const normIp = normalizeClientIp(clientIp);
-    let effectiveDetail = detail.slice(0, 1000);
+    let effectiveDetail = redactSecrets(detail).slice(0, 1000);
     // Coalesce repetitive egress infrastructure error storms (5-min window) without ever weakening enforcement
     if (category === "egress" && severity === "error") {
       const dedupKey = `${action}|${normIp}|${effectiveDetail.slice(0, 160)}`;
@@ -2805,7 +3501,10 @@ export class AdminStore {
         return;
       }
       if (prev && prev.suppressed > 0) {
-        effectiveDetail = `${effectiveDetail} (+${prev.suppressed} repeated in last 5m)`.slice(0, 1000);
+        effectiveDetail = `${effectiveDetail} (+${prev.suppressed} repeated in last 5m)`.slice(
+          0,
+          1000,
+        );
       }
       if (this.auditDedupWindow.size > 256) this.auditDedupWindow.clear();
       this.auditDedupWindow.set(dedupKey, { lastRecordedMs: nowMs, suppressed: 0 });
@@ -2846,45 +3545,23 @@ export class AdminStore {
   }
 
   getKeyQuotaTelemetry(keyId: string | null, activeKeySessions = 0) {
-    this.rolloverLedgerIfNeeded(this.ledger);
+    rolloverLedgerIfNeeded(this.ledger);
     const gq = this.getGlobalQuota();
     const rec = keyId ? this.getApiKeyById(keyId) : undefined;
     const keyDayTokens = keyId ? (this.ledger.byKeyDay[keyId] ?? 0) : this.ledger.globalDayTokens;
-    const keyMonthTokens = keyId ? (this.ledger.byKeyMonth[keyId] ?? 0) : this.ledger.globalMonthTokens;
+    const keyMonthTokens = keyId
+      ? (this.ledger.byKeyMonth[keyId] ?? 0)
+      : this.ledger.globalMonthTokens;
+    // P2-02: Read authoritative per-key day/month request counters directly from ledger (never truncated by tail cache!)
     const keyDayRequests = keyId
-      ? this.usageRecordsCache.filter((u) => u.keyId === keyId && u.day === this.ledger.day).length
+      ? (this.ledger.byKeyDayRequests?.[keyId] ?? 0)
       : this.ledger.globalDayRequests;
     const keyMonthRequests = keyId
-      ? this.usageRecordsCache.filter((u) => u.keyId === keyId && u.month === this.ledger.month).length
+      ? (this.ledger.byKeyMonthRequests?.[keyId] ?? 0)
       : this.ledger.globalMonthRequests;
 
-    let outSum = 0;
-    let durSecSum = 0;
-    let inSum = 0;
-    let cachedSum = 0;
-    let lastTurnTps = 0;
-    let lastTurnCacheHitRate = 0;
-    const cutoff24hMs = Date.now() - 24 * 60 * 60 * 1000;
-    for (const u of this.usageRecordsCache) {
-      if (keyId && u.keyId !== keyId) continue;
-      // P2-04: Compute 24h average speed and cache hit strictly within the last 24 hours
-      const tsMs = Date.parse(u.ts);
-      if (Number.isFinite(tsMs) && tsMs < cutoff24hMs) continue;
-      inSum += u.inputTokens;
-      cachedSum += u.cachedTokens;
-      if (u.outputTokens > 0 && u.durationMs > 0) {
-        outSum += u.outputTokens;
-        durSecSum += u.durationMs / 1000;
-        lastTurnTps = Math.round((u.outputTokens / (u.durationMs / 1000)) * 10) / 10;
-      }
-      if (u.inputTokens > 0) {
-        const denom = Math.max(u.inputTokens, u.cachedTokens);
-        lastTurnCacheHitRate = Math.min(100, Math.round((u.cachedTokens / denom) * 1000) / 10);
-      }
-    }
-    const avgTokensPerSec = durSecSum > 0 ? Math.round((outSum / durSecSum) * 10) / 10 : 0;
-    const cacheDenom = Math.max(inSum, cachedSum);
-    const cacheHitRate = cacheDenom > 0 ? Math.min(100, Math.round((cachedSum / cacheDenom) * 1000) / 10) : 0;
+    const win = resolveAnalyticsWindow(this.logsDir, { range: "24h" }, this.usageRecordsCache);
+    const speed = keyUsageRates(this.readUsageRecordsInWindow(win.startMs, win.endMs), win, keyId);
 
     return {
       keyId: rec?.keyId ?? keyId ?? "legacy",
@@ -2902,743 +3579,43 @@ export class AdminStore {
       globalMonthTokens: this.ledger.globalMonthTokens,
       globalDailyTokenLimit: gq.dailyTokenLimit,
       globalMonthlyTokenLimit: gq.monthlyTokenLimit,
-      avgTokensPerSec,
-      lastTurnTps,
-      cacheHitRate,
-      lastTurnCacheHitRate,
+      ...speed,
     };
-  }
-
-  private resolveAnalyticsWindow(
-    input: number | UsageTimeRangeQuery | undefined,
-    records: readonly UsageRecord[],
-  ): {
-    rangeKey: string;
-    startMs: number;
-    endMs: number;
-    prevStartMs: number | null;
-    prevEndMs: number | null;
-    tzOffsetMin: number;
-    unit: "1h" | "1d";
-  } {
-    const q: UsageTimeRangeQuery = typeof input === "number" ? { days: input } : (input ?? {});
-    const nowMs = Date.now();
-    // tzOffsetMin follows JS Date.prototype.getTimezoneOffset() convention (e.g. -480 for UTC+8, 0 for UTC)
-    const tzOffsetMin =
-      typeof q.tzOffsetMin === "number" && Number.isFinite(q.tzOffsetMin)
-        ? Math.max(-840, Math.min(840, Math.trunc(q.tzOffsetMin)))
-        : 0;
-    const shiftMs = -tzOffsetMin * 60_000; // add to UTC ms to get local-as-UTC ms
-
-    const localMidnightUtcMs = (utcMs: number, dayDelta = 0): number => {
-      const d = new Date(utcMs + shiftMs);
-      const localDayStart = Date.UTC(d.getUTCFullYear(), d.getUTCMonth(), d.getUTCDate() + dayDelta);
-      return localDayStart - shiftMs;
-    };
-    const localMonthStartUtcMs = (utcMs: number, monthDelta = 0): number => {
-      const d = new Date(utcMs + shiftMs);
-      const localStart = Date.UTC(d.getUTCFullYear(), d.getUTCMonth() + monthDelta, 1);
-      return localStart - shiftMs;
-    };
-
-    const rawRange = (q.range || "").trim().toLowerCase();
-    let rangeKey = rawRange || (q.days ? `${Math.max(1, Math.min(365, Math.floor(q.days)))}d` : "14d");
-    let startMs = localMidnightUtcMs(nowMs, -13);
-    let endMs = localMidnightUtcMs(nowMs, 1);
-    let hasPrev = true;
-
-    if (rangeKey === "custom" && typeof q.from === "number" && typeof q.to === "number" && Number.isFinite(q.from) && Number.isFinite(q.to) && q.to > q.from) {
-      startMs = Math.floor(q.from);
-      endMs = Math.floor(q.to);
-    } else if (rangeKey === "today") {
-      startMs = localMidnightUtcMs(nowMs, 0);
-      endMs = localMidnightUtcMs(nowMs, 1);
-    } else if (rangeKey === "yesterday") {
-      startMs = localMidnightUtcMs(nowMs, -1);
-      endMs = localMidnightUtcMs(nowMs, 0);
-    } else if (rangeKey === "24h" || rangeKey === "1d") {
-      rangeKey = "24h";
-      endMs = nowMs;
-      startMs = nowMs - 24 * 3_600_000;
-    } else if (rangeKey === "month") {
-      startMs = localMonthStartUtcMs(nowMs, 0);
-      endMs = localMidnightUtcMs(nowMs, 1);
-    } else if (rangeKey === "lastmonth") {
-      startMs = localMonthStartUtcMs(nowMs, -1);
-      endMs = localMonthStartUtcMs(nowMs, 0);
-    } else if (rangeKey === "all") {
-      let earliest = localMidnightUtcMs(nowMs, -13);
-      for (const r of records) {
-        const ms = Date.parse(r.ts);
-        if (Number.isFinite(ms) && ms < earliest) earliest = ms;
-      }
-      startMs = localMidnightUtcMs(earliest, 0);
-      endMs = localMidnightUtcMs(nowMs, 1);
-      hasPrev = false;
-    } else {
-      const m = /^(\d+)d$/.exec(rangeKey);
-      const dCount = m ? Math.max(1, Math.min(365, Number(m[1]))) : Math.max(1, Math.min(365, Math.floor(q.days ?? 14)));
-      rangeKey = `${dCount}d`;
-      startMs = localMidnightUtcMs(nowMs, -(dCount - 1));
-      endMs = localMidnightUtcMs(nowMs, 1);
-    }
-
-    const spanMs = Math.max(60_000, endMs - startMs);
-    const prevEndMs = hasPrev ? startMs : null;
-    const prevStartMs = hasPrev ? startMs - spanMs : null;
-    const unit: "1h" | "1d" = spanMs <= 48 * 3_600_000 ? "1h" : "1d";
-
-    return { rangeKey, startMs, endMs, prevStartMs, prevEndMs, tzOffsetMin, unit };
   }
 
   getUsageAnalytics(rangeInput: number | UsageTimeRangeQuery = 14) {
-    this.rolloverLedgerIfNeeded(this.ledger);
-    const win = this.resolveAnalyticsWindow(rangeInput, this.usageRecordsCache);
-    const shiftMs = -win.tzOffsetMin * 60_000;
-    const fmtLocalDay = (utcMs: number): string => {
-      const d = new Date(utcMs + shiftMs);
-      return `${d.getUTCFullYear()}-${String(d.getUTCMonth() + 1).padStart(2, "0")}-${String(d.getUTCDate()).padStart(2, "0")}`;
-    };
-    const fmtLocalHourKey = (utcMs: number): { key: string; label: string; shortLabel: string } => {
-      const d = new Date(utcMs + shiftMs);
-      const y = d.getUTCFullYear();
-      const mo = String(d.getUTCMonth() + 1).padStart(2, "0");
-      const da = String(d.getUTCDate()).padStart(2, "0");
-      const hh = String(d.getUTCHours()).padStart(2, "0");
-      return {
-        key: `${y}-${mo}-${da} ${hh}`,
-        label: `${mo}-${da} ${hh}:00`,
-        shortLabel: `${hh}:00`,
-      };
-    };
-
-    type BucketRow = {
-      key: string;
-      day: string;
-      label: string;
-      shortLabel: string;
-      inputTokens: number;
-      uncachedInputTokens: number;
-      outputTokens: number;
-      cachedTokens: number;
-      totalTokens: number;
-      requests: number;
-      errorRequests: number;
-      durationMsSum: number;
-      durationCount: number;
-      inputCostUsd: number;
-      cachedCostUsd: number;
-      outputCostUsd: number;
-      costUsd: number;
-      savedCostUsd: number;
-    };
-
-    const buckets = new Map<string, BucketRow>();
-    const makeBucket = (key: string, day: string, label: string, shortLabel: string): BucketRow => ({
-      key,
-      day,
-      label,
-      shortLabel,
-      inputTokens: 0,
-      uncachedInputTokens: 0,
-      outputTokens: 0,
-      cachedTokens: 0,
-      totalTokens: 0,
-      requests: 0,
-      errorRequests: 0,
-      durationMsSum: 0,
-      durationCount: 0,
-      inputCostUsd: 0,
-      cachedCostUsd: 0,
-      outputCostUsd: 0,
-      costUsd: 0,
-      savedCostUsd: 0,
-    });
-
-    if (win.unit === "1h") {
-      const firstHour = Math.floor((win.startMs + shiftMs) / 3_600_000) * 3_600_000 - shiftMs;
-      const maxSteps = 50;
-      for (let t = firstHour, n = 0; t < win.endMs && n < maxSteps; t += 3_600_000, n += 1) {
-        const hk = fmtLocalHourKey(t);
-        buckets.set(hk.key, makeBucket(hk.key, fmtLocalDay(t), hk.label, hk.shortLabel));
-      }
-    } else {
-      const startDayLocal = new Date(win.startMs + shiftMs);
-      let curLocalMid = Date.UTC(
-        startDayLocal.getUTCFullYear(),
-        startDayLocal.getUTCMonth(),
-        startDayLocal.getUTCDate(),
-      );
-      const endLocalMs = win.endMs + shiftMs;
-      const maxDays = 366;
-      for (let n = 0; curLocalMid < endLocalMs && n < maxDays; n += 1) {
-        const utcMs = curLocalMid - shiftMs;
-        const dayStr = fmtLocalDay(utcMs);
-        buckets.set(dayStr, makeBucket(dayStr, dayStr, dayStr, dayStr.slice(5)));
-        curLocalMid += 86_400_000;
-      }
-    }
-
-    const hourlyBuckets = Array.from({ length: 24 }, (_, hour) => ({
-      hour,
-      label: `${String(hour).padStart(2, "0")}:00`,
-      requests: 0,
-      totalTokens: 0,
-      costUsd: 0,
-      errorRequests: 0,
-    }));
-
-    type GroupAcc = {
-      inputTokens: number;
-      uncachedInputTokens: number;
-      outputTokens: number;
-      cachedTokens: number;
-      totalTokens: number;
-      requests: number;
-      errorRequests: number;
-      durationMsSum: number;
-      durationCount: number;
-      outputForRateSum: number;
-      rateDurationMsSum: number;
-      inputCostUsd: number;
-      cachedCostUsd: number;
-      outputCostUsd: number;
-      costUsd: number;
-      savedCostUsd: number;
-    };
-
-    const byEngine = new Map<string, GroupAcc & { engine: string }>();
-    const byModel = new Map<string, GroupAcc & { model: string; engine: string }>();
-    const byKey = new Map<string, GroupAcc & { keyId: string; keyName: string }>();
-    const byAccount = new Map<string, GroupAcc & { engine: string; accountId: string }>();
-    const byDevice = new Map<
-      string,
-      {
-        clientId: string;
-        deviceName: string;
-        clientIp: string;
-        keyName: string;
-        requests: number;
-        totalTokens: number;
-        costUsd: number;
-        savedCostUsd: number;
-        errorRequests: number;
-        lastSeenAt: string;
-      }
-    >();
-    const tariffs = new Map<
-      string,
-      {
-        engine: string;
-        model: string;
-        longContext: boolean;
-        priced: boolean;
-        rates: { inputPerM: number; cachedPerM: number; outputPerM: number };
-        requests: number;
-        uncachedInputTokens: number;
-        cachedTokens: number;
-        outputTokens: number;
-        costUsd: number;
-        savedCostUsd: number;
-      }
-    >();
-    const unpricedSet = new Set<string>();
-
-    let winInput = 0;
-    let winUncachedInput = 0;
-    let winOutput = 0;
-    let winCached = 0;
-    let winTotal = 0;
-    let winRequests = 0;
-    let winOk = 0;
-    let winError = 0;
-    let winInterrupted = 0;
-    let winDurSec = 0;
-    let winRateOutput = 0;
-    let peakTokensPerSec = 0;
-    let peakContextTokens = 0;
-    let contextInputSum = 0;
-    let contextTurns = 0;
-    let winInputCostUsd = 0;
-    let winCachedCostUsd = 0;
-    let winOutputCostUsd = 0;
-    let winCostUsd = 0;
-    let winSavedCostUsd = 0;
-    let winUnpricedRequests = 0;
-
-    let prevTokens = 0;
-    let prevCostUsd = 0;
-    let prevRequests = 0;
-
-    let todayCostUsd = 0;
-    let todaySavedCostUsd = 0;
-    let monthCostUsd = 0;
-    let monthSavedCostUsd = 0;
-    let monthInput = 0;
-    let monthOutput = 0;
-    let monthCached = 0;
-
-    const durationsMs: number[] = [];
-    const curMonth = this.ledger.month;
-    const curDay = this.ledger.day;
-
-    for (const u of this.usageRecordsCache) {
-      const tsMs = Date.parse(u.ts);
-      const priced = priceUsageRecord({
-        engine: u.engine,
-        model: u.model,
-        inputTokens: u.inputTokens,
-        outputTokens: u.outputTokens,
-        cachedTokens: u.cachedTokens,
-        cacheWriteTokens: u.cacheWriteTokens,
-        contextTokens: u.contextTokens,
-      });
-
-      if (u.day === curDay) {
-        todayCostUsd += priced.totalCostUsd;
-        todaySavedCostUsd += priced.savedCostUsd;
-      }
-      if (u.month === curMonth) {
-        monthInput += u.inputTokens;
-        monthOutput += u.outputTokens;
-        monthCached += u.cachedTokens;
-        monthCostUsd += priced.totalCostUsd;
-        monthSavedCostUsd += priced.savedCostUsd;
-      }
-
-      if (!Number.isFinite(tsMs)) continue;
-
-      if (win.prevStartMs !== null && win.prevEndMs !== null && tsMs >= win.prevStartMs && tsMs < win.prevEndMs) {
-        prevTokens += u.totalTokens;
-        prevCostUsd += priced.totalCostUsd;
-        prevRequests += 1;
-      }
-
-      if (tsMs < win.startMs || tsMs >= win.endMs) continue;
-
-      winInput += u.inputTokens;
-      winUncachedInput += priced.uncachedInputTokens;
-      winOutput += u.outputTokens;
-      winCached += priced.cachedTokens;
-      winTotal += u.totalTokens;
-      winRequests += 1;
-      winInputCostUsd += priced.inputCostUsd;
-      winCachedCostUsd += priced.cachedCostUsd;
-      winOutputCostUsd += priced.outputCostUsd;
-      winCostUsd += priced.totalCostUsd;
-      winSavedCostUsd += priced.savedCostUsd;
-      if (!priced.priced) {
-        winUnpricedRequests += 1;
-        if (u.model) unpricedSet.add(u.model);
-      }
-
-      const isErr = u.status === "error";
-      if (u.status === "ok") winOk += 1;
-      else if (u.status === "interrupted") winInterrupted += 1;
-      else winError += 1;
-
-      const localHour = new Date(tsMs + shiftMs).getUTCHours();
-      if (localHour >= 0 && localHour < 24) {
-        hourlyBuckets[localHour]!.requests += 1;
-        hourlyBuckets[localHour]!.totalTokens += u.totalTokens;
-        hourlyBuckets[localHour]!.costUsd += priced.totalCostUsd;
-        if (isErr) hourlyBuckets[localHour]!.errorRequests += 1;
-      }
-
-      const turnContextTokens =
-        typeof u.contextTokens === "number" && Number.isFinite(u.contextTokens) && u.contextTokens > 0
-          ? u.contextTokens
-          : u.inputTokens;
-      if (turnContextTokens > 0) {
-        contextInputSum += turnContextTokens;
-        contextTurns += 1;
-        if (turnContextTokens > peakContextTokens) peakContextTokens = turnContextTokens;
-      }
-      if (u.durationMs > 0) {
-        durationsMs.push(u.durationMs);
-      }
-      if (u.outputTokens > 0 && u.durationMs > 0) {
-        const sec = u.durationMs / 1000;
-        winDurSec += sec;
-        winRateOutput += u.outputTokens;
-        const tps = u.outputTokens / sec;
-        if (tps > peakTokensPerSec) peakTokensPerSec = tps;
-      }
-
-      const bKey = win.unit === "1h" ? fmtLocalHourKey(tsMs).key : fmtLocalDay(tsMs);
-      let b = buckets.get(bKey);
-      if (!b) {
-        const hk = fmtLocalHourKey(tsMs);
-        const dayStr = fmtLocalDay(tsMs);
-        b = makeBucket(bKey, dayStr, win.unit === "1h" ? hk.label : dayStr, win.unit === "1h" ? hk.shortLabel : dayStr.slice(5));
-        buckets.set(bKey, b);
-      }
-      b.inputTokens += u.inputTokens;
-      b.uncachedInputTokens += priced.uncachedInputTokens;
-      b.outputTokens += u.outputTokens;
-      b.cachedTokens += priced.cachedTokens;
-      b.totalTokens += u.totalTokens;
-      b.requests += 1;
-      b.inputCostUsd += priced.inputCostUsd;
-      b.cachedCostUsd += priced.cachedCostUsd;
-      b.outputCostUsd += priced.outputCostUsd;
-      b.costUsd += priced.totalCostUsd;
-      b.savedCostUsd += priced.savedCostUsd;
-      if (isErr) b.errorRequests += 1;
-      if (u.durationMs > 0) {
-        b.durationMsSum += u.durationMs;
-        b.durationCount += 1;
-      }
-
-      const accum = (row: GroupAcc) => {
-        row.inputTokens += u.inputTokens;
-        row.uncachedInputTokens += priced.uncachedInputTokens;
-        row.outputTokens += u.outputTokens;
-        row.cachedTokens += priced.cachedTokens;
-        row.totalTokens += u.totalTokens;
-        row.requests += 1;
-        row.inputCostUsd += priced.inputCostUsd;
-        row.cachedCostUsd += priced.cachedCostUsd;
-        row.outputCostUsd += priced.outputCostUsd;
-        row.costUsd += priced.totalCostUsd;
-        row.savedCostUsd += priced.savedCostUsd;
-        if (isErr) row.errorRequests += 1;
-        if (u.durationMs > 0) {
-          row.durationMsSum += u.durationMs;
-          row.durationCount += 1;
-        }
-        if (u.outputTokens > 0 && u.durationMs > 0) {
-          row.rateDurationMsSum += u.durationMs;
-          row.outputForRateSum += u.outputTokens;
-        }
-      };
-      const emptyGroup = (): GroupAcc => ({
-        inputTokens: 0,
-        uncachedInputTokens: 0,
-        outputTokens: 0,
-        cachedTokens: 0,
-        totalTokens: 0,
-        requests: 0,
-        errorRequests: 0,
-        durationMsSum: 0,
-        durationCount: 0,
-        outputForRateSum: 0,
-        rateDurationMsSum: 0,
-        inputCostUsd: 0,
-        cachedCostUsd: 0,
-        outputCostUsd: 0,
-        costUsd: 0,
-        savedCostUsd: 0,
-      });
-
-      const eng = byEngine.get(u.engine) ?? { engine: u.engine, ...emptyGroup() };
-      accum(eng);
-      byEngine.set(u.engine, eng);
-
-      const mKey = `${u.engine}:${u.model}`;
-      const mod = byModel.get(mKey) ?? { model: u.model, engine: u.engine, ...emptyGroup() };
-      accum(mod);
-      byModel.set(mKey, mod);
-
-      const kRec = byKey.get(u.keyId) ?? { keyId: u.keyId, keyName: u.keyName, ...emptyGroup() };
-      accum(kRec);
-      byKey.set(u.keyId, kRec);
-
-      const acctId = u.accountId || "default";
-      const aKey = `${u.engine}:${acctId}`;
-      const aRec = byAccount.get(aKey) ?? { engine: u.engine, accountId: acctId, ...emptyGroup() };
-      accum(aRec);
-      byAccount.set(aKey, aRec);
-
-      const devKey = `${u.clientId || u.deviceName}|${u.keyId}`;
-      const devRec = byDevice.get(devKey) ?? {
-        clientId: u.clientId,
-        deviceName: u.deviceName,
-        clientIp: u.clientIp,
-        keyName: u.keyName,
-        requests: 0,
-        totalTokens: 0,
-        costUsd: 0,
-        savedCostUsd: 0,
-        errorRequests: 0,
-        lastSeenAt: u.ts,
-      };
-      devRec.requests += 1;
-      devRec.totalTokens += u.totalTokens;
-      devRec.costUsd += priced.totalCostUsd;
-      devRec.savedCostUsd += priced.savedCostUsd;
-      if (isErr) devRec.errorRequests += 1;
-      if (u.ts > devRec.lastSeenAt) {
-        devRec.lastSeenAt = u.ts;
-        devRec.clientIp = u.clientIp;
-      }
-      byDevice.set(devKey, devRec);
-
-      const tKey = `${u.engine}:${u.model}:${priced.longContext ? "long" : "std"}`;
-      const tRow = tariffs.get(tKey) ?? {
-        engine: u.engine,
-        model: u.model,
-        longContext: priced.longContext,
-        priced: priced.priced,
-        rates: {
-          inputPerM: priced.rateInputPerM,
-          cachedPerM: priced.rateCachedPerM,
-          outputPerM: priced.rateOutputPerM,
-        },
-        requests: 0,
-        uncachedInputTokens: 0,
-        cachedTokens: 0,
-        outputTokens: 0,
-        costUsd: 0,
-        savedCostUsd: 0,
-      };
-      tRow.requests += 1;
-      tRow.uncachedInputTokens += priced.uncachedInputTokens;
-      tRow.cachedTokens += priced.cachedTokens;
-      tRow.outputTokens += priced.outputTokens;
-      tRow.costUsd += priced.totalCostUsd;
-      tRow.savedCostUsd += priced.savedCostUsd;
-      tariffs.set(tKey, tRow);
-    }
-
-    const roundUsd = (v: number) => Math.round(v * 1_000_000) / 1_000_000;
-    const enrichGroup = <T extends GroupAcc>(row: T) => {
-      const denom = Math.max(row.inputTokens, row.cachedTokens);
-      const cacheHitRate = denom > 0 ? Math.min(100, Math.round((row.cachedTokens / denom) * 1000) / 10) : 0;
-      const avgTokensPerSec =
-        row.rateDurationMsSum > 0
-          ? Math.round((row.outputForRateSum / (row.rateDurationMsSum / 1000)) * 10) / 10
-          : 0;
-      const avgDurationMs = row.durationCount > 0 ? Math.round(row.durationMsSum / row.durationCount) : 0;
-      const successRate =
-        row.requests > 0 ? Math.round(((row.requests - row.errorRequests) / row.requests) * 1000) / 10 : 100;
-      const { durationMsSum: _d, durationCount: _dc, outputForRateSum: _o, rateDurationMsSum: _rd, ...rest } = row;
-      return {
-        ...rest,
-        inputCostUsd: roundUsd(row.inputCostUsd),
-        cachedCostUsd: roundUsd(row.cachedCostUsd),
-        outputCostUsd: roundUsd(row.outputCostUsd),
-        costUsd: roundUsd(row.costUsd),
-        savedCostUsd: roundUsd(row.savedCostUsd),
-        cacheHitRate,
-        avgTokensPerSec,
-        avgDurationMs,
-        successRate,
-      };
-    };
-
-    durationsMs.sort((a, b) => a - b);
-    const pct = (p: number) =>
-      durationsMs.length > 0 ? durationsMs[Math.min(durationsMs.length - 1, Math.floor((durationsMs.length - 1) * p))]! : 0;
-    const avgDurationMs =
-      durationsMs.length > 0 ? Math.round(durationsMs.reduce((a, b) => a + b, 0) / durationsMs.length) : 0;
-
-    const winCacheDenom = Math.max(winInput, winCached);
-    const cacheHitRate =
-      winCacheDenom > 0 ? Math.min(100, Math.round((winCached / winCacheDenom) * 1000) / 10) : 0;
-    const avgTokensPerSec = winDurSec > 0 ? Math.round((winRateOutput / winDurSec) * 10) / 10 : 0;
-    const avgContextTokens = contextTurns > 0 ? Math.round(contextInputSum / contextTurns) : 0;
-    const successRate = winRequests > 0 ? Math.round(((winRequests - winError) / winRequests) * 1000) / 10 : 100;
-    const avgTokensPerRequest = winRequests > 0 ? Math.round(winTotal / winRequests) : 0;
-    const winGrossCostUsd = winCostUsd + winSavedCostUsd;
-    const cacheSavingsPct =
-      winGrossCostUsd > 0 ? Math.round((winSavedCostUsd / winGrossCostUsd) * 1000) / 10 : 0;
-    const effectiveInputRatePerM =
-      winCacheDenom > 0 ? Math.round(((winInputCostUsd + winCachedCostUsd) / (winCacheDenom / 1e6)) * 1000) / 1000 : 0;
-    const baseInputRatePerM =
-      winCacheDenom > 0
-        ? Math.round(((winInputCostUsd + winCachedCostUsd + winSavedCostUsd) / (winCacheDenom / 1e6)) * 1000) / 1000
-        : 0;
-
-    const tokDelta = win.prevStartMs !== null && prevTokens > 0 ? (winTotal - prevTokens) / prevTokens : null;
-    const costDelta = win.prevStartMs !== null && prevCostUsd > 0 ? (winCostUsd - prevCostUsd) / prevCostUsd : null;
-
-    const dailySeries = [...buckets.values()].map((d) => {
-      const denom = Math.max(d.inputTokens, d.cachedTokens);
-      return {
-        key: d.key,
-        day: d.day,
-        label: d.label,
-        shortLabel: d.shortLabel,
-        inputTokens: d.inputTokens,
-        uncachedInputTokens: d.uncachedInputTokens,
-        outputTokens: d.outputTokens,
-        cachedTokens: d.cachedTokens,
-        totalTokens: d.totalTokens,
-        requests: d.requests,
-        errorRequests: d.errorRequests,
-        avgDurationMs: d.durationCount > 0 ? Math.round(d.durationMsSum / d.durationCount) : 0,
-        cacheHitRate: denom > 0 ? Math.min(100, Math.round((d.cachedTokens / denom) * 1000) / 10) : 0,
-        inputCostUsd: roundUsd(d.inputCostUsd),
-        cachedCostUsd: roundUsd(d.cachedCostUsd),
-        outputCostUsd: roundUsd(d.outputCostUsd),
-        costUsd: roundUsd(d.costUsd),
-        savedCostUsd: roundUsd(d.savedCostUsd),
-      };
-    });
-
-    const sortedModels = [...byModel.values()].sort((a, b) => b.costUsd - a.costUsd || b.totalTokens - a.totalTokens).map(enrichGroup);
-
+    rolloverLedgerIfNeeded(this.ledger);
+    const win = resolveAnalyticsWindow(this.logsDir, rangeInput, this.usageRecordsCache);
+    const interval = readInterval(win, this.ledger);
+    const rows = this.readUsageRecordsInWindow(interval.startMs, interval.endMs);
     return {
-      range: {
-        key: win.rangeKey,
-        startMs: win.startMs,
-        endMs: win.endMs,
-        prevStartMs: win.prevStartMs,
-        prevEndMs: win.prevEndMs,
-        tzOffsetMin: win.tzOffsetMin,
-        unit: win.unit,
-      },
-      summary: {
-        todayTokens: this.ledger.globalDayTokens,
-        todayRequests: this.ledger.globalDayRequests,
-        todayCostUsd: roundUsd(todayCostUsd),
-        todaySavedCostUsd: roundUsd(todaySavedCostUsd),
-        monthTokens: this.ledger.globalMonthTokens,
-        monthRequests: this.ledger.globalMonthRequests,
-        monthCostUsd: roundUsd(monthCostUsd),
-        monthSavedCostUsd: roundUsd(monthSavedCostUsd),
-        monthInputTokens: monthInput,
-        monthOutputTokens: monthOutput,
-        monthCachedTokens: monthCached,
-        totalInputTokens: winInput,
-        uncachedInputTokens: winUncachedInput,
-        totalOutputTokens: winOutput,
-        totalCachedTokens: winCached,
-        totalTokens: Math.max(winTotal, this.ledger.globalMonthTokens),
-        totalRequests: Math.max(winRequests, this.ledger.globalMonthRequests),
-        windowTokens: winTotal,
-        windowRequests: winRequests,
-        windowCostUsd: roundUsd(winCostUsd),
-        inputCostUsd: roundUsd(winInputCostUsd),
-        cachedCostUsd: roundUsd(winCachedCostUsd),
-        outputCostUsd: roundUsd(winOutputCostUsd),
-        savedCostUsd: roundUsd(winSavedCostUsd),
-        grossCostUsd: roundUsd(winGrossCostUsd),
-        cacheSavingsPct,
-        prevTokens,
-        prevCostUsd: roundUsd(prevCostUsd),
-        prevRequests,
-        tokDelta,
-        costDelta,
-        unpricedRequests: winUnpricedRequests,
-        unpricedModels: [...unpricedSet].sort(),
-        okRequests: winOk,
-        errorRequests: winError,
-        interruptedRequests: winInterrupted,
-        successRate,
-        cacheHitRate,
-        avgTokensPerSec,
-        peakTokensPerSec: Math.round(peakTokensPerSec * 10) / 10,
-        avgContextTokens,
-        peakContextTokens,
-        avgDurationMs,
-        p50DurationMs: pct(0.5),
-        p95DurationMs: pct(0.95),
-        avgTokensPerRequest,
-        activeDaysCount: dailySeries.filter((d) => d.requests > 0).length,
-        globalQuota: this.getGlobalQuota(),
-      },
-      cacheOverview: {
-        hitRate: cacheHitRate,
-        cachedTokens: winCached,
-        uncachedInputTokens: winUncachedInput,
-        totalInputTokens: winInput,
-        savedCostUsd: roundUsd(winSavedCostUsd),
-        grossCostUsd: roundUsd(winGrossCostUsd),
-        costReductionPct: cacheSavingsPct,
-        effectiveInputRatePerM,
-        baseInputRatePerM,
-        byModel: sortedModels.slice(0, 6).map((m) => ({
-          engine: m.engine,
-          model: m.model,
-          requests: m.requests,
-          inputTokens: m.inputTokens,
-          cachedTokens: m.cachedTokens,
-          cacheHitRate: m.cacheHitRate,
-          savedCostUsd: m.savedCostUsd,
-          costUsd: m.costUsd,
-        })),
-      },
-      tariffs: [...tariffs.values()]
-        .sort((a, b) => b.costUsd - a.costUsd || b.requests - a.requests)
-        .map((r) => ({ ...r, costUsd: roundUsd(r.costUsd), savedCostUsd: roundUsd(r.savedCostUsd) })),
-      dailySeries,
-      hourlySeries: hourlyBuckets.map((h) => ({ ...h, costUsd: roundUsd(h.costUsd) })),
-      byStatus: { ok: winOk, error: winError, interrupted: winInterrupted },
-      byEngine: [...byEngine.values()].sort((a, b) => b.costUsd - a.costUsd || b.totalTokens - a.totalTokens).map(enrichGroup),
-      byModel: sortedModels,
-      byKey: [...byKey.values()].sort((a, b) => b.costUsd - a.costUsd || b.totalTokens - a.totalTokens).map(enrichGroup),
-      byAccount: [...byAccount.values()].sort((a, b) => b.costUsd - a.costUsd || b.totalTokens - a.totalTokens).map(enrichGroup),
-      byDevice: [...byDevice.values()]
-        .sort((a, b) => b.costUsd - a.costUsd || b.totalTokens - a.totalTokens)
-        .slice(0, 30)
-        .map((d) => ({ ...d, costUsd: roundUsd(d.costUsd), savedCostUsd: roundUsd(d.savedCostUsd) })),
-      recent: this.usageRecordsCache.slice(-100).reverse(),
+      ...buildUsageAnalytics(win, this.ledger, this.getGlobalQuota(), rows),
+      rpcLatency: this.readRpcWindow(win, rows),
     };
   }
 
-  queryUsageRecords(filter?: {
-    range?: string;
-    days?: number;
-    from?: number;
-    to?: number;
-    tzOffsetMin?: number;
-    engine?: string;
-    model?: string;
-    keyId?: string;
-    status?: string;
-    q?: string;
-    page?: number;
-    pageSize?: number;
-  }) {
-    const win = this.resolveAnalyticsWindow(
-      {
-        range: filter?.range,
-        days: filter?.days ?? 30,
-        from: filter?.from,
-        to: filter?.to,
-        tzOffsetMin: filter?.tzOffsetMin,
-      },
-      this.usageRecordsCache,
+  getRpcLatencyAnalytics(rangeInput: number | UsageTimeRangeQuery = 14) {
+    const win = resolveAnalyticsWindow(this.logsDir, rangeInput, this.usageRecordsCache);
+    return this.readRpcWindow(win, this.readUsageRecordsInWindow(win.startMs, win.endMs));
+  }
+
+  private readRpcWindow(win: ReturnType<typeof resolveAnalyticsWindow>, records: UsageRecord[]) {
+    return this.rpcDays.read(this.logsDir, win, records, (file, visit) =>
+      this.scanJsonlFileLines<RpcLatencyRecord>(file, visit),
     );
-    const needle = (filter?.q ?? "").trim().toLowerCase();
-    const filtered: Array<UsageRecord & { costUsd: number; savedCostUsd: number; priced: boolean }> = [];
-    for (let i = this.usageRecordsCache.length - 1; i >= 0; i -= 1) {
-      const u = this.usageRecordsCache[i]!;
-      const tsMs = Date.parse(u.ts);
-      if (!Number.isFinite(tsMs) || tsMs < win.startMs || tsMs >= win.endMs) continue;
-      if (filter?.engine && u.engine !== filter.engine) continue;
-      if (filter?.model && u.model !== filter.model) continue;
-      if (filter?.keyId && u.keyId !== filter.keyId) continue;
-      if (filter?.status && u.status !== filter.status) continue;
-      if (needle) {
-        const hay = `${u.keyName} ${u.deviceName} ${u.clientIp} ${u.engine} ${u.accountId ?? ""} ${u.model} ${u.threadId} ${u.status}`.toLowerCase();
-        if (!hay.includes(needle)) continue;
-      }
-      const p = priceUsageRecord({
-        engine: u.engine,
-        model: u.model,
-        inputTokens: u.inputTokens,
-        outputTokens: u.outputTokens,
-        cachedTokens: u.cachedTokens,
-        cacheWriteTokens: u.cacheWriteTokens,
-        contextTokens: u.contextTokens,
-      });
-      filtered.push({
-        ...u,
-        costUsd: Math.round(p.totalCostUsd * 1_000_000) / 1_000_000,
-        savedCostUsd: Math.round(p.savedCostUsd * 1_000_000) / 1_000_000,
-        priced: p.priced,
-      });
-    }
+  }
+
+  queryUsageRecords(filter?: UsageFilter & { page?: number; pageSize?: number }) {
+    const win = this.resolveExportWindow(filter);
+    const records = this.readUsageRecordsInWindow(win.startMs, win.endMs);
+    const filtered = filterUsage(records, win, filter).reverse();
     const pageSize = Math.max(10, Math.min(5000, filter?.pageSize ?? 25));
     const total = filtered.length;
     const totalPages = Math.max(1, Math.ceil(total / pageSize));
     const page = Math.max(1, Math.min(totalPages, filter?.page ?? 1));
     const start = (page - 1) * pageSize;
     return {
-      items: filtered.slice(start, start + pageSize),
+      items: filtered.slice(start, start + pageSize).map(pricedUsage),
       total,
       page,
       pageSize,
@@ -3663,229 +3640,72 @@ export class AdminStore {
       const endMs = hasTo ? filter!.to! : Number.POSITIVE_INFINITY;
       return { startMs, endMs, unboundedStart: !hasFrom };
     }
-    const win = this.resolveAnalyticsWindow(
-      {
-        range: filter?.range,
-        days: filter?.days ?? 30,
-        from: filter?.from,
-        to: filter?.to,
-        tzOffsetMin: filter?.tzOffsetMin,
-      },
+    const win = resolveAnalyticsWindow(
+      this.logsDir,
+      { ...filter, days: filter?.days ?? 30 },
       this.usageRecordsCache,
     );
     return { startMs: win.startMs, endMs: win.endMs, unboundedStart: false };
   }
 
-  /**
-   * Streams matching usage records directly from daily `usage-YYYY-MM-DD.jsonl` files on disk
-   * line-by-line in consistent chronological order (constant memory, supports full `range=all`
-   * with optional `from`/`to` beyond the 10k in-memory cache, aborts immediately on disconnect).
-   */
+  /** Capture one immutable view across every matching UTC day before yielding to a writer. */
   async streamUsageRecordsForExport(
-    filter: (UsageTimeRangeQuery & {
-      engine?: string;
-      model?: string;
-      keyId?: string;
-      status?: string;
-      q?: string;
-      maxRows?: number;
-      isAborted?: () => boolean;
-    }) | undefined,
-    onRecord: (
-      rec: UsageRecord & { costUsd: number; savedCostUsd: number; priced: boolean },
-    ) => Promise<void> | void,
+    filter: (UsageFilter & { maxRows?: number; isAborted?: () => boolean }) | undefined,
+    onRecord: (rec: ReturnType<typeof pricedUsage>) => Promise<void> | void,
   ): Promise<{ exported: number; truncated: boolean }> {
+    if (filter?.isAborted?.()) return { exported: 0, truncated: false };
     const win = this.resolveExportWindow(filter);
-    const needle = (filter?.q ?? "").trim().toLowerCase();
-    const maxRows =
-      typeof filter?.maxRows === "number" && Number.isFinite(filter.maxRows) && filter.maxRows > 0
-        ? Math.floor(filter.maxRows)
-        : Number.POSITIVE_INFINITY;
-    const isAborted = filter?.isAborted;
-    const startDayStr = win.unboundedStart
-      ? "0000-00-00"
-      : new Date(win.startMs - 86_400_000).toISOString().slice(0, 10);
-    const endDayStr = Number.isFinite(win.endMs)
-      ? new Date(win.endMs + 86_400_000).toISOString().slice(0, 10)
-      : "9999-99-99";
-
-    const matchesFilter = (u: UsageRecord): boolean => {
-      const tsMs = Date.parse(u.ts);
-      if (!Number.isFinite(tsMs) || tsMs < win.startMs || tsMs >= win.endMs) return false;
-      if (filter?.engine && u.engine !== filter.engine) return false;
-      if (filter?.model && u.model !== filter.model) return false;
-      if (filter?.keyId && u.keyId !== filter.keyId) return false;
-      if (filter?.status && u.status !== filter.status) return false;
-      if (needle) {
-        const hay = `${u.keyName} ${u.deviceName} ${u.clientIp} ${u.engine} ${u.accountId ?? ""} ${u.model} ${u.threadId} ${u.status}`.toLowerCase();
-        if (!hay.includes(needle)) return false;
-      }
-      return true;
-    };
-
-    const emitPriced = async (u: UsageRecord) => {
-      const p = priceUsageRecord({
-        engine: u.engine,
-        model: u.model,
-        inputTokens: u.inputTokens,
-        outputTokens: u.outputTokens,
-        cachedTokens: u.cachedTokens,
-        cacheWriteTokens: u.cacheWriteTokens,
-        contextTokens: u.contextTokens,
-      });
-      await onRecord({
-        ...u,
-        costUsd: Math.round(p.totalCostUsd * 1_000_000) / 1_000_000,
-        savedCostUsd: Math.round(p.savedCostUsd * 1_000_000) / 1_000_000,
-        priced: p.priced,
-      });
-    };
-
+    const limit = filter?.maxRows && filter.maxRows > 0 ? Math.floor(filter.maxRows) : Infinity;
+    const rows = filterUsage(this.readUsageRecordsInWindow(win.startMs, win.endMs), win, filter);
+    // Published rows are copy-on-write. Clone nested metadata only as each row is emitted.
+    const snapshot = rows.slice(0, limit);
     let exported = 0;
-    let truncated = false;
-    let foundDiskFiles = false;
-
-    if (fs.existsSync(this.logsDir)) {
-      const files = fs
-        .readdirSync(this.logsDir)
-        .filter((f) => /^usage-\d{4}-\d{2}-\d{2}\.jsonl$/.test(f))
-        .sort();
-      for (const f of files) {
-        if (isAborted?.()) break;
-        const dayPart = f.slice(6, 16);
-        if (dayPart < startDayStr || dayPart > endDayStr) continue;
-        foundDiskFiles = true;
-        const filePath = path.join(this.logsDir, f);
-        const stream = fs.createReadStream(filePath, { encoding: "utf8" });
-        const rl = readline.createInterface({ input: stream, crlfDelay: Infinity });
-        try {
-          for await (const rawLine of rl) {
-            if (isAborted?.()) break;
-            const line = rawLine.trim();
-            if (!line) continue;
-            let u: UsageRecord;
-            try {
-              u = JSON.parse(line) as UsageRecord;
-            } catch {
-              continue;
-            }
-            if (!matchesFilter(u)) continue;
-            if (exported >= maxRows) {
-              truncated = true;
-              break;
-            }
-            await emitPriced(u);
-            exported += 1;
-          }
-        } finally {
-          rl.close();
-          stream.destroy();
-        }
-        if (truncated || isAborted?.()) break;
-      }
+    for (const row of snapshot) {
+      if (filter?.isAborted?.()) break;
+      await onRecord(pricedUsage(row));
+      exported++;
     }
-
-    if (!foundDiskFiles && this.usageRecordsCache.length > 0) {
-      for (let i = 0; i < this.usageRecordsCache.length; i += 1) {
-        if (isAborted?.()) break;
-        const u = this.usageRecordsCache[i]!;
-        if (!matchesFilter(u)) continue;
-        if (exported >= maxRows) {
-          truncated = true;
-          break;
-        }
-        await emitPriced(u);
-        exported += 1;
-      }
-    }
-
-    return { exported, truncated };
+    return { exported, truncated: rows.length > limit };
   }
 
-  exportUsageRecordsAll(filter?: UsageTimeRangeQuery & {
-    engine?: string;
-    model?: string;
-    keyId?: string;
-    status?: string;
-    q?: string;
-    maxRows?: number;
-  }): {
-    items: Array<UsageRecord & { costUsd: number; savedCostUsd: number; priced: boolean }>;
-    total: number;
-    truncated: boolean;
-  } {
+  exportUsageRecordsAll(filter?: UsageFilter & { maxRows?: number }) {
     const win = this.resolveExportWindow(filter);
-    const needle = (filter?.q ?? "").trim().toLowerCase();
+    const rows = filterUsage(this.readUsageRecordsInWindow(win.startMs, win.endMs), win, filter);
     const maxRows = Math.max(1000, Math.min(100_000, filter?.maxRows ?? 100_000));
-    const startDayStr = win.unboundedStart
-      ? "0000-00-00"
-      : new Date(win.startMs - 86_400_000).toISOString().slice(0, 10);
-    const endDayStr = Number.isFinite(win.endMs)
-      ? new Date(win.endMs + 86_400_000).toISOString().slice(0, 10)
-      : "9999-99-99";
+    return {
+      items: rows.reverse().slice(0, maxRows).map(pricedUsage),
+      total: rows.length,
+      truncated: rows.length > maxRows,
+    };
+  }
 
-    const diskRecords: UsageRecord[] = [];
-    if (fs.existsSync(this.logsDir)) {
-      const files = fs
-        .readdirSync(this.logsDir)
-        .filter((f) => /^usage-\d{4}-\d{2}-\d{2}\.jsonl$/.test(f))
-        .sort()
-        .reverse();
-      for (const f of files) {
-        const dayPart = f.slice(6, 16);
-        if (dayPart < startDayStr || dayPart > endDayStr) continue;
-        try {
-          const raw = fs.readFileSync(path.join(this.logsDir, f), "utf8");
-          const lines = raw.split(/\r?\n/);
-          for (let i = lines.length - 1; i >= 0; i -= 1) {
-            const line = lines[i]?.trim();
-            if (!line) continue;
-            try {
-              diskRecords.push(JSON.parse(line) as UsageRecord);
-            } catch {
-              // skip malformed line
-            }
-          }
-        } catch {
-          // ignore unreadable log file
-        }
-      }
-    }
+  exportHistory(window: { startMs: number; endMs: number }) {
+    const sessions = exportHistoryWindow<SessionTranscriptEntry>(
+      this.logsDir,
+      "sessions",
+      window,
+      (file, visit) => this.scanJsonlFileLines(file, visit),
+    );
+    const audit = exportHistoryWindow<AuditLogEntry>(this.logsDir, "audit", window, (file, visit) =>
+      this.scanJsonlFileLines(file, visit),
+    );
+    return {
+      sessions: sessions.rows.map((row) => this.sessionView(row)),
+      auditLogs: audit.rows,
+      historyCounts: {
+        sessions: sessions.count,
+        auditLogs: audit.count,
+        sessionsTruncated: sessions.truncated,
+        auditLogsTruncated: audit.truncated,
+      },
+    };
+  }
 
-    const source = diskRecords.length > 0 ? diskRecords : [...this.usageRecordsCache].reverse();
-    const items: Array<UsageRecord & { costUsd: number; savedCostUsd: number; priced: boolean }> = [];
-    let total = 0;
-    for (const u of source) {
-      const tsMs = Date.parse(u.ts);
-      if (!Number.isFinite(tsMs) || tsMs < win.startMs || tsMs >= win.endMs) continue;
-      if (filter?.engine && u.engine !== filter.engine) continue;
-      if (filter?.model && u.model !== filter.model) continue;
-      if (filter?.keyId && u.keyId !== filter.keyId) continue;
-      if (filter?.status && u.status !== filter.status) continue;
-      if (needle) {
-        const hay = `${u.keyName} ${u.deviceName} ${u.clientIp} ${u.engine} ${u.accountId ?? ""} ${u.model} ${u.threadId} ${u.status}`.toLowerCase();
-        if (!hay.includes(needle)) continue;
-      }
-      total += 1;
-      if (items.length < maxRows) {
-        const p = priceUsageRecord({
-          engine: u.engine,
-          model: u.model,
-          inputTokens: u.inputTokens,
-          outputTokens: u.outputTokens,
-          cachedTokens: u.cachedTokens,
-          cacheWriteTokens: u.cacheWriteTokens,
-          contextTokens: u.contextTokens,
-        });
-        items.push({
-          ...u,
-          costUsd: Math.round(p.totalCostUsd * 1_000_000) / 1_000_000,
-          savedCostUsd: Math.round(p.savedCostUsd * 1_000_000) / 1_000_000,
-          priced: p.priced,
-        });
-      }
-    }
-    return { items, total, truncated: total > maxRows };
+  private sessionView(row: SessionTranscriptEntry): SessionTranscriptEntry {
+    const ref = row.usageRef;
+    if (!ref || !/^\d{4}-\d{2}-\d{2}$/.test(ref.day)) return sessionMetrics(row);
+    const usage = this.publishedDay(ref.day).byId.get(ref.id);
+    return sessionMetrics(row, usage);
   }
 
   querySessionHistory(filter?: {
@@ -3924,7 +3744,7 @@ export class AdminStore {
     const totalPages = Math.max(1, Math.ceil(total / pageSize));
     const page = Math.max(1, Math.min(totalPages, filter?.page ?? 1));
     const start = (page - 1) * pageSize;
-    const slice = filtered.slice(start, start + pageSize);
+    const slice = filtered.slice(start, start + pageSize).map((entry) => this.sessionView(entry));
     const items = filter?.summarize
       ? slice.map((s) => ({
           ...s,
@@ -3958,7 +3778,10 @@ export class AdminStore {
       );
     }
     const limit = Math.max(1, Math.min(200, filter?.limit ?? 100));
-    const sliced = items.slice(-limit).reverse();
+    const sliced = items
+      .slice(-limit)
+      .reverse()
+      .map((entry) => this.sessionView(entry));
     if (!filter?.summarize) return sliced;
     return sliced.map((s) => ({
       ...s,
@@ -3971,7 +3794,8 @@ export class AdminStore {
   getSessionEntryById(id: string): SessionTranscriptEntry | null {
     if (!id || !/^trn_[A-Za-z0-9_-]+$/.test(id)) return null;
     for (let i = this.sessionRecordsCache.length - 1; i >= 0; i -= 1) {
-      if (this.sessionRecordsCache[i]!.id === id) return this.sessionRecordsCache[i]!;
+      if (this.sessionRecordsCache[i]!.id === id)
+        return this.sessionView(this.sessionRecordsCache[i]!);
     }
     // P1-R3-05: Bounded disk fallback across recent daily session logs when evicted from 16 MiB memory cache!
     if (!fs.existsSync(this.logsDir)) return null;
@@ -3988,7 +3812,7 @@ export class AdminStore {
         MAX_TAIL_READ_BYTES,
       );
       for (let i = items.length - 1; i >= 0; i -= 1) {
-        if (items[i]!.id === id) return items[i]!;
+        if (items[i]!.id === id) return this.sessionView(items[i]!);
       }
     }
     return null;
@@ -4045,7 +3869,11 @@ export class AdminStore {
       transform(chunk: Buffer, _enc, cb) {
         expanded += chunk.length;
         if (expanded > MAX_SYNC_UNCOMPRESSED_BYTES) {
-          cb(new Error("Invalid or oversized gzip snapshot payload (decompressed size limit exceeded)"));
+          cb(
+            new Error(
+              "Invalid or oversized gzip snapshot payload (decompressed size limit exceeded)",
+            ),
+          );
           return;
         }
         cb(); // discard decompressed bytes immediately!
@@ -4086,7 +3914,9 @@ export class AdminStore {
     maxGlobalBytes?: number;
   }): CloudSyncSnapshotMeta {
     if (!this.config.switches.enableCloudSync) {
-      throw new Error("CLOUD_SYNC_DISABLED: Remote cloud backup is disabled in Host Admin Settings");
+      throw new Error(
+        "CLOUD_SYNC_DISABLED: Remote cloud backup is disabled in Host Admin Settings",
+      );
     }
     if (input.sizeBytes <= 0 || input.sizeBytes > MAX_SYNC_SNAPSHOT_BYTES) {
       throw new Error("Snapshot size must be between 1 byte and 64 MiB");
@@ -4148,7 +3978,10 @@ export class AdminStore {
     // P0-06: Auto uploads ONLY prune older `kind === "auto"` snapshots and NEVER delete manual snapshots!
     const existing = this.listSyncSnapshots(input.keyId);
     if (snapKind === "auto") {
-      const keepAuto = Math.max(1, Math.min(30, input.keepAutoCount ?? input.maxSnapshotsPerKey ?? 10));
+      const keepAuto = Math.max(
+        1,
+        Math.min(30, input.keepAutoCount ?? input.maxSnapshotsPerKey ?? 10),
+      );
       const autoSnaps = existing.filter((s) => s.kind === "auto");
       for (const stale of autoSnaps.slice(keepAuto)) {
         this.deleteSyncSnapshot(stale.keyId, stale.snapshotId, "system", "127.0.0.1");
@@ -4233,7 +4066,9 @@ export class AdminStore {
     maxGlobalBytes?: number;
   }): CloudSyncSnapshotMeta {
     if (!this.config.switches.enableCloudSync) {
-      throw new Error("CLOUD_SYNC_DISABLED: Remote cloud backup is disabled in Host Admin Settings");
+      throw new Error(
+        "CLOUD_SYNC_DISABLED: Remote cloud backup is disabled in Host Admin Settings",
+      );
     }
     if (input.payloadGzip.length === 0 || input.payloadGzip.length > MAX_SYNC_SNAPSHOT_BYTES) {
       throw new Error("Snapshot size must be between 1 byte and 64 MiB");
@@ -4289,7 +4124,10 @@ export class AdminStore {
     // P0-06: Separate rolling retention for auto vs manual so auto backups NEVER delete manual snapshots!
     const existing = this.listSyncSnapshots(input.keyId);
     if (snapKind === "auto") {
-      const keepAuto = Math.max(1, Math.min(30, input.keepAutoCount ?? input.maxSnapshotsPerKey ?? 10));
+      const keepAuto = Math.max(
+        1,
+        Math.min(30, input.keepAutoCount ?? input.maxSnapshotsPerKey ?? 10),
+      );
       const autoSnaps = existing.filter((s) => s.kind === "auto");
       for (const stale of autoSnaps.slice(keepAuto)) {
         this.deleteSyncSnapshot(stale.keyId, stale.snapshotId, "system", "127.0.0.1");
@@ -4327,7 +4165,9 @@ export class AdminStore {
       for (const name of fs.readdirSync(dir)) {
         if (!name.endsWith(".json")) continue;
         try {
-          const parsed = JSON.parse(fs.readFileSync(path.join(dir, name), "utf8")) as CloudSyncSnapshotMeta;
+          const parsed = JSON.parse(
+            fs.readFileSync(path.join(dir, name), "utf8"),
+          ) as CloudSyncSnapshotMeta;
           if (!parsed?.snapshotId || !parsed?.sha256) continue;
           if (keyId && parsed.keyId !== keyId) continue;
           out.push(parsed);
@@ -4343,7 +4183,10 @@ export class AdminStore {
     });
   }
 
-  readSyncSnapshot(keyId: string, snapshotId: string): { meta: CloudSyncSnapshotMeta; payloadGzip: Buffer } | null {
+  readSyncSnapshot(
+    keyId: string,
+    snapshotId: string,
+  ): { meta: CloudSyncSnapshotMeta; payloadGzip: Buffer } | null {
     if (!/^snap_[A-Za-z0-9_-]+$/.test(snapshotId)) return null;
     const bucketDir = this.safeBucketDir(keyId);
     const metaPath = path.join(bucketDir, `${snapshotId}.json`);
@@ -4360,7 +4203,12 @@ export class AdminStore {
     return { meta, payloadGzip };
   }
 
-  deleteSyncSnapshot(keyId: string, snapshotId: string, actor = "admin", actorIp = "127.0.0.1"): boolean {
+  deleteSyncSnapshot(
+    keyId: string,
+    snapshotId: string,
+    actor = "admin",
+    actorIp = "127.0.0.1",
+  ): boolean {
     if (!/^snap_[A-Za-z0-9_-]+$/.test(snapshotId)) return false;
     const bucketDir = this.safeBucketDir(keyId);
     const metaPath = path.join(bucketDir, `${snapshotId}.json`);
@@ -4387,15 +4235,28 @@ export class AdminStore {
     }
     // P1-R3-05: Never report clean deletion when only one of (.json, .tar.gz) succeeded!
     if (failures.length > 0) {
-      throw new Error(`Partial snapshot deletion failure for ${snapshotId}: ${failures.join("; ")}`);
+      throw new Error(
+        `Partial snapshot deletion failure for ${snapshotId}: ${failures.join("; ")}`,
+      );
     }
     if (existed && actor !== "system") {
-      this.safeRecordAudit("session", "sync.snapshot_deleted", "warn", actor, actorIp, `Deleted cloud snapshot ${snapshotId}`);
+      this.safeRecordAudit(
+        "session",
+        "sync.snapshot_deleted",
+        "warn",
+        actor,
+        actorIp,
+        `Deleted cloud snapshot ${snapshotId}`,
+      );
     }
     return existed;
   }
 
-  listAuditLogs(filter?: { category?: string; severity?: string; limit?: number }): AuditLogEntry[] {
+  listAuditLogs(filter?: {
+    category?: string;
+    severity?: string;
+    limit?: number;
+  }): AuditLogEntry[] {
     let items = this.auditLogsCache;
     if (filter?.category) items = items.filter((a) => a.category === filter.category);
     if (filter?.severity) items = items.filter((a) => a.severity === filter.severity);
@@ -4428,7 +4289,8 @@ export class AdminStore {
       if (filter?.severity && a.severity !== filter.severity) continue;
       if (ipFilter && !a.clientIp.toLowerCase().includes(ipFilter)) continue;
       if (needle) {
-        const hay = `${a.category} ${a.action} ${a.severity} ${a.actor} ${a.clientIp} ${a.detail}`.toLowerCase();
+        const hay =
+          `${a.category} ${a.action} ${a.severity} ${a.actor} ${a.clientIp} ${a.detail}`.toLowerCase();
         if (!hay.includes(needle)) continue;
       }
       matched.push(a);
@@ -4504,7 +4366,10 @@ export class AdminStore {
       const a = this.auditLogsCache[i]!;
       const ms = Date.parse(a.ts);
       if (Number.isFinite(ms) && ms < cutoff) break;
-      if ((a.category === "auth" || a.category === "ip" || a.category === "quota") && (a.severity === "warn" || a.severity === "error")) {
+      if (
+        (a.category === "auth" || a.category === "ip" || a.category === "quota") &&
+        (a.severity === "warn" || a.severity === "error")
+      ) {
         securityEvents += 1;
       } else if (a.severity === "error") {
         infraErrors += 1;
@@ -4521,12 +4386,16 @@ export class AdminStore {
   clearRecords(
     scope: "usage" | "sessions" | "audit" | "all",
     actorIp = "127.0.0.1",
-  ): { removedFiles: number; failedFiles: number } {
+  ): { removedFiles: number; failedFiles: number; error?: "USAGE_SYNC_PENDING" } {
+    if ((scope === "usage" || scope === "all") && !this.flushPendingLedgerDeltas()) {
+      return { removedFiles: 0, failedFiles: 1, error: "USAGE_SYNC_PENDING" };
+    }
     const files = fs.existsSync(this.logsDir) ? fs.readdirSync(this.logsDir) : [];
     let removedFiles = 0;
     let failedFiles = 0;
     for (const f of files) {
-      const matchUsage = (scope === "usage" || scope === "all") && f.startsWith("usage-");
+      const matchUsage =
+        (scope === "usage" || scope === "all") && (f.startsWith("usage-") || f.startsWith("rpc-"));
       const matchSessions =
         (scope === "sessions" || scope === "all") &&
         (f === "sessions.jsonl" || f.startsWith("sessions-"));
@@ -4540,7 +4409,11 @@ export class AdminStore {
         }
       }
     }
-    if (scope === "usage" || scope === "all") this.usageRecordsCache = [];
+    if (scope === "usage" || scope === "all") {
+      this.usageRecordsCache = [];
+      this.usageDayCache.clear();
+      this.rpcDays.clear();
+    }
     if (scope === "sessions" || scope === "all") {
       this.sessionRecordsCache = [];
       this.sessionCacheBytes = 0;
@@ -4600,13 +4473,19 @@ export class AdminStore {
     },
     actorIp = "127.0.0.1",
   ): SharedSkillRecord {
-    const slug = String(input.slug ?? "").trim().toLowerCase();
+    const slug = String(input.slug ?? "")
+      .trim()
+      .toLowerCase();
     if (!AdminStore.SHARED_SLUG_RE.test(slug)) {
       throw new Error("Skill slug must match /^[a-z0-9][a-z0-9_-]{0,47}$/");
     }
-    const name = String(input.name ?? "").trim().slice(0, 80);
+    const name = String(input.name ?? "")
+      .trim()
+      .slice(0, 80);
     if (!name) throw new Error("Skill name is required");
-    const description = String(input.description ?? "").trim().slice(0, 300);
+    const description = String(input.description ?? "")
+      .trim()
+      .slice(0, 300);
     const content = String(input.content ?? "");
     if (!content.trim()) throw new Error("Skill SKILL.md content is required");
     if (Buffer.byteLength(content, "utf8") > 256 * 1024) {
@@ -4635,7 +4514,8 @@ export class AdminStore {
             name,
             description,
             content,
-            enabled: input.enabled !== undefined ? Boolean(input.enabled) : list[existingIdx]!.enabled,
+            enabled:
+              input.enabled !== undefined ? Boolean(input.enabled) : list[existingIdx]!.enabled,
             engines,
             updatedAt: now,
           }
@@ -4738,11 +4618,15 @@ export class AdminStore {
     },
     actorIp = "127.0.0.1",
   ): PublicSharedMcpView {
-    const slug = String(input.slug ?? "").trim().toLowerCase();
+    const slug = String(input.slug ?? "")
+      .trim()
+      .toLowerCase();
     if (!AdminStore.SHARED_MCP_SLUG_RE.test(slug)) {
       throw new Error("Shared MCP slug must match /^[a-z0-9][a-z0-9_-]{0,31}$/");
     }
-    const name = String(input.name ?? "").trim().slice(0, 80);
+    const name = String(input.name ?? "")
+      .trim()
+      .slice(0, 80);
     if (!name) throw new Error("Shared MCP name is required");
     const rawUrl = String(input.url ?? "").trim();
     let parsedUrl: URL;
@@ -4834,7 +4718,8 @@ export class AdminStore {
             name,
             url: parsedUrl.toString(),
             headers: nextHeaders,
-            enabled: input.enabled !== undefined ? Boolean(input.enabled) : list[existingIdx]!.enabled,
+            enabled:
+              input.enabled !== undefined ? Boolean(input.enabled) : list[existingIdx]!.enabled,
             engines,
             updatedAt: now,
           }
@@ -4948,7 +4833,8 @@ export class AdminStore {
           try {
             const u = new URL(m.url);
             const h = u.hostname.toLowerCase();
-            const isLoopback = h === "127.0.0.1" || h === "localhost" || h === "::1" || h === "[::1]";
+            const isLoopback =
+              h === "127.0.0.1" || h === "localhost" || h === "::1" || h === "[::1]";
             const port = Number(u.port || (u.protocol === "https:" ? 443 : 80));
             if (isLoopback && port === forbiddenCallbackPort) return false;
           } catch {

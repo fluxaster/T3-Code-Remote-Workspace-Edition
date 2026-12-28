@@ -1,10 +1,12 @@
 import { useEffect, useRef, useState, useSyncExternalStore } from "react";
 import * as Option from "effect/Option";
 import * as Speech from "expo-speech";
-import { plural, part, T, useGT } from "gt-react-native";
+import { plural, part, T, useGT, useLocale } from "gt-react-native";
+import { readAloudEnvironmentLabel } from "@t3tools/shared/speechCopy";
 import { ScrollView, TextInput, View } from "react-native";
 import {
   AuthSettingsWriteScope,
+  doubaoBindingId,
   CLOUD_SPEECH_PROVIDER_NAMES,
   CloudSpeechSynthesisProvider,
   READ_ALOUD_LABELS,
@@ -25,6 +27,7 @@ import {
   removeSpeechSynthesisModel,
   setCloudSpeechKey,
   speechModelDownloadErrorDetail,
+  selectDoubaoSpeech,
 } from "@t3tools/client-runtime/voice-input";
 import { useFormattingLocale } from "../../i18n/formattingLocale";
 import { saveMobilePreferences } from "../../state/preferences";
@@ -44,10 +47,12 @@ import { CatalogPicker } from "./CatalogPicker";
 import { runSpeech } from "../voice-input/voiceDestination";
 import { readAloudController } from "../read-aloud/playback";
 import { useReadAloudSettings } from "../read-aloud/useReadAloudSettings";
+import { DoubaoNarrationSection } from "./DoubaoNarration";
 
 export function ReadAloudSection() {
   const gt = useGT();
   const speedFormat = new Intl.NumberFormat(useFormattingLocale());
+  const locale = useLocale();
   const savePreferences = useAtomCommand(saveMobilePreferences);
   const settings = useReadAloudSettings();
   const prepared = Option.getOrNull(usePreparedConnection(settings.environmentId));
@@ -240,14 +245,25 @@ export function ReadAloudSection() {
   // Only the preview's failure belongs here; a reply's shows where it was read.
   const previewError = state.id === "preview" ? state.error : undefined;
   const chooseCloud = (provider: CloudSpeechSynthesisProvider, environmentId: EnvironmentId) => {
-    const label = environments.find((entry) => entry.environmentId === environmentId)?.label;
+    const environment = environments.find((entry) => entry.environmentId === environmentId);
+    const label = environment?.label;
+    const endpoints = environment?.serverConfig?.settings.doubaoSpeech;
+    const name = provider === "doubao" ? gt`Doubao Speech` : READ_ALOUD_LABELS[provider];
     setSheet(null);
     if (settings.provider === provider && settings.environmentId === environmentId) return;
     Dialog.confirm({
-      title: gt`Read replies aloud with ${{ name: READ_ALOUD_LABELS[provider] }}?`,
-      message: gt`Replies you play are sent to ${{ company: CLOUD_SPEECH_PROVIDER_NAMES[provider] }} through ${{ environment: label ?? gt`this environment` }}, which bills its API key. The key is shared with dictation.`,
-      confirmText: gt`Use ${{ provider: READ_ALOUD_LABELS[provider] }}`,
-      onConfirm: () => change({ provider, environmentId, model: "", voice: "" }),
+      title: gt`Read replies aloud with ${{ name }}?`,
+      message: gt`Replies you play are sent to ${{ company: provider === "doubao" ? name : CLOUD_SPEECH_PROVIDER_NAMES[provider] }} through ${{ environment: readAloudEnvironmentLabel(label ?? gt`this environment`, locale) }}, which bills its API key. The key is shared with dictation.`,
+      confirmText: gt`Use ${{ provider: name }}`,
+      onConfirm: () =>
+        change(
+          provider === "doubao"
+            ? {
+                ...selectDoubaoSpeech(settings, endpoints && doubaoBindingId(endpoints)),
+                environmentId,
+              }
+            : { provider, environmentId, model: "", voice: "" },
+        ),
     });
   };
   const removeKey = () => {
@@ -282,7 +298,7 @@ export function ReadAloudSection() {
                 ? gt({ context: "read aloud disabled" })`Off`
                 : settings.provider === "system"
                   ? gt`System voices`
-                  : gt`${{ provider: READ_ALOUD_LABELS[settings.provider] }} via ${{ environment: providerEnvironment?.label ?? gt`unavailable environment` }}`
+                  : gt`${{ provider: settings.provider === "doubao" ? gt`Doubao Speech` : READ_ALOUD_LABELS[settings.provider] }} via ${{ environment: providerEnvironment?.label ?? gt`unavailable environment` }}`
           }
           onPress={() => {
             setSheet("source");
@@ -330,14 +346,18 @@ export function ReadAloudSection() {
               label={
                 state.id === "preview" && state.status !== "error"
                   ? gt`Stop preview`
-                  : gt`Play preview`
+                  : settings.provider === "doubao"
+                    ? gt`Preview voice`
+                    : gt`Play preview`
               }
               onPress={() =>
                 state.id === "preview" && state.status !== "error"
                   ? readAloudController.stop()
                   : void readAloudController.start(
                       "preview",
-                      gt`This is T3 Code. Your agent’s response is ready to read aloud.`,
+                      settings.provider === "doubao"
+                        ? gt`This is a short preview of your selected voice.`
+                        : gt`This is T3 Code. Your agent’s response is ready to read aloud.`,
                       settings,
                     )
               }
@@ -345,6 +365,14 @@ export function ReadAloudSection() {
           </>
         )}
       </ListSection>
+      {settings.provider === "doubao" && (
+        <DoubaoNarrationSection
+          key={catalogKey + model}
+          settings={settings}
+          voices={selectedModel?.voices ?? []}
+          change={change}
+        />
+      )}
       {install && prepared && selectedModel && (
         <ListSection
           title={gt`Local model`}
@@ -426,7 +454,7 @@ export function ReadAloudSection() {
       )}
       {cloud && prepared && canManage && (
         <ListSection
-          title={gt`Speech API key`}
+          title={keyProvider === "doubao" ? gt`Doubao API Key` : gt`Speech API key`}
           footer={
             keySaved
               ? gt`Leave this empty to keep using the key already saved for dictation.`
@@ -441,7 +469,9 @@ export function ReadAloudSection() {
               />
             )}
             <TextInput
-              accessibilityLabel={gt`Read-aloud API key`}
+              accessibilityLabel={
+                keyProvider === "doubao" ? gt`Doubao API Key` : gt`Read-aloud API key`
+              }
               secureTextEntry
               autoCapitalize="none"
               autoCorrect={false}
@@ -568,7 +598,9 @@ export function ReadAloudSection() {
                     {CloudSpeechSynthesisProvider.literals.map((provider) => (
                       <ListChoiceRow
                         key={provider}
-                        label={READ_ALOUD_LABELS[provider]}
+                        label={
+                          provider === "doubao" ? gt`Doubao Speech` : READ_ALOUD_LABELS[provider]
+                        }
                         selected={
                           settings.provider === provider &&
                           settings.environmentId === environment.environmentId

@@ -1,4 +1,4 @@
-import { PcmResampler } from "./pcmResampler";
+import { PcmResampler } from "@t3tools/client-runtime/voice-input/pcm-resampler";
 
 declare const sampleRate: number;
 declare class AudioWorkletProcessor {

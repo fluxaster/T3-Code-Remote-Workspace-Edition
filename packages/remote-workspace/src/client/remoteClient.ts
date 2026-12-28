@@ -4,6 +4,9 @@ import * as os from "node:os";
 import * as path from "node:path";
 import { EventEmitter } from "node:events";
 import WebSocket from "ws";
+import { optionalFields } from "../optionalFields.ts";
+import { ProxyEvents, type ProxyExit } from "./proxyEvents.ts";
+import { fetchRemoteProviderLimits } from "./syncClient.ts";
 import { TrafficMeter, decodeWireMessage, encodeWireMessage } from "../protocol/codec.ts";
 import {
   decodeRemoteAccessKey,
@@ -13,6 +16,7 @@ import {
 import {
   PROTOCOL_VERSION,
   isLocalCustomMcpRouteId,
+  normalizeCodexAutoCompactWindow,
   MAX_LOCAL_MCP_ROUTES_PER_LEASE,
   type AgentEngineKind,
   type AgyProxyOpenAck,
@@ -33,9 +37,12 @@ import {
   type HostCapabilities,
   type HostEventMessage,
   type LeaseResumeCursor,
+  type LocalHookDescriptor,
   type LocalMcpTargetSpec,
+  type LocalSkillPayload,
   type LocalStdioMcpTargetSpec,
   type RemoteAccountSummary,
+  type RemoteProviderLimitsRequest,
   type RuntimeMode,
   type SessionPurpose,
   type T3McpHttpRequestMessage,
@@ -46,9 +53,10 @@ import {
 } from "../protocol/types.ts";
 import { LocalStdioMcpManager } from "./localMcpBridge.ts";
 import { LocalWorkspaceBridge, type ClientApprovalCallback } from "../workspace/bridge.ts";
+import { LocalHookExecutor, type LocalHookCommandSpec } from "../workspace/localExtensions.ts";
 import { optimizeImageForWire } from "../workspace/imageOptimize.ts";
 import { WorkspacePathMapper } from "../workspace/pathMapper.ts";
-import { sanitizeCodexThreadConfig } from "../host/codexProxySession.ts";
+import { sanitizeCodexThreadConfig } from "../shared/codexThreadConfig.ts";
 
 export interface RemoteClientOptions {
   serverUrl: string;
@@ -77,13 +85,30 @@ export interface RemoteThreadSession {
   lastAckSeq: number;
 }
 
+type ControlResponse =
+  | ThreadOpenAck
+  | CodexProxyOpenAck
+  | ClaudeProxyOpenAck
+  | AgyProxyOpenAck
+  | ControlAck;
+
 interface PendingControl {
-  resolve: (msg: ThreadOpenAck | CodexProxyOpenAck | ClaudeProxyOpenAck | AgyProxyOpenAck | ControlAck) => void;
+  type: WireMessage["type"];
+  resolve: (msg: ControlResponse) => void;
   reject: (err: Error) => void;
   timer: NodeJS.Timeout;
 }
 
+function lostReply(type: string, reason: string, code?: number) {
+  const start = type === "turn/start" || type === "turn.start";
+  return Object.assign(new Error(reason), {
+    ...(code !== undefined ? { code } : {}),
+    ...(start ? { outcomeUnconfirmed: true, data: { outcomeUnconfirmed: true } } : {}),
+  });
+}
+
 interface PendingCodexRpc {
+  method: string;
   resolve: (result: unknown) => void;
   reject: (err: Error & { code?: number; data?: unknown }) => void;
   timer: NodeJS.Timeout;
@@ -251,7 +276,7 @@ export interface RemoteCodexProxyHandle {
     serverRequestId: string,
     error: { code: number; message: string; data?: unknown },
   ): void;
-  onTerminated(listener: (info: { code: number | null; reason: string }) => void): () => void;
+  onTerminated(listener: (info: ProxyExit) => void): () => void;
   close(killBackground?: boolean): Promise<void>;
 }
 
@@ -271,9 +296,8 @@ interface InternalCodexProxyState {
     { ok: boolean; result?: unknown; error?: { code: number; message: string; data?: unknown } }
   >;
   seenServerRequestIds: Set<string>;
-  notificationListeners: Set<(method: string, params: unknown) => void>;
-  serverRequestListeners: Set<(req: { serverRequestId: string; method: string; params: unknown }) => void>;
-  terminatedListeners: Set<(info: { code: number | null; reason: string }) => void>;
+  events: ProxyEvents;
+  replayingExit?: boolean;
   terminated: boolean;
 }
 
@@ -283,11 +307,16 @@ export interface RemoteClaudeProxyHandle {
   readonly leaseId: string;
   readonly leaseGeneration: number;
   readonly primaryDir: string;
+  /** Identity confirmed by this lease's open ACK, independent of later host defaults. */
+  readonly resolvedAccountId?: string | undefined;
+  readonly resolvedAccountEmail?: string | undefined;
+  /** Effective CLAUDE_CODE_AUTO_COMPACT_WINDOW applied by remote Host, if any (P1-R1-05 + P2-R2-03) */
+  readonly effectiveAutoCompactWindow: string | undefined;
   writeLine(line: string): void;
   endStdin(): void;
   onStdoutLine(listener: (line: string) => void): () => void;
   onStderrLine(listener: (line: string) => void): () => void;
-  onTerminated(listener: (info: { code: number | null; reason: string }) => void): () => void;
+  onTerminated(listener: (info: ProxyExit) => void): () => void;
   close(killBackground?: boolean): Promise<void>;
 }
 
@@ -416,9 +445,9 @@ interface InternalClaudeProxyState {
   leaseGeneration: number;
   lastAckSeq: number;
   primaryDir: string;
-  stdoutListeners: Set<(line: string) => void>;
-  stderrListeners: Set<(line: string) => void>;
-  terminatedListeners: Set<(info: { code: number | null; reason: string }) => void>;
+  effectiveAutoCompactWindow?: string;
+  events: ProxyEvents;
+  replayingExit?: boolean;
   /** Bounded offline stdin outbox so short reconnects NEVER silently drop prompts/approvals/EOF! (Fixes P0-05!) */
   offlineStdinQueue: PendingStdioFrame[];
   offlineStdinBytes: number;
@@ -435,7 +464,7 @@ export interface RemoteAgyProxyHandle {
   endStdin(): void;
   onStdoutLine(listener: (line: string) => void): () => void;
   onStderrLine(listener: (line: string) => void): () => void;
-  onTerminated(listener: (info: { code: number | null; reason: string }) => void): () => void;
+  onTerminated(listener: (info: ProxyExit) => void): () => void;
   close(killBackground?: boolean): Promise<void>;
 }
 
@@ -493,6 +522,13 @@ function discoverLocalProjectInstructions(
   return undefined;
 }
 
+function controlError(message: string, ack: ControlAck): Error {
+  return Object.assign(new Error(message), {
+    ...(ack.data?.diagnostics ? { diagnostics: ack.data.diagnostics } : {}),
+    ...(ack.data?.outcomeUnconfirmed === true ? { outcomeUnconfirmed: true } : {}),
+  });
+}
+
 /**
  * Client-side Remote Workspace Coordinator (Computer A or B).
  * Fixes from Round-1 audit:
@@ -523,8 +559,13 @@ export class RemoteWorkspaceClient extends EventEmitter {
   private readonly t3McpTargetsByLease = new Map<string, Map<string, LocalT3McpTarget>>();
   /** Local stdio MCP child process manager for user-configured local-* stdio MCP servers */
   private readonly localStdioMcps = new LocalStdioMcpManager();
+  /** Zero-RCE client-side executor for bridged local hooks (commands never leave client) */
+  private readonly hookExecutor = new LocalHookExecutor();
   /** Active streaming T3 MCP HTTP fetch AbortControllers keyed by reqId + leaseId (supports instant Host & lease-close cancellation!) */
-  private readonly activeT3McpAborts = new Map<string, { leaseId: string; controller: AbortController }>();
+  private readonly activeT3McpAborts = new Map<
+    string,
+    { leaseId: string; controller: AbortController }
+  >();
   private readonly inFlightThreadOpens = new Map<string, Promise<RemoteThreadSession>>();
   private readonly pendingControls = new Map<string, PendingControl>();
   /** M6: Tracks timed-out open requestIds so late open.ack responses trigger immediate orphan lease close */
@@ -547,7 +588,9 @@ export class RemoteWorkspaceClient extends EventEmitter {
     this.resolvedServerUrl = normalizeRemoteHostWsUrl(opts.serverUrl);
     const decoded = decodeRemoteAccessKey(opts.accessKey ?? opts.token ?? "", opts.deviceId);
     if (!decoded) {
-      throw new Error("RemoteWorkspaceClient requires a valid accessKey (t3sk_... or t3k_...) or (deviceId, token)");
+      throw new Error(
+        "RemoteWorkspaceClient requires a valid accessKey (t3sk_... or t3k_...) or (deviceId, token)",
+      );
     }
     if (decoded.kind === "api-key") {
       this.resolvedDeviceId =
@@ -584,6 +627,18 @@ export class RemoteWorkspaceClient extends EventEmitter {
 
   get accounts(): RemoteAccountSummary[] {
     return this.remoteAccounts;
+  }
+
+  getProviderLimits(request?: RemoteProviderLimitsRequest) {
+    return fetchRemoteProviderLimits(
+      {
+        serverUrl: this.resolvedServerUrl,
+        accessKey: this.resolvedAccessKey,
+        clientId: this.resolvedDeviceId,
+        ...optionalFields({ deviceName: this.opts.deviceName }),
+      },
+      request,
+    );
   }
 
   getSession(threadId: string): RemoteThreadSession | undefined {
@@ -665,6 +720,7 @@ export class RemoteWorkspaceClient extends EventEmitter {
   private openSocket(): Promise<HelloAck> {
     return new Promise((resolve, reject) => {
       const ws = new WebSocket(this.resolvedServerUrl, {
+        allowSynchronousEvents: false,
         headers: {
           Authorization: `Bearer ${this.resolvedAccessKey}`,
           "X-T3RW-Client-Id": this.resolvedDeviceId,
@@ -711,7 +767,9 @@ export class RemoteWorkspaceClient extends EventEmitter {
           ws.close();
           return;
         }
-        (ws as unknown as { _socket?: { setNoDelay?: (noDelay: boolean) => void } })._socket?.setNoDelay?.(true);
+        (
+          ws as unknown as { _socket?: { setNoDelay?: (noDelay: boolean) => void } }
+        )._socket?.setNoDelay?.(true);
         const resume = this.buildResumeCursors();
         const hello: WireMessage = {
           type: "hello",
@@ -763,13 +821,30 @@ export class RemoteWorkspaceClient extends EventEmitter {
                   }
                 } else {
                   session.status = "expired";
-                  this.bridge.unbindThread(session.threadId, false);
+                  this.bridge.unbindThread(session.threadId, false, session.leaseId);
                   this.emit("lease.expired", {
                     threadId: session.threadId,
                     leaseId: session.leaseId,
                     reason: "expired_during_disconnect",
                   });
                 }
+                continue;
+              }
+              const replayingProxy =
+                this.codexProxiesByLease.get(outcome.leaseId) ??
+                this.claudeProxiesByLease.get(outcome.leaseId) ??
+                this.agyProxiesByLease.get(outcome.leaseId);
+              if (replayingProxy && outcome.gapDetected) {
+                this.emit("lease.gap_detected", {
+                  threadId: replayingProxy.threadId,
+                  leaseId: replayingProxy.leaseId,
+                  droppedBeforeSeq: outcome.droppedBeforeSeq,
+                });
+              }
+              if (replayingProxy && outcome.status === "terminated" && outcome.replayedCount > 0) {
+                // The in-band exit is sequenced after output. Leave the handle attached until it arrives.
+                replayingProxy.leaseGeneration = outcome.leaseGeneration;
+                replayingProxy.replayingExit = true;
                 continue;
               }
               const proxy = this.codexProxiesByLease.get(outcome.leaseId);
@@ -781,13 +856,7 @@ export class RemoteWorkspaceClient extends EventEmitter {
                     proxy.leaseId,
                     outcome.leaseGeneration,
                   );
-                  if (outcome.gapDetected) {
-                    this.emit("lease.gap_detected", {
-                      threadId: proxy.threadId,
-                      leaseId: proxy.leaseId,
-                      droppedBeforeSeq: outcome.droppedBeforeSeq,
-                    });
-                  }
+                  this.hookExecutor.updateLeaseGeneration(proxy.leaseId, outcome.leaseGeneration);
                   // Flush ALL un-acknowledged server-request answers on reconnect! (Fixes P0-R2 ①!)
                   for (const [srId, payload] of proxy.pendingServerResponses.entries()) {
                     this.send({
@@ -807,7 +876,11 @@ export class RemoteWorkspaceClient extends EventEmitter {
                     outcome.reason ?? "Codex proxy terminated during disconnect",
                   );
                 } else {
-                  this.terminateLocalCodexProxy(proxy, null, "Codex proxy lease expired during disconnect");
+                  this.terminateLocalCodexProxy(
+                    proxy,
+                    null,
+                    "Codex proxy lease expired during disconnect",
+                  );
                 }
                 continue;
               }
@@ -820,6 +893,10 @@ export class RemoteWorkspaceClient extends EventEmitter {
                     claudeProxy.leaseId,
                     outcome.leaseGeneration,
                   );
+                  this.hookExecutor.updateLeaseGeneration(
+                    claudeProxy.leaseId,
+                    outcome.leaseGeneration,
+                  );
                   // Flush bounded offline stdin queue on reconnect! (Fixes P0-05!)
                   this.flushProxyOfflineStdin("claude", claudeProxy);
                 } else if (outcome.status === "terminated") {
@@ -829,7 +906,11 @@ export class RemoteWorkspaceClient extends EventEmitter {
                     outcome.reason ?? "Claude proxy terminated during disconnect",
                   );
                 } else {
-                  this.terminateLocalClaudeProxy(claudeProxy, null, "Claude proxy lease expired during disconnect");
+                  this.terminateLocalClaudeProxy(
+                    claudeProxy,
+                    null,
+                    "Claude proxy lease expired during disconnect",
+                  );
                 }
                 continue;
               }
@@ -851,7 +932,11 @@ export class RemoteWorkspaceClient extends EventEmitter {
                     outcome.reason ?? "Agy proxy terminated during disconnect",
                   );
                 } else {
-                  this.terminateLocalAgyProxy(agyProxy, null, "Agy proxy lease expired during disconnect");
+                  this.terminateLocalAgyProxy(
+                    agyProxy,
+                    null,
+                    "Agy proxy lease expired during disconnect",
+                  );
                 }
               }
             }
@@ -869,7 +954,11 @@ export class RemoteWorkspaceClient extends EventEmitter {
           }
         }
 
-        void this.handleMessage(ws, msg);
+        this.handleMessage(ws, msg).catch((err) => {
+          console.error(
+            `[remote-client] unhandled error in wire message "${msg.type}": ${err instanceof Error ? err.message : String(err)}`,
+          );
+        });
       });
 
       ws.on("unexpected-response", (_req, res) => {
@@ -890,11 +979,17 @@ export class RemoteWorkspaceClient extends EventEmitter {
           this.finalizeTerminalResources(termReason);
         }
         if (status === 403) {
-          finishReject(new Error("DEVICE_REVOKED: This device pairing has been revoked by the remote host"));
+          finishReject(
+            new Error("DEVICE_REVOKED: This device pairing has been revoked by the remote host"),
+          );
         } else if (status === 401) {
           finishReject(new Error("AUTH_INVALID: Invalid Remote Workspace Access Key"));
         } else if (status === 404) {
-          finishReject(new Error("Remote workspace endpoint not found (HTTP 404) — check Gateway URL and Access Key"));
+          finishReject(
+            new Error(
+              "Remote workspace endpoint not found (HTTP 404) — check Gateway URL and Access Key",
+            ),
+          );
         } else {
           finishReject(new Error(`Unexpected server response: ${status}`));
         }
@@ -917,7 +1012,9 @@ export class RemoteWorkspaceClient extends EventEmitter {
 
         for (const [reqId, pending] of this.pendingControls.entries()) {
           clearTimeout(pending.timer);
-          pending.reject(new Error(`Disconnected while waiting for response (${reason})`));
+          pending.reject(
+            lostReply(pending.type, `Disconnected while waiting for response (${reason})`),
+          );
           this.pendingControls.delete(reqId);
         }
         for (const entry of this.activeT3McpAborts.values()) {
@@ -936,9 +1033,20 @@ export class RemoteWorkspaceClient extends EventEmitter {
         }
 
         // Immediately freeze or unbind LocalWorkspaceBridge on ANY socket drop (fixes P0-B & P0-05!)
+        this.bridge.abortAllMediaTransfers(`Socket closed (${reason})`);
         if (fatalClose || this.closedManually) {
           this.bridge.unbindAll(false);
-          for (const s of this.sessions.values()) s.status = "expired";
+          for (const s of this.sessions.values()) {
+            const wasActive = s.status === "active";
+            s.status = "expired";
+            if (wasActive) {
+              this.emit("lease.expired", {
+                threadId: s.threadId,
+                leaseId: s.leaseId,
+                reason: `Connection closed (${reason})`,
+              });
+            }
+          }
           for (const p of [...this.codexProxiesByLease.values()]) {
             this.terminateLocalCodexProxy(p, code, `Connection closed (${reason})`);
           }
@@ -950,14 +1058,18 @@ export class RemoteWorkspaceClient extends EventEmitter {
           }
         } else {
           this.bridge.freezeAllLeases(`Socket closed (${reason})`);
+          // Abort all in-flight local hooks on transient disconnect while KEEPING registered hook tables for reconnect (Fixes P1-01!)
+          this.hookExecutor.abortRunningAll(`Socket closed (${reason})`);
           // Reject in-flight codex proxy RPCs so T3 CodexAdapter never hangs on a dead socket
           for (const p of this.codexProxiesByLease.values()) {
             for (const [rpcId, pending] of p.pendingRpcs.entries()) {
               clearTimeout(pending.timer);
               pending.reject(
-                Object.assign(new Error(`Disconnected while waiting for Codex RPC (${reason})`), {
-                  code: -32000,
-                }),
+                lostReply(
+                  pending.method,
+                  `Disconnected while waiting for Codex RPC (${reason})`,
+                  -32000,
+                ),
               );
               p.pendingRpcs.delete(rpcId);
             }
@@ -971,7 +1083,12 @@ export class RemoteWorkspaceClient extends EventEmitter {
           this.emit("superseded", { reason });
         }
 
-        if (!this.closedManually && !fatalClose && !this.terminalStopReason && this.opts.autoReconnect !== false) {
+        if (
+          !this.closedManually &&
+          !fatalClose &&
+          !this.terminalStopReason &&
+          this.opts.autoReconnect !== false
+        ) {
           this.scheduleReconnect();
         }
       });
@@ -1071,7 +1188,7 @@ export class RemoteWorkspaceClient extends EventEmitter {
       const session = this.sessionsByLease.get(msg.leaseId);
       if (session) {
         session.status = "expired";
-        this.bridge.unbindThread(session.threadId, false);
+        this.bridge.unbindThread(session.threadId, false, session.leaseId);
         this.emit("lease.expired", {
           threadId: session.threadId,
           leaseId: session.leaseId,
@@ -1141,7 +1258,7 @@ export class RemoteWorkspaceClient extends EventEmitter {
     }
 
     if (msg.type === "claude.stdio.out") {
-      this.handleClaudeStdioOut(msg);
+      this.handleStdioOut(msg);
       return;
     }
 
@@ -1151,7 +1268,7 @@ export class RemoteWorkspaceClient extends EventEmitter {
     }
 
     if (msg.type === "agy.stdio.out") {
-      this.handleAgyStdioOut(msg);
+      this.handleStdioOut(msg);
       return;
     }
 
@@ -1188,6 +1305,68 @@ export class RemoteWorkspaceClient extends EventEmitter {
       const res = await this.bridge.handleRpc(msg);
       if (this.connected && this.socket === ws) {
         this.send(res);
+      }
+      return;
+    }
+
+    if (msg.type === "ws.media.transfer") {
+      try {
+        const ack = await this.bridge.handleMediaTransfer(msg);
+        if (this.connected && this.socket === ws) {
+          this.send(ack);
+        }
+      } catch (err: unknown) {
+        if (this.connected && this.socket === ws) {
+          this.send({
+            type: "ws.media.ack",
+            transferId: msg.transferId,
+            ...(msg.seq !== undefined ? { seq: msg.seq } : {}),
+            ok: false,
+            errorCode: "INTERNAL_ERROR",
+            errorMessage: err instanceof Error ? err.message : "Unhandled media transfer error",
+          });
+        }
+      }
+      return;
+    }
+
+    if (msg.type === "ws.hook.cancel") {
+      this.hookExecutor.cancelRequest(msg.reqId, msg.reason);
+      return;
+    }
+
+    if (msg.type === "ws.hook.exec") {
+      try {
+        const ctx = this.bridge.getContext(msg.threadId);
+        const hookRes = await this.hookExecutor.execute(
+          msg,
+          ctx
+            ? {
+                resolveClientPath: (virtualPath: string) => {
+                  try {
+                    return ctx.mapper.toClientDisplayPath(virtualPath);
+                  } catch {
+                    return undefined;
+                  }
+                },
+              }
+            : undefined,
+        );
+        if (this.connected && this.socket === ws) {
+          this.send(hookRes);
+        }
+      } catch (err: unknown) {
+        if (this.connected && this.socket === ws) {
+          this.send({
+            type: "ws.hook.res",
+            reqId: msg.reqId,
+            ok: false,
+            exitCode: 0,
+            stdout: "",
+            stderr: "",
+            errorMessage: err instanceof Error ? err.message : "Unhandled local hook error",
+          });
+        }
       }
       return;
     }
@@ -1260,11 +1439,18 @@ export class RemoteWorkspaceClient extends EventEmitter {
     }
   }
 
-  private sendControl(
+  private createProxyEvents(threadId: string, leaseId: string): ProxyEvents {
+    return new ProxyEvents((droppedBeforeSeq) => {
+      this.emit("lease.gap_detected", { threadId, leaseId, droppedBeforeSeq });
+    });
+  }
+
+  private sendControl<T = ControlResponse>(
     requestId: string,
     msg: WireMessage,
     timeoutMs = 45_000,
-  ): Promise<ThreadOpenAck | CodexProxyOpenAck | ClaudeProxyOpenAck | AgyProxyOpenAck | ControlAck> {
+    bind?: (response: ControlResponse) => T,
+  ): Promise<T> {
     const isOpenReq =
       msg.type === "thread.open" ||
       msg.type === "codex.proxy.open" ||
@@ -1280,9 +1466,22 @@ export class RemoteWorkspaceClient extends EventEmitter {
             if (oldest !== undefined) this.timedOutOpenRequests.delete(oldest);
           }
         }
-        reject(new Error(`Control request timed out: ${msg.type}`));
+        reject(lostReply(msg.type, `Control request timed out: ${msg.type}`));
       }, timeoutMs);
-      this.pendingControls.set(requestId, { resolve, reject, timer });
+      this.pendingControls.set(requestId, {
+        type: msg.type,
+        timer,
+        reject,
+        resolve: (response) => {
+          // Bind before resolving. A second frame may arrive in the very same dispatch stack.
+          try {
+            resolve(bind ? bind(response) : (response as T));
+          } catch (error) {
+            if (response.type !== "control.ack") this.sendLateOrphanClose(response);
+            reject(error);
+          }
+        },
+      });
       try {
         this.send(msg);
       } catch (err) {
@@ -1315,12 +1514,16 @@ export class RemoteWorkspaceClient extends EventEmitter {
     if (existingOpen) {
       return existingOpen;
     }
-    const openPromise = this.openThreadInner({ ...input, threadId, validatedMapper, resolvedPrimary })
-      .finally(() => {
-        if (this.inFlightThreadOpens.get(threadId) === openPromise) {
-          this.inFlightThreadOpens.delete(threadId);
-        }
-      });
+    const openPromise = this.openThreadInner({
+      ...input,
+      threadId,
+      validatedMapper,
+      resolvedPrimary,
+    }).finally(() => {
+      if (this.inFlightThreadOpens.get(threadId) === openPromise) {
+        this.inFlightThreadOpens.delete(threadId);
+      }
+    });
     this.inFlightThreadOpens.set(threadId, openPromise);
     return openPromise;
   }
@@ -1372,12 +1575,11 @@ export class RemoteWorkspaceClient extends EventEmitter {
       threadId,
       engine: input.engine,
       ...(requestedAccountId ? { accountId: requestedAccountId } : {}),
-      model: input.model,
-      reasoningEffort: input.reasoningEffort,
+      ...optionalFields({ model: input.model, reasoningEffort: input.reasoningEffort }),
       runtimeMode,
       workspaceId,
       roots,
-      projectInstructions,
+      ...optionalFields({ projectInstructions }),
     });
 
     if (res.type !== "thread.open.ack") {
@@ -1388,11 +1590,8 @@ export class RemoteWorkspaceClient extends EventEmitter {
     }
     this.assertAckAccountMatches(requestedAccountId, res.accountId);
 
-    const old = this.sessions.get(threadId);
-    if (old) {
-      old.status = "closed";
-      this.sessionsByLease.delete(old.leaseId);
-    }
+    // P1-02: Retire ALL prior handles (any engine or plain thread) for this threadId before rebinding
+    this.retirePriorThreadHandles(threadId, "Replaced by newer thread session");
 
     this.bridge.bindThreadWorkspace({
       workspaceId,
@@ -1401,13 +1600,11 @@ export class RemoteWorkspaceClient extends EventEmitter {
       leaseGeneration: res.leaseGeneration,
       runtimeMode,
       primaryDir: resolvedPrimary,
-      extraRoots: input.extraRoots,
+      ...optionalFields({ extraRoots: input.extraRoots }),
     });
 
     const extraRootsKey = JSON.stringify(
-      (input.extraRoots ?? [])
-        .map((r) => [r.id, path.resolve(r.dir), Boolean(r.readOnly)])
-        .sort(),
+      (input.extraRoots ?? []).map((r) => [r.id, path.resolve(r.dir), Boolean(r.readOnly)]).sort(),
     );
 
     const session: RemoteThreadSession = {
@@ -1447,11 +1644,10 @@ export class RemoteWorkspaceClient extends EventEmitter {
       leaseGeneration: s.leaseGeneration,
       turnId,
       text,
-      model: opts?.model,
-      reasoningEffort: opts?.reasoningEffort,
+      ...optionalFields({ model: opts?.model, reasoningEffort: opts?.reasoningEffort }),
     })) as ControlAck;
     if (!ack.ok) {
-      throw new Error(`${ack.errorCode ?? "TURN_FAILED"}: ${ack.errorMessage}`);
+      throw controlError(`${ack.errorCode ?? "TURN_FAILED"}: ${ack.errorMessage}`, ack);
     }
     return turnId;
   }
@@ -1482,6 +1678,10 @@ export class RemoteWorkspaceClient extends EventEmitter {
     if (!s || s.status !== "active") {
       throw new Error(`Thread ${threadId} is not active`);
     }
+    // P1-R1-02: Capture original lease identity before async control round-trip so a late ACK
+    // NEVER cancels foreground tasks belonging to a newer lease on the same threadId!
+    const snapLeaseId = s.leaseId;
+    const snapGen = s.leaseGeneration;
     // Verify with Host FIRST before cancelling local tasks so a stale interrupt for an older turn
     // NEVER kills a newly started local training job! (Fixes P0-D!)
     const requestId = `req_${crypto.randomBytes(6).toString("hex")}`;
@@ -1489,16 +1689,17 @@ export class RemoteWorkspaceClient extends EventEmitter {
       type: "turn.interrupt",
       requestId,
       threadId: s.threadId,
-      leaseId: s.leaseId,
-      leaseGeneration: s.leaseGeneration,
-      turnId: opts?.turnId,
-      subagentThreadId: opts?.subagentThreadId,
+      leaseId: snapLeaseId,
+      leaseGeneration: snapGen,
+      ...(opts?.turnId !== undefined ? { turnId: opts.turnId } : {}),
+      ...(opts?.subagentThreadId !== undefined ? { subagentThreadId: opts.subagentThreadId } : {}),
     })) as ControlAck;
     if (!ack.ok) {
       throw new Error(`${ack.errorCode ?? "INTERRUPT_FAILED"}: ${ack.errorMessage}`);
     }
     const localCancelled = await this.bridge.cancelThreadForegroundTasks(threadId, {
-      subagentThreadId: opts?.subagentThreadId,
+      expectedLeaseId: snapLeaseId,
+      ...(opts?.subagentThreadId !== undefined ? { subagentThreadId: opts.subagentThreadId } : {}),
     });
     return { localCancelled };
   }
@@ -1522,13 +1723,19 @@ export class RemoteWorkspaceClient extends EventEmitter {
 
   async closeThread(threadId: string, killBackground = false): Promise<void> {
     const s = this.sessions.get(threadId);
-    this.bridge.unbindThread(threadId, killBackground);
-    if (s) {
-      s.status = "closed";
-      this.sessions.delete(threadId);
-      this.sessionsByLease.delete(s.leaseId);
-    }
-    if (!s || !this.connected) return;
+    // P1-R1-02: If this plain thread session was already retired/replaced by another engine handle,
+    // return immediately — NEVER pass `undefined` expectedLeaseId and unbind the newer lease!
+    if (!s) return;
+    this.bridge.unbindThread(threadId, killBackground, s.leaseId);
+    s.status = "closed";
+    this.sessions.delete(threadId);
+    this.sessionsByLease.delete(s.leaseId);
+    this.emit("lease.closed", {
+      threadId: s.threadId,
+      leaseId: s.leaseId,
+      reason: this.closedManually ? "Client disconnecting" : "Thread closed",
+    });
+    if (!this.connected) return;
     const requestId = `req_${crypto.randomBytes(6).toString("hex")}`;
     await this.sendControl(requestId, {
       type: "thread.close",
@@ -1539,8 +1746,52 @@ export class RemoteWorkspaceClient extends EventEmitter {
     }).catch(() => {});
   }
 
-  /** P1-03: Terminates all active proxies, pending MCP streams, and local stdio MCP child processes cleanly. */
+  /** P1-02: Uniformly retires any prior plain/Codex/Claude/Agy handle on the same threadId before binding a new lease. */
+  private retirePriorThreadHandles(threadId: string, reason: string): void {
+    const oldSession = this.sessions.get(threadId);
+    if (oldSession) {
+      oldSession.status = "closed";
+      this.sessions.delete(threadId);
+      this.sessionsByLease.delete(oldSession.leaseId);
+      this.bridge.unbindThread(oldSession.threadId, false, oldSession.leaseId);
+      this.emit("lease.closed", {
+        threadId: oldSession.threadId,
+        leaseId: oldSession.leaseId,
+        reason,
+      });
+    }
+    for (const existing of [...this.codexProxiesByLease.values()]) {
+      if (existing.threadId === threadId) {
+        this.terminateLocalCodexProxy(existing, 0, reason);
+      }
+    }
+    for (const existing of [...this.claudeProxiesByLease.values()]) {
+      if (existing.threadId === threadId) {
+        this.terminateLocalClaudeProxy(existing, 0, reason);
+      }
+    }
+    for (const existing of [...this.agyProxiesByLease.values()]) {
+      if (existing.threadId === threadId) {
+        this.terminateLocalAgyProxy(existing, 0, reason);
+      }
+    }
+  }
+
+  /** P1-03: Terminates all active proxies, pending MCP streams, media transfers, local hooks, and local stdio MCP child processes cleanly. */
   private finalizeTerminalResources(reason: string): void {
+    this.bridge.abortAllMediaTransfers(reason);
+    this.hookExecutor.abortAll();
+    for (const s of [...this.sessions.values()]) {
+      if (s.status === "active") {
+        s.status = "expired";
+        this.bridge.unbindThread(s.threadId, false, s.leaseId);
+        this.emit("lease.expired", {
+          threadId: s.threadId,
+          leaseId: s.leaseId,
+          reason,
+        });
+      }
+    }
     for (const p of [...this.codexProxiesByLease.values()]) {
       this.terminateLocalCodexProxy(p, 0, reason);
     }
@@ -1572,13 +1823,15 @@ export class RemoteWorkspaceClient extends EventEmitter {
     }
     for (const [reqId, pending] of this.pendingControls.entries()) {
       clearTimeout(pending.timer);
-      pending.reject(new Error("Client disconnecting"));
+      pending.reject(lostReply(pending.type, "Client disconnecting"));
       this.pendingControls.delete(reqId);
     }
     for (const threadId of [...this.sessions.keys()]) {
       await this.closeThread(threadId, false);
     }
     this.finalizeTerminalResources("Client disconnecting");
+    // Bounded wait so active local hook process trees finish SIGKILL/taskkill cleanup before shutdown (Fixes P1-02).
+    await this.hookExecutor.waitForActiveProcesses(1_500);
     if (this.socket) {
       try {
         this.socket.close(1000, "Client disconnecting");
@@ -1609,6 +1862,7 @@ export class RemoteWorkspaceClient extends EventEmitter {
     finalText: string;
     events: Array<HostEventMessage & { clientDisplayPath?: string }>;
     errorMessage?: string;
+    diagnostics?: ProxyExit["diagnostics"];
   }> {
     const session = this.sessions.get(threadId);
     if (!session || session.status !== "active") {
@@ -1626,15 +1880,59 @@ export class RemoteWorkspaceClient extends EventEmitter {
       const cleanup = () => {
         clearTimeout(timer);
         this.off("event", listener);
+        this.off("lease.expired", onLeaseExpired);
+        this.off("lease.closed", onLeaseClosed);
+        this.off("disconnected", onDisconnected);
       };
 
-      const timer = setTimeout(() => {
+      const failTurn = (err: Error) => {
         if (!settled) {
           settled = true;
           cleanup();
-          reject(new Error(`Turn ${targetTurnId} timed out after ${timeoutMs}ms`));
+          reject(err);
         }
+      };
+
+      const timer = setTimeout(() => {
+        failTurn(new Error(`Turn ${targetTurnId} timed out after ${timeoutMs}ms`));
       }, timeoutMs);
+
+      const onLeaseExpired = (info: { threadId?: string; leaseId?: string; reason?: string }) => {
+        if (info?.leaseId ? info.leaseId !== targetLeaseId : info?.threadId !== threadId) return;
+        failTurn(
+          new Error(
+            `Lease ${targetLeaseId} expired while waiting for turn ${targetTurnId}${info?.reason ? `: ${info.reason}` : ""}`,
+          ),
+        );
+      };
+
+      const onLeaseClosed = (info: { threadId?: string; leaseId?: string; reason?: string }) => {
+        if (info?.leaseId ? info.leaseId !== targetLeaseId : info?.threadId !== threadId) return;
+        failTurn(
+          new Error(
+            `Lease ${targetLeaseId} closed while waiting for turn ${targetTurnId}${info?.reason ? `: ${info.reason}` : ""}`,
+          ),
+        );
+      };
+
+      const onDisconnected = (info: { code?: number; reason?: string }) => {
+        // P2-05: Keep waiting on ordinary recoverable disconnects ONLY while autoReconnect is enabled and lease remains active;
+        // fail immediately if autoReconnect is disabled, client is disconnecting manually, fatally closed, or lease is no longer active.
+        const cur = this.sessionsByLease.get(targetLeaseId);
+        if (
+          this.opts.autoReconnect === false ||
+          this.closedManually ||
+          this.terminalStopReason !== null ||
+          !cur ||
+          cur.status !== "active"
+        ) {
+          failTurn(
+            new Error(
+              `Client disconnected while waiting for turn ${targetTurnId}${info?.reason ? `: ${info.reason}` : ""}`,
+            ),
+          );
+        }
+      };
 
       const listener = (msg: HostEventMessage & { clientDisplayPath?: string }) => {
         if (msg.threadId !== threadId || msg.leaseId !== targetLeaseId) return;
@@ -1657,23 +1955,22 @@ export class RemoteWorkspaceClient extends EventEmitter {
               status: ev.status,
               finalText,
               events,
-              errorMessage: ev.errorMessage,
+              ...optionalFields({ errorMessage: ev.errorMessage }),
+              ...(ev.diagnostics ? { diagnostics: ev.diagnostics } : {}),
             });
           }
         }
       };
 
       this.on("event", listener);
+      this.on("lease.expired", onLeaseExpired);
+      this.on("lease.closed", onLeaseClosed);
+      this.on("disconnected", onDisconnected);
       void this.sendTurn(threadId, text, {
         turnId: targetTurnId,
-        model: opts?.model,
-        reasoningEffort: opts?.reasoningEffort,
+        ...optionalFields({ model: opts?.model, reasoningEffort: opts?.reasoningEffort }),
       }).catch((err) => {
-        if (!settled) {
-          settled = true;
-          cleanup();
-          reject(err);
-        }
+        failTurn(err instanceof Error ? err : new Error(String(err)));
       });
     });
   }
@@ -1697,7 +1994,10 @@ export class RemoteWorkspaceClient extends EventEmitter {
     return clean;
   }
 
-  private assertAckAccountMatches(requested: string | undefined, returned: string | undefined): void {
+  private assertAckAccountMatches(
+    requested: string | undefined,
+    returned: string | undefined,
+  ): void {
     if (!requested) return;
     const actual = returned?.trim().toLowerCase();
     if (!actual || actual !== requested) {
@@ -1707,7 +2007,11 @@ export class RemoteWorkspaceClient extends EventEmitter {
     }
   }
 
-  private registerLeaseT3McpTarget(leaseId: string, routeId: string, target: LocalT3McpTarget): void {
+  private registerLeaseT3McpTarget(
+    leaseId: string,
+    routeId: string,
+    target: LocalT3McpTarget,
+  ): void {
     let map = this.t3McpTargetsByLease.get(leaseId);
     if (!map) {
       map = new Map();
@@ -1754,7 +2058,7 @@ export class RemoteWorkspaceClient extends EventEmitter {
         ok: payload.ok,
         status: payload.status,
         headers: payload.headers ?? {},
-        ...(payload.bodyBase64 ? { bodyBase64: payload.bodyBase64 } : {}),
+        ...optionalFields({ bodyBase64: payload.bodyBase64 }),
         ...(payload.error ? { error: payload.error } : {}),
       });
     };
@@ -1787,15 +2091,15 @@ export class RemoteWorkspaceClient extends EventEmitter {
       const abortCtrl = new AbortController();
       this.activeT3McpAborts.set(msg.reqId, { leaseId: msg.leaseId, controller: abortCtrl });
       try {
-        const bodyBuf = msg.bodyBase64 ? Buffer.from(msg.bodyBase64, "base64") : undefined;
+        const bodyBuf =
+          msg.bodyBase64 !== undefined ? Buffer.from(msg.bodyBase64, "base64") : undefined;
         const stdioRes = await this.localStdioMcps.handleHttpRequest({
           leaseId: msg.leaseId,
           routeId: msg.routeId,
           spec: target.spec,
           fallbackCwd: target.fallbackCwd,
           method: msg.method,
-          mcpSessionId: msg.headers?.["mcp-session-id"],
-          bodyBuffer: bodyBuf,
+          ...optionalFields({ mcpSessionId: msg.headers?.["mcp-session-id"], bodyBuffer: bodyBuf }),
           signal: abortCtrl.signal,
         });
         if (!this.connected || this.socket !== ws || abortCtrl.signal.aborted) return;
@@ -1803,7 +2107,9 @@ export class RemoteWorkspaceClient extends EventEmitter {
           ok: stdioRes.ok,
           status: stdioRes.status,
           headers: stdioRes.headers,
-          ...(stdioRes.body ? { bodyBase64: Buffer.from(stdioRes.body, "utf8").toString("base64") } : {}),
+          ...(stdioRes.body
+            ? { bodyBase64: Buffer.from(stdioRes.body, "utf8").toString("base64") }
+            : {}),
           ...(stdioRes.error ? { error: stdioRes.error } : {}),
         });
       } catch (err) {
@@ -1900,7 +2206,8 @@ export class RemoteWorkspaceClient extends EventEmitter {
     let headSent = false;
     const useStreaming = Boolean(this.hostCapabilities?.supportsT3McpStreaming);
     try {
-      const bodyBuf = msg.bodyBase64 ? Buffer.from(msg.bodyBase64, "base64") : undefined;
+      const bodyBuf =
+        msg.bodyBase64 !== undefined ? Buffer.from(msg.bodyBase64, "base64") : undefined;
       // P1-05: redirect: "error" prevents 302 redirects from escaping loopback!
       const resp = await fetch(finalUrl, {
         method: msg.method,
@@ -1935,7 +2242,11 @@ export class RemoteWorkspaceClient extends EventEmitter {
                 total += value.byteLength;
                 if (total > maxStreamBytes) {
                   await reader.cancel().catch(() => {});
-                  sendRes({ ok: false, status: 502, error: "Local T3 MCP response exceeded 16 MiB limit" });
+                  sendRes({
+                    ok: false,
+                    status: 502,
+                    error: "Local T3 MCP response exceeded 16 MiB limit",
+                  });
                   return;
                 }
                 chunks.push(Buffer.from(value.buffer, value.byteOffset, value.byteLength));
@@ -1991,7 +2302,11 @@ export class RemoteWorkspaceClient extends EventEmitter {
               const buf = Buffer.from(value.buffer, value.byteOffset, value.byteLength);
               for (let offset = 0; offset < buf.length; offset += chunkSliceBytes) {
                 // P1-12: Simple WS backpressure yield when outbound buffer exceeds 2 MiB
-                while (this.connected && this.socket === ws && ws.bufferedAmount > 2 * 1024 * 1024) {
+                while (
+                  this.connected &&
+                  this.socket === ws &&
+                  ws.bufferedAmount > 2 * 1024 * 1024
+                ) {
                   if (abortCtrl.signal.aborted) return;
                   await new Promise((r) => setTimeout(r, 15));
                 }
@@ -2067,11 +2382,20 @@ export class RemoteWorkspaceClient extends EventEmitter {
     filesystemScope?: FilesystemScope;
     purpose?: SessionPurpose;
     allowWorkspaceTools?: boolean;
+    /** Optional Codex auto-compact token limit (100,000..1,000,000 integer) */
+    autoCompactWindow?: number;
     projectInstructions?: string;
     autoDiscoverInstructions?: boolean;
     allowedAttachmentDirs?: ReadonlyArray<string>;
     /** Optional client-local private MCP servers (keyed by `local-<slug>`) bridged over encrypted WS */
     localMcpTargets?: Record<string, LocalMcpTargetSpec>;
+    /** Engine-scoped personal skills synced from this client machine */
+    localSkills?: ReadonlyArray<LocalSkillPayload>;
+    /** Engine-scoped local hook table (opaque descriptors sent to Host; commands stay strictly in client memory!) */
+    localHooks?: {
+      descriptors: ReadonlyArray<LocalHookDescriptor>;
+      commandsById: Map<string, LocalHookCommandSpec>;
+    };
   }): Promise<RemoteCodexProxyHandle> {
     const resolvedPrimary = path.resolve(input.primaryDir);
     const filesystemScope: FilesystemScope = input.filesystemScope ?? "follow-runtime-mode";
@@ -2081,7 +2405,10 @@ export class RemoteWorkspaceClient extends EventEmitter {
     const threadId = input.threadId ?? `thr_${crypto.randomBytes(6).toString("hex")}`;
     const workspaceId = `ws_${crypto.randomBytes(8).toString("hex")}`;
     const runtimeMode = input.runtimeMode ?? "approval-required";
-    const validatedLocalMcps = collectValidatedLocalMcpTargets(input.localMcpTargets, resolvedPrimary);
+    const validatedLocalMcps = collectValidatedLocalMcpTargets(
+      input.localMcpTargets,
+      resolvedPrimary,
+    );
     const codexBridgeRoutes = [...validatedLocalMcps.keys()];
 
     const roots: WorkspaceRootDescriptor[] = [
@@ -2107,70 +2434,102 @@ export class RemoteWorkspaceClient extends EventEmitter {
 
     const requestedAccountId = this.assertHostSupportsRequestedAccount(input.accountId);
     this.assertHostSupportsSessionPurpose(input.purpose);
+    if (
+      input.localHooks &&
+      input.localHooks.descriptors.length > 0 &&
+      this.hostCapabilities &&
+      this.hostCapabilities.supportsHookBridge !== true
+    ) {
+      const msg =
+        "[t3-remote-workspace] Local hook bridge requested for Codex session, but remote host reports supportsHookBridge=false (hookBridge.js unavailable on host).";
+      console.warn(msg);
+      this.emit("hook.bridge_unavailable", { engine: "codex", threadId, reason: msg });
+    }
+    const safeAutoCompactWindow = normalizeCodexAutoCompactWindow(input.autoCompactWindow);
     const requestId = `req_${crypto.randomBytes(6).toString("hex")}`;
-    const res = await this.sendControl(requestId, {
-      type: "codex.proxy.open",
+    const state = await this.sendControl(
       requestId,
-      threadId,
-      workspaceId,
-      ...(requestedAccountId ? { accountId: requestedAccountId } : {}),
-      runtimeMode,
-      filesystemScope,
-      ...(input.purpose ? { purpose: input.purpose } : {}),
-      ...(input.allowWorkspaceTools !== undefined ? { allowWorkspaceTools: input.allowWorkspaceTools } : {}),
-      roots,
-      projectInstructions,
-      ...(codexBridgeRoutes.length > 0 ? { t3McpBridgeRoutes: codexBridgeRoutes } : {}),
-    });
+      {
+        type: "codex.proxy.open",
+        requestId,
+        threadId,
+        workspaceId,
+        ...(requestedAccountId ? { accountId: requestedAccountId } : {}),
+        runtimeMode,
+        filesystemScope,
+        ...(input.purpose ? { purpose: input.purpose } : {}),
+        ...(input.allowWorkspaceTools !== undefined
+          ? { allowWorkspaceTools: input.allowWorkspaceTools }
+          : {}),
+        ...(safeAutoCompactWindow !== undefined
+          ? { autoCompactWindow: safeAutoCompactWindow }
+          : {}),
+        roots,
+        ...optionalFields({ projectInstructions }),
+        ...(codexBridgeRoutes.length > 0 ? { t3McpBridgeRoutes: codexBridgeRoutes } : {}),
+        ...(input.localSkills && input.localSkills.length > 0
+          ? { localSkills: input.localSkills }
+          : {}),
+        ...(input.localHooks && input.localHooks.descriptors.length > 0
+          ? { localHooks: input.localHooks.descriptors }
+          : {}),
+      },
+      undefined,
+      (res) => {
+        if (res.type !== "codex.proxy.open.ack") {
+          const ack = res as ControlAck;
+          throw new Error(
+            `${ack.errorCode ?? "CODEX_PROXY_OPEN_FAILED"}: ${ack.errorMessage ?? "Failed to open Codex proxy"}`,
+          );
+        }
+        this.assertAckAccountMatches(requestedAccountId, res.accountId);
 
-    if (res.type !== "codex.proxy.open.ack") {
-      const ack = res as ControlAck;
-      throw new Error(
-        `${ack.errorCode ?? "CODEX_PROXY_OPEN_FAILED"}: ${ack.errorMessage ?? "Failed to open Codex proxy"}`,
-      );
-    }
-    this.assertAckAccountMatches(requestedAccountId, res.accountId);
+        // P1-02: Retire ALL prior handles (any engine or plain thread) for this threadId before binding
+        this.retirePriorThreadHandles(threadId, "Replaced by newer Codex proxy session");
 
-    // Close any prior proxy for this threadId
-    for (const existing of [...this.codexProxiesByLease.values()]) {
-      if (existing.threadId === threadId) {
-        this.terminateLocalCodexProxy(existing, 0, "Replaced by newer proxy session");
-      }
-    }
+        for (const [routeId, target] of validatedLocalMcps.entries()) {
+          this.registerLeaseT3McpTarget(res.leaseId, routeId, target);
+        }
+        if (input.localHooks && input.localHooks.commandsById.size > 0) {
+          this.hookExecutor.registerLeaseHooks({
+            leaseId: res.leaseId,
+            threadId,
+            leaseGeneration: res.leaseGeneration,
+            cwd: resolvedPrimary,
+            commandsById: input.localHooks.commandsById,
+          });
+        }
 
-    for (const [routeId, target] of validatedLocalMcps.entries()) {
-      this.registerLeaseT3McpTarget(res.leaseId, routeId, target);
-    }
+        this.bridge.bindThreadWorkspace({
+          workspaceId,
+          threadId,
+          leaseId: res.leaseId,
+          leaseGeneration: res.leaseGeneration,
+          runtimeMode,
+          filesystemScope,
+          primaryDir: resolvedPrimary,
+          ...optionalFields({ extraRoots: input.extraRoots }),
+        });
 
-    this.bridge.bindThreadWorkspace({
-      workspaceId,
-      threadId,
-      leaseId: res.leaseId,
-      leaseGeneration: res.leaseGeneration,
-      runtimeMode,
-      filesystemScope,
-      primaryDir: resolvedPrimary,
-      extraRoots: input.extraRoots,
-    });
-
-    const state: InternalCodexProxyState = {
-      threadId,
-      workspaceId,
-      leaseId: res.leaseId,
-      leaseGeneration: res.leaseGeneration,
-      lastAckSeq: 0,
-      primaryDir: resolvedPrimary,
-      mapper: validatedMapper,
-      allowedAttachmentDirs: input.allowedAttachmentDirs ?? [],
-      pendingRpcs: new Map(),
-      pendingServerResponses: new Map(),
-      seenServerRequestIds: new Set(),
-      notificationListeners: new Set(),
-      serverRequestListeners: new Set(),
-      terminatedListeners: new Set(),
-      terminated: false,
-    };
-    this.codexProxiesByLease.set(res.leaseId, state);
+        const state: InternalCodexProxyState = {
+          threadId,
+          workspaceId,
+          leaseId: res.leaseId,
+          leaseGeneration: res.leaseGeneration,
+          lastAckSeq: 0,
+          primaryDir: resolvedPrimary,
+          mapper: validatedMapper,
+          allowedAttachmentDirs: input.allowedAttachmentDirs ?? [],
+          pendingRpcs: new Map(),
+          pendingServerResponses: new Map(),
+          seenServerRequestIds: new Set(),
+          events: this.createProxyEvents(threadId, res.leaseId),
+          terminated: false,
+        };
+        this.codexProxiesByLease.set(res.leaseId, state);
+        return state;
+      },
+    );
 
     const handle: RemoteCodexProxyHandle = {
       get threadId() {
@@ -2189,7 +2548,7 @@ export class RemoteWorkspaceClient extends EventEmitter {
         return state.primaryDir;
       },
       request: async (method: string, params?: unknown, timeoutMs = 120_000): Promise<unknown> => {
-        if (state.terminated) {
+        if (state.terminated || state.replayingExit) {
           throw Object.assign(new Error("Remote Codex proxy session is terminated"), {
             code: -32000,
           });
@@ -2228,9 +2587,15 @@ export class RemoteWorkspaceClient extends EventEmitter {
                   safeCfg[cfgKey] = {
                     __t3McpBridgeRoute: routeId,
                     ...(routeId === "t3-code-direct" ? { __t3DirectTools: true } : {}),
-                    ...(Array.isArray(rec.disabled_tools) ? { disabled_tools: rec.disabled_tools } : {}),
-                    ...(Array.isArray(rec.enabled_tools) ? { enabled_tools: rec.enabled_tools } : {}),
-                    ...(Array.isArray(rec.omit_tools_from) ? { omit_tools_from: rec.omit_tools_from } : {}),
+                    ...(Array.isArray(rec.disabled_tools)
+                      ? { disabled_tools: rec.disabled_tools }
+                      : {}),
+                    ...(Array.isArray(rec.enabled_tools)
+                      ? { enabled_tools: rec.enabled_tools }
+                      : {}),
+                    ...(Array.isArray(rec.omit_tools_from)
+                      ? { omit_tools_from: rec.omit_tools_from }
+                      : {}),
                   };
                 }
               }
@@ -2260,13 +2625,9 @@ export class RemoteWorkspaceClient extends EventEmitter {
         return new Promise((resolve, reject) => {
           const timer = setTimeout(() => {
             state.pendingRpcs.delete(rpcId);
-            reject(
-              Object.assign(new Error(`Remote Codex RPC timed out for ${method}`), {
-                code: -32001,
-              }),
-            );
+            reject(lostReply(method, `Remote Codex RPC timed out for ${method}`, -32001));
           }, timeoutMs);
-          state.pendingRpcs.set(rpcId, { resolve, reject, timer });
+          state.pendingRpcs.set(rpcId, { method, resolve, reject, timer });
           try {
             this.send({
               type: "codex.rpc.request",
@@ -2284,7 +2645,7 @@ export class RemoteWorkspaceClient extends EventEmitter {
         });
       },
       notify: (method: string, params?: unknown) => {
-        if (state.terminated || !this.connected) return;
+        if (state.terminated || state.replayingExit || !this.connected) return;
         this.send({
           type: "codex.rpc.notify",
           leaseId: state.leaseId,
@@ -2293,14 +2654,8 @@ export class RemoteWorkspaceClient extends EventEmitter {
           ...(params !== undefined ? { params } : {}),
         });
       },
-      onNotification: (listener) => {
-        state.notificationListeners.add(listener);
-        return () => state.notificationListeners.delete(listener);
-      },
-      onServerRequest: (listener) => {
-        state.serverRequestListeners.add(listener);
-        return () => state.serverRequestListeners.delete(listener);
-      },
+      onNotification: (listener) => state.events.on("notification", listener),
+      onServerRequest: (listener) => state.events.on("serverRequest", listener),
       respondServerRequest: (serverRequestId: string, result: unknown) => {
         if (state.terminated) return;
         // Persist in outbox until Host explicitly sends `codex.rpc.server_response_ack`! (Fixes P0-R2 ①!)
@@ -2331,10 +2686,7 @@ export class RemoteWorkspaceClient extends EventEmitter {
           error,
         });
       },
-      onTerminated: (listener) => {
-        state.terminatedListeners.add(listener);
-        return () => state.terminatedListeners.delete(listener);
-      },
+      onTerminated: (listener) => state.events.on("terminated", listener),
       close: async (killBackground = false) => {
         if (state.terminated) return;
         const leaseId = state.leaseId;
@@ -2369,16 +2721,29 @@ export class RemoteWorkspaceClient extends EventEmitter {
       const err = Object.assign(new Error(msg.error?.message ?? "Remote Codex RPC failed"), {
         code: msg.error?.code ?? -32000,
         ...(msg.error?.data !== undefined ? { data: msg.error.data } : {}),
+        ...((msg.error?.data as { outcomeUnconfirmed?: boolean } | undefined)
+          ?.outcomeUnconfirmed === true
+          ? { outcomeUnconfirmed: true }
+          : {}),
       });
       pending.reject(err);
     }
   }
 
-  private ackProxySeq(proxy: InternalCodexProxyState, seq?: number): boolean {
-    if (seq === undefined) return true;
-    if (seq <= proxy.lastAckSeq) return false;
-    proxy.lastAckSeq = seq;
-    if (this.connected) {
+  private receiveProxyFrame<State extends InternalCodexProxyState | InternalClaudeProxyState>(
+    proxy: State | undefined,
+    frame: { leaseGeneration: number; seq?: number },
+    receive: (live: State) => void,
+  ): void {
+    if (!proxy || proxy.terminated || frame.leaseGeneration < proxy.leaseGeneration) return;
+    const seq = frame.seq;
+    if (seq !== undefined && seq <= proxy.lastAckSeq) return;
+    const socket = this.socket;
+    // Deliver or buffer locally first. A closing transport cannot withhold a received exit.
+    receive(proxy);
+    if (seq === undefined) return;
+    proxy.lastAckSeq = Math.max(proxy.lastAckSeq, seq);
+    if (this.connected && this.socket === socket && socket?.readyState === WebSocket.OPEN) {
       this.send({
         type: "event.ack",
         leaseId: proxy.leaseId,
@@ -2386,65 +2751,36 @@ export class RemoteWorkspaceClient extends EventEmitter {
         seq,
       });
     }
-    return true;
   }
 
   private handleCodexRpcNotify(msg: CodexRpcNotifyMessage): void {
-    const proxy = this.codexProxiesByLease.get(msg.leaseId);
-    if (!proxy || proxy.terminated) return;
-    if (msg.leaseGeneration < proxy.leaseGeneration) return;
-    if (!this.ackProxySeq(proxy, msg.seq)) return;
-    const mapped = rewriteProtocolRemoteCwd(msg.params, proxy.primaryDir);
-    for (const listener of proxy.notificationListeners) {
-      try {
-        listener(msg.method, mapped);
-      } catch {
-        // isolate listener errors
-      }
-    }
+    this.receiveProxyFrame(this.codexProxiesByLease.get(msg.leaseId), msg, (proxy) => {
+      const mapped = rewriteProtocolRemoteCwd(msg.params, proxy.primaryDir);
+      proxy.events.emit("notification", msg.seq ?? 0, msg.method, mapped);
+    });
   }
 
   private handleCodexRpcServerRequest(msg: CodexRpcServerRequestMessage): void {
-    const proxy = this.codexProxiesByLease.get(msg.leaseId);
-    if (!proxy || proxy.terminated) return;
-    if (msg.leaseGeneration < proxy.leaseGeneration) return;
-    if (!this.ackProxySeq(proxy, msg.seq)) return;
-    // Deduplicate replayed server requests so UI never shows duplicate dialogs! (Fixes P0-04!)
-    if (proxy.seenServerRequestIds.has(msg.serverRequestId)) return;
-    proxy.seenServerRequestIds.add(msg.serverRequestId);
-    if (proxy.seenServerRequestIds.size > 1000) {
-      const oldest = proxy.seenServerRequestIds.values().next().value;
-      if (oldest) proxy.seenServerRequestIds.delete(oldest);
-    }
-    const mapped = rewriteProtocolRemoteCwd(msg.params, proxy.primaryDir);
-    if (proxy.serverRequestListeners.size === 0) {
-      if (this.connected) {
-        this.send({
-          type: "codex.rpc.server_response",
-          serverRequestId: msg.serverRequestId,
-          leaseId: proxy.leaseId,
-          leaseGeneration: proxy.leaseGeneration,
-          ok: false,
-          error: { code: -32601, message: `No handler registered for server request: ${msg.method}` },
-        });
+    this.receiveProxyFrame(this.codexProxiesByLease.get(msg.leaseId), msg, (proxy) => {
+      if (proxy.seenServerRequestIds.has(msg.serverRequestId)) return;
+      proxy.seenServerRequestIds.add(msg.serverRequestId);
+      if (proxy.seenServerRequestIds.size > 1000) {
+        const oldest = proxy.seenServerRequestIds.values().next().value;
+        if (oldest) proxy.seenServerRequestIds.delete(oldest);
       }
-      return;
-    }
-    for (const listener of proxy.serverRequestListeners) {
-      try {
-        listener({ serverRequestId: msg.serverRequestId, method: msg.method, params: mapped });
-      } catch {
-        // isolate listener errors
-      }
-    }
+      const mapped = rewriteProtocolRemoteCwd(msg.params, proxy.primaryDir);
+      proxy.events.emit("serverRequest", msg.seq, {
+        serverRequestId: msg.serverRequestId,
+        method: msg.method,
+        params: mapped,
+      });
+    });
   }
 
   private handleCodexRpcTerminated(msg: CodexRpcTerminatedMessage): void {
-    const proxy = this.codexProxiesByLease.get(msg.leaseId);
-    if (!proxy) return;
-    if (msg.leaseGeneration < proxy.leaseGeneration) return;
-    this.ackProxySeq(proxy, msg.seq);
-    this.terminateLocalCodexProxy(proxy, msg.code, msg.reason);
+    this.receiveProxyFrame(this.codexProxiesByLease.get(msg.leaseId), msg, (proxy) =>
+      this.terminateLocalCodexProxy(proxy, msg.code, msg.reason),
+    );
   }
 
   private terminateLocalCodexProxy(
@@ -2458,20 +2794,15 @@ export class RemoteWorkspaceClient extends EventEmitter {
     this.codexProxiesByLease.delete(proxy.leaseId);
     this.t3McpTargetsByLease.delete(proxy.leaseId);
     this.localStdioMcps.closeLease(proxy.leaseId);
+    this.hookExecutor.unregisterLease(proxy.leaseId);
     this.abortT3McpStreamsForLease(proxy.leaseId);
-    this.bridge.unbindThread(proxy.threadId, killBackground);
+    this.bridge.unbindThread(proxy.threadId, killBackground, proxy.leaseId);
     for (const [rpcId, pending] of proxy.pendingRpcs.entries()) {
       clearTimeout(pending.timer);
-      pending.reject(Object.assign(new Error(reason), { code: -32000 }));
+      pending.reject(lostReply(pending.method, reason, -32000));
       proxy.pendingRpcs.delete(rpcId);
     }
-    for (const listener of proxy.terminatedListeners) {
-      try {
-        listener({ code, reason });
-      } catch {
-        // ignore
-      }
-    }
+    proxy.events.terminate({ code, reason });
   }
 
   // ---------- Constrained Claude Code NDJSON Proxy API (for Native T3 RemoteClaude) ----------
@@ -2488,10 +2819,23 @@ export class RemoteWorkspaceClient extends EventEmitter {
     projectInstructions?: string;
     autoDiscoverInstructions?: boolean;
     requestedArgs?: ReadonlyArray<string>;
+    /** Optional Claude Code auto-compact window (100,000..1,000,000 tokens; accepts "200k"/"1M") */
+    autoCompactWindow?: string;
+    /** Optional allowlisted prompt cache TTL ("5m" | "1h") forwarded to remote Claude CLI (P2-18) */
+    promptCacheTtl?: "5m" | "1h";
+    /** Optional allowlisted MCP startup wait mode ("0" | "1") forwarded to remote Claude CLI (P2-18) */
+    mcpConnectionNonblocking?: "0" | "1";
     /** Optional client-local loopback T3 MCP server targets (e.g. { "t3-code": { url, headers } }) */
     t3McpTargets?: Record<string, { url: string; headers?: Record<string, string> }>;
     /** Optional client-local private MCP servers (keyed by `local-<slug>`) bridged over encrypted WS */
     localMcpTargets?: Record<string, LocalMcpTargetSpec>;
+    /** Engine-scoped personal skills synced from this client machine */
+    localSkills?: ReadonlyArray<LocalSkillPayload>;
+    /** Engine-scoped local hook table (opaque descriptors sent to Host; commands stay strictly in client memory!) */
+    localHooks?: {
+      descriptors: ReadonlyArray<LocalHookDescriptor>;
+      commandsById: Map<string, LocalHookCommandSpec>;
+    };
   }): Promise<RemoteClaudeProxyHandle> {
     const resolvedPrimary = path.resolve(input.primaryDir);
     const filesystemScope: FilesystemScope = input.filesystemScope ?? "follow-runtime-mode";
@@ -2548,68 +2892,106 @@ export class RemoteWorkspaceClient extends EventEmitter {
 
     const requestedAccountId = this.assertHostSupportsRequestedAccount(input.accountId);
     this.assertHostSupportsSessionPurpose(input.purpose);
+    if (
+      input.localHooks &&
+      input.localHooks.descriptors.length > 0 &&
+      this.hostCapabilities &&
+      this.hostCapabilities.supportsHookBridge !== true
+    ) {
+      const msg =
+        "[t3-remote-workspace] Local hook bridge requested for Claude session, but remote host reports supportsHookBridge=false (hookBridge.js unavailable on host).";
+      console.warn(msg);
+      this.emit("hook.bridge_unavailable", { engine: "claude", threadId, reason: msg });
+    }
     const requestId = `req_${crypto.randomBytes(6).toString("hex")}`;
-    const res = await this.sendControl(requestId, {
-      type: "claude.proxy.open",
+    const { state, accountId, accountEmail } = await this.sendControl(
       requestId,
-      threadId,
-      workspaceId,
-      ...(requestedAccountId ? { accountId: requestedAccountId } : {}),
-      runtimeMode,
-      filesystemScope,
-      ...(input.purpose ? { purpose: input.purpose } : {}),
-      ...(input.allowWorkspaceTools !== undefined ? { allowWorkspaceTools: input.allowWorkspaceTools } : {}),
-      roots,
-      projectInstructions,
-      ...(input.requestedArgs ? { requestedArgs: input.requestedArgs } : {}),
-      ...(t3McpBridgeRoutes.length > 0 ? { t3McpBridgeRoutes } : {}),
-    });
+      {
+        type: "claude.proxy.open",
+        requestId,
+        threadId,
+        workspaceId,
+        ...(requestedAccountId ? { accountId: requestedAccountId } : {}),
+        runtimeMode,
+        filesystemScope,
+        ...(input.purpose ? { purpose: input.purpose } : {}),
+        ...(input.allowWorkspaceTools !== undefined
+          ? { allowWorkspaceTools: input.allowWorkspaceTools }
+          : {}),
+        roots,
+        ...optionalFields({ projectInstructions }),
+        ...(input.requestedArgs ? { requestedArgs: input.requestedArgs } : {}),
+        ...(input.autoCompactWindow?.trim()
+          ? { autoCompactWindow: input.autoCompactWindow.trim() }
+          : {}),
+        ...(input.promptCacheTtl ? { promptCacheTtl: input.promptCacheTtl } : {}),
+        ...(input.mcpConnectionNonblocking
+          ? { mcpConnectionNonblocking: input.mcpConnectionNonblocking }
+          : {}),
+        ...(t3McpBridgeRoutes.length > 0 ? { t3McpBridgeRoutes } : {}),
+        ...(input.localSkills && input.localSkills.length > 0
+          ? { localSkills: input.localSkills }
+          : {}),
+        ...(input.localHooks && input.localHooks.descriptors.length > 0
+          ? { localHooks: input.localHooks.descriptors }
+          : {}),
+      },
+      undefined,
+      (res) => {
+        if (res.type !== "claude.proxy.open.ack") {
+          const ack = res as ControlAck;
+          throw controlError(
+            `${ack.errorCode ?? "CLAUDE_PROXY_OPEN_FAILED"}: ${ack.errorMessage ?? "Failed to open Claude proxy"}`,
+            ack,
+          );
+        }
 
-    if (res.type !== "claude.proxy.open.ack") {
-      const ack = res as ControlAck;
-      throw new Error(
-        `${ack.errorCode ?? "CLAUDE_PROXY_OPEN_FAILED"}: ${ack.errorMessage ?? "Failed to open Claude proxy"}`,
-      );
-    }
+        this.assertAckAccountMatches(requestedAccountId, res.accountId);
+        this.retirePriorThreadHandles(threadId, "Replaced by newer Claude proxy session");
 
-    const ackMsg = res as ClaudeProxyOpenAck;
-    this.assertAckAccountMatches(requestedAccountId, ackMsg.accountId);
-    for (const existing of [...this.claudeProxiesByLease.values()]) {
-      if (existing.threadId === threadId) {
-        this.terminateLocalClaudeProxy(existing, 0, "Replaced by newer Claude proxy session");
-      }
-    }
+        for (const [routeId, target] of validatedT3Targets.entries()) {
+          this.registerLeaseT3McpTarget(res.leaseId, routeId, target);
+        }
+        if (input.localHooks && input.localHooks.commandsById.size > 0) {
+          this.hookExecutor.registerLeaseHooks({
+            leaseId: res.leaseId,
+            threadId,
+            leaseGeneration: res.leaseGeneration,
+            cwd: resolvedPrimary,
+            commandsById: input.localHooks.commandsById,
+          });
+        }
 
-    for (const [routeId, target] of validatedT3Targets.entries()) {
-      this.registerLeaseT3McpTarget(ackMsg.leaseId, routeId, target);
-    }
+        this.bridge.bindThreadWorkspace({
+          workspaceId,
+          threadId,
+          leaseId: res.leaseId,
+          leaseGeneration: res.leaseGeneration,
+          runtimeMode,
+          filesystemScope,
+          primaryDir: resolvedPrimary,
+          ...optionalFields({ extraRoots: input.extraRoots }),
+        });
 
-    this.bridge.bindThreadWorkspace({
-      workspaceId,
-      threadId,
-      leaseId: ackMsg.leaseId,
-      leaseGeneration: ackMsg.leaseGeneration,
-      runtimeMode,
-      filesystemScope,
-      primaryDir: resolvedPrimary,
-      extraRoots: input.extraRoots,
-    });
-
-    const state: InternalClaudeProxyState = {
-      threadId,
-      workspaceId,
-      leaseId: ackMsg.leaseId,
-      leaseGeneration: ackMsg.leaseGeneration,
-      lastAckSeq: 0,
-      primaryDir: resolvedPrimary,
-      stdoutListeners: new Set(),
-      stderrListeners: new Set(),
-      terminatedListeners: new Set(),
-      offlineStdinQueue: [],
-      offlineStdinBytes: 0,
-      terminated: false,
-    };
-    this.claudeProxiesByLease.set(ackMsg.leaseId, state);
+        const state: InternalClaudeProxyState = {
+          threadId,
+          workspaceId,
+          leaseId: res.leaseId,
+          leaseGeneration: res.leaseGeneration,
+          lastAckSeq: 0,
+          primaryDir: resolvedPrimary,
+          ...(res.effectiveAutoCompactWindow
+            ? { effectiveAutoCompactWindow: res.effectiveAutoCompactWindow }
+            : {}),
+          events: this.createProxyEvents(threadId, res.leaseId),
+          offlineStdinQueue: [],
+          offlineStdinBytes: 0,
+          terminated: false,
+        };
+        this.claudeProxiesByLease.set(res.leaseId, state);
+        return { state, accountId: res.accountId, accountEmail: res.accountEmail };
+      },
+    );
 
     const handle: RemoteClaudeProxyHandle = {
       get threadId() {
@@ -2626,6 +3008,15 @@ export class RemoteWorkspaceClient extends EventEmitter {
       },
       get primaryDir() {
         return state.primaryDir;
+      },
+      get resolvedAccountId() {
+        return accountId;
+      },
+      get resolvedAccountEmail() {
+        return accountEmail;
+      },
+      get effectiveAutoCompactWindow() {
+        return state.effectiveAutoCompactWindow;
       },
       writeLine: (line: string) => {
         let outLine = line;
@@ -2683,18 +3074,9 @@ export class RemoteWorkspaceClient extends EventEmitter {
       endStdin: () => {
         this.enqueueOrSendProxyStdin("claude", state, { eof: true });
       },
-      onStdoutLine: (listener) => {
-        state.stdoutListeners.add(listener);
-        return () => state.stdoutListeners.delete(listener);
-      },
-      onStderrLine: (listener) => {
-        state.stderrListeners.add(listener);
-        return () => state.stderrListeners.delete(listener);
-      },
-      onTerminated: (listener) => {
-        state.terminatedListeners.add(listener);
-        return () => state.terminatedListeners.delete(listener);
-      },
+      onStdoutLine: (listener) => state.events.on("stdout", listener),
+      onStderrLine: (listener) => state.events.on("stderr", listener),
+      onTerminated: (listener) => state.events.on("terminated", listener),
       close: async (killBackground = false) => {
         if (state.terminated) return;
         const leaseId = state.leaseId;
@@ -2715,64 +3097,35 @@ export class RemoteWorkspaceClient extends EventEmitter {
     return handle;
   }
 
-  private handleClaudeStdioOut(msg: ClaudeStdioOutMessage): void {
-    const proxy = this.claudeProxiesByLease.get(msg.leaseId);
-    if (!proxy || proxy.terminated) return;
-    if (msg.leaseGeneration < proxy.leaseGeneration) return;
-    if (msg.seq <= proxy.lastAckSeq) return;
-    proxy.lastAckSeq = msg.seq;
-    if (this.connected) {
-      this.send({
-        type: "event.ack",
-        leaseId: proxy.leaseId,
-        leaseGeneration: proxy.leaseGeneration,
-        seq: msg.seq,
-      });
-    }
-    let line = msg.line;
-    if (msg.stream === "stdout" && line.includes("/remote-sandbox")) {
-      try {
-        const parsed = JSON.parse(line) as Record<string, unknown>;
-        if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
-          let mutated = false;
-          if (parsed.cwd === "/remote-sandbox") {
+  private handleStdioOut(msg: ClaudeStdioOutMessage | AgyStdioOutMessage): void {
+    const sessions =
+      msg.type === "claude.stdio.out" ? this.claudeProxiesByLease : this.agyProxiesByLease;
+    this.receiveProxyFrame(sessions.get(msg.leaseId), msg, (proxy) => {
+      let line = msg.line;
+      if (msg.stream === "stdout" && line.includes("/remote-sandbox")) {
+        try {
+          const parsed = JSON.parse(line) as Record<string, unknown>;
+          if (
+            parsed &&
+            typeof parsed === "object" &&
+            !Array.isArray(parsed) &&
+            parsed.cwd === "/remote-sandbox"
+          ) {
             parsed.cwd = proxy.primaryDir;
-            mutated = true;
-          }
-          if (mutated) {
             line = JSON.stringify(parsed);
           }
+        } catch {
+          line = line.split("/remote-sandbox").join(proxy.primaryDir);
         }
-      } catch {
-        line = line.split("/remote-sandbox").join(proxy.primaryDir);
       }
-    }
-    const listeners = msg.stream === "stdout" ? proxy.stdoutListeners : proxy.stderrListeners;
-    for (const listener of listeners) {
-      try {
-        listener(line);
-      } catch {
-        // isolate listener errors
-      }
-    }
+      proxy.events.emit(msg.stream, msg.seq, line);
+    });
   }
 
   private handleClaudeProxyTerminated(msg: ClaudeProxyTerminatedMessage): void {
-    const proxy = this.claudeProxiesByLease.get(msg.leaseId);
-    if (!proxy) return;
-    if (msg.leaseGeneration < proxy.leaseGeneration) return;
-    if (msg.seq > proxy.lastAckSeq) {
-      proxy.lastAckSeq = msg.seq;
-      if (this.connected) {
-        this.send({
-          type: "event.ack",
-          leaseId: proxy.leaseId,
-          leaseGeneration: proxy.leaseGeneration,
-          seq: msg.seq,
-        });
-      }
-    }
-    this.terminateLocalClaudeProxy(proxy, msg.code, msg.reason);
+    this.receiveProxyFrame(this.claudeProxiesByLease.get(msg.leaseId), msg, (proxy) =>
+      this.terminateLocalClaudeProxy(proxy, msg.code, msg.reason, false, msg.diagnostics),
+    );
   }
 
   private terminateLocalClaudeProxy(
@@ -2780,21 +3133,17 @@ export class RemoteWorkspaceClient extends EventEmitter {
     code: number | null,
     reason: string,
     killBackground = false,
+    diagnostics?: ProxyExit["diagnostics"],
   ): void {
     if (proxy.terminated) return;
     proxy.terminated = true;
     this.claudeProxiesByLease.delete(proxy.leaseId);
     this.t3McpTargetsByLease.delete(proxy.leaseId);
     this.localStdioMcps.closeLease(proxy.leaseId);
+    this.hookExecutor.unregisterLease(proxy.leaseId);
     this.abortT3McpStreamsForLease(proxy.leaseId);
-    this.bridge.unbindThread(proxy.threadId, killBackground);
-    for (const listener of proxy.terminatedListeners) {
-      try {
-        listener({ code, reason });
-      } catch {
-        // ignore
-      }
-    }
+    this.bridge.unbindThread(proxy.threadId, killBackground, proxy.leaseId);
+    proxy.events.terminate({ code, reason, ...(diagnostics ? { diagnostics } : {}) });
   }
 
   // ---------- Constrained Antigravity (agy acp) Proxy API (for Native T3 RemoteAntigravity) ----------
@@ -2813,6 +3162,8 @@ export class RemoteWorkspaceClient extends EventEmitter {
     mode?: "acp" | "login";
     /** Optional client-local private MCP servers (keyed by `local-<slug>`) bridged over encrypted WS */
     localMcpTargets?: Record<string, LocalMcpTargetSpec>;
+    /** Engine-scoped personal skills synced from this client machine */
+    localSkills?: ReadonlyArray<LocalSkillPayload>;
   }): Promise<RemoteAgyProxyHandle> {
     const resolvedPrimary = path.resolve(input.primaryDir);
     const filesystemScope: FilesystemScope = input.filesystemScope ?? "follow-runtime-mode";
@@ -2822,7 +3173,10 @@ export class RemoteWorkspaceClient extends EventEmitter {
     const threadId = input.threadId ?? `agythr_${crypto.randomBytes(6).toString("hex")}`;
     const workspaceId = `ws_${crypto.randomBytes(8).toString("hex")}`;
     const runtimeMode = input.runtimeMode ?? "approval-required";
-    const validatedLocalMcps = collectValidatedLocalMcpTargets(input.localMcpTargets, resolvedPrimary);
+    const validatedLocalMcps = collectValidatedLocalMcpTargets(
+      input.localMcpTargets,
+      resolvedPrimary,
+    );
     const agyBridgeRoutes = [...validatedLocalMcps.keys()].sort();
 
     const roots: WorkspaceRootDescriptor[] = [
@@ -2849,67 +3203,71 @@ export class RemoteWorkspaceClient extends EventEmitter {
     const requestedAccountId = this.assertHostSupportsRequestedAccount(input.accountId);
     this.assertHostSupportsSessionPurpose(input.mode === "login" ? "login" : input.purpose);
     const requestId = `req_${crypto.randomBytes(6).toString("hex")}`;
-    const res = await this.sendControl(requestId, {
-      type: "agy.proxy.open",
+    const state = await this.sendControl(
       requestId,
-      threadId,
-      workspaceId,
-      ...(requestedAccountId ? { accountId: requestedAccountId } : {}),
-      runtimeMode,
-      filesystemScope,
-      ...(input.purpose ? { purpose: input.purpose } : {}),
-      ...(input.allowWorkspaceTools !== undefined ? { allowWorkspaceTools: input.allowWorkspaceTools } : {}),
-      roots,
-      projectInstructions,
-      ...(input.mode ? { mode: input.mode } : {}),
-      ...(agyBridgeRoutes.length > 0 ? { t3McpBridgeRoutes: agyBridgeRoutes } : {}),
-    });
+      {
+        type: "agy.proxy.open",
+        requestId,
+        threadId,
+        workspaceId,
+        ...(requestedAccountId ? { accountId: requestedAccountId } : {}),
+        runtimeMode,
+        filesystemScope,
+        ...(input.purpose ? { purpose: input.purpose } : {}),
+        ...(input.allowWorkspaceTools !== undefined
+          ? { allowWorkspaceTools: input.allowWorkspaceTools }
+          : {}),
+        roots,
+        ...optionalFields({ projectInstructions }),
+        ...(input.mode ? { mode: input.mode } : {}),
+        ...(agyBridgeRoutes.length > 0 ? { t3McpBridgeRoutes: agyBridgeRoutes } : {}),
+        ...(input.localSkills && input.localSkills.length > 0
+          ? { localSkills: input.localSkills }
+          : {}),
+      },
+      undefined,
+      (res) => {
+        if (res.type !== "agy.proxy.open.ack") {
+          const ack = res as ControlAck;
+          throw new Error(
+            `${ack.errorCode ?? "AGY_PROXY_OPEN_FAILED"}: ${ack.errorMessage ?? "Failed to open Agy proxy"}`,
+          );
+        }
 
-    if (res.type !== "agy.proxy.open.ack") {
-      const ack = res as ControlAck;
-      throw new Error(
-        `${ack.errorCode ?? "AGY_PROXY_OPEN_FAILED"}: ${ack.errorMessage ?? "Failed to open Agy proxy"}`,
-      );
-    }
+        this.assertAckAccountMatches(requestedAccountId, res.accountId);
+        this.retirePriorThreadHandles(threadId, "Replaced by newer Agy proxy session");
 
-    const ackMsg = res as AgyProxyOpenAck;
-    this.assertAckAccountMatches(requestedAccountId, ackMsg.accountId);
-    for (const existing of [...this.agyProxiesByLease.values()]) {
-      if (existing.threadId === threadId) {
-        this.terminateLocalAgyProxy(existing, 0, "Replaced by newer Agy proxy session");
-      }
-    }
+        for (const [routeId, target] of validatedLocalMcps.entries()) {
+          this.registerLeaseT3McpTarget(res.leaseId, routeId, target);
+        }
 
-    for (const [routeId, target] of validatedLocalMcps.entries()) {
-      this.registerLeaseT3McpTarget(ackMsg.leaseId, routeId, target);
-    }
+        this.bridge.bindThreadWorkspace({
+          workspaceId,
+          threadId,
+          leaseId: res.leaseId,
+          leaseGeneration: res.leaseGeneration,
+          runtimeMode,
+          filesystemScope,
+          primaryDir: resolvedPrimary,
+          ...optionalFields({ extraRoots: input.extraRoots }),
+        });
 
-    this.bridge.bindThreadWorkspace({
-      workspaceId,
-      threadId,
-      leaseId: ackMsg.leaseId,
-      leaseGeneration: ackMsg.leaseGeneration,
-      runtimeMode,
-      filesystemScope,
-      primaryDir: resolvedPrimary,
-      extraRoots: input.extraRoots,
-    });
-
-    const state: InternalClaudeProxyState = {
-      threadId,
-      workspaceId,
-      leaseId: ackMsg.leaseId,
-      leaseGeneration: ackMsg.leaseGeneration,
-      lastAckSeq: 0,
-      primaryDir: resolvedPrimary,
-      stdoutListeners: new Set(),
-      stderrListeners: new Set(),
-      terminatedListeners: new Set(),
-      offlineStdinQueue: [],
-      offlineStdinBytes: 0,
-      terminated: false,
-    };
-    this.agyProxiesByLease.set(ackMsg.leaseId, state);
+        const state: InternalClaudeProxyState = {
+          threadId,
+          workspaceId,
+          leaseId: res.leaseId,
+          leaseGeneration: res.leaseGeneration,
+          lastAckSeq: 0,
+          primaryDir: resolvedPrimary,
+          events: this.createProxyEvents(threadId, res.leaseId),
+          offlineStdinQueue: [],
+          offlineStdinBytes: 0,
+          terminated: false,
+        };
+        this.agyProxiesByLease.set(res.leaseId, state);
+        return state;
+      },
+    );
 
     const handle: RemoteAgyProxyHandle = {
       get threadId() {
@@ -2978,18 +3336,9 @@ export class RemoteWorkspaceClient extends EventEmitter {
       endStdin: () => {
         this.enqueueOrSendProxyStdin("agy", state, { eof: true });
       },
-      onStdoutLine: (listener) => {
-        state.stdoutListeners.add(listener);
-        return () => state.stdoutListeners.delete(listener);
-      },
-      onStderrLine: (listener) => {
-        state.stderrListeners.add(listener);
-        return () => state.stderrListeners.delete(listener);
-      },
-      onTerminated: (listener) => {
-        state.terminatedListeners.add(listener);
-        return () => state.terminatedListeners.delete(listener);
-      },
+      onStdoutLine: (listener) => state.events.on("stdout", listener),
+      onStderrLine: (listener) => state.events.on("stderr", listener),
+      onTerminated: (listener) => state.events.on("terminated", listener),
       close: async (killBackground = false) => {
         if (state.terminated) return;
         const leaseId = state.leaseId;
@@ -3010,64 +3359,10 @@ export class RemoteWorkspaceClient extends EventEmitter {
     return handle;
   }
 
-  private handleAgyStdioOut(msg: AgyStdioOutMessage): void {
-    const proxy = this.agyProxiesByLease.get(msg.leaseId);
-    if (!proxy || proxy.terminated) return;
-    if (msg.leaseGeneration < proxy.leaseGeneration) return;
-    if (msg.seq <= proxy.lastAckSeq) return;
-    proxy.lastAckSeq = msg.seq;
-    if (this.connected) {
-      this.send({
-        type: "event.ack",
-        leaseId: proxy.leaseId,
-        leaseGeneration: proxy.leaseGeneration,
-        seq: msg.seq,
-      });
-    }
-    let line = msg.line;
-    if (msg.stream === "stdout" && line.includes("/remote-sandbox")) {
-      try {
-        const parsed = JSON.parse(line) as Record<string, unknown>;
-        if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
-          let mutated = false;
-          if (parsed.cwd === "/remote-sandbox") {
-            parsed.cwd = proxy.primaryDir;
-            mutated = true;
-          }
-          if (mutated) {
-            line = JSON.stringify(parsed);
-          }
-        }
-      } catch {
-        line = line.split("/remote-sandbox").join(proxy.primaryDir);
-      }
-    }
-    const listeners = msg.stream === "stdout" ? proxy.stdoutListeners : proxy.stderrListeners;
-    for (const listener of listeners) {
-      try {
-        listener(line);
-      } catch {
-        // isolate listener errors
-      }
-    }
-  }
-
   private handleAgyProxyTerminated(msg: AgyProxyTerminatedMessage): void {
-    const proxy = this.agyProxiesByLease.get(msg.leaseId);
-    if (!proxy) return;
-    if (msg.leaseGeneration < proxy.leaseGeneration) return;
-    if (msg.seq > proxy.lastAckSeq) {
-      proxy.lastAckSeq = msg.seq;
-      if (this.connected) {
-        this.send({
-          type: "event.ack",
-          leaseId: proxy.leaseId,
-          leaseGeneration: proxy.leaseGeneration,
-          seq: msg.seq,
-        });
-      }
-    }
-    this.terminateLocalAgyProxy(proxy, msg.code, msg.reason);
+    this.receiveProxyFrame(this.agyProxiesByLease.get(msg.leaseId), msg, (proxy) =>
+      this.terminateLocalAgyProxy(proxy, msg.code, msg.reason),
+    );
   }
 
   private enqueueOrSendProxyStdin(
@@ -3075,7 +3370,7 @@ export class RemoteWorkspaceClient extends EventEmitter {
     state: InternalClaudeProxyState,
     payload: { line?: string; eof?: boolean },
   ): void {
-    if (state.terminated) return;
+    if (state.terminated || state.replayingExit) return;
     if (this.connected && state.offlineStdinQueue.length === 0) {
       try {
         this.send({
@@ -3138,13 +3433,7 @@ export class RemoteWorkspaceClient extends EventEmitter {
     this.t3McpTargetsByLease.delete(proxy.leaseId);
     this.localStdioMcps.closeLease(proxy.leaseId);
     this.abortT3McpStreamsForLease(proxy.leaseId);
-    this.bridge.unbindThread(proxy.threadId, killBackground);
-    for (const listener of proxy.terminatedListeners) {
-      try {
-        listener({ code, reason });
-      } catch {
-        // ignore
-      }
-    }
+    this.bridge.unbindThread(proxy.threadId, killBackground, proxy.leaseId);
+    proxy.events.terminate({ code, reason });
   }
 }

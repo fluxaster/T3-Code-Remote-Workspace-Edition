@@ -37,6 +37,70 @@ export function providerAuthLabel(
   return auth.label ?? auth.type;
 }
 
+const REMOTE_HOST_UNREACHABLE_CODE_RE = /^\[remote_host_unreachable\](?:\s+(.*))?$/s;
+const REMOTE_CLAUDE_UNAVAILABLE_CODE_RE = /^\[remote_claude_unavailable:([^\]]+)\](?:\s+(.*))?$/s;
+const LEGACY_REMOTE_HOST_UNREACHABLE_RE =
+  /^(?:Remote Workspace Host unreachable:\s*(.+)|Could not connect to Remote Workspace Host \(([^)]+)\):\s*(.+)|Could not reach Remote Workspace Host for Antigravity:\s*(.+))$/s;
+const LEGACY_REMOTE_CLAUDE_UNAVAILABLE_RE =
+  /^Remote Claude on (.+) is unavailable until the remote host is ready\.$/;
+
+/**
+ * Localizes structured remote provider status codes (and legacy plain-English remote failure
+ * strings) while preserving any raw technical diagnostics so users can inspect or copy them.
+ */
+export function localizeProviderMessage(
+  rawMessage: string | null | undefined,
+  resolve: MessageResolver = mSource,
+): string | null {
+  const trimmed = rawMessage?.trim();
+  if (!trimmed) return null;
+
+  const unreachableCode = REMOTE_HOST_UNREACHABLE_CODE_RE.exec(trimmed);
+  if (unreachableCode) {
+    const detail = unreachableCode[1]?.trim();
+    return detail
+      ? resolve(msg`Remote Workspace Host is unreachable (${{ detail }})`)
+      : resolve(msg("Remote Workspace Host is unreachable."));
+  }
+
+  const unavailableCode = REMOTE_CLAUDE_UNAVAILABLE_CODE_RE.exec(trimmed);
+  if (unavailableCode) {
+    const host = unavailableCode[1]!.trim();
+    const detail = unavailableCode[2]?.trim();
+    return detail
+      ? resolve(msg`Remote Claude on ${{ host }} is unavailable: ${{ detail }}`)
+      : resolve(msg`Remote Claude on ${{ host }} is unavailable until the remote host is ready.`);
+  }
+
+  const legacyUnreachable = LEGACY_REMOTE_HOST_UNREACHABLE_RE.exec(trimmed);
+  if (legacyUnreachable) {
+    const detail = (
+      legacyUnreachable[1] ??
+      (legacyUnreachable[2] && legacyUnreachable[3]
+        ? `${legacyUnreachable[2]}: ${legacyUnreachable[3]}`
+        : undefined) ??
+      legacyUnreachable[4]
+    )?.trim();
+    return detail
+      ? resolve(msg`Remote Workspace Host is unreachable (${{ detail }})`)
+      : resolve(msg("Remote Workspace Host is unreachable."));
+  }
+
+  const legacyClaudeUnavailable = LEGACY_REMOTE_CLAUDE_UNAVAILABLE_RE.exec(trimmed);
+  if (legacyClaudeUnavailable) {
+    const host = legacyClaudeUnavailable[1]!.trim();
+    return resolve(
+      msg`Remote Claude on ${{ host }} is unavailable until the remote host is ready.`,
+    );
+  }
+
+  if (trimmed === "Claude is disabled in T3 Code settings.") {
+    return resolve(msg("Claude is disabled in T3 Code settings."));
+  }
+
+  return trimmed;
+}
+
 // Antigravity's local health check verifies installation, not Google sign-in.
 // API-key and Agent Platform warnings still need attention.
 function isAntigravitySignInUnchecked(provider: ServerProvider): boolean {
@@ -69,24 +133,25 @@ export function getProviderSummary(
       ),
     };
   }
+  const localizedMessage = localizeProviderMessage(provider.message, resolve);
   if (!provider.enabled || provider.status === "disabled") {
     return {
       headline: resolve(msg({ context: "provider status" })`Disabled`),
       detail:
-        provider.message ??
+        localizedMessage ??
         resolve(msg("This provider is installed but disabled for new sessions in T3 Code.")),
     };
   }
   if (welcomeAgentState(provider, null) === "checking") {
     return {
       headline: resolve(msg("Checking provider status")),
-      detail: provider.message ?? null,
+      detail: localizedMessage,
     };
   }
   if (!provider.installed) {
     return {
       headline: resolve(msg({ context: "provider status, CLI is missing" })`Not found`),
-      detail: provider.message ?? resolve(msg("CLI not detected on PATH.")),
+      detail: localizedMessage ?? resolve(msg("CLI not detected on PATH.")),
     };
   }
   if (provider.auth.status === "unauthenticated") {
@@ -95,27 +160,27 @@ export function getProviderSummary(
       headline: authLabel
         ? resolve(msg`Not authenticated · ${{ method: authLabel }}`)
         : resolve(msg("Not authenticated")),
-      detail: provider.message ?? null,
+      detail: localizedMessage,
     };
   }
   if (isAntigravitySignInUnchecked(provider)) {
     return {
       headline: resolve(msg("Installed · Sign-in not checked")),
-      detail: provider.message ?? null,
+      detail: localizedMessage,
     };
   }
   if (provider.status === "warning") {
     return {
       headline: resolve(msg("Needs attention")),
       detail:
-        provider.message ??
+        localizedMessage ??
         resolve(msg("The provider is installed, but the server could not fully verify it.")),
     };
   }
   if (provider.status === "error") {
     return {
       headline: resolve(msg({ context: "provider status" })`Unavailable`),
-      detail: provider.message ?? resolve(msg("The provider failed its startup checks.")),
+      detail: localizedMessage ?? resolve(msg("The provider failed its startup checks.")),
     };
   }
   if (provider.auth.status === "authenticated") {
@@ -124,12 +189,12 @@ export function getProviderSummary(
       headline: authLabel
         ? resolve(msg`Authenticated · ${{ method: authLabel }}`)
         : resolve(msg("Authenticated")),
-      detail: provider.message ?? null,
+      detail: localizedMessage,
     };
   }
   return {
     headline: resolve(msg({ context: "provider status" })`Available`),
-    detail: provider.message ?? null,
+    detail: localizedMessage,
   };
 }
 

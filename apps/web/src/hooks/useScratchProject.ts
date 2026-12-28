@@ -33,6 +33,25 @@ async function reportScratchFailure(error: unknown, title?: string) {
   );
 }
 
+export async function requestScratchProject(
+  registry: AtomRegistry.AtomRegistry,
+  environmentId: EnvironmentId,
+  failureTitle?: string,
+): Promise<EnvironmentProject | null> {
+  const command = projectEnvironment.openScratch;
+  const result = await runAtomCommand(
+    registry,
+    command,
+    { environmentId, input: {} },
+    { label: command.label, reportFailure: false, reportDefect: true },
+  );
+  if (result._tag === "Success") return result.value;
+  if (!isAtomCommandInterrupted(result)) {
+    await reportScratchFailure(squashAtomCommandFailure(result), failureTitle);
+  }
+  return null;
+}
+
 type ScratchEnvironment = Pick<EnvironmentPresentation, "connection" | "serverConfig"> & {
   readonly environmentId: EnvironmentId;
 };
@@ -62,23 +81,8 @@ export function createScratchProjectActions(input: {
     return offering.length === 1 ? (offering[0]?.environmentId ?? null) : null;
   };
 
-  const openScratchProject = async (
-    environmentId: EnvironmentId,
-    failureTitle?: string,
-  ): Promise<EnvironmentProject | null> => {
-    const command = projectEnvironment.openScratch;
-    const result = await runAtomCommand(
-      input.registry,
-      command,
-      { environmentId, input: {} },
-      { label: command.label, reportFailure: false, reportDefect: true },
-    );
-    if (result._tag === "Success") return result.value;
-    if (!isAtomCommandInterrupted(result)) {
-      await reportScratchFailure(squashAtomCommandFailure(result), failureTitle);
-    }
-    return null;
-  };
+  const openScratchProject = (environmentId: EnvironmentId, failureTitle?: string) =>
+    requestScratchProject(input.registry, environmentId, failureTitle);
 
   const startScratchThread = async (environmentId: EnvironmentId) => {
     const project = await openScratchProject(environmentId);

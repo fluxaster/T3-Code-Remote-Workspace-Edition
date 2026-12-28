@@ -41,6 +41,9 @@ function runGit(
         cwd,
         env,
         extendEnv: true,
+        stdin: "ignore",
+        stdout: "ignore",
+        stderr: "inherit",
       }),
     );
     if (Number(exitCode) !== 0) {

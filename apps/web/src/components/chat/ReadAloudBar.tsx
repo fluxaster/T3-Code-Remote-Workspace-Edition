@@ -1,7 +1,15 @@
 import { READ_ALOUD_SPEEDS } from "@t3tools/contracts";
 import { useEffect, useState, useSyncExternalStore } from "react";
 import { useGT } from "gt-react";
-import { ArrowDownIcon, ArrowUpIcon, PauseIcon, PlayIcon, SquareIcon } from "lucide-react";
+import {
+  ArrowDownIcon,
+  ArrowUpIcon,
+  PauseIcon,
+  PlayIcon,
+  RotateCcwIcon,
+  SkipBackIcon,
+  SquareIcon,
+} from "lucide-react";
 import { useFormattingLocale } from "~/i18n/I18nProvider";
 import { useOwnerWindow } from "~/lib/ownerWindow";
 import { updateClientSettings, useClientSettings } from "../../hooks/useSettings";
@@ -83,6 +91,22 @@ export function ReadAloudBar() {
                 {gt`Jump to current`}
               </Badge>
             ) : null}
+            {settings.provider === "doubao" && state.status !== "loading" && (
+              <>
+                <BarButton
+                  label={gt`Previous sentence`}
+                  onClick={() => readAloudController.replaySentence(true)}
+                >
+                  <SkipBackIcon />
+                </BarButton>
+                <BarButton
+                  label={gt`Repeat sentence`}
+                  onClick={() => readAloudController.replaySentence()}
+                >
+                  <RotateCcwIcon />
+                </BarButton>
+              </>
+            )}
             <div className="flex w-12 items-center">
               <VoiceWaveform level={paused ? 0 : level} />
             </div>

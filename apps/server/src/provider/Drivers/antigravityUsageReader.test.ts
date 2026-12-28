@@ -1,6 +1,7 @@
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import { assert, describe, it } from "@effect/vitest";
 import * as NodeSqliteClient from "@t3tools/shared/nodeSqliteClient";
+import { linkTestDirectory } from "@t3tools/shared/testing/symlinks";
 import * as Context from "effect/Context";
 import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
@@ -511,7 +512,7 @@ describe("readAntigravityUsage", () => {
         // Symlinked root alias reuses provisional records while reporting the alias root and paths.
         const aliasParent = yield* tempDir;
         const aliasDir = path.join(aliasParent, "alias-root");
-        yield* fs.symlink(dir, aliasDir);
+        yield* linkTestDirectory(fs, dir, aliasDir);
         const aliasCache = reloadCache(firstCache);
         yield* readAntigravityUsageFromCache([dir], 0, aliasCache);
         const { result: aliasExact, resolutions: aliasResolutions } = yield* countResolutions(

@@ -10,6 +10,16 @@ export function dynamicToolTitle(
   retainedTitle?: string | null,
   resolve: M = mSource,
 ): string | undefined {
+  const name = toolName?.replace(/^(?:mcp__workspace__|workspace\.)/, "");
+  const saved = retainedTitle?.trim();
+  if (name === "workspace_exec" || name === "workspace_view_image") {
+    const canonical = saved?.toLowerCase().replaceAll(" ", "_");
+    if (!saved || canonical === name || saved === toolName) {
+      return name === "workspace_exec"
+        ? resolve(msg({ context: "noun, a shell command the agent ran" })`Command`)
+        : resolve(msg("Preview image"));
+    }
+  }
   const title = describeDynamicToolTitle(toolName, input, retainedTitle);
   switch (title?.kind) {
     case undefined:

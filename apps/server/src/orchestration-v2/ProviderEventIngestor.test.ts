@@ -10,6 +10,9 @@ import {
   ProviderDriverKind,
   ProviderInstanceId,
   ProviderSessionId,
+  ProviderThreadId,
+  ProviderTurnId,
+  RunAttemptId,
   RunId,
   ThreadId,
   TurnItemId,
@@ -19,6 +22,7 @@ import {
   type OrchestrationV2TurnItem,
 } from "@t3tools/contracts";
 import * as IdAllocator from "@t3tools/provider-core/server/IdAllocator";
+import type { ProviderInstance } from "@t3tools/provider-core/server/driver";
 import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
@@ -51,7 +55,7 @@ const plan: OrchestrationV2PlanArtifact = {
   steps: [{ id: "1", text: "Count to three", status: "running" }],
 };
 
-const layer = (() => {
+function ingestorLayer(instances: typeof ProviderInstanceRegistry.layerEmpty) {
   const database = SqlitePersistence.layerMemory;
   const stores = Layer.merge(
     EventStore.layer,
@@ -69,11 +73,13 @@ const layer = (() => {
         EventSink.layer.pipe(Layer.provide(Layer.mergeAll(stores, database))),
         IdAllocator.layer,
         ThreadCommandExecutor.layer,
-        ProviderInstanceRegistry.layerEmpty,
+        instances,
       ).pipe(Layer.provideMerge(git)),
     ),
   );
-})();
+}
+
+const layer = ingestorLayer(ProviderInstanceRegistry.layerEmpty);
 
 const reportedBy = (runId: RunId) =>
   Effect.gen(function* () {
@@ -142,6 +148,93 @@ describe("ProviderEventIngestor plan updates", () => {
 });
 
 describe("ProviderEventIngestor progress writes", () => {
+  it.effect(
+    "notifies remote drivers once for a user turn and never for unattended completions",
+    () => {
+      const calls: string[] = [];
+      const registry = Layer.effect(
+        ProviderInstanceRegistry.ProviderInstanceRegistry,
+        Effect.map(ProviderInstanceRegistry.ProviderInstanceRegistry, (base) => ({
+          ...base,
+          getInstance: (id: ProviderInstanceId) => {
+            const driverKind = ProviderDriverKind.make(id);
+            return Effect.succeed({
+              instanceId: id,
+              driverKind,
+              continuationIdentity: { driverKind, continuationKey: id },
+              enabled: true,
+              displayName: id,
+              isRemote: true,
+              get snapshot(): never {
+                throw new Error("Turn completion must use the driver's gate");
+              },
+              get orchestrationAdapter(): never {
+                throw new Error("Unexpected session");
+              },
+              get textGeneration(): never {
+                throw new Error("Unexpected generation");
+              },
+              onTurnCompleted: () =>
+                Effect.sync(() => {
+                  calls.push(id);
+                }),
+            } satisfies ProviderInstance);
+          },
+        })),
+      ).pipe(Layer.provide(ProviderInstanceRegistry.layerEmpty));
+      return Effect.gen(function* () {
+        yield* createThread;
+        const ingestor = yield* ProviderEventIngestor.ProviderEventIngestorV2;
+        const origin = {
+          createdBy: "user",
+          creationSource: "web",
+          scheduled: false,
+          subagent: false,
+        } as const;
+        for (const name of ["claudeAgent", "codex", "antigravity"]) {
+          const providerInstanceId = ProviderInstanceId.make(name);
+          const modelSelection = { instanceId: providerInstanceId, model: "fixture" };
+          const report = (
+            ordinal: number,
+            analyticsContext: NonNullable<
+              ProviderEventIngestor.ProviderEventIngestInput["analyticsContext"]
+            >,
+          ) =>
+            ingestor.ingestNormalized({
+              threadId,
+              providerInstanceId,
+              analyticsContext,
+              providerSessionId: ProviderSessionId.make("session-" + name),
+              event: {
+                type: "provider_turn.updated",
+                driver: ProviderDriverKind.make(name),
+                providerTurn: {
+                  id: ProviderTurnId.make(name + "-" + ordinal),
+                  providerThreadId: ProviderThreadId.make("provider-" + name),
+                  runAttemptId: RunAttemptId.make(name + "-attempt-" + ordinal),
+                  nodeId: NodeId.make(name + "-root-" + ordinal),
+                  nativeTurnRef: null,
+                  status: "completed",
+                  ordinal,
+                  startedAt: DateTime.makeUnsafe(0),
+                  completedAt: DateTime.makeUnsafe(1_000),
+                },
+              },
+            });
+          yield* report(1, { modelSelection, origin: { ...origin, scheduled: true } });
+          yield* report(2, { modelSelection, origin: { ...origin, subagent: true } });
+          yield* report(3, { modelSelection, origin, restartContinuation: true });
+          yield* report(4, { modelSelection, origin, segment: "continuation" });
+          assert.isFalse(calls.includes(name));
+          yield* report(5, { modelSelection, origin, segment: "initial" });
+          yield* report(5, { modelSelection, origin, segment: "initial" });
+          assert.equal(calls.filter((id) => id === name).length, 1);
+        }
+        assert.deepEqual(calls, ["claudeAgent", "codex", "antigravity"]);
+      }).pipe(Effect.provide(ingestorLayer(registry)));
+    },
+  );
+
   it.effect(
     "stores tool nodes, command items and messages exactly as the JSON event codec encodes them",
     () =>

@@ -1,5 +1,4 @@
 import { EnvironmentId } from "@t3tools/contracts";
-import { refreshUsageLimits } from "@t3tools/client-runtime/state/usage";
 import * as Cause from "effect/Cause";
 import { AsyncResult, AtomRegistry } from "effect/reactivity";
 import { expect, it, vi } from "vite-plus/test";
@@ -13,8 +12,11 @@ const state = vi.hoisted(() => ({
 }));
 vi.mock("../../state/server.ts", async () => {
   const Effect = await import("effect/Effect");
+  const { Atom } = await import("effect/reactivity");
+  const { DEFAULT_SERVER_SETTINGS } = await import("@t3tools/contracts");
   return {
     serverEnvironment: {
+      configValueAtom: () => Atom.make({ providers: [], settings: DEFAULT_SERVER_SETTINGS }),
       refreshProviders: {
         label: "refresh providers",
         run: (_registry: unknown, input: { readonly environmentId: string }) =>
@@ -80,12 +82,10 @@ it("does not let an older refresh clear a newer failure for the same environment
         : Promise.resolve(failure),
   );
   failures([a, b]);
-  const older = Promise.all([
-    refreshEnvironmentLimits(registry, a, { automatic: true }),
-    refreshEnvironmentLimits(registry, b, { automatic: true }),
-  ]);
+  const initial = refreshEnvironmentLimits(registry, a, { automatic: true });
+  const older = Promise.all([initial, refreshEnvironmentLimits(registry, b, { automatic: true })]);
   aFirst.resolve(success);
-  await refreshUsageLimits(a, () => aFirst.promise);
+  await initial;
   await refreshEnvironmentLimits(registry, a);
   expect(failures([a])).toEqual([a]);
   bFirst.resolve(success);

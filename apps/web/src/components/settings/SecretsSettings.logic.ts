@@ -1,5 +1,4 @@
 import {
-  CLOUD_SPEECH_LABELS,
   CloudSpeechProvider,
   EasDeviceHostConfig,
   isSecretReference,
@@ -10,6 +9,7 @@ import {
   UsageLimitSourceConfig,
 } from "@t3tools/contracts";
 import { getProviderClient } from "@t3tools/client-runtime/provider-clients";
+import { speechProviderLabel } from "@t3tools/client-runtime/voice-input";
 import { sourceControlClients } from "@t3tools/client-runtime/source-control-clients";
 import { mSource, msg } from "gt-react";
 
@@ -119,10 +119,18 @@ export function secretProviderUses(
         ? [
             {
               id: `voice:${provider}`,
-              label: resolve(msg`Voice · ${{ provider: CLOUD_SPEECH_LABELS[provider] }}`),
+              label: resolve(msg`Voice · ${{ provider: speechProviderLabel(provider, resolve) }}`),
             },
           ]
         : [];
+    }),
+    ...(["doubaoAppId", "doubaoAccessToken"] as const).flatMap((field) => {
+      const value = settings.cloudSpeechCredentials[field];
+      if (!isSecretReference(value) || value.provider !== providerId) return [];
+      const label = resolve(
+        field === "doubaoAppId" ? msg("Legacy app ID") : msg("Legacy access token"),
+      );
+      return [{ id: `voice:${field}`, label: resolve(msg`Voice · ${{ provider: label }}`) }];
     }),
   ];
 }

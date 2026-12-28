@@ -322,8 +322,15 @@ button, input, select, textarea { font: inherit; color: inherit; }
 .card-title { font-size: 14px; font-weight: 600; margin: 0; letter-spacing: -0.01em; }
 .card-desc { font-size: 12px; color: var(--text-3); margin: 3px 0 0; }
 .kpi-label { font-size: 12px; color: var(--text-2); margin-bottom: 7px; display: flex; align-items: center; justify-content: space-between; gap: 8px; }
+.throughput-card { margin-bottom: 0; }
+.throughput-card small { color: var(--text-3); font-size: 13px; font-weight: 500; }
+.kpi-label { flex-wrap: wrap; }
+.perf-strip .tele-lbl, .perf-strip .tele-val, .perf-strip .tele-sub { white-space: normal; overflow-wrap: anywhere; }
+.perf-strip .tele-val { font-size: 14px; margin: 6px 0; }
 .kpi-val { font-size: 23px; font-weight: 650; letter-spacing: -0.03em; line-height: 1.15; }
 .kpi-sub { font-size: 12px; color: var(--text-3); margin-top: 7px; }
+.outcome-metrics { display: flex; flex-wrap: wrap; gap: 3px 12px; color: var(--text-2); }
+.outcome-metrics > span { white-space: nowrap; }
 
 /* Pills & Badges */
 .pill {
@@ -411,6 +418,7 @@ tbody tr:hover { background: var(--bg-subtle); }
 }
 .chart-col:hover .chart-bar-wrap { filter: brightness(1.18); transform: scaleY(1.015); transform-origin: bottom; }
 .chart-seg-out { background: var(--chart-out); min-height: 0; }
+.chart-seg-write { background: #f59e0b; min-height: 0; }
 .chart-seg-cache { background: var(--chart-cache); min-height: 0; }
 .chart-seg-in { background: var(--chart-in); min-height: 0; }
 .chart-seg-hr { background: var(--chart-hour); border-radius: 3px 3px 0 0; min-height: 0; opacity: 0.85; }
@@ -1181,6 +1189,9 @@ tbody tr:hover { background: var(--bg-subtle); }
       throw new Error(t("登录状态已失效，请重新登录", "Session expired. Please sign in again."));
     }
     const data = await resp.json().catch(() => ({}));
+    if (resp.status === 503 && data.error === "USAGE_SYNC_PENDING") {
+      throw new Error(t("清理失败，保留原历史", "Clear failed. History retained.") + " (USAGE_SYNC_PENDING)");
+    }
     if (!resp.ok) throw new Error(data.error || t("请求失败 (" + resp.status + ")", "Request failed (" + resp.status + ")"));
     return data;
   }
@@ -1323,9 +1334,11 @@ tbody tr:hover { background: var(--bg-subtle); }
     const maxVal = Math.max(isCost ? 0.0001 : 1, ...series.map((d) => isCost ? (d.costUsd || 0) : (d.totalTokens || 0)));
     const cols = series.map((d, idx) => {
       const cached = Math.min(d.inputTokens || 0, d.cachedTokens || 0);
-      const uncachedIn = Math.max(0, (d.inputTokens || 0) - cached);
+      const cacheWrite = Math.min(Math.max(0, (d.inputTokens || 0) - cached), d.cacheWriteTokens || 0);
+      const uncachedIn = Math.max(0, (d.inputTokens || 0) - cached - cacheWrite);
       const out = d.outputTokens || 0;
       const pctOut = Math.round(((isCost ? (d.outputCostUsd || 0) : out) / maxVal) * 100);
+      const pctWrite = Math.round(((isCost ? (d.cacheWriteCostUsd || 0) : cacheWrite) / maxVal) * 100);
       const pctCache = Math.round(((isCost ? (d.cachedCostUsd || 0) : cached) / maxVal) * 100);
       const pctIn = Math.round(((isCost ? (d.inputCostUsd || 0) : uncachedIn) / maxVal) * 100);
       const tipHtml =
@@ -1335,12 +1348,14 @@ tbody tr:hover { background: var(--bg-subtle); }
         '<div class="tt-row"><span>' + esc(t("总计 Tokens", "Total Tokens")) + '</span><strong class="num">' + fmtNum(d.totalTokens) + '</strong></div>' +
         '<div class="tt-row"><span>' + esc(t("未缓存输入", "Uncached In")) + '</span><strong class="num">' + fmtNum(uncachedIn) + ' · ' + esc(fmtMoney(d.inputCostUsd || 0)) + '</strong></div>' +
         '<div class="tt-row"><span>' + esc(t("缓存命中", "Cached In")) + '</span><strong class="num" style="color:var(--ok-text);">' + fmtNum(cached) + ' (' + (d.cacheHitRate || 0) + '%)</strong></div>' +
+        '<div class="tt-row"><span>' + esc(t("缓存写入", "Cache Write")) + '</span><strong class="num" style="color:#f59e0b;">' + fmtNum(cacheWrite) + ' · ' + esc(fmtMoney(d.cacheWriteCostUsd || 0)) + '</strong></div>' +
         '<div class="tt-row"><span>' + esc(t("输出 Output", "Output")) + '</span><strong class="num">' + fmtNum(out) + ' · ' + esc(fmtMoney(d.outputCostUsd || 0)) + '</strong></div>' +
         '<div class="tt-row"><span>' + esc(t("平均耗时 / 异常", "Avg Latency / Err")) + '</span><strong class="num">' + esc(fmtDuration(d.avgDurationMs)) + ' / ' + (d.errorRequests || 0) + '</strong></div>';
       const showLbl = series.length <= 16 || idx % Math.ceil(series.length / 10) === 0 || idx === series.length - 1;
       return '<div class="chart-col" data-tip="' + esc(tipHtml) + '">' +
         '<div class="chart-bar-wrap">' +
           '<div class="chart-seg-out" style="height:' + pctOut + '%"></div>' +
+          '<div class="chart-seg-write" style="height:' + pctWrite + '%"></div>' +
           '<div class="chart-seg-cache" style="height:' + pctCache + '%"></div>' +
           '<div class="chart-seg-in" style="height:' + pctIn + '%"></div>' +
         '</div>' +
@@ -1351,6 +1366,7 @@ tbody tr:hover { background: var(--bg-subtle); }
       '<div class="chart-legend">' +
         '<span><span class="legend-dot" style="background:var(--chart-in);"></span>' + esc(isCost ? t("未缓存输入费用", "Uncached In Cost") : t("未缓存输入", "Uncached Input")) + '</span>' +
         '<span><span class="legend-dot" style="background:var(--chart-cache);"></span>' + esc(isCost ? t("缓存读取费用", "Cache Read Cost") : t("缓存命中", "Cached Input")) + '</span>' +
+        '<span><span class="legend-dot" style="background:#f59e0b;"></span>' + esc(isCost ? t("缓存写入费用", "Cache Write Cost") : t("缓存写入", "Cache Write")) + '</span>' +
         '<span><span class="legend-dot" style="background:var(--chart-out);"></span>' + esc(isCost ? t("输出费用", "Output Cost") : t("输出 Output", "Output")) + '</span>' +
       '</div></div>';
   }
@@ -1445,11 +1461,13 @@ tbody tr:hover { background: var(--bg-subtle); }
     const s = sum || {};
     const inUsd = s.inputCostUsd || 0;
     const cacheUsd = s.cachedCostUsd || 0;
+    const cacheWriteUsd = s.cacheWriteCostUsd || 0;
     const outUsd = s.outputCostUsd || 0;
     const totUsd = Math.max(0.000001, s.windowCostUsd || 0);
     const pctIn = s.windowCostUsd > 0 ? Math.round((inUsd / totUsd) * 100) : 0;
     const pctCache = s.windowCostUsd > 0 ? Math.round((cacheUsd / totUsd) * 100) : 0;
-    const pctOut = s.windowCostUsd > 0 ? Math.max(0, 100 - pctIn - pctCache) : 0;
+    const pctWrite = s.windowCostUsd > 0 ? Math.round((cacheWriteUsd / totUsd) * 100) : 0;
+    const pctOut = s.windowCostUsd > 0 ? Math.round((outUsd / totUsd) * 100) : 0;
     const rows = tariffs || [];
 
     return '<div class="card">' +
@@ -1457,14 +1475,16 @@ tbody tr:hover { background: var(--bg-subtle); }
         '<div><h3 class="card-title">' + esc(t("费用构成与 API 等值换算", "Cost Breakdown & API Equivalent")) + '</h3><p class="card-desc">' + esc(t("按各官方 API 公开单价（含长上下文阶梯）折算，订阅账号仅供参考", "Estimated at official API list prices (incl. long-context tiers); reference for subscription plans")) + '</p></div>' +
         '<button type="button" class="btn btn-ghost btn-xs mono" id="editFxRateBtn">' + esc(t("汇率 1$ = ¥", "FX 1$ = ¥")) + S.fxCny + '</button>' +
       '</div>' +
-      '<div class="cost-tiles">' +
+      '<div class="cost-tiles" style="grid-template-columns:repeat(auto-fit,minmax(130px,1fr));">' +
         '<div class="cost-tile"><div class="cost-tile-lbl"><span class="legend-dot" style="background:var(--chart-in);margin:0;"></span>' + esc(t("未缓存输入", "Uncached In")) + '</div><div class="cost-tile-val num">' + esc(fmtMoney(inUsd)) + '</div><div class="cost-tile-sub num">' + fmtTokensShort(s.uncachedInputTokens || 0) + ' · ' + pctIn + '%</div></div>' +
         '<div class="cost-tile"><div class="cost-tile-lbl"><span class="legend-dot" style="background:var(--chart-cache);margin:0;"></span>' + esc(t("缓存读取", "Cache Read")) + '</div><div class="cost-tile-val num">' + esc(fmtMoney(cacheUsd)) + '</div><div class="cost-tile-sub num">' + fmtTokensShort(s.totalCachedTokens || 0) + ' · ' + pctCache + '%</div></div>' +
+        '<div class="cost-tile"><div class="cost-tile-lbl"><span class="legend-dot" style="background:#f59e0b;margin:0;"></span>' + esc(t("缓存写入", "Cache Write")) + '</div><div class="cost-tile-val num">' + esc(fmtMoney(cacheWriteUsd)) + '</div><div class="cost-tile-sub num">' + fmtTokensShort(s.totalCacheWriteTokens || 0) + ' · ' + pctWrite + '%</div></div>' +
         '<div class="cost-tile"><div class="cost-tile-lbl"><span class="legend-dot" style="background:var(--chart-out);margin:0;"></span>' + esc(t("输出（含推理）", "Output")) + '</div><div class="cost-tile-val num">' + esc(fmtMoney(outUsd)) + '</div><div class="cost-tile-sub num">' + fmtTokensShort(s.totalOutputTokens || 0) + ' · ' + pctOut + '%</div></div>' +
       '</div>' +
       '<div class="cost-stack">' +
         (inUsd > 0 ? '<div style="background:var(--chart-in);flex:' + inUsd + '" title="' + esc(t("未缓存输入 ", "Uncached In ")) + esc(fmtMoney(inUsd)) + '"></div>' : '') +
         (cacheUsd > 0 ? '<div style="background:var(--chart-cache);flex:' + cacheUsd + '" title="' + esc(t("缓存读取 ", "Cache Read ")) + esc(fmtMoney(cacheUsd)) + '"></div>' : '') +
+        (cacheWriteUsd > 0 ? '<div style="background:#f59e0b;flex:' + cacheWriteUsd + '" title="' + esc(t("缓存写入 ", "Cache Write ")) + esc(fmtMoney(cacheWriteUsd)) + '"></div>' : '') +
         (outUsd > 0 ? '<div style="background:var(--chart-out);flex:' + outUsd + '" title="' + esc(t("输出 ", "Output ")) + esc(fmtMoney(outUsd)) + '"></div>' : '') +
       '</div>' +
       '<div style="display:flex;justify-content:space-between;align-items:baseline;flex-wrap:wrap;gap:8px;margin-bottom:10px;font-size:12.5px;">' +
@@ -1480,9 +1500,11 @@ tbody tr:hover { background: var(--bg-subtle); }
                 '<div class="rate-row">' +
                   '<div style="display:flex;justify-content:space-between;gap:8px;font-weight:600;">' +
                     '<span class="mono">' + esc(r.model) + ' <span class="pill pill-neutral" style="padding:0 5px;font-size:10px;">' + esc(r.longContext ? t("长上下文", "Long ctx") : t("标准", "Std")) + '</span></span>' +
-                    '<span class="num">' + (r.priced ? esc(fmtMoney(r.costUsd)) : esc(t("未定价", "Unpriced"))) + '</span>' +
+                    '<span class="num" title="' + esc(r.rateVersion) + '">' +
+                      esc(usageCostLabel(r)) + '</span>' +
                   '</div>' +
                   '<div class="dim num" style="margin-top:3px;">' +
+                    esc(r.pricingSource || "unknown") + ' · ' + esc(r.rateVersion || "—") + '<br>' +
                     (r.priced
                       ? esc(t("输入 $", "In $")) + r.rates.inputPerM + '/1M · ' + esc(t("缓存 $", "Cache $")) + r.rates.cachedPerM + '/1M · ' + esc(t("输出 $", "Out $")) + r.rates.outputPerM + '/1M · ' + fmtNum(r.requests) + esc(t(" 次", " req"))
                       : esc(t("不在默认价格表中（仅统计 Token）", "Not in built-in rate table (tokens counted only)"))) +
@@ -1597,6 +1619,70 @@ tbody tr:hover { background: var(--bg-subtle); }
   }
 
   /* ==================== 1. OVERVIEW ==================== */
+  const percent = (value) => Number.isFinite(value) ? value + "%" : "—";
+  const speed = (value) => Number.isFinite(value) ? Number(value.toFixed(1)).toLocaleString("en-US") : "—";
+  const fmtMs = (ms) => Number.isFinite(ms)
+    ? (ms >= 1000 ? (ms / 1000).toFixed(2) + "s" : Math.round(ms) + "ms")
+    : "—";
+
+  function usageCostLabel(row) {
+    if (!row.priced) return t("未定价", "Unpriced");
+    const label = row.pricingSource === "inferred" ? t("推定价格 ", "Inferred ") : "";
+    return label + fmtMoney(row.costUsd);
+  }
+
+  function healthBadge(sum) {
+    const value = sum.errorFreeRate;
+    const tone = !Number.isFinite(value) ? "pill-neutral" : value >= 98 ? "pill-ok" : "pill-warn";
+    const detail = t("无错率", "Error-free") + " = " + t("正常完成 / (正常完成 + 报错数)", "OK / (OK + Errors)") +
+      " · " + t("中断占比", "Interrupted") + " = " + t("中断 / 请求数", "Interrupted / Requests");
+    return '<span class="pill ' + tone + ' num" title="' + esc(detail) + '">' +
+      esc(t("无错率", "Error-free")) + ' ' + percent(value) + '</span>';
+  }
+
+  function outcomeDetail(sum) {
+    return '<div class="kpi-sub num outcome-metrics">' +
+      '<span>' + esc(t("中断占比 ", "Interrupted ")) + percent(sum.interruptRate) + '</span>' +
+      '<span>' + esc(t("报错率 ", "Error rate ")) + percent(sum.errorRate) + '</span>' +
+      '<span>' + esc(t("报错数 ", "Errors ")) + fmtNum(sum.errorRequests) + '</span></div>';
+  }
+
+  function detailSyncAlert(ledger) {
+    if (!ledger.detailSyncDegraded) return '';
+    return '<div class="card" role="status" style="background:var(--warn-soft);color:var(--warn-text);">' +
+      esc(t("用量明细", "Usage details")) + ' · ' + esc(t("待补记队列", "Pending writes")) +
+      ' (' + fmtNum(ledger.pendingDetails) + ')</div>';
+  }
+
+  function throughputCard(sum, showHealth) {
+    const hint = t("总输出 / Σ(完整回合耗时 − 工具墙钟)", "Output / Σ(Turn wall − Tool wall)");
+    return '<div class="card throughput-card"><div class="kpi-label"><span title="' + esc(hint) + '">' +
+      esc(t("回合有效吞吐估算", "Effective throughput")) + '</span>' + (showHealth ? healthBadge(sum) : '') +
+      '</div><div class="kpi-val num">' + speed(sum.effectiveTokensPerSec) + ' <small>tok/s</small></div>' +
+      (showHealth ? outcomeDetail(sum) : '<div class="kpi-sub num">' + esc(t("有效时长 ", "Effective time ")) +
+        esc(fmtDuration(sum.effectiveDurationMs)) + '</div>') + '</div>';
+  }
+
+  function performanceStrip(sum, rpc) {
+    const cell = (label, value, sub, hint) =>
+      '<div class="tele-cell" title="' + esc(hint) + '"><div class="tele-lbl">' + esc(label) +
+      '</div><div class="tele-val num">' + esc(value) + '</div><div class="tele-sub num">' + esc(sub) + '</div></div>';
+    const steps = (scope, stats) => cell(
+      scope + ' · ' + t("单步模型速率", "Step speed") + ' (tok/s)',
+      'P50 ' + speed(stats?.p50) + ' / P95 ' + speed(stats?.p95),
+      t("有效峰值 ", "Peak ") + speed(stats?.peak) + ' · ' + t("有效步数 ", "Steps ") + fmtNum(stats?.validStepCount),
+      t("单步输出", "Output") + ' ≥ 64 tokens · Δt ≥ 1 s');
+    return '<div class="grid-4 perf-strip">' +
+      steps(t("主代理", "Main"), sum.stepTokensPerSec) +
+      steps(t("子代理", "Subagent"), sum.subagentStepTokensPerSec) +
+      cell(t("完整回合", "Turn wall time"),
+        'P50 ' + fmtDuration(sum.p50DurationMs) + ' / P95 ' + fmtDuration(sum.p95DurationMs),
+        fmtNum(sum.timedTurnCount) + t(" 个回合", " turns"), t("完整回合墙钟", "Turn wall time")) +
+      cell(t("工具 RPC", "Tool RPC"), 'P50 ' + fmtMs(rpc?.p50TotalMs) + ' / P95 ' + fmtMs(rpc?.p95TotalMs),
+        'P90 ' + fmtMs(rpc?.p90TotalMs) + ' · ' + fmtNum(rpc?.totalCalls) + t(" 次", " calls"),
+        t("单次 RPC 耗时", "RPC duration")) + '</div>';
+  }
+
   function renderOverview() {
     const ov = S.overview;
     const sum = ov.usageSummary || {};
@@ -1630,12 +1716,12 @@ tbody tr:hover { background: var(--bg-subtle); }
     const tokDeltaStr = fmtDelta(sum.tokDelta);
     const costDeltaStr = fmtDelta(sum.costDelta);
 
-    const ledgerAlert = ledger.degraded
+    const ledgerAlert = (ledger.ledgerDegraded ?? ledger.degraded)
       ? '<div class="card" style="border-color:rgba(245,158,11,0.45);background:var(--warn-soft);"><div class="card-head" style="margin-bottom:0;"><div><h3 class="card-title" style="color:var(--warn-text);">' + esc(t("额度账本保护锁定中", "Quota Ledger Safety Lock Active")) + '</h3><p class="card-desc">' + esc(t("存在未对账回合或待写入账本记录，请前往「开关与设置」检查并解除锁定。", "Unreconciled turns detected. Open Switches & Settings to recover the ledger lock.")) + '</p></div><button class="btn btn-primary btn-sm" id="ovGoSettings">' + esc(t("前往处理 →", "Open Settings →")) + '</button></div></div>'
       : '';
 
     $("viewRoot").innerHTML =
-      ledgerAlert +
+      ledgerAlert + detailSyncAlert(ledger) +
       '<div class="grid-4">' +
         '<div class="card" style="margin-bottom:0;"><div class="kpi-label">' + esc(t("周期消耗 Tokens", "Window Tokens")) + (tokDeltaStr ? '<span class="pill pill-accent num">' + esc(tokDeltaStr) + '</span>' : '<span class="pill pill-accent num">' + fmtNum(winReqs) + ' ' + esc(t("次", "req")) + '</span>') + '</div>' +
           '<div class="kpi-val num">' + fmtNum(sum.windowTokens ?? 0) + '</div>' +
@@ -1647,19 +1733,17 @@ tbody tr:hover { background: var(--bg-subtle); }
           '<div class="kpi-val num">' + esc(fmtMoney(sum.windowCostUsd || 0)) + ' <span class="dim" style="font-size:12.5px;font-weight:500;">' + esc(fmtMoneyAlt(sum.windowCostUsd || 0)) + '</span></div>' +
           '<div class="kpi-sub">' + esc(t("缓存已省 ", "Cache saved ")) + '<strong style="color:var(--ok-text);">' + esc(fmtMoney(sum.savedCostUsd || 0)) + '</strong> · ' + esc(t("本月 ", "Mo ")) + esc(fmtMoney(sum.monthCostUsd || 0)) + '</div>' +
         '</div>' +
-        '<div class="card" style="margin-bottom:0;"><div class="kpi-label">' + esc(t("吞吐速率与延迟", "Speed & Latency")) + '<span class="pill ' + ((sum.successRate ?? 100) >= 98 ? "pill-ok" : "pill-warn") + ' num">' + (sum.successRate ?? 100) + '% OK</span></div>' +
-          '<div class="kpi-val num">' + (sum.avgTokensPerSec || 0) + ' <span style="font-size:13px;color:var(--text-3);font-weight:500;">tok/s</span></div>' +
-          '<div class="kpi-sub">' + esc(t("峰值 ", "Peak ")) + (sum.peakTokensPerSec || 0) + ' tok/s · P50 ' + esc(fmtDuration(sum.p50DurationMs)) + ' / P95 ' + esc(fmtDuration(sum.p95DurationMs)) + '</div>' +
-        '</div>' +
+        throughputCard(sum, true) +
         '<div class="card" style="margin-bottom:0;"><div class="kpi-label">' + esc(t("在线终端与 Key", "Online Devices & Keys")) + '<span class="pill pill-neutral num">' + (ov.activeKeysCount ?? 0) + '/' + (ov.apiKeysCount ?? 0) + ' Key</span></div>' +
           '<div class="kpi-val num">' + conns.length + ' <span style="font-size:13px;color:var(--text-3);font-weight:500;">' + esc(t("台 / ", "dev / ")) + (ov.leases || []).length + ' ' + esc(t("租约", "leases")) + '</span></div>' +
           '<div class="kpi-sub">' + esc(t("出口：", "Egress: ")) + (ov.egress?.verified ? ('<span style="color:var(--ok-text)">' + esc(ov.egress.lastVerifiedIp) + '</span>') : ('<span style="color:var(--warn-text)">' + esc(t("待校验", "Unverified")) + '</span>')) + '</div>' +
         '</div>' +
       '</div>' +
 
+      performanceStrip(sum, ov.rpcLatency) +
       '<div class="telemetry-strip">' +
         '<div class="tele-cell"><div class="tele-lbl">' + esc(t("今日等值费用", "Today's Est. Cost")) + '</div><div class="tele-val num">' + esc(fmtMoney(sum.todayCostUsd || 0)) + '</div><div class="tele-sub">' + esc(t("今日省 ", "Saved ")) + esc(fmtMoney(sum.todaySavedCostUsd || 0)) + '</div></div>' +
-        '<div class="tele-cell"><div class="tele-lbl">' + esc(t("上下文均值 / 峰值", "Avg / Peak Context")) + '</div><div class="tele-val num">' + fmtTokensShort(sum.avgContextTokens || 0) + ' <span class="dim" style="font-size:12px;">/ ' + fmtTokensShort(sum.peakContextTokens || 0) + '</span></div><div class="tele-sub">' + esc(t("单回合均耗 ", "Avg/req ")) + fmtTokensShort(sum.avgTokensPerRequest || 0) + '</div></div>' +
+        '<div class="tele-cell"><div class="tele-lbl">' + esc(t("上下文均值 / 峰值", "Avg / Peak Context")) + '</div><div class="tele-val num">' + (Number.isFinite(sum.avgContextTokens) ? fmtTokensShort(sum.avgContextTokens) : "—") + ' <span class="dim" style="font-size:12px;">/ ' + (Number.isFinite(sum.peakContextTokens) ? fmtTokensShort(sum.peakContextTokens) : "—") + '</span></div><div class="tele-sub">' + esc(t("单回合均耗 ", "Avg/req ")) + fmtTokensShort(sum.avgTokensPerRequest || 0) + '</div></div>' +
         '<div class="tele-cell"><div class="tele-lbl">' + esc(t("宿主资源与代理连接", "Host Resources & Proxy")) + '</div><div class="tele-val num">' + (ov.memoryMb || 0) + ' MB <span class="dim" style="font-size:12px;">· ' + (ov.egressActiveSockets ?? 0) + ' sock</span></div><div class="tele-sub">Heap ' + (ov.heapUsedMb ?? 0) + ' MB · ' + fmtUptime(ov.uptimeSec) + '</div></div>' +
         '<div class="tele-cell clickable" id="teleAuditErr"><div class="tele-lbl">' + esc(t("24h 安全与运行告警", "24h Security & Ops Alerts")) + '</div><div class="tele-val num" style="color:' + ((sec24h + infra24h) > 0 ? (sec24h > 0 ? 'var(--danger-text)' : 'var(--warn-text)') : 'var(--ok-text)') + ';">' + fmtNum(sec24h) + ' <span class="dim" style="font-size:12px;">' + esc(t("安全 · ", "sec · ")) + fmtNum(infra24h) + ' ' + esc(t("运行", "ops")) + '</span></div><div class="tele-sub">' + esc((sec24h + infra24h) > 0 ? t("出口 " + (ab.egressErrors || 0) + " · 引擎 " + (ab.engineErrors || 0) + " →", "Egress " + (ab.egressErrors || 0) + " · Engine " + (ab.engineErrors || 0) + " →") : t("运行平稳，无告警", "No alerts in 24h")) + '</div></div>' +
         '<div class="tele-cell clickable" id="teleEngines"><div class="tele-lbl">' + esc(t("可用引擎与多账号", "Engines & Accounts")) + '</div><div class="tele-val num">' + engines.filter((e) => e.available).length + '/' + engines.length + ' <span class="dim" style="font-size:12px;">· ' + (ov.accountsCount ?? 0) + ' ' + esc(t("账号", "acct")) + '</span></div><div class="tele-sub">' + esc(t("管理引擎与 OAuth →", "Manage engines →")) + '</div></div>' +
@@ -1810,21 +1894,24 @@ tbody tr:hover { background: var(--bg-subtle); }
       t("统计范围：" + rangeDisplayLabel() + " · 支持自定义时段、API 等值换算与 CSV 导出", "Range: " + rangeDisplayLabel() + " · Custom range, API-equivalent cost & CSV export"),
       renderRangeControlHtml() +
       '<a class="btn btn-secondary btn-sm" href="/admin/api/usage/export.csv?' + esc(csvQs) + '" download>' + esc(t("导出 CSV", "Export CSV")) + '</a>' +
-      '<a class="btn btn-secondary btn-sm" href="/admin/api/records/export" download>' + esc(t("导出 JSON", "Export JSON")) + '</a>'
+      '<a class="btn btn-secondary btn-sm" href="/admin/api/records/export?' + esc(buildRangeQuery()) + '" download>' + esc(t("导出 JSON", "Export JSON")) + '</a>'
     );
     wireRangeControl();
 
     const mkTable = (rows, colLabel, nameFn) => {
       if (!rows.length) return '<div class="empty">' + esc(t("暂无记录", "No records yet")) + '</div>';
       const maxT = Math.max(1, ...rows.map((r) => r.totalTokens || 0));
-      return '<div class="table-wrap"><table><thead><tr><th>' + esc(colLabel) + '</th><th>' + esc(t("请求 / 成功", "Req / OK")) + '</th><th>' + esc(t("缓存命中", "Cache")) + '</th><th>' + esc(t("等值费用 / 省下", "Cost / Saved")) + '</th><th>' + esc(t("总计 Tokens", "Total Tokens")) + '</th></tr></thead><tbody>' +
+      return '<div class="table-wrap"><table><thead><tr><th>' + esc(colLabel) + '</th><th>' + esc(t("请求 / 无错率", "Req / Error-free")) + '</th><th>' + esc(t("缓存命中", "Cache")) + '</th><th>' + esc(t("等值费用 / 省下", "Cost / Saved")) + '</th><th>' + esc(t("总计 Tokens", "Total Tokens")) + '</th></tr></thead><tbody>' +
         rows.map((r) => {
           const share = Math.round(((r.totalTokens || 0) / maxT) * 100);
-          const okRate = r.requests > 0 ? Math.round((((r.requests - (r.errorRequests || 0)) / r.requests) * 1000)) / 10 : 100;
+          const okRateStr = percent(r.errorFreeRate);
+          const savedUsd = r.savedCostUsd || 0;
+          const savedLabel = savedUsd >= 0 ? "-" + fmtMoney(savedUsd) : "+" + fmtMoney(Math.abs(savedUsd));
+          const savedColor = savedUsd >= 0 ? "var(--ok-text)" : "var(--warn-text)";
           return '<tr><td>' + nameFn(r) + '</td>' +
-            '<td class="num">' + fmtNum(r.requests) + ' <span class="dim">(' + okRate + '%)</span></td>' +
+            '<td class="num">' + fmtNum(r.requests) + ' <span class="dim">(' + okRateStr + ')</span></td>' +
             '<td class="num"><span class="pill pill-ok">' + (r.cacheHitRate || 0) + '%</span></td>' +
-            '<td class="num"><div style="font-weight:600;">' + esc(fmtMoney(r.costUsd || 0)) + '</div><div class="dim" style="font-size:11px;color:var(--ok-text);">-' + esc(fmtMoney(r.savedCostUsd || 0)) + '</div></td>' +
+            '<td class="num"><div style="font-weight:600;">' + esc(fmtMoney(r.costUsd || 0)) + '</div><div class="dim" style="font-size:11px;color:' + savedColor + ';">' + esc(savedLabel) + '</div></td>' +
             '<td style="min-width:125px;"><div class="num" style="font-weight:600;">' + fmtTokensShort(r.totalTokens) + '</div><div class="bar-track" style="height:4px;"><div class="bar-fill" style="width:' + share + '%"></div></div></td></tr>';
         }).join("") + '</tbody></table></div>';
     };
@@ -1840,7 +1927,7 @@ tbody tr:hover { background: var(--bg-subtle); }
           '<div class="card"><div class="card-head"><div><h3 class="card-title">' + esc(t("按客户端设备统计", "Usage by Client Device")) + '</h3><p class="card-desc">' + esc(t("同一把 API Key 下不同电脑的独立消耗与费用", "Per-machine breakdown under shared API keys")) + '</p></div></div>' +
             (!devs.length
               ? '<div class="empty">' + esc(t("暂无设备记录", "No device records yet")) + '</div>'
-              : '<div class="table-wrap"><table><thead><tr><th>' + esc(t("设备 / IP", "Device / IP")) + '</th><th>' + esc(t("所属 Key", "API Key")) + '</th><th>' + esc(t("请求数", "Req")) + '</th><th>' + esc(t("等值费用", "Est. Cost")) + '</th><th>' + esc(t("总 Tokens", "Tokens")) + '</th><th>' + esc(t("最后活跃", "Last Active")) + '</th></tr></thead><tbody>' +
+              : '<div class="table-wrap"><table><thead><tr><th>' + esc(t("设备 / IP", "Device / IP")) + '</th><th>' + esc(t("所属 Key", "API Key")) + '</th><th>' + esc(t("请求数", "Req")) + '</th><th>' + esc(t("等值费用", "Est. Cost")) + '</th><th>' + esc(t("总 Tokens", "Tokens")) + '</th><th>' + esc(t("最近活跃", "Last Active")) + '</th></tr></thead><tbody>' +
                 devs.map((d) =>
                   '<tr><td><div style="font-weight:500;">' + esc(d.deviceName) + '</div><div class="dim mono" style="font-size:11px;">' + esc(d.clientIp || d.clientId) + '</div></td>' +
                   '<td><span class="pill pill-neutral">' + esc(d.keyName) + '</span></td>' +
@@ -1878,9 +1965,9 @@ tbody tr:hover { background: var(--bg-subtle); }
           '</div>' +
           (lg.items.length === 0
             ? '<div class="empty">' + esc(t("当前筛选条件下无消耗流水记录", "No matching usage records")) + '</div>'
-            : '<div class="table-wrap"><table><thead><tr><th>' + esc(t("时间", "Time")) + '</th><th>' + esc(t("引擎 / 账号 / 模型", "Engine / Account / Model")) + '</th><th>' + esc(t("Key / 设备", "Key / Device")) + '</th><th>' + esc(t("状态", "Status")) + '</th><th>In / Cache / Out</th><th>' + esc(t("等值费用", "Est. Cost")) + '</th><th>' + esc(t("速率 / 耗时", "Speed / Latency")) + '</th></tr></thead><tbody>' +
+            : '<div class="table-wrap"><table><thead><tr><th>' + esc(t("时间", "Time")) + '</th><th>' + esc(t("引擎 / 账号 / 模型", "Engine / Account / Model")) + '</th><th>' + esc(t("Key / 设备", "Key / Device")) + '</th><th>' + esc(t("状态", "Status")) + '</th><th>In / Cache / Out</th><th>' + esc(t("等值费用", "Est. Cost")) + '</th><th>' + esc(t("有效吞吐 / 耗时", "Throughput / Latency")) + '</th></tr></thead><tbody>' +
               lg.items.map((r) => {
-                const tps = r.outputTokens > 0 && r.durationMs > 0 ? (r.outputTokens / (r.durationMs / 1000)).toFixed(1) + " t/s" : "—";
+                const tps = Number.isFinite(r.effectiveTokensPerSec) ? speed(r.effectiveTokensPerSec) + " tok/s" : "—";
                 const cDenom = Math.max(r.inputTokens || 0, r.cachedTokens || 0);
                 const cPct = cDenom > 0 ? Math.min(100, Math.round(((r.cachedTokens || 0) / cDenom) * 100)) : 0;
                 return '<tr>' +
@@ -1889,11 +1976,76 @@ tbody tr:hover { background: var(--bg-subtle); }
                   '<td><div style="font-size:12.5px;">' + esc(r.keyName) + '</div><div class="dim" style="font-size:11px;">' + esc(r.deviceName) + ' (' + esc(r.clientIp) + ')</div></td>' +
                   '<td><span class="pill ' + (r.status === "ok" ? "pill-ok" : r.status === "interrupted" ? "pill-warn" : "pill-err") + '">' + esc(r.status) + '</span></td>' +
                   '<td class="num dim" style="font-size:12px;white-space:nowrap;">' + fmtTokensShort(r.inputTokens) + ' / <span style="color:var(--ok-text)">' + cPct + '%</span> / ' + fmtTokensShort(r.outputTokens) + '</td>' +
-                  '<td class="num" style="white-space:nowrap;"><div style="font-weight:600;">' + (r.priced ? esc(fmtMoney(r.costUsd || 0)) : esc(t("未定价", "—"))) + '</div>' + (r.savedCostUsd > 0 ? '<div style="font-size:11px;color:var(--ok-text);">-' + esc(fmtMoney(r.savedCostUsd)) + '</div>' : '') + '</td>' +
+                  '<td class="num" style="white-space:nowrap;" title="' + esc(r.rateVersion || "—") + '"><div style="font-weight:600;">' + esc(usageCostLabel(r)) + '</div>' + (r.savedCostUsd > 0 ? '<div style="font-size:11px;color:var(--ok-text);">-' + esc(fmtMoney(r.savedCostUsd)) + '</div>' : '') + '</td>' +
                   '<td class="num muted" style="font-size:12px;white-space:nowrap;">' + esc(tps) + ' · ' + esc(fmtDuration(r.durationMs)) + '</td>' +
                 '</tr>';
               }).join("") + '</tbody></table></div>') +
           renderPagerHtml({ idPrefix: "ul", page: lg.page, totalPages: lg.totalPages, total: lg.total, pageSize: lg.pageSize, pageSizes: [25, 50, 100] }) +
+        '</div>';
+      }
+
+      if (S.usageTab === "rpc") {
+        const rpc = u.rpcLatency || { totalCalls: 0, byTool: [], slowest: [], turnBreakdown: {} };
+        const tb = rpc.turnBreakdown || {};
+        const fmtB = (b) => {
+          const n = Number(b || 0);
+          if (n >= 1024 * 1024) return (n / (1024 * 1024)).toFixed(2) + " MB";
+          if (n >= 1024) return (n / 1024).toFixed(1) + " KB";
+          return n + " B";
+        };
+        const rpcQuantiles = (row, suffix) =>
+          ['P50', 'P90', 'P95'].map((q) => q + ' ' + fmtMs(row[q.toLowerCase() + suffix])).join(' · ');
+        return '<div class="grid-4" style="margin-bottom:14px;">' +
+          '<div class="card" style="margin-bottom:0;"><div class="kpi-label">' + esc(t("远程工具 RPC 次数", "Remote Tool RPCs")) +
+            '</div><div class="kpi-val num">' + fmtNum(rpc.totalCalls) + '</div><div class="kpi-sub num">' +
+            rpcQuantiles(rpc, "TotalMs") + '</div></div>' +
+          '<div class="card" style="margin-bottom:0;"><div class="kpi-label">' + esc(t("客户端本机执行", "Client Local Exec")) +
+            '<span class="pill pill-neutral num">' + percent(rpc.clientExecSharePct) + '</span></div><div class="kpi-val num">' +
+            esc(fmtDuration(rpc.sumClientExecMs)) + '</div><div class="kpi-sub num">' + rpcQuantiles(rpc, "ClientExecMs") + '</div></div>' +
+          '<div class="card" style="margin-bottom:0;"><div class="kpi-label">' + esc(t("网络往返与传输", "Network Transport")) +
+            '<span class="pill pill-neutral num">' + percent(rpc.transportSharePct) + '</span></div><div class="kpi-val num">' +
+            esc(fmtDuration(rpc.sumTransportMs)) + '</div><div class="kpi-sub num">' + rpcQuantiles(rpc, "TransportMs") + '</div></div>' +
+          '<div class="card" style="margin-bottom:0;"><div class="kpi-label">' + esc(t("RPC 往返数据量", "RPC Payload")) + '<span class="pill pill-neutral num">' + fmtNum(rpc.errorCalls || 0) + ' ' + esc(t("异常", "err")) + '</span></div><div class="kpi-val num">' + esc(fmtB((rpc.sumReqBytes || 0) + (rpc.sumResBytes || 0))) + '</div><div class="kpi-sub">' + esc(t("请求 ", "Req ")) + esc(fmtB(rpc.sumReqBytes || 0)) + ' · ' + esc(t("返回 ", "Res ")) + esc(fmtB(rpc.sumResBytes || 0)) + '</div></div>' +
+        '</div>' +
+        (tb.measuredTurns > 0
+          ? '<div class="card" style="margin-bottom:14px;"><div class="card-head"><div><h3 class="card-title">' + esc(t("回合级时间拆账（含工具调用的回合）", "Turn-Level Wall Breakdown (Tool-Bearing Turns)")) + '</h3><p class="card-desc">' + esc(t("已统计 " + tb.measuredTurns + " 个回合：模型思考/API 占 " + (tb.llmAndOtherSharePct || 0) + "%，工具墙钟（并发去重）占 " + (tb.toolWallSharePct || 0) + "%", "Measured " + tb.measuredTurns + " turns: LLM/other " + (tb.llmAndOtherSharePct || 0) + "%, tool wall (deduped) " + (tb.toolWallSharePct || 0) + "%")) + '</p></div></div>' +
+            '<div style="display:flex;gap:16px;flex-wrap:wrap;font-size:12.5px;color:var(--text-2);">' +
+              '<span>' + esc(t("回合总墙钟：", "Total Turn Wall: ")) + '<strong>' + esc(fmtDuration(tb.totalTurnWallMs)) + '</strong></span>' +
+              '<span>' + esc(t("模型推理与其他：", "LLM & Other: ")) + '<strong>' + esc(fmtDuration(tb.llmAndOtherWallMs)) + '</strong> (' + (tb.llmAndOtherSharePct || 0) + '%)</span>' +
+              '<span>' + esc(t("工具总墙钟：", "Tool Wall: ")) + '<strong>' + esc(fmtDuration(tb.totalToolWallMs)) + '</strong> (' + (tb.toolWallSharePct || 0) + '%)</span>' +
+              '<span>' + esc(t("其中本机执行累计：", "Client Exec Sum: ")) + '<strong>' + esc(fmtDuration(tb.totalToolClientExecMs)) + '</strong></span>' +
+              '<span>' + esc(t("其中远程传输累计：", "Transport Sum: ")) + '<strong>' + esc(fmtDuration(tb.totalToolTransportMs)) + '</strong></span>' +
+            '</div></div>'
+          : '') +
+        '<div class="grid-2">' +
+          '<div class="card"><div class="card-head"><h3 class="card-title">' + esc(t("按工具拆账", "Breakdown by Tool")) + '</h3></div>' +
+            (!(rpc.byTool || []).length
+              ? '<div class="empty">' + esc(t("暂无 RPC 耗时数据（新产生的工具调用会自动记录）", "No RPC telemetry yet — new tool calls are recorded automatically")) + '</div>'
+              : '<div class="table-wrap"><table><thead><tr><th>' + esc(t("工具", "Tool")) + '</th><th>' + esc(t("次数", "Calls")) + '</th><th>' + esc(t("累计总耗时", "Total")) + '</th><th>P50 / P90 / P95</th><th>' + esc(t("本机 P50", "Local P50")) + '</th><th>' + esc(t("传输 P50", "Net P50")) + '</th><th>' + esc(t("最大", "Max")) + '</th><th>' + esc(t("流量", "Bytes")) + '</th></tr></thead><tbody>' +
+                rpc.byTool.map((r) =>
+                  '<tr><td class="mono" style="font-size:12px;">' + esc(r.tool) + '</td>' +
+                  '<td class="num">' + fmtNum(r.count) + '</td>' +
+                  '<td class="num" style="font-weight:600;">' + esc(fmtDuration(r.sumTotalMs)) + '</td>' +
+                  '<td class="num">' + [r.p50TotalMs, r.p90TotalMs, r.p95TotalMs].map(fmtMs).join(' / ') + '</td>' +
+                  '<td class="num">' + esc(fmtMs(r.p50ClientExecMs)) + '</td>' +
+                  '<td class="num" style="color:var(--accent-text);">' + esc(fmtMs(r.p50TransportMs)) + '</td>' +
+                  '<td class="num muted">' + esc(fmtMs(r.maxTotalMs)) + '</td>' +
+                  '<td class="num dim" style="font-size:11.5px;">' + esc(fmtB((r.reqBytes || 0) + (r.resBytes || 0))) + '</td></tr>'
+                ).join("") + '</tbody></table></div>') +
+          '</div>' +
+          '<div class="card"><div class="card-head"><h3 class="card-title">' + esc(t("最慢单次 RPC（Top 20）", "Slowest RPC Calls (Top 20)")) + '</h3></div>' +
+            (!(rpc.slowest || []).length
+              ? '<div class="empty">' + esc(t("暂无记录", "No records yet")) + '</div>'
+              : '<div class="table-wrap"><table><thead><tr><th>' + esc(t("时间", "Time")) + '</th><th>' + esc(t("工具", "Tool")) + '</th><th>' + esc(t("总耗时", "Total")) + '</th><th>' + esc(t("本机", "Local")) + '</th><th>' + esc(t("传输", "Net")) + '</th><th>' + esc(t("大小", "Size")) + '</th></tr></thead><tbody>' +
+                rpc.slowest.map((r) =>
+                  '<tr><td class="muted mono" style="font-size:11px;white-space:nowrap;">' + esc(fmtShortTime(r.ts)) + '</td>' +
+                  '<td class="mono" style="font-size:11.5px;">' + esc(r.tool) + (r.ok ? '' : ' <span class="pill pill-err">ERR</span>') + '</td>' +
+                  '<td class="num" style="font-weight:600;">' + esc(fmtMs(r.rpcTotalMs)) + '</td>' +
+                  '<td class="num">' + esc(fmtMs(r.clientExecMs)) + '</td>' +
+                  '<td class="num" style="color:var(--accent-text);">' + esc(fmtMs(r.transportMs)) + '</td>' +
+                  '<td class="num dim" style="font-size:11px;">' + esc(fmtB((r.reqBytes || 0) + (r.resBytes || 0))) + '</td></tr>'
+                ).join("") + '</tbody></table></div>') +
+          '</div>' +
         '</div>';
       }
 
@@ -1908,16 +2060,19 @@ tbody tr:hover { background: var(--bg-subtle); }
 
     $("viewRoot").innerHTML =
       '<div class="grid-4">' +
-        '<div class="card" style="margin-bottom:0;"><div class="kpi-label">' + esc(t("周期总计 Tokens", "Window Tokens")) + (tokDeltaStr ? '<span class="pill pill-accent num">' + esc(tokDeltaStr) + '</span>' : '<span class="pill pill-accent num">' + fmtNum(sum.windowRequests ?? 0) + ' ' + esc(t("次", "req")) + '</span>') + '</div><div class="kpi-val num">' + fmtNum(sum.windowTokens ?? 0) + '</div><div class="kpi-sub">' + esc(t("活跃分桶 ", "Active ")) + (sum.activeDaysCount || 0) + ' · ' + esc(t("单回合均耗 ", "Avg/req ")) + fmtTokensShort(sum.avgTokensPerRequest || 0) + '</div></div>' +
+        '<div class="card" style="margin-bottom:0;"><div class="kpi-label">' + esc(t("周期总计 Tokens", "Window Tokens")) + (tokDeltaStr ? '<span class="pill pill-accent num">' + esc(tokDeltaStr) + '</span>' : '<span class="pill pill-accent num">' + fmtNum(sum.windowRequests ?? 0) + ' ' + esc(t("次", "req")) + '</span>') + '</div><div class="kpi-val num">' + fmtNum(sum.windowTokens ?? 0) + '</div><div class="kpi-sub">' + esc(t("月配额用量 ", "Month quota ")) + fmtTokensShort(sum.monthQuotaTokens) + ' · ' + esc(t("单回合均耗 ", "Avg/req ")) + fmtTokensShort(sum.avgTokensPerRequest || 0) + '</div></div>' +
         '<div class="card" style="margin-bottom:0;"><div class="kpi-label">' + esc(t("周期等值费用", "Window Cost")) + (costDeltaStr ? '<span class="pill pill-neutral num">' + esc(costDeltaStr) + '</span>' : '<span class="pill pill-ok num">' + esc(t("省 ", "Saved ")) + esc(fmtMoney(sum.savedCostUsd || 0)) + '</span>') + '</div><div class="kpi-val num">' + esc(fmtMoney(sum.windowCostUsd || 0)) + '</div><div class="kpi-sub">' + esc(fmtMoneyAlt(sum.windowCostUsd || 0)) + ' · ' + esc(t("无缓存原价 ", "Gross ")) + esc(fmtMoney(sum.grossCostUsd || 0)) + '</div></div>' +
-        '<div class="card" style="margin-bottom:0;"><div class="kpi-label">' + esc(t("输出速率与延迟", "Speed & Latency")) + '<span class="pill pill-neutral num">P95 ' + esc(fmtDuration(sum.p95DurationMs)) + '</span></div><div class="kpi-val num">' + (sum.avgTokensPerSec || 0) + ' <span style="font-size:13px;color:var(--text-3);font-weight:500;">tok/s</span></div><div class="kpi-sub">' + esc(t("峰值 ", "Peak ")) + (sum.peakTokensPerSec || 0) + ' tok/s · P50 ' + esc(fmtDuration(sum.p50DurationMs)) + '</div></div>' +
-        '<div class="card" style="margin-bottom:0;"><div class="kpi-label">' + esc(t("请求结果健康度", "Request Health")) + '<span class="pill ' + ((sum.successRate ?? 100) >= 98 ? "pill-ok" : "pill-warn") + ' num">' + (sum.successRate ?? 100) + '%</span></div>' +
-          '<div class="kpi-val num">' + fmtNum(st.ok || 0) + ' <span style="font-size:13px;color:var(--text-3);font-weight:500;">' + esc(t("成功", "ok")) + '</span></div>' +
+        throughputCard(sum, false) +
+        '<div class="card" style="margin-bottom:0;"><div class="kpi-label">' +
+          esc(t("请求结果健康度", "Request Health")) + healthBadge(sum) + '</div>' +
+          '<div class="kpi-val num">' + percent(sum.completionRate) +
+          ' <span class="dim" style="font-size:13px;">' + esc(t("完成占比", "Completion")) + '</span></div>' +
           '<div class="status-bar" style="margin-top:7px;"><div class="status-seg-ok" style="width:' + Math.round(((st.ok || 0) / totalSt) * 100) + '%"></div><div class="status-seg-int" style="width:' + Math.round(((st.interrupted || 0) / totalSt) * 100) + '%"></div><div class="status-seg-err" style="width:' + Math.round(((st.error || 0) / totalSt) * 100) + '%"></div></div>' +
-          '<div class="kpi-sub">' + esc(t("中断 ", "Interrupted ")) + fmtNum(st.interrupted || 0) + ' · ' + esc(t("异常 ", "Error ")) + fmtNum(st.error || 0) + '</div>' +
+          outcomeDetail(sum) +
         '</div>' +
       '</div>' +
 
+      performanceStrip(sum, u.rpcLatency) +
       '<div class="grid-2" style="margin-top:16px;">' +
         renderCacheOverviewCard(u.cacheOverview) +
         renderCostBreakdownCard(sum, u.tariffs) +
@@ -1938,6 +2093,7 @@ tbody tr:hover { background: var(--bg-subtle); }
           '<button class="seg-btn ' + (S.usageTab === "summary" ? "active" : "") + '" data-utab="summary">' + esc(t("按 Key 与模型", "By Key & Model")) + '</button>' +
           '<button class="seg-btn ' + (S.usageTab === "accounts" ? "active" : "") + '" data-utab="accounts">' + esc(t("按账号与设备", "By Account & Device")) + '</button>' +
           '<button class="seg-btn ' + (S.usageTab === "ledger" ? "active" : "") + '" data-utab="ledger">' + esc(t("原始明细流水", "Raw Ledger")) + '</button>' +
+          '<button class="seg-btn ' + (S.usageTab === "rpc" ? "active" : "") + '" data-utab="rpc">' + esc(t("工具与传输耗时", "Tool & Transport")) + '</button>' +
         '</div>' +
       '</div>' +
       renderSubTabBody();
@@ -2018,7 +2174,7 @@ tbody tr:hover { background: var(--bg-subtle); }
         '<div class="card-head"><div><h3 class="card-title">' + esc(t("实时活跃租约", "Active Leases")) + '</h3><p class="card-desc">' + esc(t("正在远端主机运行的 Codex / Claude / Antigravity 会话进程", "Live Codex / Claude / Antigravity runner processes on this host")) + '</p></div></div>' +
         (leases.length === 0
           ? '<div class="empty" style="padding:18px;">' + esc(t("当前没有正在运行的活跃租约", "No active leases running")) + '</div>'
-          : '<div class="table-wrap"><table><thead><tr><th>' + esc(t("引擎", "Engine")) + '</th><th>' + esc(t("API Key / 设备", "API Key / Device")) + '</th><th>Thread ID</th><th>IP</th><th>' + esc(t("状态", "Status")) + '</th><th>' + esc(t("最后活动", "Last Activity")) + '</th><th style="text-align:right;">' + esc(t("操作", "Actions")) + '</th></tr></thead><tbody>' +
+          : '<div class="table-wrap"><table><thead><tr><th>' + esc(t("引擎", "Engine")) + '</th><th>' + esc(t("API Key / 设备", "API Key / Device")) + '</th><th>Thread ID</th><th>IP</th><th>' + esc(t("状态", "Status")) + '</th><th>' + esc(t("最近活动", "Last Activity")) + '</th><th style="text-align:right;">' + esc(t("操作", "Actions")) + '</th></tr></thead><tbody>' +
             leases.map((l) =>
               '<tr><td><span class="pill pill-accent" style="text-transform:uppercase;">' + esc(l.engine) + '</span></td>' +
               '<td><div>' + esc(l.keyName) + '</div><div class="dim" style="font-size:11.5px;">' + esc(l.deviceName) + '</div></td>' +
@@ -2063,7 +2219,7 @@ tbody tr:hover { background: var(--bg-subtle); }
                         '<span class="pill pill-neutral" style="text-transform:uppercase;">' + esc(h.engine) + '</span>' +
                         (h.status !== "ok" ? '<span class="pill ' + (h.status === "interrupted" ? "pill-warn" : "pill-err") + '">' + esc(h.status) + '</span>' : '') +
                       '</div>' +
-                      '<span class="dim mono" style="font-size:11px;">' + fmtNum(h.totalTokens) + ' tok' + (h.outputTokens > 0 && h.durationMs > 0 ? (' · ' + (h.outputTokens / (h.durationMs / 1000)).toFixed(1) + ' t/s') : '') + '</span>' +
+                      '<span class="dim mono" style="font-size:11px;">' + fmtNum(h.totalTokens) + ' tok' + (Number.isFinite(h.effectiveTokensPerSec) ? ' · ' + speed(h.effectiveTokensPerSec) + ' tok/s' : '') + '</span>' +
                     '</div>' +
                     '<div class="turn-preview">' + esc(h.promptPreview || t("(无用户输入文本)", "(No user prompt text)")) + '</div>' +
                     '<div class="dim" style="font-size:11.5px;display:flex;justify-content:space-between;gap:8px;">' +
@@ -2089,7 +2245,7 @@ tbody tr:hover { background: var(--bg-subtle); }
           (!sel
             ? '<div class="empty">' + esc(t("从左侧选择一条对话回合以查看完整消息、工具调用与 Token 消耗", "Select a conversation turn to inspect full messages, tool calls, and token usage")) + '</div>'
             : (() => {
-                const turnTps = sel.outputTokens > 0 && sel.durationMs > 0 ? (sel.outputTokens / (sel.durationMs / 1000)).toFixed(1) : "—";
+                const turnTps = speed(sel.effectiveTokensPerSec);
                 const turnCacheDenom = Math.max(sel.inputTokens || 0, sel.cachedTokens || 0);
                 const turnCachePct = turnCacheDenom > 0 ? Math.min(100, Math.round(((sel.cachedTokens || 0) / turnCacheDenom) * 1000) / 10) : 0;
                 return '<div style="display:flex;align-items:flex-start;justify-content:space-between;flex-wrap:wrap;gap:12px;margin-bottom:14px;padding-bottom:12px;border-bottom:1px solid var(--border);">' +
@@ -2103,7 +2259,7 @@ tbody tr:hover { background: var(--bg-subtle); }
                     '<div class="dim mono" style="font-size:11.5px;margin-top:6px;">Thread: ' + esc(sel.threadId) + ' · Key: ' + esc(sel.keyName) + ' · ' + esc(t("设备: ", "Device: ")) + esc(sel.deviceName) + ' (' + esc(sel.clientIp) + ')</div>' +
                   '</div>' +
                   '<div style="text-align:right;font-size:12px;" class="muted num">' +
-                    '<div><strong>' + fmtNum(sel.totalTokens) + '</strong> tokens · <strong>' + turnTps + '</strong> tok/s · ' + esc(t("缓存 ", "Cache ")) + turnCachePct + '%</div>' +
+                    '<div><strong>' + fmtNum(sel.totalTokens) + '</strong> tokens · ' + esc(t("有效吞吐 ", "Effective throughput ")) + '<strong>' + turnTps + '</strong> tok/s · ' + esc(t("缓存 ", "Cache ")) + turnCachePct + '%</div>' +
                     '<div class="dim">In ' + fmtNum(sel.inputTokens) + ' / Out ' + fmtNum(sel.outputTokens) + ' / Cache ' + fmtNum(sel.cachedTokens) + '</div>' +
                     '<div class="dim">' + esc(fmtTime(sel.ts)) + (sel.durationMs ? (' · ' + fmtDuration(sel.durationMs)) : '') + '</div>' +
                   '</div>' +
@@ -2226,7 +2382,7 @@ tbody tr:hover { background: var(--bg-subtle); }
             '<label style="display:inline-flex;align-items:center;gap:6px;cursor:pointer;color:var(--text);"><input type="checkbox" class="mkEng" value="' + e + '"' + (engines.has(e) ? " checked" : "") + ' /> ' + e.toUpperCase() + '</label>'
           ).join("") +
         '</div></div>' +
-        '<div class="field" style="margin-bottom:0;"><label>' + esc(t("专属 IP 白名单（逗号分隔 IP/CIDR，留空不限制）", "Per-key IP allowlist (comma-separated IP/CIDR, blank = unrestricted)")) + '</label><input id="mkIps" class="input mono" placeholder="' + esc(t("例如：1.2.3.4, 203.0.113.0/24", "e.g., 1.2.3.4, 203.0.113.0/24")) + '" value="' + esc((editKey?.allowedIps || []).join(", ")) + '" /></div>',
+        '<div class="field" style="margin-bottom:0;"><label>' + esc(t("专属 IP 白名单（逗号分隔 IP/CIDR，留空不限制）", "Per-key IP allowlist (comma-separated IP/CIDR, blank = unrestricted)")) + '</label><input id="mkIps" class="input mono" placeholder="' + esc(t("例如：192.0.2.1, 203.0.113.0/24", "e.g., 192.0.2.1, 203.0.113.0/24")) + '" value="' + esc((editKey?.allowedIps || []).join(", ")) + '" /></div>',
       onConfirm: async () => {
         const name = $("mkName").value.trim();
         if (!name) throw new Error(t("请输入 Key 名称", "Enter a name for this API key"));
@@ -2456,7 +2612,7 @@ tbody tr:hover { background: var(--bg-subtle); }
         '</div>' +
         (ipPage.items.length === 0
           ? '<div class="empty" style="padding:20px;">' + esc(t("暂无符合条件的来源 IP 记录", "No matching client IPs")) + '</div>'
-          : '<div class="table-wrap"><table><thead><tr><th>IP</th><th>' + esc(t("成功连接", "Connections")) + '</th><th>' + esc(t("失败次数", "Failures")) + '</th><th>' + esc(t("最近 Key / 设备", "Recent Key / Device")) + '</th><th>' + esc(t("最后活跃", "Last Seen")) + '</th><th style="text-align:right;">' + esc(t("快捷操作", "Quick Actions")) + '</th></tr></thead><tbody>' +
+          : '<div class="table-wrap"><table><thead><tr><th>IP</th><th>' + esc(t("成功连接", "Connections")) + '</th><th>' + esc(t("失败次数", "Failures")) + '</th><th>' + esc(t("最近 Key / 设备", "Recent Key / Device")) + '</th><th>' + esc(t("最近活跃", "Last Seen")) + '</th><th style="text-align:right;">' + esc(t("快捷操作", "Quick Actions")) + '</th></tr></thead><tbody>' +
             ipPage.items.map((o) =>
               '<tr><td class="mono">' + esc(o.ip) + '</td><td class="num">' + o.connections + '</td>' +
               '<td class="num">' + (o.authFailures > 0 ? '<span class="pill pill-err">' + o.authFailures + '</span>' : '0') + '</td>' +
@@ -2667,6 +2823,47 @@ tbody tr:hover { background: var(--bg-subtle); }
       '</div>';
     };
 
+    const fmtTokenExpiry = (a) => {
+      if (!a.authenticated) return "";
+      if (a.authMode === "setup-token") {
+        const expText = a.expiresAt ? fmtShortTime(a.expiresAt) : t("约 1 年", "~1 year");
+        return '<div class="dim" style="font-size:11.5px;margin-top:4px;">' +
+          esc(t("凭据模式：1 年期长效 Setup-Token", "Auth: 1-Year Setup-Token")) +
+          (a.tokenPreview ? (' · <span class="mono">' + esc(a.tokenPreview) + '</span>') : '') +
+          ' · ' + esc(t("预计有效期（自保存起约 1 年）至 ", "Est. valid (~1 yr from save) until ")) + esc(expText) +
+        '</div>';
+      }
+      if (a.authMode === "api-key") {
+        return '<div class="dim" style="font-size:11.5px;margin-top:4px;">' +
+          esc(t("凭据模式：静态 API Key（无需刷新）", "Auth: Static API Key (no refresh needed)")) +
+        '</div>';
+      }
+      const parts = [];
+      if (a.expiresAt) {
+        const diffMs = Date.parse(a.expiresAt) - Date.now();
+        if (Number.isFinite(diffMs)) {
+          if (diffMs <= 0) {
+            const autoOn = data.autoRefreshOAuthTokens !== false;
+            parts.push('<span style="color:var(--warn-text);">' + esc(autoOn ? t("Access Token 已过期（建连前将按需预刷新）", "Access token expired (refreshes on-demand before session)") : t("Access Token 已过期（可手动点击刷新）", "Access token expired (click Refresh Token)")) + '</span>');
+          } else {
+            const totalMin = Math.floor(diffMs / 60000);
+            const days = Math.floor(totalMin / 1440);
+            const hours = Math.floor((totalMin % 1440) / 60);
+            const mins = totalMin % 60;
+            const dur = days > 0 ? (days + t("天", "d ") + hours + t("小时", "h")) : hours > 0 ? (hours + t("小时", "h ") + mins + t("分", "m")) : (mins + t("分钟", "m"));
+            parts.push(esc(t("令牌剩余 ", "Token TTL ")) + '<span class="mono">' + esc(dur) + '</span>');
+          }
+        }
+      }
+      if (a.refreshStatus) {
+        const rs = a.refreshStatus;
+        const rsColor = rs.status === "failed" ? "var(--danger-text)" : rs.status === "refreshed" ? "var(--ok-text)" : "var(--text-dim)";
+        parts.push('<span style="color:' + rsColor + ';">' + esc(t("上次刷新：", "Last refresh: ")) + esc(rs.status) + ' (' + esc(fmtShortTime(rs.at)) + ')</span>');
+      }
+      if (!parts.length) return "";
+      return '<div class="dim" style="font-size:11.5px;margin-top:4px;">' + parts.join(' · ') + '</div>';
+    };
+
     $("viewRoot").innerHTML =
       '<div class="grid-3">' +
         (data.engines || []).map((e) => {
@@ -2690,21 +2887,31 @@ tbody tr:hover { background: var(--bg-subtle); }
                         '<strong style="font-size:13px;">' + esc(a.label) + '</strong>' +
                         '<span class="pill pill-neutral mono" style="font-size:11px;">' + esc(a.accountId) + '</span>' +
                         (a.authenticated
-                          ? '<span class="pill pill-ok">' + esc(t("已登录", "Signed in")) + '</span>'
+                          ? (a.authMode === "setup-token"
+                              ? '<span class="pill pill-ok">' + esc(t("1年期 Setup-Token", "1-Yr Setup-Token")) + '</span>'
+                              : '<span class="pill pill-ok">' + esc(t("已登录", "Signed in")) + '</span>')
                           : '<span class="pill pill-warn">' + esc(t("未登录", "Not signed in")) + '</span>') +
                         (!a.enabled ? '<span class="pill pill-err">' + esc(t("已停用", "Disabled")) + '</span>' : '') +
                       '</div>' +
                       (a.email ? '<div class="dim mono" style="font-size:11.5px;margin-top:3px;overflow:hidden;text-overflow:ellipsis;">' + esc(a.email) + (a.limits?.planLabel ? (' · ' + esc(a.limits.planLabel)) : '') + '</div>' : '') +
+                      fmtTokenExpiry(a) +
                     '</div>' +
                     '<button class="toggle ' + (a.enabled ? "on" : "") + '" data-acct-toggle-eng="' + esc(a.engine) + '" data-acct-toggle-id="' + esc(a.accountId) + '" data-acct-next="' + (!a.enabled) + '" title="' + esc(t("启用/停用此账号", "Enable/disable account")) + '"></button>' +
                   '</div>' +
                   renderLimitBars(a.limits) +
                   '<div style="display:flex;gap:6px;flex-wrap:wrap;margin-top:10px;">' +
-                    '<button class="btn btn-secondary btn-sm" data-start-login="' + esc(a.engine) + '" data-login-acct="' + esc(a.accountId) + '">' + esc(a.engine === "codex" ? t("设备码登录", "Device Login") : t("OAuth 登录", "OAuth Login")) + '</button>' +
+                    (a.engine === "claude"
+                      ? '<button class="btn btn-primary btn-sm" data-start-login="claude" data-login-mode="setup-token" data-login-acct="' + esc(a.accountId) + '">' + esc(t("获取 1 年期 Token", "Get 1-Yr Token")) + '</button>' +
+                        '<button class="btn btn-secondary btn-sm" data-start-login="claude" data-login-mode="oauth" data-login-acct="' + esc(a.accountId) + '">' + esc(t("标准 OAuth", "Standard OAuth")) + '</button>' +
+                        '<button class="btn btn-secondary btn-sm" data-claude-setup-token="' + esc(a.accountId) + '" data-has-setup-token="' + (a.authMode === "setup-token" ? "1" : "0") + '">' + esc(a.authMode === "setup-token" ? t("管理 Setup-Token", "Manage Token") : t("粘贴 Setup-Token", "Paste Token")) + '</button>'
+                      : '<button class="btn btn-secondary btn-sm" data-start-login="' + esc(a.engine) + '" data-login-acct="' + esc(a.accountId) + '">' + esc(a.engine === "codex" ? t("设备码登录", "Device Login") : t("OAuth 登录", "OAuth Login")) + '</button>') +
                     (a.engine === "codex"
                       ? '<button class="btn btn-secondary btn-sm" data-import-codex="' + esc(a.accountId) + '">' + esc(t("导入 auth.json", "Import auth.json")) + '</button>'
                       : '') +
-                    '<button class="btn btn-ghost btn-sm" data-probe-eng="' + esc(a.engine) + '" data-probe-acct="' + esc(a.accountId) + '">' + esc(t("刷新额度", "Refresh")) + '</button>' +
+                    (a.authenticated && a.authMode === "oauth" && a.hasRefreshToken
+                      ? '<button class="btn btn-ghost btn-sm" data-refresh-token-eng="' + esc(a.engine) + '" data-refresh-token-acct="' + esc(a.accountId) + '">' + esc(t("刷新 Token", "Refresh Token")) + '</button>'
+                      : '') +
+                    '<button class="btn btn-ghost btn-sm" data-probe-eng="' + esc(a.engine) + '" data-probe-acct="' + esc(a.accountId) + '">' + esc(t("刷新额度", "Refresh Limits")) + '</button>' +
                     (!isDef
                       ? '<button class="btn btn-danger-ghost btn-sm" data-del-acct-eng="' + esc(a.engine) + '" data-del-acct-id="' + esc(a.accountId) + '">' + esc(t("删除", "Delete")) + '</button>'
                       : '') +
@@ -2717,7 +2924,7 @@ tbody tr:hover { background: var(--bg-subtle); }
       '</div>' +
 
       (activeJob
-        ? '<div class="card"><div class="card-head"><div><h3 class="card-title">' + esc(t("无头登录任务", "Headless Login Job")) + ' · ' + esc(activeJob.engine.toUpperCase()) + ' / ' + esc(activeJob.accountId || "default") + ' (' + esc(activeJob.jobId) + ')</h3>' +
+        ? '<div class="card"><div class="card-head"><div><h3 class="card-title">' + esc(activeJob.mode === "setup-token" ? t("Claude 1 年期 Setup-Token 签发任务", "Claude 1-Year Setup-Token Job") : t("无头登录任务", "Headless Login Job")) + ' · ' + esc(activeJob.engine.toUpperCase()) + ' / ' + esc(activeJob.accountId || "default") + ' (' + esc(activeJob.jobId) + ')</h3>' +
             '<p class="card-desc">' + esc(t("状态：", "Status: ")) + esc(activeJob.status) + (activeJob.error ? (' · ' + esc(activeJob.error)) : '') + '</p></div>' +
             ((activeJob.status === "starting" || activeJob.status === "awaiting_code")
               ? '<button class="btn btn-danger-ghost btn-sm" id="cancelLoginBtn">' + esc(t("取消登录", "Cancel Login")) + '</button>'
@@ -2725,12 +2932,16 @@ tbody tr:hover { background: var(--bg-subtle); }
           '</div>' +
           (activeJob.authUrl
             ? '<div class="secret-banner" style="margin-bottom:12px;">' +
-                '<div style="font-size:12.5px;color:var(--ok-text);font-weight:600;">' + esc(t("1. 在本地浏览器打开授权链接并完成登录：", "1. Open the authorization URL in your browser and sign in:")) + '</div>' +
+                '<div style="font-size:12.5px;color:var(--ok-text);font-weight:600;">' +
+                  esc(activeJob.mode === "setup-token"
+                    ? t("1. 在本地浏览器打开官方授权链接并确认签发 1 年期 Token（服务端将自动捕获并按 0600 权限隔离保存，日志不输出原始令牌）：", "1. Open the official URL in your browser to authorize a 1-year token (captured & stored 0600 automatically; raw token never logged):")
+                    : t("1. 在本地浏览器打开授权链接并完成登录：", "1. Open the authorization URL in your browser and sign in:")) +
+                '</div>' +
                 '<div class="secret-code"><a href="' + esc(activeJob.authUrl) + '" target="_blank" rel="noopener noreferrer" class="mono" style="flex:1;min-width:0;overflow-x:auto;font-size:12px;">' + esc(activeJob.authUrl) + '</a><button class="btn btn-secondary btn-sm" id="copyOauthUrl">' + esc(t("复制链接", "Copy URL")) + '</button></div>' +
               '</div>' +
               (activeJob.engine !== "codex"
                 ? '<div class="inline-row" style="margin-bottom:8px;">' +
-                    '<input id="oauthCodeInput" class="input mono" placeholder="' + esc(t("2. 粘贴浏览器回调的授权码 (Authorization Code / Callback URL)", "2. Paste the callback code or full callback URL")) + '" />' +
+                    '<input id="oauthCodeInput" class="input mono" placeholder="' + esc(activeJob.mode === "setup-token" ? t("2. 粘贴页面显示的授权码 (code#state)，提交后自动保存 1 年期 Token", "2. Paste the displayed code#state; the 1-year token will be saved automatically") : t("2. 粘贴浏览器回调的授权码 (Authorization Code / Callback URL)", "2. Paste the callback code or full callback URL")) + '" />' +
                     '<button class="btn btn-primary" id="submitOauthBtn">' + esc(t("提交授权码", "Submit Code")) + '</button>' +
                   '</div>'
                 : '<div class="muted" style="font-size:12px;margin-bottom:8px;">' + esc(t("请在浏览器输入下方日志中的一次性设备验证码，完成后本页将自动检测成功。", "Enter the one-time device code shown below in your browser; status updates automatically.")) + '</div>')
@@ -2756,7 +2967,7 @@ tbody tr:hover { background: var(--bg-subtle); }
           title: t("添加 " + eng.toUpperCase() + " 独立账号", "Add " + eng.toUpperCase() + " Account"),
           confirmLabel: t("创建账号", "Create Account"),
           bodyHtml:
-            '<div class="field"><label>' + esc(t("显示名称（必填，支持中文、邮箱、空格）", "Display Name (required — supports any language or email)")) + '</label><input id="naLabel" class="input" placeholder="' + esc(t("例如：工作 Pro 账号 / team@company.com", "e.g., Work Pro / team@company.com")) + '" /></div>' +
+            '<div class="field"><label>' + esc(t("显示名称（必填，支持中文、邮箱、空格）", "Display Name (required — supports any language or email)")) + '</label><input id="naLabel" class="input" placeholder="' + esc(t("例如：工作 Pro 账号 / user@example.com", "e.g., Work Pro / user@example.com")) + '" /></div>' +
             '<div class="field"><label>' + esc(t("账号标识（可选，留空将自动生成唯一安全标识）", "Account ID (optional — auto-generated if left blank)")) + '</label><input id="naId" class="input mono" placeholder="' + esc(t("留空自动生成，或填写 work / pro2", "Leave blank to auto-generate, or enter work / pro2")) + '" /><span class="field-hint">' + esc(t("支持输入中文或字母数字，服务端会自动规范化为安全目录标识且不与现有账号冲突。", "Any input is automatically normalized into a unique filesystem-safe identifier.")) + '</span></div>' +
             '<div class="field" style="margin-bottom:0;"><label>' + esc(t("备注（可选）", "Note (optional)")) + '</label><input id="naNote" class="input" placeholder="' + esc(t("用途说明或订阅归属", "Purpose or subscription owner")) + '" /></div>',
           onConfirm: async () => {
@@ -2827,6 +3038,65 @@ tbody tr:hover { background: var(--bg-subtle); }
         });
       };
     });
+    document.querySelectorAll("[data-claude-setup-token]").forEach((b) => {
+      b.onclick = () => {
+        const acctId = b.dataset.claudeSetupToken;
+        const hasExisting = b.dataset.hasSetupToken === "1";
+        openModal({
+          title: t("Claude 1 年期 Setup-Token · " + acctId, "Claude 1-Year Setup-Token · " + acctId),
+          confirmLabel: t("保存 Setup-Token", "Save Setup-Token"),
+          bodyHtml:
+            '<div class="field"><label>' + esc(t("粘贴通过 claude setup-token 签发的 sk-ant-oat01-... 长效令牌（按 0600 权限存入隔离目录，有效期约 1 年）", "Paste a sk-ant-oat01-... long-lived token from claude setup-token (stored 0600, valid ~1 year)")) + '</label>' +
+            '<input id="claudeSetupTokInput" class="input mono" type="password" placeholder="sk-ant-oat01-..." autocomplete="off" />' +
+            '<span class="field-hint">' + esc(t("保存后会自动通过 CLAUDE_CODE_OAUTH_TOKEN 注入会话，并清理同账号下旧的标准 OAuth 凭据文件以免冲突。", "Injected via CLAUDE_CODE_OAUTH_TOKEN and clears stale standard OAuth credentials for this account.")) + '</span></div>' +
+            (hasExisting
+              ? '<div style="display:flex;justify-content:flex-start;margin-top:8px;"><button type="button" class="btn btn-danger-ghost btn-sm" id="clearClaudeSetupTokBtn">' + esc(t("清除当前 Setup-Token（切回标准 OAuth）", "Clear Setup-Token (switch back to OAuth)")) + '</button></div>'
+              : ''),
+          onConfirm: async () => {
+            const token = $("claudeSetupTokInput").value.trim();
+            if (!token) throw new Error(t("请粘贴 sk-ant-oat01-... 格式的令牌", "Paste a sk-ant-oat01-... token"));
+            await api("/engines/accounts/claude/" + encodeURIComponent(acctId) + "/setup-token", {
+              method: "POST",
+              body: { token },
+            });
+            toast(t("已保存 Claude 1 年期 Setup-Token", "Saved Claude 1-year setup-token"));
+            await loadView("engines", true);
+          },
+        });
+        if (hasExisting) {
+          setTimeout(() => {
+            const clearBtn = $("clearClaudeSetupTokBtn");
+            if (clearBtn) {
+              clearBtn.onclick = () => runAction(clearBtn, async () => {
+                await api("/engines/accounts/claude/" + encodeURIComponent(acctId) + "/setup-token", { method: "DELETE" });
+                $("modalCloseBtn")?.click();
+                toast(t("已清除 Setup-Token，现在可使用标准 OAuth 登录", "Cleared setup-token; you can now sign in with standard OAuth"));
+                await loadView("engines", true);
+              });
+            }
+          }, 20);
+        }
+      };
+    });
+    document.querySelectorAll("[data-refresh-token-acct]").forEach((b) => {
+      b.onclick = () => runAction(b, async () => {
+        const eng = b.dataset.refreshTokenEng;
+        const acct = b.dataset.refreshTokenAcct;
+        try {
+          const res = await api("/engines/accounts/" + encodeURIComponent(eng) + "/" + encodeURIComponent(acct) + "/refresh-token", {
+            method: "POST",
+          });
+          const st = res?.outcome?.status || "done";
+          toast(
+            st === "refreshed"
+              ? t("Token 已通过原生 CLI 刷新并安全落盘", "OAuth token refreshed and saved")
+              : t("检查完成：" + (res?.outcome?.detail || st), "Checked: " + (res?.outcome?.detail || st))
+          );
+        } finally {
+          await loadView("engines", true);
+        }
+      });
+    });
     document.querySelectorAll("[data-probe-acct]").forEach((b) => {
       b.onclick = () => runAction(b, async () => {
         await api("/engines/limits", {
@@ -2839,11 +3109,16 @@ tbody tr:hover { background: var(--bg-subtle); }
     });
     document.querySelectorAll("[data-start-login]").forEach((b) => {
       b.onclick = () => runAction(b, async () => {
+        const mode = b.dataset.loginMode || "oauth";
         await api("/engines/login/start", {
           method: "POST",
-          body: { engine: b.dataset.startLogin, accountId: b.dataset.loginAcct || "default" },
+          body: { engine: b.dataset.startLogin, accountId: b.dataset.loginAcct || "default", mode },
         });
-        toast(t("已启动远端登录进程，请打开授权链接完成认证", "Remote login started — open the authorization link"));
+        toast(
+          mode === "setup-token"
+            ? t("已启动 Claude 1 年期 Setup-Token 流程，请打开授权链接并粘贴授权码", "Started Claude 1-year setup-token flow — open URL and paste code")
+            : t("已启动远端登录进程，请打开授权链接完成认证", "Remote login started — open the authorization link")
+        );
         await loadView("engines", true);
       });
     });
@@ -2950,7 +3225,7 @@ tbody tr:hover { background: var(--bg-subtle); }
       '<div class="switch-row"><div><div style="font-weight:500;">' + title + '</div><div class="dim" style="font-size:12px;">' + desc + '</div></div>' +
       '<button class="toggle ' + (on ? "on" : "") + '" data-sw="' + key + '" data-val="' + on + '"></button></div>';
 
-    const ledgerBanner = ledger.degraded
+    const ledgerBanner = (ledger.ledgerDegraded ?? ledger.degraded)
       ? '<div class="card" style="border-color:rgba(245,158,11,0.45);background:var(--warn-soft);">' +
           '<div class="card-head" style="margin-bottom:0;">' +
             '<div><h3 class="card-title" style="color:var(--warn-text);">' + t("额度账本处于保护锁定状态", "Quota Ledger Safety Lock Active") + '</h3>' +
@@ -2966,11 +3241,12 @@ tbody tr:hover { background: var(--bg-subtle); }
       : '';
 
     $("viewRoot").innerHTML =
-      ledgerBanner +
+      ledgerBanner + detailSyncAlert(ledger) +
       '<div class="grid-2">' +
         '<div class="card"><div class="card-head"><div><h3 class="card-title">' + t("服务端记录与安全开关", "Recording & Policy Switches") + '</h3><p class="card-desc">' + t("变更实时生效，可按隐私与合规需求独立启停", "Takes effect immediately without restarting the host") + '</p></div></div>' +
           mkSwitch("recordConversationTranscripts", t("保存完整对话消息记录", "Store full conversation transcripts"), t("关闭后服务端管理台不再落盘用户输入与模型回复全文，仅保留 Token 指标", "When off, admin console stops writing prompts and responses to disk; only token metrics remain"), sw.recordConversationTranscripts) +
           mkSwitch("persistNativeSessionHistory", t("保留原生 CLI 续聊缓存", "Persist native CLI session cache"), t("开启可跨租约恢复 Codex/Claude/Agy 上下文并稳定 Prompt 缓存；关闭则全部走临时沙箱且退出即清空（彻底无痕）", "Keeps native Codex/Claude/Agy session files across lease restarts for resume & cache hit; disable for zero-persistence ephemeral sandboxes"), sw.persistNativeSessionHistory !== false) +
+          mkSwitch("autoRefreshOAuthTokens", t("建连前按需集中预刷新 OAuth Token（零后台定时轮询）", "On-demand pre-session OAuth refresh (no background polling)"), t("仅在发起新会话且令牌临期/过期时，通过官方 CLI 单飞预刷新避免多会话竞态；Codex / Claude / Antigravity 均不运行任何闲时定时保活脚本", "Runs single-flight native CLI pre-refresh only when launching a session with an expiring/expired token; zero idle background keepalive timers across Codex, Claude, and Antigravity"), sw.autoRefreshOAuthTokens !== false) +
           mkSwitch("enableCloudSync", t("允许客户端云端数据库备份与复原", "Allow client cloud DB backup & restore"), t("允许已授权 T3 Code 上传/拉取完整 statev2.sqlite 快照用于换机迁移", "Allows T3 Code clients to upload and restore statev2.sqlite snapshots across devices"), sw.enableCloudSync) +
           mkSwitch("allowClientLocalMcpBridge", t("允许客户端桥接本机私有 MCP", "Allow client local private MCP bridge"), t("允许已授权终端通过加密隧道将各自本机的 HTTP/Stdio MCP 暴露给远程会话（凭据保留在用户本机）", "Allows authorized clients to tunnel their own local HTTP/Stdio MCP servers into remote sessions (credentials stay local)"), sw.allowClientLocalMcpBridge !== false) +
           mkSwitch("recordUsageMetrics", t("记录 Token 消费统计", "Record token usage metrics"), t("按日/Key/引擎/模型统计输入、输出及缓存 Token 消耗", "Tracks input, output, and cached tokens by day, key, engine, and model"), sw.recordUsageMetrics) +

@@ -1,7 +1,13 @@
+import { remoteGenerationCandidates } from "../remote/remoteExecutionPolicy.ts";
 import * as Context from "effect/Context";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
-import type { ModelSelection, ProjectId, ProviderInstanceId } from "@t3tools/contracts";
+import type {
+  ModelSelection,
+  ProjectId,
+  ProviderInstanceId,
+  ServerProvider,
+} from "@t3tools/contracts";
 import {
   isProviderAvailable,
   isProviderTextGenerationCapable,
@@ -53,10 +59,11 @@ const resolveInstance = (
   registry: ProviderInstanceRegistry.ProviderInstanceRegistry["Service"],
   operation: TextGenerationOp,
   instanceId: ProviderInstanceId,
+  allowed: ReadonlyMap<ProviderInstanceId, ProviderInstance> | undefined,
 ): Effect.Effect<ProviderInstance["textGeneration"], TextGenerationError> =>
   registry.getInstance(instanceId).pipe(
     Effect.flatMap((instance) =>
-      instance
+      instance && (!allowed || allowed.get(instanceId) === instance)
         ? Effect.succeed(instance.textGeneration)
         : Effect.fail(
             new TextGenerationError({
@@ -83,7 +90,20 @@ export const make = Effect.gen(function* () {
       modelSelection: ModelSelection,
     ) => Effect.Effect<A, TextGenerationError>,
   ) {
-    const textGenerator = yield* textGenerators.runner(selection.instanceId);
+    const settings = yield* serverSettings.getSettings.pipe(
+      Effect.mapError(
+        (cause) =>
+          new TextGenerationError({
+            operation,
+            detail: "Could not read text generation settings.",
+            cause,
+          }),
+      ),
+    );
+    const registered = yield* registry.listInstances;
+    const remote = remoteGenerationCandidates(settings, selection, registered);
+    const instances = remote ? Array.from(remote.values()) : registered;
+    const textGenerator = remote ? undefined : yield* textGenerators.runner(selection.instanceId);
     const rejectedId = selection.instanceId;
     if (textGenerator !== undefined && operation !== "generateReviewGuide") {
       return yield* invoke(
@@ -91,7 +111,6 @@ export const make = Effect.gen(function* () {
         selection,
       );
     }
-    const instances = yield* registry.listInstances;
     const snapshots = yield* Effect.forEach(instances, (instance) => instance.snapshot.getSnapshot);
     const investigates = (instanceId: string) =>
       instances.some(
@@ -99,16 +118,30 @@ export const make = Effect.gen(function* () {
       );
     const now = DateTime.toEpochMillis(yield* DateTime.now);
     const selected = snapshots.find((provider) => provider.instanceId === selection.instanceId);
-    const selectedDisabled = selected?.enabled === false;
+    const available = (provider: ServerProvider) =>
+      provider.installed &&
+      provider.auth.status !== "unauthenticated" &&
+      provider.status !== "error" &&
+      isProviderAvailable(provider);
+    const selectedDisabled =
+      selected?.enabled === false ||
+      (remote !== undefined &&
+        (!selected ||
+          !resolveProjectProviderInstanceEnabled(
+            settings,
+            projectId ?? null,
+            selection.instanceId,
+          )));
     // A review guide reaches a text generator or non-investigating agent only through a fallback.
     const cannotInvestigate =
       operation === "generateReviewGuide" &&
       (textGenerator !== undefined ||
         (selected !== undefined && !investigates(selected.instanceId)));
-    // Only a failed probe counts: a pending one is also not installed yet.
+    // A pending local probe can still start its CLI. Remote selection requires a usable host.
     const unusable =
       cannotInvestigate ||
       selectedDisabled ||
+      (remote !== undefined && selected !== undefined && !available(selected)) ||
       (selected?.enabled === true &&
         (!isProviderTextGenerationCapable(selected) ||
           selected.models.find((model) => model.slug === selection.model)
@@ -116,16 +149,6 @@ export const make = Effect.gen(function* () {
           (selected.status === "error" &&
             (!selected.installed || selected.auth.status === "unauthenticated"))));
     if (unusable || exhaustedUsageWindow(selected, now, selection.model)) {
-      const settings = yield* serverSettings.getSettings.pipe(
-        Effect.mapError(
-          (cause) =>
-            new TextGenerationError({
-              operation,
-              detail: "Could not read fallback model settings.",
-              cause,
-            }),
-        ),
-      );
       const rejected = selection;
       const fallbackWhere = (sameInstance: boolean) =>
         fallbackTextGenerationModelSelection(
@@ -136,10 +159,7 @@ export const make = Effect.gen(function* () {
               (sameInstance ? model !== rejected.model : instanceId !== rejected.instanceId) &&
               provider?.enabled === true &&
               resolveProjectProviderInstanceEnabled(settings, projectId ?? null, instanceId) &&
-              provider.installed &&
-              provider.auth.status !== "unauthenticated" &&
-              provider.status !== "error" &&
-              isProviderAvailable(provider) &&
+              available(provider) &&
               isProviderTextGenerationCapable(provider) &&
               provider.models.find((candidate) => candidate.slug === model)
                 ?.supportsTextGeneration !== false &&
@@ -150,7 +170,14 @@ export const make = Effect.gen(function* () {
           { defaultModelSelection: settings.defaultModelSelection },
         );
       // Another instance first; the rejected instance's other models only when none qualifies.
-      selection = fallbackWhere(false) ?? fallbackWhere(true) ?? selection;
+      const fallback = fallbackWhere(false) ?? fallbackWhere(true);
+      if (remote && !fallback) {
+        return yield* new TextGenerationError({
+          operation,
+          detail: `No eligible remote provider on the selected host for ${operation} (instance '${rejectedId}').`,
+        });
+      }
+      selection = fallback ?? selection;
     }
     if (cannotInvestigate && selection.instanceId === rejectedId) {
       return yield* new TextGenerationError({
@@ -159,7 +186,7 @@ export const make = Effect.gen(function* () {
           "Review guides need a coding agent that can read the checkout. None is ready. Pick Codex or Claude as the review guide model in Settings → Source control & issues.",
       });
     }
-    if (selectedDisabled && selection.instanceId === selected.instanceId) {
+    if (selectedDisabled && selection.instanceId === rejectedId) {
       return yield* new TextGenerationError({
         operation,
         detail:
@@ -168,7 +195,7 @@ export const make = Effect.gen(function* () {
     }
     return yield* installationGate.execute(
       selection.instanceId,
-      resolveInstance(registry, operation, selection.instanceId).pipe(
+      resolveInstance(registry, operation, selection.instanceId, remote).pipe(
         Effect.flatMap((service) => invoke(service, selection)),
       ),
     );

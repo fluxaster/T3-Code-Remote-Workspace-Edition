@@ -48,9 +48,7 @@ const state = vi.hoisted(() => ({
         input: DeleteProjectInput;
       }) => Promise<AsyncResult.Success<void>>
     >(),
-  confirm: vi.fn<() => Promise<boolean>>(),
-  releaseUploads: vi.fn(),
-  clearDraft: vi.fn(),
+  confirm: vi.fn<(message: string) => Promise<boolean>>(),
   toast: vi.fn(),
   refreshFavicon: vi.fn(),
 }));
@@ -121,10 +119,6 @@ vi.mock(import("~/hooks/useSettings"), async (original) => ({
 vi.mock(import("~/localApi"), async (original) => ({
   ...(await original()),
   readLocalApi: (() => ({ dialogs: { confirm: state.confirm } })) as never,
-}));
-vi.mock(import("~/lib/composerDraftUploads"), async (original) => ({
-  ...(await original()),
-  releaseProjectDraftUploads: state.releaseUploads,
 }));
 // No toaster is mounted in these tests; the guard's error toast is read at this seam.
 vi.mock(import("../ui/toast"), async (original) => {
@@ -227,7 +221,11 @@ function setup() {
   });
   state.delete.mockResolvedValue(AsyncResult.success(undefined));
   state.confirm.mockResolvedValue(true);
-  useComposerDraftStore.setState({ clearProjectDraftThreadId: state.clearDraft });
+  useComposerDraftStore.setState({
+    draftsByThreadKey: {},
+    draftThreadsByThreadKey: {},
+    logicalProjectDraftThreadKeyByLogicalProjectKey: {},
+  });
 }
 
 function projectKey() {
@@ -426,8 +424,7 @@ describe("project settings permissions", () => {
       environmentId: primaryId,
       input: { projectId: state.projects[0]!.id, force: true },
     });
-    await vi.waitFor(() => expect(state.releaseUploads).toHaveBeenCalledOnce());
-    expect(state.clearDraft).toHaveBeenCalledOnce();
+    expect(state.confirm.mock.calls[0]?.[0]).not.toContain("Unsent draft");
     expect(screen.router.state.location.href).toBe(initialHref);
   });
 
@@ -459,7 +456,8 @@ describe("project settings permissions", () => {
     await using screen = await mountPanel();
 
     await userEvent.click(removeCheckout(screen, "/work/remote"));
-    await vi.waitFor(() => expect(state.releaseUploads).toHaveBeenCalledOnce());
+    await vi.waitFor(() => expect(drafts.getDraftSession(draftId)?.environmentId).toBe(primaryId));
+    expect(state.confirm.mock.calls[0]?.[0]).toContain("Unsent draft × 2");
 
     for (const [id, prompt] of [
       [draftId, "keep this prompt"],
@@ -488,8 +486,6 @@ describe("project settings permissions", () => {
     });
     await expectProjectAccessDeniedToast("Failed to remove project");
     expect(state.delete).not.toHaveBeenCalled();
-    expect(state.releaseUploads).not.toHaveBeenCalled();
-    expect(state.clearDraft).not.toHaveBeenCalled();
   });
 
   it("does not save an edit whose grant was revoked mid-edit, and recovers when restored", async () => {

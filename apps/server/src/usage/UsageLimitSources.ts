@@ -285,7 +285,7 @@ export const make = Effect.gen(function* () {
       const now = DateTime.toEpochMillis(yield* DateTime.now);
       const snapshots = yield* Effect.forEach(
         entries,
-        ([id, config]) => {
+        ([id, config]): Effect.Effect<UsageLimitSourceSnapshot> => {
           const last =
             automatic && config.kind === "cliproxy"
               ? previous.find((source) => source.id === id)

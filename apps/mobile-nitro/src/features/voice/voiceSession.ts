@@ -404,7 +404,7 @@ class GlobalVoiceSession {
 
   private sampleRecording(): void {
     if (this.controller?.currentState.phase !== "recording") return;
-    const sample = getNativeVoice().sampleRecording();
+    const sample = this.controller.sampleStreamingAudio() ?? getNativeVoice().sampleRecording();
     if (sample === undefined) {
       // The recorder stops itself at the limit; the controller then transcribes what it has.
       void this.controller.handleRecorderStatus({

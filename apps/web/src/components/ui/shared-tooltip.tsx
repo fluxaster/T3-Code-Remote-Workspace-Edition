@@ -13,7 +13,6 @@ import {
   type ReactElement,
   type ReactNode,
 } from "react";
-import { flushSync } from "react-dom";
 
 import { cn } from "~/lib/utils";
 import {
@@ -191,19 +190,32 @@ export function SharedTooltipProvider({ children }: { children: ReactNode }) {
         open: true,
         instant: active !== null && active.anchor !== anchor && !isLikePlacement(active, content),
       };
-      // A Root that mounts open skips Base UI's mount transition, so the popup would slide in from (0,0).
-      if (!current.current) flushSync(() => commit({ ...next, open: false }));
       const open = current.current?.open === true;
       const reopen = performance.now() - lastClosedAt.current < REOPEN_WINDOW_MS;
+      if (!current.current) {
+        // Mount closed first without flushSync so Base UI measures the anchor before opening,
+        // avoiding both (0,0) slide-in and React's "flushSync inside lifecycle" warning.
+        commit({ ...next, open: false });
+        pending.current = next;
+        timer.current = setTimeout(
+          () => {
+            const queued = pending.current;
+            pending.current = null;
+            if (queued) commit(queued);
+          },
+          immediate || reopen ? 0 : OPEN_DELAY_MS,
+        );
+        return;
+      }
       if (immediate || open || reopen) {
         commit(next);
         return;
       }
       pending.current = next;
       timer.current = setTimeout(() => {
-        const next = pending.current;
+        const queued = pending.current;
         pending.current = null;
-        if (next) commit(next);
+        if (queued) commit(queued);
       }, OPEN_DELAY_MS);
     };
     const hover: SharedTooltipApi["hover"] = (anchor, content, onHover) => {

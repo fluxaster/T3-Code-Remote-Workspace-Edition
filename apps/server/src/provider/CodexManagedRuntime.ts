@@ -134,6 +134,9 @@ export const makeCodexManagedRuntime = Effect.fn("makeCodexManagedRuntime")(func
         binaryPath: executable.executablePath,
         homePath,
         launchArgs: managedCodexLaunchArgs(invocation.command, authArgs),
+        ...(options.config.autoCompactWindow !== undefined
+          ? { autoCompactWindow: options.config.autoCompactWindow }
+          : {}),
       }),
       environment,
       revision: profileKey,

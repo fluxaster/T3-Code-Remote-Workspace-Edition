@@ -1,7 +1,8 @@
+// oxlint-disable effecttsgo/node-builtin-import -- The Claude SDK accepts Node streams and EventEmitter-compatible process handles.
 import * as NodeCrypto from "node:crypto";
 import * as NodeFS from "node:fs";
-import { EventEmitter } from "node:events";
-import { PassThrough } from "node:stream";
+import * as NodeEvents from "node:events";
+import * as NodeStream from "node:stream";
 
 import type {
   CanUseTool,
@@ -9,86 +10,30 @@ import type {
   SpawnedProcess as ClaudeSpawnedProcess,
 } from "@anthropic-ai/claude-agent-sdk";
 import {
-  resolveProviderRemoteExecutionMode,
+  parseAutoCompactWindow,
   settingsSecretLiteral,
   type ClaudeSettings,
   type RuntimeMode as T3RuntimeMode,
 } from "@t3tools/contracts";
 import {
+  discoverLocalHooksForEngine,
+  discoverLocalSkillsForEngine,
   runRemoteClaudeHistory as bundledRunRemoteClaudeHistory,
   type SessionPurpose,
 } from "@t3tools/remote-workspace/client";
 import * as NodeOS from "node:os";
 
+import { resolveRemoteWorkspaceConfig } from "../../remote/remoteWorkspaceConfig.ts";
+import type { UsageAccount } from "@t3tools/provider-core/server/snapshot";
 import {
-  acquirePooledRemoteClient,
-  decodeRemoteAccessKeyInput,
-  getActiveLocalMcpTargetsForDriver,
-  getActiveRemoteFilesystemScope,
-  resolveRemoteWorkspaceConfig,
+  claudeSessionAccount,
+  logRemoteHookTruncation,
+  mapT3RuntimeMode,
+  reportClientFailure,
+  type RemoteWorkspaceRuntime,
   type RemoteClaudeProxyHandleLike,
   type RemoteFilesystemScope,
-  type ResolvedRemoteCodexConfig,
-} from "./RemoteCodexAppServerClient.ts";
-
-export function isRemoteClaudeSettings(
-  settings:
-    | (Pick<ClaudeSettings, "remoteWorkspaceUrl"> & { readonly remoteExecutionMode?: string | undefined })
-    | null
-    | undefined,
-): boolean {
-  return (
-    resolveProviderRemoteExecutionMode(settings) === "remote" &&
-    Boolean(settings?.remoteWorkspaceUrl && settings.remoteWorkspaceUrl.trim().length > 0)
-  );
-}
-
-export function resolveRemoteClaudeConfig(settings: ClaudeSettings): ResolvedRemoteCodexConfig {
-  return resolveRemoteWorkspaceConfig(settings, "Claude");
-}
-
-function mapRuntimeMode(mode: T3RuntimeMode): "approval-required" | "auto-accept-edits" | "auto" | "full-access" {
-  switch (mode) {
-    case "full-access":
-      return "full-access";
-    case "auto-accept-edits":
-      return "auto-accept-edits";
-    case "auto":
-      return "auto";
-    default:
-      return "approval-required";
-  }
-}
-
-export interface RemoteClaudeProbeResult {
-  readonly available: boolean;
-  readonly proxyEnforced: boolean;
-  readonly hostName: string;
-  readonly reason?: string;
-}
-
-/**
- * Probes the Remote Workspace Host for Claude availability & egress verification
- * WITHOUT requiring a local `claude` CLI binary on Client B!
- */
-export async function probeRemoteClaudeHost(
-  settings: ClaudeSettings,
-): Promise<RemoteClaudeProbeResult> {
-  const cfg = resolveRemoteClaudeConfig(settings);
-  const pooled = await acquirePooledRemoteClient(cfg);
-  try {
-    const caps = pooled.entry.client.capabilities;
-    const claudeEngine = caps?.engines?.find((e) => e.kind === "claude");
-    return {
-      available: Boolean(claudeEngine?.available),
-      proxyEnforced: Boolean(claudeEngine?.proxyEnforced),
-      hostName: pooled.entry.client.remoteHostName || cfg.serverUrl,
-      ...(claudeEngine?.reason ? { reason: claudeEngine.reason } : {}),
-    };
-  } finally {
-    pooled.release();
-  }
-}
+} from "../../remote/remoteWorkspaceRuntime.ts";
 
 /**
  * Virtual `SpawnedProcess` for `@anthropic-ai/claude-agent-sdk`'s `spawnClaudeCodeProcess` hook!
@@ -97,6 +42,9 @@ export async function probeRemoteClaudeHost(
  * back to this Windows computer's `LocalWorkspaceBridge`.
  */
 export function createRemoteClaudeSpawnProcess(input: {
+  readonly remoteWorkspace: RemoteWorkspaceRuntime;
+  readonly onCompactWindow?: (value: string | undefined) => void;
+  readonly onAccountConfirmed?: (account: UsageAccount | undefined) => Promise<void>;
   readonly settings: ClaudeSettings;
   readonly threadId: string;
   readonly runtimeMode: T3RuntimeMode;
@@ -110,10 +58,11 @@ export function createRemoteClaudeSpawnProcess(input: {
   readonly canUseTool?: CanUseTool;
   readonly stderr?: (data: string) => void;
 }): (spawnOptions: ClaudeSpawnOptions) => ClaudeSpawnedProcess {
+  const runtime = input.remoteWorkspace;
   return (spawnOptions: ClaudeSpawnOptions): ClaudeSpawnedProcess => {
-    const emitter = new EventEmitter();
-    const stdin = new PassThrough();
-    const stdout = new PassThrough();
+    const emitter = new NodeEvents.EventEmitter();
+    const stdin = new NodeStream.PassThrough();
+    const stdout = new NodeStream.PassThrough();
 
     let killed = false;
     let exited = false;
@@ -121,20 +70,26 @@ export function createRemoteClaudeSpawnProcess(input: {
     let signalCode: NodeJS.Signals | null = null;
     let proxy: RemoteClaudeProxyHandleLike | null = null;
     let releasePool: (() => void) | null = null;
-    let unregisterApproval: (() => void) | null = null;
+    const subscriptions: Array<() => void> = [];
     let stdinEnded = false;
-    const bufferedLines: string[] = [];
+    let bufferedLines: string[] | undefined = [];
     let stdinPartial = "";
+
+    let onAbort: (() => void) | null = null;
 
     const emitExit = (code: number | null, signal: NodeJS.Signals | null) => {
       if (exited) return;
       exited = true;
       exitCode = code;
       signalCode = signal;
+      // P2-06: Always detach abort listener and clear proxy reference on exit to prevent listener leaks & duplicate closes.
+      if (onAbort && spawnOptions.signal) {
+        spawnOptions.signal.removeEventListener("abort", onAbort);
+        onAbort = null;
+      }
+      proxy = null;
       stdout.end();
-      const unreg = unregisterApproval;
-      unregisterApproval = null;
-      unreg?.();
+      for (const unsubscribe of subscriptions.splice(0)) unsubscribe();
       const rel = releasePool;
       releasePool = null;
       rel?.();
@@ -143,10 +98,10 @@ export function createRemoteClaudeSpawnProcess(input: {
 
     const flushLine = (line: string) => {
       if (exited || killed) return;
-      if (proxy) {
-        proxy.writeLine(line);
-      } else {
+      if (bufferedLines) {
         bufferedLines.push(line);
+      } else {
+        proxy?.writeLine(line);
       }
     };
 
@@ -167,17 +122,24 @@ export function createRemoteClaudeSpawnProcess(input: {
         stdinPartial = "";
       }
       stdinEnded = true;
-      proxy?.endStdin();
+      if (!bufferedLines) proxy?.endStdin();
     });
 
     const closeRemote = (sig: NodeJS.Signals = "SIGTERM") => {
-      if (killed) return true;
+      if (killed || exited) return true;
       killed = true;
       signalCode = sig;
+      if (onAbort && spawnOptions.signal) {
+        spawnOptions.signal.removeEventListener("abort", onAbort);
+        onAbort = null;
+      }
       const p = proxy;
       proxy = null;
       if (p) {
-        void p.close(false).finally(() => emitExit(null, sig));
+        void p
+          .close(false)
+          .catch((error) => reportClientFailure("Claude shutdown", error))
+          .finally(() => emitExit(null, sig));
       } else {
         emitExit(null, sig);
       }
@@ -188,15 +150,16 @@ export function createRemoteClaudeSpawnProcess(input: {
       if (spawnOptions.signal.aborted) {
         queueMicrotask(() => closeRemote("SIGTERM"));
       } else {
-        spawnOptions.signal.addEventListener("abort", () => closeRemote("SIGTERM"), { once: true });
+        onAbort = () => closeRemote("SIGTERM");
+        spawnOptions.signal.addEventListener("abort", onAbort, { once: true });
       }
     }
 
     // Boot remote Claude proxy asynchronously while buffering any early SDK stdin lines
     void (async () => {
       try {
-        const cfg = resolveRemoteClaudeConfig(input.settings);
-        const pooled = await acquirePooledRemoteClient(cfg);
+        const cfg = resolveRemoteWorkspaceConfig(input.settings, "Claude", runtime.stateDir);
+        const pooled = await runtime.acquire(cfg, spawnOptions.signal);
         if (killed || exited) {
           pooled.release();
           return;
@@ -245,12 +208,7 @@ export function createRemoteClaudeSpawnProcess(input: {
               return "decline";
             }
           };
-          pooled.entry.approvalHandlersByThread.set(input.threadId, handler);
-          unregisterApproval = () => {
-            if (pooled.entry.approvalHandlersByThread.get(input.threadId) === handler) {
-              pooled.entry.approvalHandlersByThread.delete(input.threadId);
-            }
-          };
+          pooled.registerApproval(input.threadId, handler);
         }
         const extraRootEntries: Array<{ id: string; dir: string; readOnly?: boolean }> = (
           input.extraRoots ?? []
@@ -260,56 +218,104 @@ export function createRemoteClaudeSpawnProcess(input: {
           readOnly: false,
         }));
         if (input.attachmentsDir) {
-          try {
-            NodeFS.mkdirSync(input.attachmentsDir, { recursive: true });
-            extraRootEntries.push({
-              id: "@attachments",
-              dir: input.attachmentsDir,
-              readOnly: true,
-            });
-          } catch {
-            // ignore if attachment dir cannot be prepared
-          }
+          NodeFS.mkdirSync(input.attachmentsDir, { recursive: true });
+          extraRootEntries.push({ id: "@attachments", dir: input.attachmentsDir, readOnly: true });
         }
         const accountId = input.settings.remoteAccountId?.trim() || undefined;
         const sessionPurpose: SessionPurpose = input.purpose ?? "chat";
         const localMcpTargets =
-          sessionPurpose === "chat" ? getActiveLocalMcpTargetsForDriver("claudeAgent") : {};
+          sessionPurpose === "chat" ? runtime.getActiveLocalMcpTargetsForDriver("claudeAgent") : {};
+        // The Host interprets K/M suffixes and returns the effective count in the open acknowledgement.
+        const autoCompactWindow =
+          input.settings.autoCompactWindow.trim() ||
+          spawnOptions.env?.CLAUDE_CODE_AUTO_COMPACT_WINDOW?.trim();
+        // P2-18: Forward allowlisted prompt cache TTL and MCP startup wait flag to remote Claude CLI
+        const rawCacheTtl =
+          typeof spawnOptions.env?.CLAUDE_CODE_PROMPT_CACHE_TTL === "string"
+            ? spawnOptions.env.CLAUDE_CODE_PROMPT_CACHE_TTL.trim().toLowerCase()
+            : "";
+        const promptCacheTtl: "5m" | "1h" | undefined =
+          rawCacheTtl === "5m" || rawCacheTtl === "1h" ? rawCacheTtl : undefined;
+        const rawMcpNonblocking =
+          typeof spawnOptions.env?.MCP_CONNECTION_NONBLOCKING === "string"
+            ? spawnOptions.env.MCP_CONNECTION_NONBLOCKING.trim()
+            : "";
+        const mcpConnectionNonblocking: "0" | "1" | undefined =
+          rawMcpNonblocking === "0" || rawMcpNonblocking === "1" ? rawMcpNonblocking : undefined;
+        const primaryDir = input.cwd || spawnOptions.cwd || process.cwd();
+        const localSkills =
+          sessionPurpose === "chat" && input.settings.remoteSyncLocalSkills !== false
+            ? discoverLocalSkillsForEngine("claude", {
+                cwd: primaryDir,
+                customHome: input.settings.homePath,
+                customSkillsDir: input.settings.remoteLocalSkillsPath,
+              })
+            : [];
+        const localHooks =
+          sessionPurpose === "chat" && input.settings.remoteBridgeLocalHooks === true
+            ? discoverLocalHooksForEngine("claude", {
+                cwd: primaryDir,
+                customHome: input.settings.homePath,
+              })
+            : undefined;
+        logRemoteHookTruncation("Claude", localHooks?.stats);
         const opened = await pooled.entry.client.openClaudeProxy({
           threadId: input.threadId,
-          primaryDir: input.cwd || spawnOptions.cwd || process.cwd(),
+          primaryDir,
           extraRoots: extraRootEntries,
           ...(accountId ? { accountId } : {}),
-          runtimeMode: mapRuntimeMode(input.runtimeMode),
-          filesystemScope: input.filesystemScope ?? getActiveRemoteFilesystemScope(),
+          runtimeMode: mapT3RuntimeMode(input.runtimeMode),
+          filesystemScope: input.filesystemScope ?? runtime.getActiveRemoteFilesystemScope(),
           purpose: sessionPurpose,
           ...(input.allowWorkspaceTools !== undefined
             ? { allowWorkspaceTools: input.allowWorkspaceTools }
             : {}),
           requestedArgs: spawnOptions.args,
-          ...(sessionPurpose === "chat" && input.t3McpTargets && Object.keys(input.t3McpTargets).length > 0
+          ...(autoCompactWindow ? { autoCompactWindow } : {}),
+          ...(promptCacheTtl ? { promptCacheTtl } : {}),
+          ...(mcpConnectionNonblocking ? { mcpConnectionNonblocking } : {}),
+          ...(sessionPurpose === "chat" &&
+          input.t3McpTargets &&
+          Object.keys(input.t3McpTargets).length > 0
             ? { t3McpTargets: input.t3McpTargets }
             : {}),
           ...(Object.keys(localMcpTargets).length > 0 ? { localMcpTargets } : {}),
+          ...(localSkills.length > 0 ? { localSkills } : {}),
+          ...(localHooks && localHooks.descriptors.length > 0 ? { localHooks } : {}),
         });
         if (killed || exited) {
-          await opened.close(false).catch(() => {});
+          await opened.close(false);
           return;
         }
         proxy = opened;
-        opened.onStdoutLine((line) => {
-          if (!exited) stdout.write(`${line}\n`, "utf8");
-        });
-        opened.onStderrLine((line) => {
-          input.stderr?.(`${line}\n`);
-        });
-        opened.onTerminated((info) => {
-          if (info.reason) input.stderr?.(`${info.reason}\n`);
-          emitExit(info.code, null);
-        });
-        for (const pending of bufferedLines.splice(0)) {
+        if (input.onAccountConfirmed) {
+          await input.onAccountConfirmed(claudeSessionAccount(opened));
+          if (killed || exited) return;
+        }
+        const effectiveWindow = parseAutoCompactWindow(
+          opened.effectiveAutoCompactWindow ?? autoCompactWindow,
+        );
+        input.onCompactWindow?.(effectiveWindow === null ? undefined : String(effectiveWindow));
+        subscriptions.push(
+          opened.onStdoutLine((line) => {
+            if (!exited) stdout.write(`${line}\n`, "utf8");
+          }),
+        );
+        subscriptions.push(
+          opened.onStderrLine((line) => {
+            input.stderr?.(`${line}\n`);
+          }),
+        );
+        subscriptions.push(
+          opened.onTerminated((info) => {
+            if (info.reason) input.stderr?.(`${info.reason}\n`);
+            emitExit(info.code, null);
+          }),
+        );
+        for (const pending of bufferedLines) {
           opened.writeLine(pending);
         }
+        bufferedLines = undefined;
         if (stdinEnded) {
           opened.endStdin();
         }
@@ -317,8 +323,17 @@ export function createRemoteClaudeSpawnProcess(input: {
         const error = err instanceof Error ? err : new Error(String(err));
         input.stderr?.(`[RemoteClaude] ${error.message}\n`);
         if (!exited) {
-          emitter.emit("error", error);
-          emitExit(1, null);
+          if (proxy) {
+            void proxy
+              .close(false)
+              .catch((closeError) => reportClientFailure("Claude shutdown", closeError));
+          }
+          try {
+            if (emitter.listenerCount("error")) emitter.emit("error", error);
+            else reportClientFailure("Claude startup", error);
+          } finally {
+            emitExit(1, null);
+          }
         }
       }
     })();
@@ -341,6 +356,7 @@ export function createRemoteClaudeSpawnProcess(input: {
  * `purpose: "text-generation"` (strict 99 egress, ephemeral sandbox, zero chat MCPs/skills).
  */
 export async function runRemoteClaudeTextGeneration(input: {
+  readonly remoteWorkspace: RemoteWorkspaceRuntime;
   readonly settings: ClaudeSettings;
   readonly cwd: string;
   readonly args: ReadonlyArray<string>;
@@ -348,14 +364,13 @@ export async function runRemoteClaudeTextGeneration(input: {
   readonly allowWorkspaceTools: boolean;
   readonly signal?: AbortSignal | undefined;
 }): Promise<{ readonly stdout: string; readonly stderr: string; readonly exitCode: number }> {
-  const cfg = resolveRemoteClaudeConfig(input.settings);
-  const pooled = await acquirePooledRemoteClient(cfg);
+  const runtime = input.remoteWorkspace;
+  const cfg = resolveRemoteWorkspaceConfig(input.settings, "Claude", runtime.stateDir);
+  const pooled = await runtime.acquire(cfg, input.signal);
   let proxy: RemoteClaudeProxyHandleLike | null = null;
-  const onAbort = () => {
-    const p = proxy;
-    proxy = null;
-    if (p) void p.close(false).catch(() => {});
-  };
+  const subscriptions: Array<() => void> = [];
+  let cancel: (() => void) | undefined;
+  const onAbort = () => cancel?.();
   try {
     if (input.signal?.aborted) {
       throw new Error("Remote Claude text generation cancelled");
@@ -367,14 +382,14 @@ export async function runRemoteClaudeTextGeneration(input: {
       primaryDir: input.cwd || process.cwd(),
       ...(accountId ? { accountId } : {}),
       runtimeMode: "approval-required",
-      filesystemScope: getActiveRemoteFilesystemScope(),
+      filesystemScope: runtime.getActiveRemoteFilesystemScope(),
       purpose: "text-generation",
       allowWorkspaceTools: input.allowWorkspaceTools,
       autoDiscoverInstructions: false,
       requestedArgs: [...input.args],
     });
     if (input.signal?.aborted) {
-      await opened.close(false).catch(() => {});
+      await opened.close(false);
       throw new Error("Remote Claude text generation cancelled");
     }
     proxy = opened;
@@ -397,9 +412,11 @@ export async function runRemoteClaudeTextGeneration(input: {
             exitCode: code ?? 1,
           });
         };
-        opened.onStdoutLine((line) => stdoutLines.push(line));
-        opened.onStderrLine((line) => stderrLines.push(line));
-        opened.onTerminated((info) => finish(info.code, info.reason));
+        cancel = () => finish(null);
+        subscriptions.push(opened.onStdoutLine((line) => stdoutLines.push(line)));
+        subscriptions.push(opened.onStderrLine((line) => stderrLines.push(line)));
+        subscriptions.push(opened.onTerminated((info) => finish(info.code, info.reason)));
+        if (settled) return;
         const payloadLines = input.stdin.split(/\r?\n/);
         for (const l of payloadLines) {
           opened.writeLine(l);
@@ -409,10 +426,12 @@ export async function runRemoteClaudeTextGeneration(input: {
     );
   } finally {
     input.signal?.removeEventListener("abort", onAbort);
-    const p = proxy;
-    proxy = null;
-    if (p) await p.close(false).catch(() => {});
-    pooled.release();
+    try {
+      for (const unsubscribe of subscriptions) unsubscribe();
+      if (proxy) await proxy.close(false);
+    } finally {
+      pooled.release();
+    }
   }
 }
 
@@ -429,10 +448,8 @@ export async function runRemoteClaudeHistoryOp(
     readonly options?: Record<string, unknown> | undefined;
   },
 ): Promise<unknown> {
-  const cfg = resolveRemoteClaudeConfig(settings);
-  const rawSecret = settingsSecretLiteral(settings.remotePairingToken).trim();
-  const decoded = decodeRemoteAccessKeyInput(rawSecret, settings.remoteDeviceId, stateDir);
-  const accessKey = decoded?.kind === "api-key" ? decoded.token : rawSecret;
+  const cfg = resolveRemoteWorkspaceConfig(settings, "Claude", stateDir);
+  const accessKey = settingsSecretLiteral(settings.remotePairingToken).trim();
   const accountId = settings.remoteAccountId?.trim().toLowerCase() || undefined;
   return bundledRunRemoteClaudeHistory(
     {
@@ -448,4 +465,10 @@ export async function runRemoteClaudeHistoryOp(
       ...(input.options ? { options: input.options } : {}),
     },
   );
+}
+
+export async function runRemoteClaudeHistoryJson(
+  ...args: Parameters<typeof runRemoteClaudeHistoryOp>
+) {
+  return JSON.stringify(await runRemoteClaudeHistoryOp(...args));
 }

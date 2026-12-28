@@ -1,3 +1,5 @@
+import { SideChatToggleButton } from "./SideChatToggleButton";
+import type { SideChatToggleController } from "./useSideChatToggle";
 import {
   AuthOrchestrationOperateScope,
   type EnvironmentId,
@@ -10,7 +12,13 @@ import {
   resolveProjectDisplayTitle,
   selectProjectGroupingSettings,
 } from "@t3tools/client-runtime/state/project-grouping";
-import type { EnvironmentProject } from "@t3tools/client-runtime/state/shell";
+import type {
+  EnvironmentProject,
+  EnvironmentThreadShell,
+} from "@t3tools/client-runtime/state/shell";
+import type { DraftId } from "~/composerDraftStore";
+import { AttachedChildrenHeaderControl } from "./AttachedParentBanner";
+import { WorkspaceProjectPicker } from "./WorkspaceProjectPicker";
 import {
   isAtomCommandInterrupted,
   squashAtomCommandFailure,
@@ -62,12 +70,22 @@ interface ChatHeaderProps {
   activeThreadTitle: string;
   activeThreadLinkOrigin?: string | null | undefined;
   isServerThread: boolean;
+  draftId?: DraftId | null;
   activeProject: EnvironmentProject | null;
+  activeWorktreePath?: string | null;
+  activeThreadShell?:
+    | Pick<EnvironmentThreadShell, "lineage" | "handoff" | "archivedAt" | "runtime">
+    | null
+    | undefined;
+  currentCwd?: string | null;
+  isWorking?: boolean;
   parentThreadLink: { threadId: ThreadId; title: string } | null;
   onOpenThread: (threadId: ThreadId) => void;
   rightPanelOpen: boolean;
   /** Omitted where the project is a plain label: a thread pop-out starts no threads. */
   onNewThreadInProject?: (() => void) | undefined;
+  onCreateAttachedChild?: (() => void) | undefined;
+  sideChatToggle?: SideChatToggleController | null;
   onOpenProjectSettings?: (() => void) | undefined;
   onFindInThread?: ((threadRef: ScopedThreadRef) => void) | undefined;
 }
@@ -88,11 +106,18 @@ export const ChatHeader = memo(function ChatHeader({
   activeThreadTitle,
   activeThreadLinkOrigin,
   isServerThread,
+  draftId = null,
   activeProject,
+  activeWorktreePath = null,
+  activeThreadShell = null,
+  currentCwd = null,
+  isWorking = false,
   parentThreadLink,
   onOpenThread,
   rightPanelOpen,
   onNewThreadInProject,
+  onCreateAttachedChild,
+  sideChatToggle,
   onOpenProjectSettings,
   onFindInThread,
 }: ChatHeaderProps) {
@@ -313,30 +338,25 @@ export const ChatHeader = memo(function ChatHeader({
                   render={
                     <span className="inline-flex min-w-0 max-w-full items-center gap-1.5 text-muted-foreground" />
                   }
-                  label={activeProjectName}
+                  label={currentCwd ?? activeProjectCwd ?? activeProjectName}
                 >
                   {projectLabel}
                 </SharedTooltipTrigger>
               ) : (
-                <SharedTooltipTrigger
-                  render={
-                    <button
-                      type="button"
-                      aria-label={gt`New thread in ${{ project: activeProjectName }}`}
-                      onClick={onNewThreadInProject}
-                      className="inline-flex min-w-0 max-w-full cursor-pointer items-center gap-1.5 rounded-sm text-muted-foreground transition-colors hover:text-foreground focus-visible:outline-hidden focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring"
-                    />
-                  }
-                  label={
-                    <>
-                      <T>
-                        New thread in <Var>{activeProjectName}</Var>
-                      </T>
-                    </>
-                  }
-                >
-                  {projectLabel}
-                </SharedTooltipTrigger>
+                <WorkspaceProjectPicker
+                  variant="header"
+                  environmentId={activeThreadEnvironmentId}
+                  threadId={activeThreadId}
+                  isServerThread={isServerThread}
+                  draftId={draftId}
+                  activeProject={activeProject}
+                  activeWorktreePath={activeWorktreePath}
+                  activeThreadShell={activeThreadShell}
+                  currentCwd={currentCwd ?? activeWorktreePath ?? activeProjectCwd}
+                  isWorking={isWorking}
+                  canOperateThread={canOperateThread}
+                  onNewThreadInProject={onNewThreadInProject}
+                />
               )}
             </WorkspaceBreadcrumbItem>
             <WorkspaceBreadcrumbSeparator>
@@ -455,6 +475,23 @@ export const ChatHeader = memo(function ChatHeader({
           ) : null}
         </WorkspaceBreadcrumbItem>
       </WorkspaceBreadcrumb>
+      {isServerThread ? (
+        <AttachedChildrenHeaderControl
+          environmentId={activeThreadEnvironmentId}
+          threadId={activeThreadId}
+          isServerThread={isServerThread}
+          canOperateThread={canOperateThread}
+          canCreateAttachedChild={
+            canOperateThread &&
+            onCreateAttachedChild !== undefined &&
+            activeThreadShell?.lineage.relationshipToParent !== "subagent" &&
+            activeThreadShell?.lineage.sideChat !== true
+          }
+          onOpenThread={onOpenThread}
+          onCreateAttachedChild={onCreateAttachedChild}
+        />
+      ) : null}
+      {sideChatToggle ? <SideChatToggleButton controller={sideChatToggle} /> : null}
       {isServerThread ? <GuestShareIndicator threadRef={activeThreadRef} /> : null}
     </div>
   );

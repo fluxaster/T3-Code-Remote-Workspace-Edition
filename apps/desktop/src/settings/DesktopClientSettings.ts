@@ -1,4 +1,8 @@
-import { ClientSettingsSchema, type ClientSettings } from "@t3tools/contracts";
+import {
+  ClientSettingsSchema,
+  DEFAULT_CLIENT_SETTINGS,
+  type ClientSettings,
+} from "@t3tools/contracts";
 import { decodeClientSettingsJson } from "@t3tools/shared/clientSettingsFile";
 import { fromLenientJson } from "@t3tools/shared/schemaJson";
 import { resolveSymlinkTarget } from "@t3tools/shared/symlink";
@@ -16,6 +20,10 @@ import * as DesktopEnvironment from "../app/DesktopEnvironment.ts";
 
 const ClientSettingsJson = fromLenientJson(ClientSettingsSchema);
 const encodeClientSettingsJson = Schema.encodeEffect(ClientSettingsJson);
+
+export function initialLanguage(saved: Option.Option<ClientSettings>) {
+  return Option.isSome(saved) ? saved.value.language : DEFAULT_CLIENT_SETTINGS.language;
+}
 
 export class DesktopClientSettingsReadError extends Schema.TaggedError<DesktopClientSettingsReadError>()(
   "DesktopClientSettingsReadError",

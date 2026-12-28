@@ -16,7 +16,9 @@ const accountMutationLocks = new Map<string, Promise<void>>();
 const accountAuthEpochs = new Map<string, number>();
 const accountCancelEpochs = new Map<string, number>();
 const activeAccountLogins = new Map<string, string>();
-const authEpochListeners = new Set<(engine: AgentEngineKind, accountId: string, epoch: number) => void>();
+const authEpochListeners = new Set<
+  (engine: AgentEngineKind, accountId: string, epoch: number) => void
+>();
 
 export function onAccountAuthEpochBumped(
   listener: (engine: AgentEngineKind, accountId: string, epoch: number) => void,
@@ -148,6 +150,8 @@ export interface AuthSyncSnapshot {
   readonly authEpoch: number;
   readonly sourceDir: string;
   readonly shadowDir: string;
+  /** Recorded Claude mode at snapshot start so setup-token mode NEVER writes back standard OAuth files (Fixes P1-03). */
+  readonly claudeAuthMode?: "setup-token" | "oauth" | "none";
   readonly entries: Map<string, AuthFileSnapshotEntry>;
 }
 
@@ -164,13 +168,428 @@ const CLAUDE_AUTH_FILES = [
   "settings.json",
 ] as const;
 
+export const CLAUDE_SETUP_TOKEN_FILE = "oauth-token.json";
+const CLAUDE_SETUP_TOKEN_RE = /^sk-ant-oat01-[A-Za-z0-9_-]{20,256}$/;
+const CLAUDE_SETUP_TOKEN_GLOBAL_RE = /sk-ant-oat01-[A-Za-z0-9_-]{12,256}/g;
+const CLAUDE_SETUP_TOKEN_TTL_MS = 365 * 24 * 60 * 60 * 1000;
+
+/**
+ * Shared per-(engine, accountId) execution gate serializing short-lived CLI operations
+ * (OAuth refresh & provider usage probes) so two processes never race on the same rotating refresh token.
+ */
+const accountCliGates = new Map<string, Promise<void>>();
+
+export async function withAccountAuthCliGate<T>(
+  engine: AgentEngineKind,
+  accountId: string,
+  fn: () => Promise<T>,
+): Promise<T> {
+  const key = acctKey(engine, accountId);
+  const prev = accountCliGates.get(key) ?? Promise.resolve();
+  let release!: () => void;
+  const next = new Promise<void>((r) => {
+    release = r;
+  });
+  const chained = prev.then(() => next);
+  accountCliGates.set(key, chained);
+  await prev;
+  try {
+    return await fn();
+  } finally {
+    release();
+    if (accountCliGates.get(key) === chained) {
+      accountCliGates.delete(key);
+    }
+  }
+}
+
+export interface ClaudeSetupTokenRecord {
+  token: string;
+  source: "setup-token" | "manual";
+  createdAt: string;
+  updatedAt: string;
+  expiresAtHint: string;
+}
+
+export function isValidClaudeSetupToken(raw: string): boolean {
+  return CLAUDE_SETUP_TOKEN_RE.test(raw.trim());
+}
+
+export function maskSecretToken(token: string): string {
+  const clean = token.trim();
+  if (clean.length <= 16) return "••••";
+  if (clean.startsWith("sk-ant-oat01-")) {
+    return `sk-ant-oat01-••••${clean.slice(-4)}`;
+  }
+  return `${clean.slice(0, 8)}••••${clean.slice(-4)}`;
+}
+
+export function redactClaudeSetupTokens(text: string): string {
+  if (!text) return text;
+  return text.replace(CLAUDE_SETUP_TOKEN_GLOBAL_RE, (m) => maskSecretToken(m));
+}
+
+/**
+ * Comprehensive secret scrubber for logs, audit details, refresh status messages, and proxy stderr/stdout.
+ * Masks Anthropic OAuth/API tokens, OpenAI keys/refresh tokens, Bearer headers, OAuth callback codes,
+ * and proxy URLs containing embedded user:password credentials.
+ */
+export function redactSecrets(text: string): string {
+  if (!text) return text;
+  return redactClaudeSetupTokens(text)
+    .replace(/\bsk-ant-[A-Za-z0-9_-]{12,256}\b/g, "sk-ant-••••")
+    .replace(/\bsk-[A-Za-z0-9_-]{20,256}\b/g, "sk-••••")
+    .replace(/\brt\.[A-Za-z0-9._-]{16,256}\b/g, "rt.••••")
+    .replace(/(Bearer\s+)[A-Za-z0-9._~+/=-]{12,}/gi, "$1••••")
+    .replace(
+      /("(?:refresh_token|access_token|id_token|refreshToken|accessToken|idToken|client_secret|clientSecret|api_key|apiKey|oauth_token|oauthToken)"\s*:\s*")[^"]+(")/gi,
+      "$1••••$2",
+    )
+    .replace(
+      /\b((?:refresh_token|access_token|id_token|refreshToken|accessToken|idToken|client_secret|clientSecret|api_key|apiKey)\s*[:=]\s*)[^\s"'&,;)}\]]+/gi,
+      "$1••••",
+    )
+    .replace(
+      /([?&](?:code|refresh_token|access_token|id_token|client_secret|token|api_key)=)[^&\s"'<>]+/gi,
+      "$1••••",
+    )
+    .replace(/\b([A-Za-z0-9_-]{16,})#([A-Za-z0-9_-]{16,})\b/g, "••••#••••")
+    .replace(/((?:https?|socks5h?):\/\/[^:@/\s]+:)[^@/\s]+@/gi, "$1••••@");
+}
+
+function isRegularNonSymlinkFile(filePath: string): boolean {
+  try {
+    const st = fs.lstatSync(filePath);
+    return !st.isSymbolicLink() && st.isFile();
+  } catch {
+    return false;
+  }
+}
+
+export function readClaudeSetupToken(
+  authDir: string | undefined,
+  options?: { readonly strict?: boolean },
+): ClaudeSetupTokenRecord | null {
+  if (!authDir) return null;
+  const tokenFile = path.join(authDir, CLAUDE_SETUP_TOKEN_FILE);
+  let st: fs.Stats;
+  try {
+    st = fs.lstatSync(tokenFile);
+  } catch (err) {
+    if (options?.strict && (err as NodeJS.ErrnoException)?.code !== "ENOENT") {
+      throw err;
+    }
+    return null;
+  }
+  if (st.isSymbolicLink() || !st.isFile()) return null;
+  try {
+    if (st.size < 20 || st.size > 16 * 1024) return null;
+    const rawText = fs.readFileSync(tokenFile, "utf8");
+    const parsed = JSON.parse(rawText) as Record<string, unknown>;
+    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return null;
+    const token = typeof parsed.token === "string" ? parsed.token.trim() : "";
+    if (!isValidClaudeSetupToken(token)) return null;
+    const createdAt =
+      typeof parsed.createdAt === "string" && Number.isFinite(Date.parse(parsed.createdAt))
+        ? parsed.createdAt
+        : st.mtime.toISOString();
+    const updatedAt =
+      typeof parsed.updatedAt === "string" && Number.isFinite(Date.parse(parsed.updatedAt))
+        ? parsed.updatedAt
+        : st.mtime.toISOString();
+    const expiresAtHint =
+      typeof parsed.expiresAtHint === "string" && Number.isFinite(Date.parse(parsed.expiresAtHint))
+        ? parsed.expiresAtHint
+        : new Date(Date.parse(createdAt) + CLAUDE_SETUP_TOKEN_TTL_MS).toISOString();
+    const source: "setup-token" | "manual" =
+      parsed.source === "setup-token" ? "setup-token" : "manual";
+    return { token, source, createdAt, updatedAt, expiresAtHint };
+  } catch (err) {
+    if (options?.strict && !(err instanceof SyntaxError)) {
+      throw err;
+    }
+    return null;
+  }
+}
+
+export async function writeClaudeSetupToken(input: {
+  authDir: string;
+  accountId: string;
+  token: string;
+  source: "setup-token" | "manual";
+  clearStandardOAuth?: boolean;
+  /** Optional synchronous predicate verified INSIDE `withAccountAuthLock` right before committing. */
+  guard?: () => boolean;
+}): Promise<ClaudeSetupTokenRecord | null> {
+  const cleanAccountId = (input.accountId || "default").trim().toLowerCase() || "default";
+  const cleanToken = input.token.trim();
+  if (!isValidClaudeSetupToken(cleanToken)) {
+    throw new Error(
+      "Invalid Claude setup-token format (expected sk-ant-oat01-... token generated by `claude setup-token`)",
+    );
+  }
+  return withAccountAuthLock("claude", cleanAccountId, () => {
+    if (input.guard && !input.guard()) {
+      return null;
+    }
+    fs.mkdirSync(input.authDir, { recursive: true, mode: 0o700 });
+    const nowIso = new Date().toISOString();
+    const expiresAtHint = new Date(Date.now() + CLAUDE_SETUP_TOKEN_TTL_MS).toISOString();
+    const rec: ClaudeSetupTokenRecord = {
+      token: cleanToken,
+      source: input.source,
+      createdAt: nowIso,
+      updatedAt: nowIso,
+      expiresAtHint,
+    };
+    const dst = path.join(input.authDir, CLAUDE_SETUP_TOKEN_FILE);
+    const prevSetupBuf = isRegularNonSymlinkFile(dst) ? fs.readFileSync(dst) : null;
+    const removedBackups: Array<{ filePath: string; buf: Buffer }> = [];
+    const tmp = `${dst}.tmp.${crypto.randomBytes(6).toString("hex")}`;
+    let renamed = false;
+    let diskMutated = false;
+
+    const atomicRestoreFile = (filePath: string, data: Buffer) => {
+      const rbTmp = `${filePath}.rb.${crypto.randomBytes(6).toString("hex")}`;
+      let rbRen = false;
+      try {
+        fs.writeFileSync(rbTmp, data, { mode: 0o600, flag: "wx" });
+        fs.renameSync(rbTmp, filePath);
+        rbRen = true;
+      } finally {
+        if (!rbRen) {
+          try {
+            if (fs.existsSync(rbTmp)) fs.unlinkSync(rbTmp);
+          } catch {
+            // ignore
+          }
+        }
+      }
+    };
+
+    const rollback = () => {
+      try {
+        if (prevSetupBuf) {
+          atomicRestoreFile(dst, prevSetupBuf);
+        } else if (isRegularNonSymlinkFile(dst)) {
+          fs.unlinkSync(dst);
+        }
+      } catch {
+        // best-effort rollback
+      }
+      for (const b of removedBackups) {
+        try {
+          atomicRestoreFile(b.filePath, b.buf);
+        } catch {
+          // best-effort rollback
+        }
+      }
+    };
+
+    try {
+      fs.writeFileSync(tmp, JSON.stringify(rec, null, 2), {
+        encoding: "utf8",
+        mode: 0o600,
+        flag: "wx",
+      });
+      fs.renameSync(tmp, dst);
+      renamed = true;
+      diskMutated = true;
+      try {
+        fs.chmodSync(dst, 0o600);
+      } catch {
+        // best-effort on Windows
+      }
+
+      if (input.clearStandardOAuth !== false) {
+        for (const stale of [".credentials.json", "credentials.json"]) {
+          const p = path.join(input.authDir, stale);
+          if (isRegularNonSymlinkFile(p)) {
+            const oldBuf = fs.readFileSync(p);
+            fs.unlinkSync(p);
+            removedBackups.push({ filePath: p, buf: oldBuf });
+          }
+        }
+        const claudeJsonPath = path.join(input.authDir, ".claude.json");
+        if (isRegularNonSymlinkFile(claudeJsonPath)) {
+          const origClaudeJsonBuf = fs.readFileSync(claudeJsonPath);
+          let parsed: Record<string, unknown> | null = null;
+          try {
+            const p = JSON.parse(origClaudeJsonBuf.toString("utf8")) as unknown;
+            if (p && typeof p === "object" && !Array.isArray(p)) {
+              parsed = p as Record<string, unknown>;
+            }
+          } catch {
+            // Non-JSON .claude.json contains no structured oauthAccount metadata
+            parsed = null;
+          }
+          if (parsed && "oauthAccount" in parsed) {
+            // P1-R3-02: Back up .claude.json BEFORE mutating and DO NOT swallow write/rename errors —
+            // any I/O failure MUST trigger outer rollback so stale oauthAccount email never survives!
+            removedBackups.push({ filePath: claudeJsonPath, buf: origClaudeJsonBuf });
+            delete parsed.oauthAccount;
+            const cTmp = `${claudeJsonPath}.tmp.${crypto.randomBytes(6).toString("hex")}`;
+            let cRen = false;
+            try {
+              fs.writeFileSync(cTmp, JSON.stringify(parsed, null, 2), {
+                encoding: "utf8",
+                mode: 0o600,
+                flag: "wx",
+              });
+              fs.renameSync(cTmp, claudeJsonPath);
+              cRen = true;
+            } finally {
+              if (!cRen) {
+                try {
+                  if (fs.existsSync(cTmp)) fs.unlinkSync(cTmp);
+                } catch {
+                  // ignore
+                }
+              }
+            }
+          }
+        }
+      }
+      bumpAccountAuthEpoch("claude", cleanAccountId);
+      return rec;
+    } catch (err) {
+      if (diskMutated) {
+        rollback();
+        bumpAccountAuthEpoch("claude", cleanAccountId);
+      }
+      throw err;
+    } finally {
+      if (!renamed) {
+        try {
+          if (fs.existsSync(tmp)) fs.unlinkSync(tmp);
+        } catch {
+          // ignore
+        }
+      }
+    }
+  });
+}
+
+export async function clearClaudeSetupToken(
+  authDir: string | undefined,
+  accountId: string,
+  options?: { guard?: () => boolean },
+): Promise<boolean> {
+  if (!authDir) return false;
+  const cleanAccountId = (accountId || "default").trim().toLowerCase() || "default";
+  return withAccountAuthLock("claude", cleanAccountId, () => {
+    if (options?.guard && !options.guard()) {
+      return false;
+    }
+    const dst = path.join(authDir, CLAUDE_SETUP_TOKEN_FILE);
+    let removed = false;
+    if (isRegularNonSymlinkFile(dst)) {
+      fs.unlinkSync(dst);
+      removed = true;
+    }
+    if (removed) {
+      bumpAccountAuthEpoch("claude", cleanAccountId);
+    }
+    return removed;
+  });
+}
+
+export interface ActiveAgyCredential {
+  srcTokenPath: string;
+  tokenName: string;
+  /** True iff the real source directory currently contains the unified session marker file. */
+  hasSourceUnifiedMarker: boolean;
+  /** True when the ephemeral shadow CLI directory needs the unified marker to read `tokenName`. */
+  needsShadowUnifiedMarker: boolean;
+}
+
+/**
+ * Shared active Antigravity credential resolver (matches native `antigravityUsageLimits.ts`):
+ * strictly searches `antigravity-acp/` first (then flat `authDir`), NEVER `antigravity-cli/`.
+ */
+export function resolveActiveAgyCredential(authDir: string): ActiveAgyCredential | null {
+  if (!authDir || !fs.existsSync(authDir)) return null;
+  const acpSrcDir = path.join(authDir, "antigravity-acp");
+  const unified = "antigravity-oauth-token-unified";
+  const unifiedMarker = `${unified}-session`;
+  const legacy = "antigravity-oauth-token";
+  const altUnified = "unified-oauth-token";
+  for (const dir of [acpSrcDir, authDir]) {
+    if (!fs.existsSync(dir)) continue;
+    const markerPath = path.join(dir, unifiedMarker);
+    const hasSourceUnifiedMarker = isRegularNonSymlinkFile(markerPath);
+    const unifiedPath = path.join(dir, unified);
+    if (hasSourceUnifiedMarker && isRegularNonSymlinkFile(unifiedPath)) {
+      return {
+        srcTokenPath: unifiedPath,
+        tokenName: unified,
+        hasSourceUnifiedMarker: true,
+        needsShadowUnifiedMarker: true,
+      };
+    }
+    const legacyPath = path.join(dir, legacy);
+    if (isRegularNonSymlinkFile(legacyPath)) {
+      return {
+        srcTokenPath: legacyPath,
+        tokenName: legacy,
+        hasSourceUnifiedMarker,
+        needsShadowUnifiedMarker: false,
+      };
+    }
+    if (isRegularNonSymlinkFile(unifiedPath)) {
+      return {
+        srcTokenPath: unifiedPath,
+        tokenName: unified,
+        hasSourceUnifiedMarker,
+        needsShadowUnifiedMarker: true,
+      };
+    }
+    const altUnifiedPath = path.join(dir, altUnified);
+    if (isRegularNonSymlinkFile(altUnifiedPath)) {
+      return {
+        srcTokenPath: altUnifiedPath,
+        tokenName: altUnified,
+        hasSourceUnifiedMarker,
+        needsShadowUnifiedMarker: false,
+      };
+    }
+  }
+  return null;
+}
+
+export function isValidAgyCredentialPayload(parsed: unknown): boolean {
+  if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return false;
+  const rec = parsed as Record<string, unknown>;
+  const tokenKeys = [
+    "access_token",
+    "refresh_token",
+    "id_token",
+    "accessToken",
+    "refreshToken",
+    "idToken",
+    "token",
+  ] as const;
+  const hasNonEmpty = (obj: Record<string, unknown>) =>
+    tokenKeys.some((k) => typeof obj[k] === "string" && (obj[k] as string).trim().length > 0);
+  if (hasNonEmpty(rec)) return true;
+  for (const nestedKey of ["token", "tokens", "oauth", "credentials"] as const) {
+    const nested = rec[nestedKey];
+    if (nested && typeof nested === "object" && !Array.isArray(nested)) {
+      if (hasNonEmpty(nested as Record<string, unknown>)) return true;
+    }
+  }
+  return false;
+}
+
 const CODEX_IDENTITY_FILES = ["auth.json"] as const;
 const CLAUDE_IDENTITY_FILES = [".credentials.json", "credentials.json", ".claude.json"] as const;
+const CLAUDE_OAUTH_CREDENTIAL_FILES = [".credentials.json", "credentials.json"] as const;
 
 function isIdentityCredentialFile(engine: AgentEngineKind, relPath: string): boolean {
   if (engine === "codex") return relPath === "auth.json";
   if (engine === "claude") {
-    return (CLAUDE_IDENTITY_FILES as readonly string[]).includes(relPath);
+    // Only true OAuth credential files count as rotated auth credentials; .claude.json is settings/metadata (Fixes P1-04).
+    return (CLAUDE_OAUTH_CREDENTIAL_FILES as readonly string[]).includes(relPath);
   }
   const base = path.basename(relPath).toLowerCase();
   return /(?:oauth|token|cred|auth)/i.test(base) || isZeroByteMarkerFile(base);
@@ -249,7 +668,11 @@ function isLikelyJsonAuthFile(relPath: string): boolean {
   return base.endsWith(".json") || base.includes("oauth-token");
 }
 
-function listAllowedAuthRelPaths(engine: AgentEngineKind, rootDir: string): string[] {
+function listAllowedAuthRelPaths(
+  engine: AgentEngineKind,
+  rootDir: string,
+  strictIdentityFiles = false,
+): string[] {
   if (!rootDir || !fs.existsSync(rootDir)) return [];
   if (engine === "codex") {
     return CODEX_AUTH_FILES.filter((f) => {
@@ -257,7 +680,14 @@ function listAllowedAuthRelPaths(engine: AgentEngineKind, rootDir: string): stri
       try {
         const st = fs.lstatSync(p);
         return !st.isSymbolicLink() && st.isFile();
-      } catch {
+      } catch (err) {
+        if (
+          strictIdentityFiles &&
+          isIdentityCredentialFile(engine, f) &&
+          (err as NodeJS.ErrnoException)?.code !== "ENOENT"
+        ) {
+          throw err;
+        }
         return false;
       }
     });
@@ -268,7 +698,14 @@ function listAllowedAuthRelPaths(engine: AgentEngineKind, rootDir: string): stri
       try {
         const st = fs.lstatSync(p);
         return !st.isSymbolicLink() && st.isFile();
-      } catch {
+      } catch (err) {
+        if (
+          strictIdentityFiles &&
+          isIdentityCredentialFile(engine, f) &&
+          (err as NodeJS.ErrnoException)?.code !== "ENOENT"
+        ) {
+          throw err;
+        }
         return false;
       }
     });
@@ -311,12 +748,50 @@ export function prepareAuthSnapshotSync(input: {
   accountId: string;
   sourceDir: string;
   shadowDir: string;
+  /** When true, read/write failures on core identity credential files throw instead of silently skipping (Fixes P1-R4-02!). */
+  strictIdentityFiles?: boolean;
 }): AuthSyncSnapshot {
   const accountId = (input.accountId || "default").trim().toLowerCase();
   const authEpoch = getAccountAuthEpoch(input.engine, accountId);
   const entries = new Map<string, AuthFileSnapshotEntry>();
+  let claudeAuthMode: "setup-token" | "oauth" | "none" | undefined;
+  const strict = input.strictIdentityFiles === true;
+  if (input.engine === "claude") {
+    if (readClaudeSetupToken(input.sourceDir, { strict })) {
+      claudeAuthMode = "setup-token";
+    } else if (
+      input.sourceDir &&
+      CLAUDE_OAUTH_CREDENTIAL_FILES.some((f) => {
+        const p = path.join(input.sourceDir, f);
+        try {
+          const st = fs.lstatSync(p);
+          return !st.isSymbolicLink() && st.isFile();
+        } catch (err) {
+          if (strict && (err as NodeJS.ErrnoException)?.code !== "ENOENT") {
+            throw err;
+          }
+          return false;
+        }
+      })
+    ) {
+      claudeAuthMode = "oauth";
+    } else {
+      claudeAuthMode = "none";
+    }
+  }
   if (input.sourceDir && fs.existsSync(input.sourceDir)) {
-    const relPaths = listAllowedAuthRelPaths(input.engine, input.sourceDir);
+    const relPaths = listAllowedAuthRelPaths(input.engine, input.sourceDir, strict).filter(
+      (rel) => {
+        // Never copy standard OAuth credential files into a setup-token sandbox (Fixes P1-03).
+        if (
+          claudeAuthMode === "setup-token" &&
+          (CLAUDE_OAUTH_CREDENTIAL_FILES as readonly string[]).includes(rel)
+        ) {
+          return false;
+        }
+        return true;
+      },
+    );
     for (const rel of relPaths) {
       const srcPath = path.join(input.sourceDir, rel);
       const dstPath = path.join(input.shadowDir, rel);
@@ -337,7 +812,10 @@ export function prepareAuthSnapshotSync(input: {
           srcMtimeMs: st.mtimeMs,
           existedAtStart: true,
         });
-      } catch {
+      } catch (err) {
+        if (input.strictIdentityFiles && isIdentityCredentialFile(input.engine, rel)) {
+          throw err;
+        }
         // ignore unreadable optional auth file
       }
     }
@@ -348,6 +826,7 @@ export function prepareAuthSnapshotSync(input: {
     authEpoch,
     sourceDir: path.resolve(input.sourceDir),
     shadowDir: path.resolve(input.shadowDir),
+    ...(claudeAuthMode ? { claudeAuthMode } : {}),
     entries,
   };
 }
@@ -363,6 +842,8 @@ export interface CommitAuthSnapshotResult {
   updatedFiles: string[];
   updatedAuthFiles: string[];
   skippedConflicts: string[];
+  /** Explicit I/O errors encountered when writing credential/auth files (never silently swallowed). */
+  writeErrors: string[];
   aborted: boolean;
   authIdentityValid: boolean;
   /** Exact post-commit fingerprint computed from locked in-memory hashes when auth files were legitimately refreshed. */
@@ -388,6 +869,7 @@ export async function commitUpdatedAuthSnapshot(
       updatedFiles: [],
       updatedAuthFiles: [],
       skippedConflicts: [],
+      writeErrors: [],
       aborted: false,
       authIdentityValid: true,
     };
@@ -396,11 +878,13 @@ export async function commitUpdatedAuthSnapshot(
     const updatedFiles: string[] = [];
     const updatedAuthFiles: string[] = [];
     const skippedConflicts: string[] = [];
+    const writeErrors: string[] = [];
     if (options?.signal?.aborted) {
       return {
         updatedFiles,
         updatedAuthFiles,
         skippedConflicts: ["aborted"],
+        writeErrors,
         aborted: true,
         authIdentityValid: false,
       };
@@ -413,6 +897,7 @@ export async function commitUpdatedAuthSnapshot(
         updatedFiles,
         updatedAuthFiles,
         skippedConflicts: ["auth_epoch_changed"],
+        writeErrors,
         aborted: false,
         authIdentityValid: false,
       };
@@ -422,8 +907,29 @@ export async function commitUpdatedAuthSnapshot(
         updatedFiles,
         updatedAuthFiles,
         skippedConflicts,
+        writeErrors,
         aborted: false,
         authIdentityValid: !options?.requireAuthIdentityUnchanged,
+      };
+    }
+
+    const claudeIsSetupToken =
+      snapshot.engine === "claude" &&
+      (snapshot.claudeAuthMode === "setup-token" ||
+        readClaudeSetupToken(snapshot.sourceDir) !== null);
+    if (
+      snapshot.engine === "claude" &&
+      snapshot.claudeAuthMode !== undefined &&
+      (snapshot.claudeAuthMode === "setup-token") !==
+        (readClaudeSetupToken(snapshot.sourceDir) !== null)
+    ) {
+      return {
+        updatedFiles,
+        updatedAuthFiles,
+        skippedConflicts: ["claude_auth_mode_changed"],
+        writeErrors,
+        aborted: false,
+        authIdentityValid: false,
       };
     }
 
@@ -473,6 +979,7 @@ export async function commitUpdatedAuthSnapshot(
           updatedFiles,
           updatedAuthFiles,
           skippedConflicts,
+          writeErrors,
           aborted: false,
           authIdentityValid: false,
         };
@@ -485,6 +992,14 @@ export async function commitUpdatedAuthSnapshot(
     }
 
     for (const rel of candidateRelPaths) {
+      // P1-03: In setup-token mode, NEVER write back standard OAuth credential files (prevents dual-credential state!)
+      if (
+        claudeIsSetupToken &&
+        ((CLAUDE_OAUTH_CREDENTIAL_FILES as readonly string[]).includes(rel) ||
+          rel === ".claude.json")
+      ) {
+        continue;
+      }
       const shadowPath = path.join(snapshot.shadowDir, rel);
       const srcPath = path.join(snapshot.sourceDir, rel);
       let shadowSt: fs.Stats;
@@ -503,15 +1018,6 @@ export async function commitUpdatedAuthSnapshot(
       const initial = snapshot.entries.get(rel);
       if (initial && initial.srcSha256 === shadowHash) {
         continue; // unchanged in this session
-      }
-
-      if (isLikelyJsonAuthFile(rel)) {
-        try {
-          const parsed = JSON.parse(shadowBuf.toString("utf8")) as unknown;
-          if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) continue;
-        } catch {
-          continue; // never commit malformed/truncated JSON
-        }
       }
 
       let srcExists = false;
@@ -546,6 +1052,153 @@ export async function commitUpdatedAuthSnapshot(
 
       if (srcExists && curSrcHash === shadowHash) {
         continue;
+      }
+
+      if (isLikelyJsonAuthFile(rel)) {
+        let parsed: unknown;
+        try {
+          parsed = JSON.parse(shadowBuf.toString("utf8")) as unknown;
+        } catch {
+          if (isIdentityCredentialFile(snapshot.engine, rel)) {
+            writeErrors.push(`${rel}: malformed JSON`);
+          }
+          continue; // never commit malformed/truncated JSON
+        }
+        if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+          if (isIdentityCredentialFile(snapshot.engine, rel)) {
+            writeErrors.push(`${rel}: non-object JSON`);
+          }
+          continue;
+        }
+        // P1-R2-01 + P1-R3-01: Validate engine-specific core credential completeness AND prevent degraded or
+        // already-expired shadow credentials from overwriting healthy source credentials!
+        const parseExpiryMs = (raw: unknown): number | null => {
+          if (typeof raw === "number" && Number.isFinite(raw)) {
+            return raw > 1e12 ? raw : raw * 1000;
+          }
+          if (typeof raw === "string" && raw.trim()) {
+            const n = Number(raw);
+            if (Number.isFinite(n)) return n > 1e12 ? n : n * 1000;
+            const d = Date.parse(raw);
+            if (Number.isFinite(d)) return d;
+          }
+          return null;
+        };
+        const parseJwtExpMs = (jwt: unknown): number | null => {
+          if (typeof jwt !== "string") return null;
+          const parts = jwt.split(".");
+          if (parts.length !== 3) return null;
+          try {
+            const payload = JSON.parse(
+              Buffer.from(parts[1]!, "base64url").toString("utf8"),
+            ) as Record<string, unknown>;
+            return typeof payload.exp === "number" && Number.isFinite(payload.exp)
+              ? payload.exp * 1000
+              : null;
+          } catch {
+            return null;
+          }
+        };
+        let srcParsed: Record<string, unknown> | null = null;
+        if (srcExists) {
+          try {
+            const sp = JSON.parse(fs.readFileSync(srcPath, "utf8")) as unknown;
+            if (sp && typeof sp === "object" && !Array.isArray(sp)) {
+              srcParsed = sp as Record<string, unknown>;
+            }
+          } catch {
+            srcParsed = null;
+          }
+        }
+        const nowMs = Date.now();
+
+        if (snapshot.engine === "codex" && rel === "auth.json") {
+          const rec = parsed as Record<string, unknown>;
+          const tok =
+            rec.tokens && typeof rec.tokens === "object" && !Array.isArray(rec.tokens)
+              ? (rec.tokens as Record<string, unknown>)
+              : null;
+          const shAccess = typeof tok?.access_token === "string" ? tok.access_token.trim() : "";
+          const shRefresh = typeof tok?.refresh_token === "string" ? tok.refresh_token.trim() : "";
+          const shId = typeof tok?.id_token === "string" ? tok.id_token.trim() : "";
+          const hasApiKey =
+            typeof rec.OPENAI_API_KEY === "string" && rec.OPENAI_API_KEY.trim().length > 0;
+          if (!shAccess && !shRefresh && !shId && !hasApiKey) {
+            writeErrors.push(`${rel}: missing Codex token fields`);
+            continue;
+          }
+          const srcTok =
+            srcParsed?.tokens &&
+            typeof srcParsed.tokens === "object" &&
+            !Array.isArray(srcParsed.tokens)
+              ? (srcParsed.tokens as Record<string, unknown>)
+              : null;
+          const srcAccess =
+            typeof srcTok?.access_token === "string" ? srcTok.access_token.trim() : "";
+          const srcRefresh =
+            typeof srcTok?.refresh_token === "string" ? srcTok.refresh_token.trim() : "";
+          if (srcAccess && !shAccess) {
+            writeErrors.push(`${rel}: candidate dropped Codex access_token`);
+            continue;
+          }
+          if (srcRefresh && !shRefresh) {
+            writeErrors.push(`${rel}: candidate dropped Codex refresh_token`);
+            continue;
+          }
+          const srcExp = parseJwtExpMs(srcAccess);
+          const shExp = parseJwtExpMs(shAccess);
+          if (srcExp !== null && srcExp > nowMs && shExp !== null && shExp <= nowMs) {
+            writeErrors.push(`${rel}: refusing expired Codex candidate over healthy source`);
+            continue;
+          }
+        } else if (
+          snapshot.engine === "claude" &&
+          (CLAUDE_OAUTH_CREDENTIAL_FILES as readonly string[]).includes(rel)
+        ) {
+          const extractClaudeOauth = (
+            obj: Record<string, unknown> | null,
+          ): Record<string, unknown> | null => {
+            if (!obj) return null;
+            return (
+              (obj.claudeAiOauth &&
+              typeof obj.claudeAiOauth === "object" &&
+              !Array.isArray(obj.claudeAiOauth)
+                ? (obj.claudeAiOauth as Record<string, unknown>)
+                : null) ??
+              (obj.oauth && typeof obj.oauth === "object" && !Array.isArray(obj.oauth)
+                ? (obj.oauth as Record<string, unknown>)
+                : null) ??
+              obj
+            );
+          };
+          const oauth = extractClaudeOauth(parsed as Record<string, unknown>);
+          const shAccess =
+            (typeof oauth?.accessToken === "string" ? oauth.accessToken.trim() : "") ||
+            (typeof oauth?.access_token === "string" ? oauth.access_token.trim() : "");
+          const shRefresh =
+            (typeof oauth?.refreshToken === "string" ? oauth.refreshToken.trim() : "") ||
+            (typeof oauth?.refresh_token === "string" ? oauth.refresh_token.trim() : "");
+          if (!shAccess) {
+            writeErrors.push(`${rel}: missing Claude OAuth accessToken`);
+            continue;
+          }
+          const srcOauth = extractClaudeOauth(srcParsed);
+          const srcRefresh =
+            (typeof srcOauth?.refreshToken === "string" ? srcOauth.refreshToken.trim() : "") ||
+            (typeof srcOauth?.refresh_token === "string" ? srcOauth.refresh_token.trim() : "");
+          if (srcRefresh && !shRefresh) {
+            writeErrors.push(`${rel}: candidate dropped Claude OAuth refreshToken`);
+            continue;
+          }
+          const srcExp = parseExpiryMs(srcOauth?.expiresAt ?? srcOauth?.expires_at);
+          const shExp = parseExpiryMs(oauth?.expiresAt ?? oauth?.expires_at);
+          if (srcExp !== null && srcExp > nowMs && (shExp === null || shExp <= nowMs)) {
+            writeErrors.push(
+              `${rel}: refusing expired/missing-expiry Claude candidate over healthy source`,
+            );
+            continue;
+          }
+        }
       }
 
       // Write back into sourceDir:
@@ -614,11 +1267,11 @@ export async function commitUpdatedAuthSnapshot(
             }
           }
         }
-      } catch {
-        // non-fatal best-effort write-back
+      } catch (err) {
+        writeErrors.push(`${rel}: ${err instanceof Error ? err.message : String(err)}`);
       }
     }
-    const authIdentityValid = skippedConflicts.length === 0;
+    const authIdentityValid = skippedConflicts.length === 0 && writeErrors.length === 0;
     const committedAuthFingerprint =
       authIdentityValid && updatedAuthFiles.length > 0
         ? buildCommittedAuthFingerprint(snapshot.engine, lockedIdentityHashes)
@@ -627,6 +1280,7 @@ export async function commitUpdatedAuthSnapshot(
       updatedFiles,
       updatedAuthFiles,
       skippedConflicts,
+      writeErrors,
       aborted: false,
       authIdentityValid,
       ...(committedAuthFingerprint ? { committedAuthFingerprint } : {}),
@@ -723,32 +1377,4 @@ export function resolveSessionWorkspaceLayout(input: {
   };
 }
 
-/**
- * Formats platform-appropriate path guidance for Remote Workspace system instructions,
- * keeping dynamic policy checks delegated to `workspace_info`.
- */
-export function buildPlatformWorkspaceGuidance(input: {
-  platform: string;
-  arch: string;
-  defaultShell: string;
-  shells: ReadonlyArray<string>;
-  primaryPath: string;
-  runtimeMode: string;
-  filesystemScope?: string;
-}): { envLine: string; pathGuidance: string } {
-  const examplePaths =
-    input.platform === "win32"
-      ? "C:\\... or D:\\..."
-      : input.platform === "darwin"
-        ? "/Users/..."
-        : "/home/... or /opt/...";
-  const scope = input.filesystemScope ?? "follow-runtime-mode";
-  const pathGuidance =
-    scope === "workspace-only"
-      ? `Filesystem access is currently restricted to ${input.primaryPath} (check \`workspace_info\` if settings change at runtime).`
-      : input.runtimeMode === "full-access"
-        ? `Use relative paths inside ${input.primaryPath}, or native ${input.platform} absolute paths (e.g. ${examplePaths}) with workspace_* tools. Call \`workspace_info\` if access scope changes during the session.`
-        : `Use relative paths inside ${input.primaryPath}; native absolute paths outside ${input.primaryPath} will prompt for local approval (call \`workspace_info\` to confirm live scope/mode).`;
-  const envLine = `Workspace environment: OS=${input.platform}/${input.arch}, defaultShell=${input.defaultShell}, availableShells=[${input.shells.join(", ")}], projectDir=${input.primaryPath}.`;
-  return { envLine, pathGuidance };
-}
+export { buildPlatformWorkspaceGuidance } from "./workspacePrompt.ts";

@@ -1,7 +1,15 @@
 import { ProviderDriverKind, ProviderInstanceId, type ServerProvider } from "@t3tools/contracts";
+import { mSource } from "gt-react";
 import { describe, expect, it } from "vite-plus/test";
+import deCatalog from "../../i18n/translations/de.json";
+import zhCatalog from "../../i18n/translations/zh.json";
 
-import { getProviderSummary, getProviderVersionAdvisoryPresentation } from "./providerStatus";
+import type { MessageResolver } from "../../i18n/messages";
+import {
+  getProviderSummary,
+  getProviderVersionAdvisoryPresentation,
+  localizeProviderMessage,
+} from "./providerStatus";
 
 const provider: ServerProvider = {
   instanceId: ProviderInstanceId.make("codex"),
@@ -43,6 +51,75 @@ describe("getProviderSummary", () => {
       headline: "Not authenticated",
       detail: "Run codex login.",
     });
+  });
+
+  it("localizes structured remote host failure codes and legacy English prefixes while preserving technical details (P2-26)", () => {
+    const resolvedByZh: string[] = [];
+    const zhResolver = ((encoded: Parameters<typeof mSource>[0]) => {
+      const source = mSource(encoded) ?? "";
+      resolvedByZh.push(source);
+      const unreachableWithDetail = /^Remote Workspace Host is unreachable \((.*)\)$/s.exec(source);
+      if (unreachableWithDetail) {
+        return `无法连接到远端工作区主机（${unreachableWithDetail[1]}）`;
+      }
+      if (source === "Remote Workspace Host is unreachable.") {
+        return "无法连接到远端工作区主机。";
+      }
+      const claudeUnavailableWithDetail = /^Remote Claude on (.+) is unavailable: (.*)$/s.exec(
+        source,
+      );
+      if (claudeUnavailableWithDetail) {
+        return `主机 ${claudeUnavailableWithDetail[1]} 上的远端 Claude 暂不可用：${claudeUnavailableWithDetail[2]}`;
+      }
+      const claudeUnavailable =
+        /^Remote Claude on (.+) is unavailable until the remote host is ready\.$/.exec(source);
+      if (claudeUnavailable) {
+        return `主机 ${claudeUnavailable[1]} 上的远端 Claude 暂不可用，请等待远端主机就绪。`;
+      }
+      if (source === "Unavailable") {
+        return "不可用";
+      }
+      return source;
+    }) as MessageResolver;
+
+    expect(
+      localizeProviderMessage(
+        "[remote_host_unreachable] connect ECONNREFUSED 127.0.0.1:8787",
+        zhResolver,
+      ),
+    ).toBe("无法连接到远端工作区主机（connect ECONNREFUSED 127.0.0.1:8787）");
+    expect(localizeProviderMessage("Remote Workspace Host unreachable: timeout", zhResolver)).toBe(
+      "无法连接到远端工作区主机（timeout）",
+    );
+    expect(
+      localizeProviderMessage(
+        "[remote_claude_unavailable:lab-host] Remote Claude requires verified egress proxy",
+        zhResolver,
+      ),
+    ).toBe("主机 lab-host 上的远端 Claude 暂不可用：Remote Claude requires verified egress proxy");
+    expect(localizeProviderMessage("[remote_claude_unavailable:lab-host]", zhResolver)).toBe(
+      "主机 lab-host 上的远端 Claude 暂不可用，请等待远端主机就绪。",
+    );
+    expect(
+      getProviderSummary(
+        {
+          ...provider,
+          status: "error",
+          message: "[remote_host_unreachable] EHOSTUNREACH",
+        },
+        zhResolver,
+      ),
+    ).toEqual({
+      headline: "不可用",
+      detail: "无法连接到远端工作区主机（EHOSTUNREACH）",
+    });
+    expect(resolvedByZh.length).toBeGreaterThanOrEqual(6);
+
+    // Confirm real zh and de catalogs provide localized entries for the remote failure templates.
+    expect(JSON.stringify(zhCatalog["c3ee9d610e370cd6"])).toContain("无法连接到远端工作区主机");
+    expect(JSON.stringify(deCatalog["c3ee9d610e370cd6"])).toContain(
+      "Remote-Workspace-Host nicht erreichbar",
+    );
   });
 });
 

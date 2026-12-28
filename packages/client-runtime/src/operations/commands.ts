@@ -1,5 +1,5 @@
 import { msg } from "gt-i18n";
-import { translatableMessage } from "../errors/translatable.ts";
+import { messageFromError, translatableMessage } from "../errors/translatable.ts";
 import { remapComposerContextAttachments } from "@t3tools/shared/composerContextReferences";
 import {
   type ThreadLinkedPullRequest,
@@ -14,6 +14,7 @@ import {
   type ModelSelection,
   type NodeId,
   type OrchestrationV2Command,
+  type OrchestrationV2DispatchExpectations,
   type OrchestrationV2CreationSource,
   type OrchestrationV2GetThreadProjectionInput,
   type PlanId,
@@ -24,6 +25,7 @@ import {
   type ProviderApprovalDecision,
   type ProviderInteractionMode,
   type ProviderUserInputAnswers,
+  type ReconnectThreadSessionInput,
   type RunId,
   type RuntimeMode,
   type RuntimeRequestId,
@@ -49,6 +51,8 @@ import {
   currentSession,
   EnvironmentRpcUnavailableError,
   getInitialServerConfig,
+  isAuthorizationFailure,
+  isEnvironmentRpcUnavailable,
   isLostTransportCause,
   request,
   requestInSession,
@@ -107,6 +111,7 @@ export interface CreateThreadInput extends CommandMetadata {
   readonly interactionMode: ProviderInteractionMode;
   readonly branch: string | null;
   readonly worktreePath: string | null;
+  readonly attachedParentThreadId?: ThreadId;
 }
 
 export interface ThreadCommandInput extends CommandMetadata {
@@ -185,6 +190,10 @@ export interface SetThreadGroupInput extends ThreadCommandInput {
   readonly expectedGroup?: ThreadGroup | null;
 }
 
+export interface SetThreadAttachedParentInput extends ThreadCommandInput {
+  readonly parentThreadId: ThreadId | null;
+}
+
 interface StartThreadBootstrap {
   readonly createThread?: {
     readonly projectId: ProjectId;
@@ -197,6 +206,8 @@ interface StartThreadBootstrap {
     readonly createdAt: string;
     /** The group the new thread starts in. */
     readonly group?: ThreadGroup;
+    /** Optional parent thread to attach the newly created thread under as a nested session. */
+    readonly attachedParentThreadId?: ThreadId;
   };
   /**
    * Avoids a round trip to fetch thread metadata when preparing a worktree for a loaded thread.
@@ -219,8 +230,10 @@ interface StartThreadBootstrap {
   readonly runSetupScript?: boolean;
 }
 
-export interface StartThreadTurnInput extends ThreadCommandInput {
+export interface StartThreadTurnInput
+  extends ThreadCommandInput, OrchestrationV2DispatchExpectations {
   readonly manualContinuationOfRunId?: RunId;
+  readonly senderThreadId?: ThreadId;
   readonly message: {
     readonly messageId: MessageId;
     readonly role: "user";
@@ -358,12 +371,58 @@ export function withCommandDispatch<A, E, R, D>(
   });
 }
 
+const requireCommandSession = Effect.fnUntraced(function* (requirements: {
+  readonly threadRecovery: boolean;
+  readonly requireIdle: boolean;
+}) {
+  const session = yield* currentSession();
+  const supervisor = yield* EnvironmentSupervisor.EnvironmentSupervisor;
+  const config = yield* session.initialConfig.pipe(
+    Effect.mapError(
+      (cause) =>
+        new EnvironmentRpcUnavailableError({
+          environmentId: supervisor.target.environmentId,
+          ...messageFromError(cause),
+        }),
+    ),
+  );
+  const { capabilities } = config.environment;
+  if (
+    (requirements.threadRecovery && !capabilities.threadRecovery) ||
+    (requirements.requireIdle && !capabilities.requireIdle)
+  ) {
+    return yield* new EnvironmentRpcUnavailableError({
+      environmentId: supervisor.target.environmentId,
+      ...translatableMessage(msg("Update the server to use this action.")),
+    });
+  }
+  return session;
+});
+
+export const reconnectThreadSession = Effect.fn("EnvironmentCommands.reconnectThreadSession")(
+  function* (input: ReconnectThreadSessionInput) {
+    const session = yield* requireCommandSession({ threadRecovery: true, requireIdle: false });
+    return yield* requestInSession(
+      session,
+      ORCHESTRATION_V2_WS_METHODS.reconnectThreadSession,
+      input,
+    );
+  },
+);
+
 const dispatch = Effect.fnUntraced(function* (command: OrchestrationV2Command) {
   const observe = yield* CommandDispatchObserver;
-  if (observe === undefined)
+  const scoped =
+    command.type === "message.dispatch" && (command.turnRecovery || command.requireIdle);
+  if (observe === undefined && !scoped)
     return yield* request(ORCHESTRATION_V2_WS_METHODS.dispatchCommand, command);
-  const session = yield* currentSession();
-  observe(session);
+  const session = yield* scoped && command.type === "message.dispatch"
+    ? requireCommandSession({
+        threadRecovery: command.turnRecovery !== undefined,
+        requireIdle: command.requireIdle === true,
+      })
+    : currentSession();
+  observe?.(session);
   return yield* requestInSession(session, ORCHESTRATION_V2_WS_METHODS.dispatchCommand, command);
 });
 
@@ -383,12 +442,23 @@ const resendAfterSocketLoss = Effect.fn("EnvironmentCommands.resendAfterSocketLo
   R,
 >(attempt: Effect.Effect<A, E, R>) {
   const supervisor = yield* EnvironmentSupervisor.EnvironmentSupervisor;
+  let previousLoss: Exit.Failure<A, E> | undefined;
   for (let resends = 0; ; resends += 1) {
     const attemptSession = yield* SubscriptionRef.get(supervisor.session);
     const exit = yield* Effect.exit(attempt);
     if (Exit.isSuccess(exit)) return exit.value;
+    // A replacement session can disappear or lose permission before the replay reaches the wire.
+    if (
+      previousLoss &&
+      (isAuthorizationFailure(exit.cause) ||
+        exit.cause.reasons.some(
+          (reason) => reason._tag === "Fail" && isEnvironmentRpcUnavailable(reason.error),
+        ))
+    )
+      return yield* previousLoss;
     if (!isLostTransportCause(exit.cause) || resends >= MAX_LOST_TRANSPORT_RESENDS)
       return yield* exit;
+    previousLoss = exit;
     const replacement = yield* Effect.raceFirst(
       SubscriptionRef.changes(supervisor.session).pipe(
         Stream.filter(
@@ -429,7 +499,17 @@ const dispatchMessage = Effect.fn("EnvironmentCommands.dispatchMessage")(functio
         ),
     }),
   );
-  return yield* resend ? resendAfterSocketLoss(attempt) : attempt;
+  const result = yield* resend ? resendAfterSocketLoss(attempt) : attempt;
+  if (result.deliveryUnconfirmed || (command.turnRecovery && result.delivery !== "started")) {
+    return yield* new EnvironmentRpcUnavailableError({
+      environmentId: supervisor.target.environmentId,
+      outcomeUnknown: true,
+      ...translatableMessage(
+        msg("Delivery is unconfirmed. The original message may still arrive."),
+      ),
+    });
+  }
+  return result;
 });
 
 const getProjection = (
@@ -601,6 +681,9 @@ export const createThread = Effect.fn("EnvironmentCommands.createThread")(functi
     interactionMode: input.interactionMode,
     branch: input.branch,
     worktreePath: input.worktreePath,
+    ...(input.attachedParentThreadId === undefined
+      ? {}
+      : { attachedParentThreadId: input.attachedParentThreadId }),
   });
 });
 
@@ -885,6 +968,17 @@ export const setThreadGroup = Effect.fn("EnvironmentCommands.setThreadGroup")(fu
   });
 });
 
+export const setThreadAttachedParent = Effect.fn("EnvironmentCommands.setThreadAttachedParent")(
+  function* (input: SetThreadAttachedParentInput) {
+    return yield* dispatch({
+      type: "thread.attached-parent.set",
+      commandId: yield* allocateCommandId(input),
+      threadId: input.threadId,
+      parentThreadId: input.parentThreadId,
+    });
+  },
+);
+
 // Servers without native resume dispatch command.text verbatim; newer ones clear
 // it when manualContinuationOfRunId is set.
 const MANUAL_CONTINUATION_FALLBACK_TEXT = "Continue where you left off.";
@@ -956,8 +1050,12 @@ export const startThreadTurn = Effect.fn("EnvironmentCommands.startThreadTurn")(
       interactionMode: input.interactionMode,
       workspaceStrategy,
       ...(bootstrap?.group === undefined ? {} : { group: bootstrap.group }),
+      ...(bootstrap?.attachedParentThreadId === undefined
+        ? {}
+        : { attachedParentThreadId: bootstrap.attachedParentThreadId }),
       initialMessage: {
         messageId: input.message.messageId,
+        ...(input.senderThreadId === undefined ? {} : { senderThreadId: input.senderThreadId }),
         text: input.message.text,
         ...(context ? { context } : {}),
         attachments,
@@ -966,21 +1064,35 @@ export const startThreadTurn = Effect.fn("EnvironmentCommands.startThreadTurn")(
     return yield* resend ? resendAfterSocketLoss(launch) : launch;
   }
 
+  const { expectedProjectId, expectedWorktreePath, expectedAttachedParent } = input;
+  const expectations = {
+    ...(input.requireIdle ? { requireIdle: true as const } : {}),
+    ...(input.turnRecovery ? { turnRecovery: input.turnRecovery } : {}),
+    ...(input.expectedProviderThreadId === undefined
+      ? {}
+      : { expectedProviderThreadId: input.expectedProviderThreadId }),
+    ...(expectedProjectId === undefined ? {} : { expectedProjectId }),
+    ...(expectedWorktreePath === undefined ? {} : { expectedWorktreePath }),
+    ...(expectedAttachedParent === undefined ? {} : { expectedAttachedParent }),
+  };
   const requestedMode = input.dispatchMode ?? "auto";
   if (requestedMode === "start") {
     return yield* dispatchMessage(
       {
         type: "message.dispatch",
+        ...expectations,
         commandId,
         createdBy: "user",
         creationSource: input.creationSource ?? "web",
         threadId: input.threadId,
         messageId: input.message.messageId,
+        ...(input.senderThreadId === undefined ? {} : { senderThreadId: input.senderThreadId }),
         ...(input.manualContinuationOfRunId === undefined
           ? {}
           : { manualContinuationOfRunId: input.manualContinuationOfRunId }),
         text:
           input.manualContinuationOfRunId !== undefined &&
+          input.turnRecovery === undefined &&
           input.message.text.trim().length === 0 &&
           attachments.length === 0
             ? MANUAL_CONTINUATION_FALLBACK_TEXT
@@ -1009,11 +1121,13 @@ export const startThreadTurn = Effect.fn("EnvironmentCommands.startThreadTurn")(
   return yield* dispatchMessage(
     {
       type: "message.dispatch",
+      ...expectations,
       commandId,
       createdBy: "user",
       creationSource: input.creationSource ?? "web",
       threadId: input.threadId,
       messageId: input.message.messageId,
+      ...(input.senderThreadId === undefined ? {} : { senderThreadId: input.senderThreadId }),
       text: input.message.text,
       ...(context ? { context } : {}),
       ...(input.message.idleCompaction === undefined

@@ -12,8 +12,15 @@ export function useComposerFocus(composerRef: ComposerHandleRef) {
   });
   const scheduleComposerFocus = useStableCallback(() => {
     view.requestAnimationFrame(() => {
-      // The model picker stays open through its own changes, so it keeps focus.
-      if (!isModelPickerOpen(view.document)) focusComposer();
+      // The model picker and workspace project picker keep focus while open.
+      if (
+        !isModelPickerOpen(view.document) &&
+        !view.document.querySelector(
+          "[data-workspace-project-picker-menu], [data-composer-context-popover]",
+        )
+      ) {
+        focusComposer();
+      }
     });
   });
   return { focusComposer, scheduleComposerFocus };

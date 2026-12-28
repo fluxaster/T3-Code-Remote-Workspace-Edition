@@ -2,8 +2,8 @@ import { workspaceAreaProps } from "../lib/workspaceFocus";
 import { T, useGT } from "gt-react";
 import { MessageSquareDashedIcon, PlusIcon } from "lucide-react";
 
-import { openCommandPalette } from "../commandPaletteBus";
 import { isElectron } from "../env";
+import { usePickAndAddProject } from "../hooks/usePickAndAddProject";
 import { useScratchProject } from "../hooks/useScratchProject";
 import { usePrimaryEnvironmentId } from "../state/environments";
 import { Button } from "./ui/button";
@@ -15,6 +15,7 @@ export function NoProjectsHero() {
   const gt = useGT();
   const contentArea = workspaceAreaProps("home", 1, gt`Home`);
   const primaryEnvironmentId = usePrimaryEnvironmentId();
+  const pickAndAddProject = usePickAndAddProject();
   const { scratchEnvironmentId, startScratchThread } = useScratchProject();
   const scratchTargetEnvironmentId = scratchEnvironmentId(primaryEnvironmentId);
 
@@ -39,7 +40,7 @@ export function NoProjectsHero() {
                   : gt`Add a project, or start without one.`}
               </EmptyDescription>
               <div className="mt-6 flex justify-center gap-2">
-                <Button size="sm" onClick={() => openCommandPalette({ open: "add-project" })}>
+                <Button size="sm" onClick={() => void pickAndAddProject()}>
                   <PlusIcon className="size-4" />
                   <T>Add project</T>
                 </Button>

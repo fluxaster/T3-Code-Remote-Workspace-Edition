@@ -297,6 +297,11 @@ import { CommandDialog, CommandDialogPopup, CommandFooterAction } from "./ui/com
 import { Button } from "./ui/button";
 import { stackedThreadToast, toastManager } from "./ui/toast";
 import { suggestAppAccessForRemote } from "./sourceControlAppAccessToast";
+import {
+  SideChatCommandContext,
+  useSideChatCommand,
+  type SideChatCommand,
+} from "../sideChatCommandContext";
 import { ComposerHandleContext, useComposerHandleContext } from "../composerHandleContext";
 import type { ChatComposerHandle } from "./chat/ChatComposer";
 import {
@@ -361,49 +366,52 @@ export function CommandPalette({ children }: { children: ReactNode }) {
   const openChildSearch = (mode: "files" | "content", context: CommandPaletteReturnContext) =>
     dispatchCommandPalette({ _tag: "OpenChildSearch", mode, context });
   const composerHandleRef = useRef<ChatComposerHandle | null>(null);
+  const sideChatCommand = useRef<SideChatCommand | null>(null);
   const submenuEscapeRef = useRef<(() => boolean) | null>(null);
 
   return (
     <ComposerHandleContext value={composerHandleRef}>
-      <ThreadContextDragGhost />
-      <CommandDialog
-        open={state.open}
-        onOpenChange={(open, eventDetails) => {
-          // Held Escape emits repeat keydowns; only a fresh press should step back or close.
-          if (!open && eventDetails.reason === "escape-key" && eventDetails.event.repeat) {
-            eventDetails.cancel();
-            return;
-          }
-          if (!open && eventDetails.reason === "escape-key" && state.mode !== "command") {
-            eventDetails.cancel();
-            dispatchCommandPalette({ _tag: "BackToCommand" });
-            return;
-          }
-          if (
-            !open &&
-            eventDetails.reason === "escape-key" &&
-            state.mode === "command" &&
-            submenuEscapeRef.current?.()
-          ) {
-            eventDetails.cancel();
-            return;
-          }
-          setOpen(open);
-        }}
-      >
-        <div className="contents" inert={state.open}>
-          {children}
-        </div>
-        <CommandPaletteDialog
-          mode={state.mode}
-          session={state.session}
-          openIntent={state.openIntent}
-          setOpen={setOpen}
-          openChildSearch={openChildSearch}
-          initialContext={state.restoredSearch}
-          submenuEscapeRef={submenuEscapeRef}
-        />
-      </CommandDialog>
+      <SideChatCommandContext value={sideChatCommand}>
+        <ThreadContextDragGhost />
+        <CommandDialog
+          open={state.open}
+          onOpenChange={(open, eventDetails) => {
+            // Held Escape emits repeat keydowns; only a fresh press should step back or close.
+            if (!open && eventDetails.reason === "escape-key" && eventDetails.event.repeat) {
+              eventDetails.cancel();
+              return;
+            }
+            if (!open && eventDetails.reason === "escape-key" && state.mode !== "command") {
+              eventDetails.cancel();
+              dispatchCommandPalette({ _tag: "BackToCommand" });
+              return;
+            }
+            if (
+              !open &&
+              eventDetails.reason === "escape-key" &&
+              state.mode === "command" &&
+              submenuEscapeRef.current?.()
+            ) {
+              eventDetails.cancel();
+              return;
+            }
+            setOpen(open);
+          }}
+        >
+          <div className="contents" inert={state.open}>
+            {children}
+          </div>
+          <CommandPaletteDialog
+            mode={state.mode}
+            session={state.session}
+            openIntent={state.openIntent}
+            setOpen={setOpen}
+            openChildSearch={openChildSearch}
+            initialContext={state.restoredSearch}
+            submenuEscapeRef={submenuEscapeRef}
+          />
+        </CommandDialog>
+      </SideChatCommandContext>
     </ComposerHandleContext>
   );
 }
@@ -930,6 +938,7 @@ function OpenCommandPaletteDialog(props: {
 
   const { projectByKey } = useProjectLookups();
 
+  const sideChatCommand = useSideChatCommand();
   const activeThreadKey = activeThread
     ? scopedThreadKey(scopeThreadRef(activeThread.environmentId, activeThread.id))
     : null;
@@ -1702,6 +1711,27 @@ function OpenCommandPaletteDialog(props: {
           ],
         },
       ],
+    });
+  }
+
+  if (
+    activeThread &&
+    activeThreadKey !== null &&
+    !activeThread.lineage.sideChat &&
+    activeThread.lineage.relationshipToParent !== "subagent" &&
+    !activeThread.delegatedFrom
+  ) {
+    actionItems.push({
+      kind: "action",
+      value: "toggle-side-chat",
+      title: gt`Toggle side chat`,
+      searchTerms: ["side", "split", "chat"],
+      icon: <MessageSquareDashedIcon className={ITEM_ICON_CLASS} />,
+      shortcutCommand: "chat.toggleSideChat",
+      run: async () => {
+        const command = sideChatCommand?.current;
+        if (command?.threadKey === activeThreadKey) command.toggle();
+      },
     });
   }
 

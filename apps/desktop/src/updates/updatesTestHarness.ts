@@ -1,4 +1,5 @@
 import * as NodeCrypto from "@effect/platform-node/NodeCrypto";
+import * as NodePath from "@effect/platform-node/NodePath";
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import type { DesktopUpdateState } from "@t3tools/contracts";
 import * as Effect from "effect/Effect";
@@ -21,6 +22,14 @@ import * as DesktopUpdatePolicy from "./DesktopUpdatePolicy.ts";
 import * as DesktopUpdates from "./DesktopUpdates.ts";
 
 export const flushCallbacks = Effect.yieldNow;
+
+// Exercise the mock updater independently of the distribution's disabled update policy.
+export const enabledTestPolicy: DesktopUpdatePolicy.UpdatePolicy = {
+  mode: "auto",
+  feedUrl: undefined,
+  allowNightly: true,
+  message: null,
+};
 
 export interface UpdatesHarnessOptions {
   readonly checkForUpdates?: Effect.Effect<
@@ -193,9 +202,16 @@ export function makeHarness(options: UpdatesHarnessOptions = {}) {
         : [stubBackendInstance]),
   );
 
+  const layerConfig = DesktopConfig.layerTest({
+    T3CODE_HOME: "/updates-fixture",
+    T3CODE_DISABLE_AUTO_UPDATE: "false",
+    T3CODE_DESKTOP_MOCK_UPDATES: "true",
+    T3CODE_DESKTOP_MOCK_UPDATE_SERVER_PORT: "4141",
+    ...options.env,
+  });
   const layerEnvironment = DesktopEnvironment.layer({
     dirname: "/repo/apps/desktop/src",
-    homeDirectory: `/tmp/t3-desktop-updates-home-${process.pid}`,
+    homeDirectory: "/fixture-home",
     platform: options.platform ?? "darwin",
     processArch: "x64",
     appVersion: options.appVersion ?? "1.2.3",
@@ -205,14 +221,9 @@ export function makeHarness(options: UpdatesHarnessOptions = {}) {
     runningUnderArm64Translation: false,
   }).pipe(
     Layer.provide(
-      Layer.mergeAll(
-        NodeServices.layer,
-        DesktopConfig.layerTest({
-          T3CODE_HOME: `/tmp/t3-desktop-updates-test-${process.pid}`,
-          T3CODE_DESKTOP_MOCK_UPDATES: "true",
-          T3CODE_DESKTOP_MOCK_UPDATE_SERVER_PORT: "4141",
-          ...options.env,
-        }),
+      Layer.merge(
+        options.platform === "win32" ? NodePath.layerWin32 : NodePath.layerPosix,
+        layerConfig,
       ),
     ),
   );
@@ -304,7 +315,7 @@ export function makeHarness(options: UpdatesHarnessOptions = {}) {
       Effect.sync(() => {
         if (isInstallRecord(path)) installRecords.set(path, data);
         else {
-          if (path.endsWith("/desktop-update-restart")) updateRestartMarkers.add(path);
+          if (path.endsWith("desktop-update-restart")) updateRestartMarkers.add(path);
           updateMarkerContents.set(path, data);
         }
       }),
@@ -326,22 +337,15 @@ export function makeHarness(options: UpdatesHarnessOptions = {}) {
   const layer = DesktopUpdates.layer.pipe(
     Layer.provide(Layer.succeed(HostProcess.UserId, 1000)),
     Layer.provide(layerFileSystem),
-    Layer.provide(DesktopUpdatePolicy.layerTest(options.policy)),
+    Layer.provide(DesktopUpdatePolicy.layerTest(options.policy ?? enabledTestPolicy)),
     Layer.provideMerge(layerUpdater),
     Layer.provideMerge(layerPowerMonitor),
     Layer.provideMerge(layerWindow),
     Layer.provideMerge(layerBackend),
     Layer.provideMerge(layerSshEnvironment),
     Layer.provideMerge(DesktopState.layer),
-    Layer.provideMerge(layerSettings),
-    Layer.provideMerge(
-      DesktopConfig.layerTest({
-        T3CODE_HOME: `/tmp/t3-desktop-updates-test-${process.pid}`,
-        T3CODE_DESKTOP_MOCK_UPDATES: "true",
-        T3CODE_DESKTOP_MOCK_UPDATE_SERVER_PORT: "4141",
-        ...options.env,
-      }),
-    ),
+    Layer.provideMerge(layerSettings.pipe(Layer.provide(layerFileSystem))),
+    Layer.provideMerge(layerConfig),
     Layer.provideMerge(layerEnvironment),
     Layer.provideMerge(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer)),
   );
@@ -353,7 +357,7 @@ export function makeHarness(options: UpdatesHarnessOptions = {}) {
     installSteps,
     updateRestartMarkers,
     updateInProgressMarker: () =>
-      [...updateMarkerContents].find(([path]) => path.endsWith("/desktop-update-in-progress"))?.[1],
+      [...updateMarkerContents].find(([path]) => path.endsWith("desktop-update-in-progress"))?.[1],
     installRecords,
     /** Paths removed behind the app's back, as by a cache cleaner. */
     deletedFiles,

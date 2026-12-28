@@ -3,25 +3,34 @@ import * as Option from "effect/Option";
 import * as Schema from "effect/Schema";
 import * as SchemaTransformation from "effect/SchemaTransformation";
 import { NonBlankString, TrimmedNonEmptyString } from "./baseSchemas.ts";
+import { DOUBAO_ASR_DISABLED_MESSAGE, DoubaoBindingId } from "./doubaoSpeech.ts";
 
 export const CloudSpeechApiKey = TrimmedNonEmptyString.check(
   Schema.isMaxLength(4096),
   Schema.isPattern(/^(?![a-z][a-z\d+.-]*:\/\/)[!-~]+$/i),
 );
 
-export const CloudSpeechProvider = Schema.Literals(["openai", "xai", "openrouter", "elevenlabs"]);
+export const CloudSpeechProvider = Schema.Literals([
+  "openai",
+  "xai",
+  "openrouter",
+  "elevenlabs",
+  "doubao",
+]);
 export type CloudSpeechProvider = typeof CloudSpeechProvider.Type;
 export const CLOUD_SPEECH_LABELS = {
   openai: "OpenAI",
   xai: "Grok Voice Transcribe",
   openrouter: "OpenRouter",
   elevenlabs: "ElevenLabs",
+  doubao: "Doubao Speech",
 } as const;
 export const CLOUD_SPEECH_PROVIDER_NAMES = {
   openai: "OpenAI",
   xai: "xAI",
   openrouter: "OpenRouter",
   elevenlabs: "ElevenLabs",
+  doubao: "Doubao Speech",
 } as const;
 /** Servers that predate OpenRouter report only the first two providers. */
 export const CloudSpeechKeys = Schema.Struct({
@@ -29,6 +38,9 @@ export const CloudSpeechKeys = Schema.Struct({
   xai: Schema.Boolean,
   openrouter: Schema.optionalKey(Schema.Boolean),
   elevenlabs: Schema.optionalKey(Schema.Boolean),
+  doubao: Schema.optionalKey(Schema.Boolean),
+  doubaoLegacy: Schema.optionalKey(Schema.Boolean),
+  doubaoBindingId: Schema.optionalKey(DoubaoBindingId),
 });
 export type CloudSpeechKeys = typeof CloudSpeechKeys.Type;
 
@@ -58,7 +70,7 @@ export const OpenRouterSignInStatus = Schema.Struct({
 export type OpenRouterSignInStatus = typeof OpenRouterSignInStatus.Type;
 
 // Provider failures can carry credential details. Keep the cause out of HTTP responses.
-const SpeechErrorCause = Schema.optionalKey(Schema.Never).pipe(
+export const SpeechErrorCause = Schema.optionalKey(Schema.Never).pipe(
   Schema.decodeTo(
     Schema.optionalKey(Schema.Unknown),
     SchemaTransformation.transformOptional<unknown, never>({
@@ -110,6 +122,9 @@ export class CloudSpeechError extends Schema.TaggedError<CloudSpeechError>()(
       "unreadable-key",
       "rejected-key",
       "rate-limit",
+      "service-not-enabled",
+      "timeout",
+      "unsupported-format",
       "model-unavailable",
       "unavailable",
     ]),
@@ -129,6 +144,12 @@ export class CloudSpeechError extends Schema.TaggedError<CloudSpeechError>()(
         return `${name} rejected this API key. Check its permissions and billing in Settings → Voice.`;
       case "rate-limit":
         return `${name} reached a usage limit. Check the account's quota or try again later.`;
+      case "service-not-enabled":
+        return DOUBAO_ASR_DISABLED_MESSAGE;
+      case "timeout":
+        return "The speech service timed out. Try again.";
+      case "unsupported-format":
+        return "The speech service could not read this recording. Try recording again.";
       case "model-unavailable":
         return `The chosen model isn’t available on ${name}. Choose another model in Settings → Voice.`;
       case "unavailable":
@@ -358,6 +379,7 @@ export const SpeechCorrectionCue = Schema.String.check(Schema.isMaxLength(50));
 
 /** Recognition preferences that travel with every recording. */
 export const SpeechTranscriptionOptions = Schema.Struct({
+  doubaoBindingId: Schema.optionalKey(DoubaoBindingId),
   speechLanguage: SpeechLanguage,
   speechTranslateToEnglish: Schema.Boolean,
   speechCustomWords: SpeechCustomWords,
@@ -416,6 +438,12 @@ export type SpeechAudioEncoding = typeof SpeechAudioEncoding.Type;
 
 export const SpeechStreamCommand = Schema.Union([
   Schema.Struct({
+    type: Schema.Literal("start-doubao"),
+    options: SpeechTranscriptionOptions,
+    audioEncoding: Schema.Literal("pcm16"),
+    partialText: Schema.Boolean.pipe(Schema.withDecodingDefault(Effect.succeed(true))),
+  }),
+  Schema.Struct({
     type: Schema.Literal("start"),
     options: SpeechTranscriptionOptions,
     audioEncoding: SpeechAudioEncoding.pipe(
@@ -435,12 +463,22 @@ export type SpeechStreamText = typeof SpeechStreamText.Type;
 
 export const SpeechStreamEvent = Schema.Union([
   Schema.Struct({ type: Schema.Literal("ready") }),
+  Schema.Struct({ type: Schema.Literal("ack"), sequence: Schema.Int }),
+  Schema.Struct({
+    type: Schema.Literal("transcript"),
+    revision: Schema.Int,
+    text: SpeechStreamText,
+  }),
   Schema.Struct({
     type: Schema.Literal("update"),
     revision: Schema.Int,
     text: Schema.NullOr(SpeechStreamText),
   }),
   Schema.Struct({ type: Schema.Literal("finished"), text: Schema.String }),
-  Schema.Struct({ type: Schema.Literal("error"), message: Schema.String }),
+  Schema.Struct({
+    type: Schema.Literal("error"),
+    message: Schema.String,
+    reason: Schema.optionalKey(CloudSpeechError.fields.reason),
+  }),
 ]);
 export type SpeechStreamEvent = typeof SpeechStreamEvent.Type;

@@ -7,6 +7,7 @@ import {
   composerDraftContentChanged,
   environmentsReadingEveryThread,
   multipleModelSendBlock,
+  resolveDraftAttachedParentThreadId,
 } from "./composerSend.logic";
 
 const local = EnvironmentId.make("local");
@@ -124,5 +125,26 @@ describe("environmentsReadingEveryThread", () => {
     expect(readers([localThread, remoteThread], local, [remote])).toEqual([local]);
     expect(readers([localThread, remoteThread], local, [])).toEqual([]);
     expect(readers([localThread, remoteThread], remote, [])).toEqual([]);
+  });
+});
+
+describe("resolveDraftAttachedParentThreadId", () => {
+  const parentId = ThreadId.make("thread-parent");
+  const childId = ThreadId.make("thread-child");
+
+  it("forwards attachedParentThreadId for a draft attached to another thread", () => {
+    expect(resolveDraftAttachedParentThreadId({ attachedParentThreadId: parentId }, childId)).toBe(
+      parentId,
+    );
+  });
+
+  it("returns undefined when the draft has no attached parent or references itself", () => {
+    expect(resolveDraftAttachedParentThreadId(null, childId)).toBeUndefined();
+    expect(
+      resolveDraftAttachedParentThreadId({ attachedParentThreadId: null }, childId),
+    ).toBeUndefined();
+    expect(
+      resolveDraftAttachedParentThreadId({ attachedParentThreadId: childId }, childId),
+    ).toBeUndefined();
   });
 });

@@ -1,4 +1,9 @@
-import { type ChatAttachment, MessageId, OrchestratorMcpFailure } from "@t3tools/contracts";
+import {
+  type ChatAttachment,
+  dispatchTargetSnapshot,
+  MessageId,
+  OrchestratorMcpFailure,
+} from "@t3tools/contracts";
 import { stableStringify } from "@t3tools/shared/relaySigning";
 import * as Digest from "effect/crypto/Digest";
 import * as Effect from "effect/Effect";
@@ -143,6 +148,7 @@ export const layer = McpToolAccess.toLayer(
             const result = yield* sendToThread({
               retryable: input.clientRequestId !== undefined,
               projectId: projection.thread.projectId,
+              ...dispatchTargetSnapshot(projection.thread, caller),
               threadId: projection.thread.id,
               commandId,
               messageId,

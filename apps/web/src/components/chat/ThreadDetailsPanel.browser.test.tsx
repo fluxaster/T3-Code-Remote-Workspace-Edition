@@ -190,7 +190,10 @@ vi.mock(import("~/state/vcs"), async (importOriginal) => {
   };
 });
 
-import { render } from "../../../test/render";
+import { act, fakeTimers, render } from "../../../test/render";
+import { useTokenThroughput } from "./useTokenThroughput";
+import { ComposerContextIndicator } from "./ComposerContextIndicator";
+import { deriveLatestContextWindowSnapshot } from "@t3tools/client-runtime/state/context-window";
 import { DraftId, useComposerDraftStore } from "../../composerDraftStore";
 import { appAtomRegistry } from "../../rpc/atomRegistry";
 import { useRightPanelStore } from "../../rightPanelStore";
@@ -471,4 +474,84 @@ it("lists a linked issue when the project root is not a repository", async () =>
   await expect
     .element(page.getByRole("link", { name: "Issue PROJ-7: Linked from a plain folder" }))
     .toBeInTheDocument();
+});
+
+function RateProbe({ count, visible, id }: { count: number; visible: boolean; id: string }) {
+  const rate = useTokenThroughput(
+    {
+      sampleKey: id,
+      latestTurnId: id,
+      latestTurnOutputTokens: count,
+      workStartedAtMs: 1_000,
+      latestTurnDurationMs: null,
+      isWorking: true,
+    },
+    visible,
+  );
+  return <output>{rate ?? "—"}</output>;
+}
+
+it("keeps one 500ms sampler through dense deltas and releases it on hide", async () => {
+  using _timers = fakeTimers({ now: 1_000 });
+  using intervals = vi.spyOn(window, "setInterval");
+  using clear = vi.spyOn(window, "clearInterval");
+  await using screen = await render(<RateProbe count={1} visible id="a" />);
+  for (let count = 2; count <= 10; count += 1) {
+    await act(() => vi.advanceTimersByTime(50));
+    await screen.rerender(<RateProbe count={count} visible id="a" />);
+  }
+  await act(() => vi.advanceTimersByTime(50));
+  expect(screen.container.textContent).toBe("20");
+  expect(intervals.mock.calls.filter((call) => call[1] === 500)).toHaveLength(1);
+  const index = intervals.mock.calls.findIndex((call) => call[1] === 500);
+  await screen.rerender(<RateProbe count={10} visible={false} id="a" />);
+  expect(clear).toHaveBeenCalledWith(intervals.mock.results[index]?.value);
+  await screen.rerender(<RateProbe count={500} visible id="b" />);
+  expect(screen.container.textContent).toBe("—");
+});
+
+it("opens the context details on first click and sends compact only when available", async () => {
+  const compact = vi.fn();
+  const usage = deriveLatestContextWindowSnapshot([], {
+    updatedAt: "2026-08-27T00:00:00.000Z",
+    usedTokens: 120_000,
+    inputTokens: 100,
+    cachedInputTokens: 0,
+    maxTokens: 1_000_000,
+    autoCompactThreshold: 717_000,
+  });
+  await using screen = await render(
+    <ComposerContextIndicator
+      usage={usage}
+      availability={{ available: false, reason: "pending-request" }}
+      onCompact={compact}
+    />,
+  );
+  await page.getByRole("button", { name: /Context window/ }).click();
+  await expect.element(page.getByRole("button", { name: "Compact now" })).toBeDisabled();
+  await expect.element(page.getByText("Resolve the pending request first.")).toBeVisible();
+  expect(document.querySelector<HTMLElement>("[data-context-threshold]")?.style.left).toBe("71.7%");
+  const defaultWindow = deriveLatestContextWindowSnapshot(
+    [],
+    {
+      updatedAt: "2026-08-27T00:00:00.000Z",
+      usedTokens: 120_000,
+      maxTokens: 1_000_000,
+    },
+    null,
+    { claudeWindow: "" },
+  );
+  await screen.rerender(
+    <ComposerContextIndicator
+      usage={defaultWindow}
+      availability={{ available: true }}
+      onCompact={compact}
+    />,
+  );
+  await expect.element(page.getByText("Estimated threshold")).toBeVisible();
+  await expect.element(page.getByText("967,000")).toBeVisible();
+  await expect.element(page.getByText(/33,000/)).toBeVisible();
+  await expect.element(page.getByRole("button", { name: "Compact now" })).toBeEnabled();
+  await page.getByRole("button", { name: "Compact now" }).click();
+  expect(compact).toHaveBeenCalledTimes(1);
 });

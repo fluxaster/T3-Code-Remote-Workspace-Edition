@@ -15,6 +15,7 @@ import { reuseUnchanged } from "./serverConfigProjection.ts";
 export { runStreamInEnvironment, followStreamInEnvironment } from "./environmentStreams.ts";
 import {
   type ClientGuardedRpcTag,
+  type CommandId,
   EnvironmentId,
   type EnvironmentId as EnvironmentIdType,
   OrchestrationV2DispatchCommandError,
@@ -42,6 +43,7 @@ import {
   type EnvironmentSubscriptionRpcTag,
   type EnvironmentUnaryRpcTag,
   EnvironmentRpcUnavailableError,
+  isEnvironmentRpcUnavailable,
   isLostTransportCause,
   request,
   requestGuarded,
@@ -51,7 +53,6 @@ import {
 import * as EnvironmentSupervisor from "../connection/supervisor.ts";
 import type * as RpcSession from "../rpc/session.ts";
 
-const isEnvironmentRpcUnavailable = Schema.is(EnvironmentRpcUnavailableError);
 const isDispatchError = Schema.is(OrchestrationV2DispatchCommandError);
 
 /**
@@ -181,6 +182,7 @@ export type AtomCommandConcurrency<W> =
   | {
       readonly mode: "serial" | "singleFlight" | "latest";
       readonly key: (input: W) => string;
+      readonly partition?: (input: NoInfer<W>, registry: AtomRegistry.AtomRegistry) => string;
     };
 
 /** One run that several callers wait on. It is interrupted once the last of them stops waiting. */
@@ -359,7 +361,10 @@ export function createAtomCommandScheduler(): AtomCommandScheduler {
       concurrency.mode === "parallel"
         ? effect
         : Effect.suspend(() => {
-            const key = concurrency.key(input);
+            const base = concurrency.key(input);
+            const key = concurrency.partition
+              ? `${base.length}:${base}${concurrency.partition(input, registry)}`
+              : base;
             const state = stateFor(registry);
             switch (concurrency.mode) {
               case "serial":
@@ -422,6 +427,22 @@ export function isAtomCommandOutcomeUnknown(result: AtomCommandResult<unknown, u
     return !(error.cause instanceof Error) || error.cause.name === "OrchestratorDispatchError";
   }
   return isEnvironmentRpcUnavailable(error) && error.outcomeUnknown === true;
+}
+
+/** A local error on a retry cannot resolve the original command's delivery. */
+export function messageCommandOutcome(
+  result: AtomCommandResult<unknown, unknown>,
+  commandId: CommandId,
+  retry: boolean,
+) {
+  if (result._tag === "Success") return { confirmed: true, rejected: false };
+  if (isAtomCommandOutcomeUnknown(result) || isAtomCommandInterrupted(result)) {
+    return { confirmed: false, rejected: false };
+  }
+  const failure = squashAtomCommandFailure(result);
+  if (!isDispatchError(failure)) return { confirmed: !retry, rejected: false };
+  const rejected = failure.commandType === "message.dispatch" && failure.commandId === commandId;
+  return { confirmed: rejected, rejected };
 }
 
 export function squashAtomCommandFailure(result: {

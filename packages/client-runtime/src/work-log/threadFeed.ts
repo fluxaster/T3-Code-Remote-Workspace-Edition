@@ -725,14 +725,36 @@ function itemToolPresentation(
   );
 }
 
+function recoveryNotice(message: string, resolve: M) {
+  switch (message) {
+    case "Cancelled because the server restarted before the provider work completed.":
+      return resolve(
+        msg("Cancelled because the server restarted before the provider work completed."),
+      );
+    case "Cancelled because the server shut down before the provider work completed.":
+      return resolve(
+        msg("Cancelled because the server shut down before the provider work completed."),
+      );
+    case "T3 Code restarted and resumed this turn":
+      return resolve(msg("T3 Code restarted and resumed this turn"));
+    case "T3 Code restarted and stopped background work":
+      return resolve(msg("T3 Code restarted and stopped background work"));
+    case "The agent runtime exited and stopped background work":
+      return resolve(msg("The agent runtime exited and stopped background work"));
+    default:
+      return message;
+  }
+}
+
 function itemSummary(
   item: OrchestrationV2TurnItem,
   toolPresentation: T3McpToolPresentation | null,
   resolve: M,
   locale?: string,
 ): string {
-  if (item.type === "notification") return item.summary;
-  if (item.type === "system_notice") return item.message;
+  if (item.type === "notification")
+    return item.source.kind === "system" ? recoveryNotice(item.summary, resolve) : item.summary;
+  if (item.type === "system_notice") return recoveryNotice(item.message, resolve);
   if (item.type === "compaction") return contextCompactionLabel(item, resolve, locale);
   if (item.type === "error") return providerErrorPresentation(item, resolve, locale).label;
   const title =
@@ -852,7 +874,7 @@ function itemPreview(item: OrchestrationV2TurnItem, resolve: M, locale?: string)
     case "run_interrupt_result":
       return item.message ? runStopReasonLabel(item.message, resolve) : null;
     case "system_notice":
-      return item.message || null;
+      return recoveryNotice(item.message, resolve) || null;
     case "error":
       return providerErrorPresentation(item, resolve, locale).detail;
     case "compaction":

@@ -12,6 +12,7 @@ import {
   shouldShowInstanceBadge,
   type ProviderInstanceEntry,
 } from "../../providerInstances";
+import { localizeProviderMessage } from "../settings/providerStatus";
 
 function describeUnavailableInstance(
   entry: ProviderInstanceEntry,
@@ -25,7 +26,7 @@ function describeUnavailableInstance(
   if (entry.status === "ready" && entry.isAvailable) {
     return label;
   }
-  const message = entry.snapshot.message?.trim();
+  const message = localizeProviderMessage(entry.snapshot.message, resolve);
   if (message) {
     return resolve(
       entry.status === "error"

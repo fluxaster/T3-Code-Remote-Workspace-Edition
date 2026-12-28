@@ -1,6 +1,7 @@
 import * as crypto from "node:crypto";
 import * as fs from "node:fs";
 import * as path from "node:path";
+import * as readline from "node:readline";
 import { computePersistentWorkspaceDir } from "./accountAuthSync.ts";
 
 export interface ClaudeHistoryScope {
@@ -284,17 +285,47 @@ function extractLinearChain(
   return chain;
 }
 
-export function getRemoteClaudeSessionMessages(
-  scope: ClaudeHistoryScope,
-  sessionId: string,
+async function readJsonlRecordsAsync(filePath: string): Promise<RawTranscriptRecord[]> {
+  const records: RawTranscriptRecord[] = [];
+  const stream = fs.createReadStream(filePath, { encoding: "utf8" });
+  const rl = readline.createInterface({ input: stream, crlfDelay: Infinity });
+  let processed = 0;
+  try {
+    for await (const line of rl) {
+      const trimmed = line.trim();
+      if (trimmed) {
+        try {
+          const parsed = JSON.parse(trimmed) as unknown;
+          if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
+            records.push({ raw: parsed as Record<string, unknown> });
+          }
+        } catch {
+          // skip partial/corrupt trailing line
+        }
+      }
+      processed += 1;
+      if ((processed & 255) === 0) {
+        await new Promise<void>((resolve) => setImmediate(resolve));
+      }
+    }
+  } finally {
+    rl.close();
+    stream.destroy();
+  }
+  return records;
+}
+
+function buildConversationMessages(
+  records: ReadonlyArray<RawTranscriptRecord>,
   options?: { readonly includeSystemMessages?: boolean; readonly limit?: number },
 ): ClaudeHistoryMessageItem[] {
-  const found = findSessionTranscriptFile(scope, sessionId);
-  if (!found) return [];
-  const records = readJsonlRecords(found.filePath);
   const chain = extractLinearChain(records);
   const includeSystem = options?.includeSystemMessages === true;
   const out: ClaudeHistoryMessageItem[] = [];
+  const maxItems =
+    typeof options?.limit === "number" && Number.isFinite(options.limit) && options.limit > 0
+      ? Math.floor(options.limit)
+      : Number.POSITIVE_INFINITY;
   for (const rec of chain) {
     if (!isConversationRecord(rec.raw, includeSystem)) continue;
     const uuid = typeof rec.raw.uuid === "string" ? rec.raw.uuid : "";
@@ -303,17 +334,43 @@ export function getRemoteClaudeSessionMessages(
     out.push({
       type: String(rec.raw.type),
       uuid,
-      ...(rec.raw.isQueuedCommand !== undefined ? { isQueuedCommand: rec.raw.isQueuedCommand } : {}),
+      ...(rec.raw.isQueuedCommand !== undefined
+        ? { isQueuedCommand: rec.raw.isQueuedCommand }
+        : {}),
       message: {
         content: msg.content,
         ...(msg.model !== undefined ? { model: msg.model } : {}),
       },
     });
-  }
-  if (typeof options?.limit === "number" && Number.isFinite(options.limit) && options.limit > 0) {
-    return out.slice(0, Math.floor(options.limit));
+    if (out.length >= maxItems) break;
   }
   return out;
+}
+
+export function getRemoteClaudeSessionMessages(
+  scope: ClaudeHistoryScope,
+  sessionId: string,
+  options?: { readonly includeSystemMessages?: boolean; readonly limit?: number },
+): ClaudeHistoryMessageItem[] {
+  const found = findSessionTranscriptFile(scope, sessionId);
+  if (!found) return [];
+  const records = readJsonlRecords(found.filePath);
+  return buildConversationMessages(records, options);
+}
+
+/**
+ * P2-17: Async non-blocking variant of `getRemoteClaudeSessionMessages` that streams JSONL lines
+ * and yields periodically so large 20+ MB transcripts never stall the Host event loop / heartbeats.
+ */
+export async function getRemoteClaudeSessionMessagesAsync(
+  scope: ClaudeHistoryScope,
+  sessionId: string,
+  options?: { readonly includeSystemMessages?: boolean; readonly limit?: number },
+): Promise<ClaudeHistoryMessageItem[]> {
+  const found = findSessionTranscriptFile(scope, sessionId);
+  if (!found) return [];
+  const records = await readJsonlRecordsAsync(found.filePath);
+  return buildConversationMessages(records, options);
 }
 
 export function getRemoteClaudeSubagentMessages(
@@ -433,7 +490,11 @@ export function forkRemoteClaudeSession(
   const tmpPath = `${targetPath}.fork.${crypto.randomBytes(6).toString("hex")}.tmp`;
   let renamed = false;
   try {
-    fs.writeFileSync(tmpPath, `${lines.join("\n")}\n`, { encoding: "utf8", mode: 0o600, flag: "wx" });
+    fs.writeFileSync(tmpPath, `${lines.join("\n")}\n`, {
+      encoding: "utf8",
+      mode: 0o600,
+      flag: "wx",
+    });
     fs.renameSync(tmpPath, targetPath);
     renamed = true;
     try {

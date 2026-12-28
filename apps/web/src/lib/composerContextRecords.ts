@@ -50,6 +50,8 @@ import {
 
 import {
   type ComposerContextReference,
+  collectInlineContextIds,
+  formatInlineContextReference,
   producerIdFromComposerContextId,
 } from "@t3tools/client-runtime/composer-editor/inline-context-references";
 import type { ComposerFileAttachment, ComposerImageAttachment } from "~/composerDraftStore";
@@ -388,6 +390,14 @@ export function isResponseContextRecord(
   record: ComposerContextRecord,
 ): record is ResponseContextRecord {
   return record.kind === "response" && "citation" in record;
+}
+
+// The reply leads the message, so its card sits above the text it is about. Text that
+// already points at that response, from a pasted card, keeps its one reference.
+export function withReplyReference(prompt: string, replyTo: ResponseContextRecord | null) {
+  return replyTo && !collectInlineContextIds(prompt).includes(replyTo.contextId)
+    ? `${formatInlineContextReference(responseContextReference(replyTo))} ${prompt}`
+    : prompt;
 }
 
 export function responseContextReference(record: ResponseContextRecord): ComposerContextReference {

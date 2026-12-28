@@ -1,3 +1,4 @@
+import { isRemoteSelection } from "./remoteWorkspace.ts";
 import {
   type DisabledSkills,
   type DisabledSkillsProjectOverride,
@@ -165,6 +166,7 @@ function resolveProjectOverrides(
         key === "defaultModelSelection") &&
       value !== undefined &&
       value !== null &&
+      (key === "defaultModelSelection" || !isRemoteSelection(settings, value as ModelSelection)) &&
       !(
         key === "textGenerationModelSelection" || key === "sourceControlWriterModelSelection"
           ? resolveTextGenerationSelectionEnabled
@@ -192,7 +194,10 @@ function resolveProjectOverrides(
     sources[key] = "project";
   }
   const textGeneration = effective.textGenerationModelSelection as ModelSelection;
-  if (!resolveTextGenerationSelectionEnabled(settings, projectId, textGeneration.instanceId)) {
+  if (
+    !isRemoteSelection(settings, textGeneration) &&
+    !resolveTextGenerationSelectionEnabled(settings, projectId, textGeneration.instanceId)
+  ) {
     const fallback = fallbackTextGenerationModelSelection(
       settings.providerInstances,
       (instanceId) => resolveProjectProviderInstanceEnabled(settings, projectId, instanceId),

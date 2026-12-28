@@ -14,10 +14,16 @@ export interface ClockStore<A> {
 // setTimeout fires immediately for delays beyond a signed 32-bit int.
 const MAX_TIMEOUT_MS = 2_147_483_647;
 
-function makeTickStore<A>(read: () => A, periodMs: number): ClockStore<A> {
+function makeTickStore<A>(read: () => A, periodMs: number) {
   let value = read();
   let timer: ReturnType<typeof setTimeout> | undefined;
   const listeners = new Set<() => void>();
+  const refresh = () => {
+    const next = read();
+    if (next === value) return;
+    value = next;
+    for (const listener of listeners) listener();
+  };
 
   // Each tick lands on a wall-clock boundary so every subscriber updates in
   // the same frame instead of each drifting on its own phase.
@@ -25,11 +31,7 @@ function makeTickStore<A>(read: () => A, periodMs: number): ClockStore<A> {
     timer = setTimeout(
       () => {
         timer = undefined;
-        const next = read();
-        if (next !== value) {
-          value = next;
-          for (const listener of listeners) listener();
-        }
+        refresh();
         // Listeners may unsubscribe (stopping the clock) or resubscribe (arming
         // a fresh timer) while notified; only continue a clock nobody re-armed.
         if (listeners.size > 0 && timer === undefined) schedule();
@@ -39,7 +41,7 @@ function makeTickStore<A>(read: () => A, periodMs: number): ClockStore<A> {
   };
 
   return {
-    subscribe: (listener) => {
+    subscribe: (listener: () => void) => {
       if (listeners.size === 0) {
         value = read();
         schedule();
@@ -57,6 +59,8 @@ function makeTickStore<A>(read: () => A, periodMs: number): ClockStore<A> {
       if (timer === undefined) value = read();
       return value;
     },
+    cached: () => value,
+    refresh,
   };
 }
 
@@ -94,11 +98,20 @@ export function durationClock(startedAtMs: number): ClockStore<number> {
   };
 }
 
+const minuteClock = makeTickStore(() => Date.now(), 60_000);
+
 /** ISO timestamp truncated to the minute (`YYYY-MM-DDTHH:mm`). */
-export const minuteTick: ClockStore<string> = makeTickStore(
-  () => new Date().toISOString().slice(0, 16),
-  60_000,
-);
+export const minuteTick: ClockStore<string> = {
+  subscribe: minuteClock.subscribe,
+  getSnapshot: () => new Date(minuteClock.getSnapshot()).toISOString().slice(0, 16),
+};
+
+/** Exact display time shared by quota views, including focus and popover opens between ticks. */
+export const usageLimitsClock = {
+  subscribe: minuteClock.subscribe,
+  getSnapshot: minuteClock.cached,
+  refresh: minuteClock.refresh,
+};
 
 // How far each environment's clock runs ahead of this one. Timers read it on
 // every tick, so a reconnect's new reading lands without a re-render.

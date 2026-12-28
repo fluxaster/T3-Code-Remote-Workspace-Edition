@@ -28,12 +28,14 @@ import androidx.activity.result.contract.ActivityResultContracts
 import androidx.core.app.ActivityCompat
 import androidx.core.content.ContextCompat
 import com.margelo.nitro.core.ArrayBuffer
+import com.margelo.nitro.core.Callback
 import com.margelo.nitro.core.Promise
 import com.margelo.nitro.renderer.AndroidHost
 import java.io.File
 import java.io.FileInputStream
 import java.io.FileOutputStream
 import java.nio.ByteBuffer
+import java.nio.ByteOrder
 import java.util.Locale
 import java.util.UUID
 import java.util.concurrent.Executors
@@ -166,9 +168,8 @@ class HybridT3Voice : HybridT3VoiceSpec() {
   }
 
   @SuppressLint("MissingPermission")
-  override fun startRecording() {
+  private fun openMicrophone(): AudioRecord {
     val activity = currentActivity() ?: throw IllegalStateException("No active Android activity")
-    val file = preparedFile ?: throw IllegalStateException("No recording is prepared")
     val minBuffer = AudioRecord.getMinBufferSize(
       SAMPLE_RATE,
       AudioFormat.CHANNEL_IN_MONO,
@@ -195,6 +196,58 @@ class HybridT3Voice : HybridT3VoiceSpec() {
         recorder.preferredDevice = device
       }
     }
+    return recorder
+  }
+
+  override fun startPcmCapture(
+    onBuffer: Callback<(data: ArrayBuffer, sampleRate: Double) -> Unit>,
+    onError: Callback<() -> Unit>,
+  ): Promise<Unit> = Promise.async {
+    check(audioRecord == null) { "The microphone is already in use" }
+    val recorder = openMicrophone()
+    try {
+      recorder.startRecording()
+      check(recorder.recordingState == AudioRecord.RECORDSTATE_RECORDING)
+      audioRecord = recorder
+      recording.set(true)
+      val thread = Thread({
+        val samples = ShortArray(640)
+        val frame = ByteBuffer.allocate(samples.size * 4).order(ByteOrder.LITTLE_ENDIAN)
+        try {
+          while (recording.get() && audioRecord === recorder) {
+            val count = recorder.read(samples, 0, samples.size)
+            if (count <= 0) {
+              if (recording.get()) onError.callAndForget()
+              break
+            }
+            frame.clear()
+            for (index in 0 until count) frame.putFloat(samples[index] / 32768f)
+            frame.flip()
+            onBuffer.callAndForget(ArrayBuffer.copy(frame.slice()), SAMPLE_RATE.toDouble())
+          }
+        } catch (error: Exception) {
+          if (recording.get()) onError.callAndForget()
+        } finally {
+          recorder.release()
+          if (audioRecord === recorder) audioRecord = null
+        }
+      }, "t3-speech-pcm")
+      captureThread = thread
+      thread.start()
+    } catch (error: Throwable) {
+      recording.set(false)
+      if (audioRecord === recorder) audioRecord = null
+      recorder.release()
+      throw error
+    }
+  }
+
+  override fun stopPcmCapture(): Promise<Unit> = stopRecording()
+
+  override fun startRecording() {
+    val file = preparedFile ?: throw IllegalStateException("No recording is prepared")
+    val recorder = openMicrophone()
+    val bufferSize = recorder.bufferSizeInFrames * 2
     audioRecord = recorder
     recording.set(true)
     bytesWritten.set(0L)

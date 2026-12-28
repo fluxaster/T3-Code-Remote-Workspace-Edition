@@ -1,3 +1,4 @@
+import { optionalFields } from "../optionalFields.ts";
 import * as crypto from "node:crypto";
 import * as fs from "node:fs";
 import * as http from "node:http";
@@ -8,7 +9,6 @@ import { pipeline } from "node:stream/promises";
 import { WebSocketServer, WebSocket } from "ws";
 import {
   MAX_WIRE_FRAME_BYTES,
-  SequenceReplayBuffer,
   TrafficMeter,
   decodeWireMessage,
   encodeWireMessage,
@@ -18,51 +18,36 @@ import {
   extractBearerAccessKey,
   isStandardApiKey,
 } from "../protocol/accessKey.ts";
-import {
-  forkRemoteClaudeSession,
-  getRemoteClaudeSessionMessages,
-  getRemoteClaudeSubagentMessages,
-} from "./claudeHistoryStore.ts";
+import type { TurnSettlement } from "./turnState.ts";
 import {
   PROTOCOL_VERSION,
+  isLocalCustomMcpRouteId,
   type AgentEngineKind,
   type AgentEventPayload,
   type AgyProxyOpenRequest,
-  type AgyProxyTerminatedMessage,
   type AgyStdioOutMessage,
   type ClaudeProxyOpenRequest,
-  type ClaudeProxyTerminatedMessage,
   type ClaudeStdioOutMessage,
-  type ClientCapabilities,
   type CodexProxyOpenRequest,
-  type CodexRpcNotifyMessage,
-  type CodexRpcServerRequestMessage,
-  type CodexRpcTerminatedMessage,
   type ControlAck,
   type HelloAck,
   type HelloError,
   type HostCapabilities,
   type HostEventMessage,
   type LeaseResumeOutcome,
+  type ProviderLimitsRefresh,
   type RemoteAccountSummary,
   type RemoteProviderLimitsSnapshot,
   type SessionPurpose,
-  type T3McpHttpRequestMessage,
-  type T3McpHttpResponseMessage,
   type ThreadOpenRequest,
   type WireMessage,
-  type WorkspaceRpcRequest,
   type WorkspaceRpcResponse,
   type WorkspaceToolName,
 } from "../protocol/types.ts";
 import { AgyProxySession } from "./agyProxySession.ts";
-import { ClaudeProxySession } from "./claudeProxySession.ts";
-import { ClaudeCodeRunner } from "./claudeRunner.ts";
-import { CodexProxySession } from "./codexProxySession.ts";
-import { CodexAppServerRunner, type AgentRunner } from "./codexRunner.ts";
+import type { AgentRunner } from "./codexRunner.ts";
 import { EgressGuard } from "./egressGuard.ts";
 import { sanitizeAllowedMcpBridgeRoutes } from "./sharedCatalogMaterializer.ts";
-import { isLocalCustomMcpRouteId } from "../protocol/types.ts";
 import {
   AdminStore,
   isDirectLoopbackRequest,
@@ -78,363 +63,66 @@ import {
   type EngineAccountAdminView,
 } from "./adminHttp.ts";
 import { EngineLoginManager } from "./engineLoginManager.ts";
+import { OAuthRefreshManager, type TokenRefreshOutcome } from "./oauthRefreshManager.ts";
 import { ProviderLimitsProber, readLocalAccountEmail } from "./providerLimits.ts";
 import {
   bumpAccountAuthEpoch,
+  clearClaudeSetupToken,
   isAccountLoginActive,
+  maskSecretToken,
   releaseAccountLogin,
-  resolvePrimaryWorkspaceKey,
   resolveSessionWorkspaceLayout,
   tryAcquireAccountLogin,
+  withAccountAuthLock,
+  writeClaudeSetupToken,
 } from "./accountAuthSync.ts";
+import {
+  DeviceRegistry,
+  MEDIA_LEDGER_TTL_MS,
+  SIDE_EFFECT_OUTCOME_MAX,
+  SIDE_EFFECT_OUTCOME_TTL_MS,
+  VALID_ENGINES,
+  buildUnconfirmedSideEffectMessage,
+  normalizeAgyAcpUsage,
+  type ActiveLease,
+  type ActiveMediaOpEntry,
+  type ActiveTurnTracker,
+  type ClientConnection,
+  type CodexCumulativeSnapshot,
+  type CredentialAuthResult,
+  type DispatchedSideEffectRpcEntry,
+  type LeakedClosingRunnerEntry,
+  type MediaOpCommitUnknownEntry,
+  type MediaOpCompletedEntry,
+  type MediaOpInFlightEntry,
+  type PairedDeviceRecord,
+  type ProxyReplayFrame,
+  type RemoteWorkspaceHostOptions,
+  type SideEffectRpcOutcomeEntry,
+} from "./serverTypes.ts";
+import { CodexTurnTracker, codexOutcomeUnconfirmed } from "./codexTurnTracking.ts";
+import { CodexStartRecovery, hasCodexWork } from "./codexStartRecovery.ts";
+import { awaitingProxyOutcome, recoverProxyStart, reserveCodexStart } from "./codexProxyStart.ts";
+import { codexBaselineKey } from "./quotaLedgerFormat.ts";
+import { HostTurnAccounting } from "./hostTurnAccounting.ts";
+import { TerminalReplayCache } from "./terminalReplayCache.ts";
+import { HostSessionLifecycle } from "./hostSessionLifecycle.ts";
+import { HostWorkspaceBridge, streamHttpsOverOptionalSocket } from "./hostWorkspaceBridge.ts";
 
-/**
- * Normalizes Antigravity / Gemini ACP usage payloads to match T3 native ACP adapter
- * (`packages/provider-acp/src/server/adapter.ts:427-452`):
- * - For ACP split payloads (`cachedReadTokens` present): `inputTokens` is non-cached input (already including
- *   `cachedWriteTokens`), so total input is `rawIn + cachedRead`, and `outputTokens` ALREADY includes `thoughtTokens`.
- * - Preserves explicit numeric zero values in final responses so stale streaming figures are never substituted.
- */
-export function normalizeAgyAcpUsage(uObj: Record<string, unknown>): {
-  inputTokens: number;
-  outputTokens: number;
-  cachedTokens: number;
-  cacheWriteTokens: number;
-  totalTokens: number;
-  hasExplicitInput: boolean;
-  hasExplicitOutput: boolean;
-  hasExplicitCachedRead: boolean;
-  hasExplicitCachedWrite: boolean;
-  hasExplicitTotal: boolean;
-} {
-  const numOrUndef = (...keys: string[]): number | undefined => {
-    for (const k of keys) {
-      const v = uObj[k];
-      if (typeof v === "number" && Number.isFinite(v)) return Math.max(0, Math.floor(v));
-    }
-    return undefined;
-  };
-  const rawInOpt = numOrUndef("inputTokens", "input_tokens");
-  const rawOutOpt = numOrUndef("outputTokens", "output_tokens");
-  const cachedReadOpt = numOrUndef(
-    "cachedReadTokens",
-    "cached_read_tokens",
-    "cacheReadInputTokens",
-    "cachedTokens",
-    "cached_tokens",
-  );
-  const cachedWriteOpt = numOrUndef(
-    "cachedWriteTokens",
-    "cached_write_tokens",
-    "cacheCreationInputTokens",
-  );
-  const explicitTotalOpt = numOrUndef("totalTokens", "total_tokens");
-
-  const rawIn = rawInOpt ?? 0;
-  const rawOut = rawOutOpt ?? 0;
-  const cachedRead = cachedReadOpt ?? 0;
-  const cachedWrite = cachedWriteOpt ?? 0;
-
-  const hasAcpSplitField =
-    uObj.cachedReadTokens !== undefined || uObj.cached_read_tokens !== undefined;
-  const inputTokens = hasAcpSplitField
-    ? rawIn + cachedRead
-    : Math.max(rawIn, cachedRead + cachedWrite);
-  const outputTokens = rawOut;
-  const cachedTokens = Math.min(inputTokens, cachedRead);
-  const cacheWriteTokens = Math.min(Math.max(0, inputTokens - cachedTokens), cachedWrite);
-  const computedTotal = inputTokens + outputTokens;
-  const totalTokens =
-    explicitTotalOpt !== undefined ? Math.max(explicitTotalOpt, computedTotal) : computedTotal;
-
-  return {
-    inputTokens,
-    outputTokens,
-    cachedTokens,
-    cacheWriteTokens,
-    totalTokens,
-    hasExplicitInput: rawInOpt !== undefined || cachedReadOpt !== undefined,
-    hasExplicitOutput: rawOutOpt !== undefined,
-    hasExplicitCachedRead: cachedReadOpt !== undefined,
-    hasExplicitCachedWrite: cachedWriteOpt !== undefined,
-    hasExplicitTotal: explicitTotalOpt !== undefined,
-  };
-}
-
-export interface PairedDeviceRecord {
-  deviceId: string;
-  deviceName: string;
-  tokenHash: string;
-  createdAt: string;
-  revoked: boolean;
-}
-
-export class DeviceRegistry {
-  private readonly devices = new Map<string, PairedDeviceRecord>();
-  private readonly storePath?: string;
-
-  constructor(storePath?: string) {
-    this.storePath = storePath;
-    this.reload();
-  }
-
-  reload(): void {
-    if (!this.storePath || !fs.existsSync(this.storePath)) return;
-    const raw = JSON.parse(fs.readFileSync(this.storePath, "utf8")) as {
-      devices?: PairedDeviceRecord[];
-    };
-    this.devices.clear();
-    for (const d of raw.devices ?? []) {
-      this.devices.set(d.deviceId, d);
-    }
-  }
-
-  private persist(): void {
-    if (!this.storePath) return;
-    fs.mkdirSync(path.dirname(this.storePath), { recursive: true, mode: 0o700 });
-    const data = JSON.stringify({ devices: [...this.devices.values()] }, null, 2);
-    const tmp = `${this.storePath}.${process.pid}.tmp`;
-    fs.writeFileSync(tmp, data, { encoding: "utf8", mode: 0o600 });
-    fs.renameSync(tmp, this.storePath);
-  }
-
-  static hashToken(token: string): string {
-    return crypto.createHash("sha256").update(token, "utf8").digest("hex");
-  }
-
-  pairDevice(
-    deviceId: string,
-    deviceName: string,
-    explicitToken?: string,
-  ): { deviceId: string; token: string } {
-    const token = explicitToken ?? `t3rw_${crypto.randomBytes(24).toString("base64url")}`;
-    this.devices.set(deviceId, {
-      deviceId,
-      deviceName,
-      tokenHash: DeviceRegistry.hashToken(token),
-      createdAt: new Date().toISOString(),
-      revoked: false,
-    });
-    this.persist();
-    return { deviceId, token };
-  }
-
-  revokeDevice(deviceId: string): boolean {
-    const rec = this.devices.get(deviceId);
-    if (!rec) return false;
-    rec.revoked = true;
-    this.persist();
-    return true;
-  }
-
-  verify(deviceId: string, token: string): "ok" | "revoked" | "invalid" {
-    const rec = this.devices.get(deviceId);
-    if (!rec) return "invalid";
-    if (rec.revoked) return "revoked";
-    const provided = Buffer.from(DeviceRegistry.hashToken(token), "hex");
-    const expected = Buffer.from(rec.tokenHash, "hex");
-    if (provided.length !== expected.length || !crypto.timingSafeEqual(provided, expected)) {
-      return "invalid";
-    }
-    return "ok";
-  }
-
-  listDevices(): Array<Omit<PairedDeviceRecord, "tokenHash">> {
-    return [...this.devices.values()].map(({ tokenHash: _ignored, ...rest }) => rest);
-  }
-}
-
-interface PendingReverseRpc {
-  opId: string;
-  leaseId: string;
-  resolve: (res: WorkspaceRpcResponse) => void;
-  timer: NodeJS.Timeout;
-}
-
-type ProxyReplayFrame =
-  | (CodexRpcNotifyMessage & { seq: number })
-  | CodexRpcServerRequestMessage
-  | CodexRpcTerminatedMessage
-  | ClaudeStdioOutMessage
-  | ClaudeProxyTerminatedMessage
-  | AgyStdioOutMessage
-  | AgyProxyTerminatedMessage;
-
-interface ActiveTurnTracker {
-  startedAtMs: number;
-  billableTurnId?: string;
-  captureTranscript: boolean;
-  flushed: boolean;
-  prompt: string;
-  responseParts: string[];
-  responseLen: number;
-  itemTexts: Map<string, string>;
-  itemTextLen: number;
-  plainSegmentSeq: number;
-  lastResponseKey?: string;
-  claudeAssistantUsageById?: Map<string, { input: number; output: number; cached: number; cacheWrite: number }>;
-  claudeAnonMsgSeq: number;
-  model: string;
-  tools: Set<string>;
-  inputTokens: number;
-  outputTokens: number;
-  cachedTokens: number;
-  cacheWriteTokens: number;
-  totalTokens: number;
-  contextTokens?: number;
-  primaryThreadId?: string;
-  nativeTurnId?: string;
-  agyPromptRpcId?: string | number;
-  agySessionId?: string;
-}
-
-interface ActiveLease {
-  mode: "runner" | "codex-proxy" | "claude-proxy" | "agy-proxy";
-  engine: AgentEngineKind;
-  accountId: string;
-  leaseId: string;
-  leaseGeneration: number;
-  /** Canonical owner bucket: `<keyId>::<clientId>` for standard API Keys, or legacy `deviceId` */
-  deviceId: string;
-  keyId: string | null;
-  keyName: string;
-  clientId: string;
-  deviceName: string;
-  clientIp: string;
-  isDirectLoopback: boolean;
-  startedAt: string;
-  /** Exact connectionId currently owning this lease; null while disconnected or un-resumed (Fixes P0-R1!) */
-  boundConnectionId: string | null;
-  threadId: string;
-  workspaceId: string;
-  callbackSecret: string;
-  runner?: AgentRunner;
-  codexProxy?: CodexProxySession;
-  claudeProxy?: ClaudeProxySession;
-  agyProxy?: AgyProxySession;
-  replayBuffer: SequenceReplayBuffer<HostEventMessage>;
-  proxyReplayBuffer?: SequenceReplayBuffer<ProxyReplayFrame>;
-  lastActivityMs: number;
-  disconnectedAtMs?: number;
-  expiryTimer?: NodeJS.Timeout;
-  destroyed: boolean;
-  /** Resolved persistent workspace directory retained by this lease (ref-counted until true process exit) */
-  retainedWorkspaceDir?: string | null;
-  /** Exclusive login owner token when this lease is a remote client-initiated Agy login session */
-  agyLoginOwner?: string;
-  allowedMcpBridgeRoutes?: Set<string>;
-  activeTurn?: ActiveTurnTracker;
-  lastCodexCumulativeByThread?: Map<string, { input: number; output: number; cached: number; total: number }>;
-  evictedCodexSubagents?: Set<string>;
-  resumedCodexThreads?: Set<string>;
-}
-
-interface PendingT3McpStream {
-  leaseId: string;
-  leaseGeneration: number;
-  routeId: string;
-  res: http.ServerResponse;
-  state: "WAIT_HEAD" | "STREAMING" | "ENDED";
-  headersSent: boolean;
-  ended: boolean;
-  totalBytes: number;
-  timer: NodeJS.Timeout;
-  onClientClose: () => void;
-}
-
-interface ClientConnection {
-  connectionId: string;
-  /** Canonical owner bucket: `<keyId>::<clientId>` for standard API Keys, or legacy `deviceId` */
-  deviceId: string;
-  keyId: string | null;
-  keyName: string;
-  clientId: string;
-  deviceName: string;
-  clientIp: string;
-  isDirectLoopback: boolean;
-  connectedAt: string;
-  socket: WebSocket;
-  capabilities: ClientCapabilities;
-  meter: TrafficMeter;
-  pendingRpcs: Map<string, PendingReverseRpc>;
-  pendingT3McpStreams: Map<string, PendingT3McpStream>;
-  lastSeenMs: number;
-}
-
-type CredentialAuthResult =
-  | {
-      ok: true;
-      kind: "api-key" | "legacy";
-      ownerId: string;
-      keyId: string | null;
-      keyName: string;
-      clientId: string;
-      syncBucketKey: string;
-    }
-  | {
-      ok: false;
-      httpStatus: 401 | 403;
-      errorCode: "AUTH_INVALID" | "DEVICE_REVOKED";
-      message: string;
-    };
-
-export interface RemoteWorkspaceHostOptions {
-  host?: string;
-  port?: number;
-  hostName?: string;
-  dataDir?: string;
-  adminPassword?: string;
-  registry: DeviceRegistry;
-  codexAuthSourceDir: string;
-  codexExecutable?: string;
-  claudeExecutable?: string;
-  claudeProxyUrl?: string;
-  claudeProxyVerified?: boolean;
-  claudeConfigDir?: string;
-  agyExecutable?: string;
-  agyAuthDir?: string;
-  /** Mandatory outbound proxy URL for ALL Agent runners on Host (e.g. socks5h://127.0.0.1:1080) */
-  egressProxyUrl?: string;
-  /** Fail-closed expected exit IP (e.g. "203.0.113.10"); Host refuses to spawn Codex/Claude/Agy if mismatched */
-  requireExitIp?: string;
-  /**
-   * Opt-in flag allowing direct host internet egress when NO `egressProxyUrl`/`requireExitIp` is configured
-   * (for standalone overseas VPS deployments). Default is `false` (fail-closed for Claude/Agy/logins/limits).
-   * Ignored whenever `egressGuard` is configured (configured proxy/IP pinning always wins).
-   */
-  allowDirectEgress?: boolean;
-  /** Optional custom IP verifier for deterministic tests */
-  egressVerifier?: (httpProxyUrl: string) => Promise<string>;
-  mcpBridgeScriptPath: string;
-  disconnectGraceMs?: number;
-  rpcTimeoutMs?: number;
-  /** Max simultaneous live runners per device (protects 2.4GB VPS from OOM) */
-  maxActiveRunnersPerDevice?: number;
-  /** Max simultaneous live runners across ALL devices combined on this Host (Fixes P1-R8!) */
-  maxTotalActiveRunners?: number;
-  /** Idle runner reaper threshold in ms (default 30 min) */
-  idleRunnerTtlMs?: number;
-  runnerFactory?: (opts: {
-    engine: "codex" | "claude";
-    leaseId: string;
-    deviceId: string;
-    threadId: string;
-    workspaceId: string;
-    req: ThreadOpenRequest;
-    clientCaps: ClientCapabilities;
-    callbackUrl: string;
-    callbackSecret: string;
-    onEvent: (ev: AgentEventPayload) => void;
-  }) => Promise<AgentRunner>;
-}
-
-const VALID_ENGINES = new Set<string>(["codex", "claude"]);
+export {
+  DeviceRegistry,
+  normalizeAgyAcpUsage,
+  streamHttpsOverOptionalSocket,
+  type PairedDeviceRecord,
+  type RemoteWorkspaceHostOptions,
+};
 
 export class RemoteWorkspaceHost {
   readonly hostId = `host_${crypto.randomBytes(6).toString("hex")}`;
   readonly adminStore: AdminStore;
   private readonly loginManager = new EngineLoginManager();
   private readonly limitsProber = new ProviderLimitsProber();
+  private readonly oauthRefreshManager: OAuthRefreshManager;
   private readonly ephemeralAdminDir?: string;
   private readonly opts: RemoteWorkspaceHostOptions;
   private readonly httpServer: http.Server;
@@ -461,13 +149,144 @@ export class RemoteWorkspaceHost {
   private readonly deletingWorkspacePromises = new Map<string, Promise<boolean>>();
   /** Monotonic workspace generation bumped on every purge so new sessions never enter a dying workspace dir */
   private workspaceGeneration = 0;
-  /** Persistent cross-lease Codex cumulative token baselines keyed by engine:accountId:nativeThreadId */
-  private readonly codexCumulativeBaselineByNativeThread = new Map<
-    string,
-    { input: number; output: number; cached: number; total: number }
-  >();
+  /** Cross-lease observed watermarks. Only settled keys enter the quota journal. */
+  private readonly codexCumulativeBaselineByNativeThread: Map<string, CodexCumulativeSnapshot>;
+  /** Keys waiting for a committed ledger before refreshing the legacy export. */
+  private readonly deferredCodexBaselineFallback = new Set<string>();
   private codexBaselinesDirty = false;
-  private codexBaselinesFlushTimer?: NodeJS.Timeout;
+  /** Tracks active Host->Client chunked media transfers for lease/cancel/disconnect teardown (Fixes P1-04) */
+  private readonly activeMediaOps = new Map<
+    string,
+    {
+      transferId: string;
+      leaseId: string;
+      opId: string;
+      conn: ClientConnection;
+      abortController: AbortController;
+      sendAbort: (reason: string) => void;
+    }
+  >();
+  /** Bounded tombstone set so /rpc/cancel arriving BEFORE media registration still cancels it (Fixes P1-R2-04 + P1-R6-01) */
+  private readonly cancelledMediaOps = new Map<string, number>();
+
+  private recordCancelledMediaOp(cancelKey: string): void {
+    const nowMs = Date.now();
+    this.cancelledMediaOps.set(cancelKey, nowMs);
+    if (this.cancelledMediaOps.size > 2000) {
+      const cutoff = nowMs - MEDIA_LEDGER_TTL_MS;
+      for (const [k, ts] of this.cancelledMediaOps.entries()) {
+        if (ts < cutoff || this.cancelledMediaOps.size > 1500) this.cancelledMediaOps.delete(k);
+        else break;
+      }
+    }
+  }
+
+  /** P2-R7-02: Single TTL-checked accessor so expired commitUnknown records are evicted and never renew cancel tombstones. */
+  private getFreshMediaCommitUnknown(
+    ledgerKey: string,
+    nowMs = Date.now(),
+  ): { ts: number; cancelPending: boolean; cancelReason?: string } | undefined {
+    const rec = this.mediaOpsCommitUnknown.get(ledgerKey);
+    if (!rec) return undefined;
+    if (nowMs - rec.ts >= MEDIA_LEDGER_TTL_MS) {
+      this.mediaOpsCommitUnknown.delete(ledgerKey);
+      return undefined;
+    }
+    return rec;
+  }
+  /** Separate in-flight & completed media op maps so eviction NEVER drops live ops (Fixes P1-R2-07 + P1-R1-03 + P1-R4-02 + P1-R5-01) */
+  private readonly mediaOpsInFlight = new Map<
+    string,
+    {
+      argsHash: string;
+      phase: "start_probe" | "downloading" | "committing";
+      cancelPending: boolean;
+      cancelReason?: string;
+      promise: Promise<WorkspaceRpcResponse>;
+    }
+  >();
+  private readonly mediaOpsCompleted = new Map<
+    string,
+    {
+      argsHash: string;
+      response: WorkspaceRpcResponse;
+      ts: number;
+    }
+  >();
+  /** P1-R2-02 + P1-R5-01: Bounded set of media ops whose commit was dispatched but ACK was lost/timed out (commitUnknown).
+   * Persists explicit boolean `cancelPending` across retries until the client confirms whether commit succeeded! */
+  private readonly mediaOpsCommitUnknown = new Map<
+    string,
+    { ts: number; cancelPending: boolean; cancelReason?: string }
+  >();
+  /** P1-04: Short-term terminal outcome cache for side-effecting file RPCs (5 min TTL, cap 2000), keyed by `${leaseId}:${opId}` */
+  private readonly sideEffectRpcOutcomes = new Map<
+    string,
+    { argsHash: string; response: WorkspaceRpcResponse; ts: number }
+  >();
+  /** P1-04: Tracks dispatched side-effecting file RPCs by rpcId so late `ws.rpc.res` arriving after timeout/cancel still populates `sideEffectRpcOutcomes` */
+  private readonly dispatchedSideEffectRpcs = new Map<
+    string,
+    {
+      deviceId: string;
+      leaseId: string;
+      opId: string;
+      tool: WorkspaceToolName;
+      argsHash: string;
+      ts: number;
+    }
+  >();
+
+  private pruneSideEffectRpcCaches(nowMs = Date.now()): void {
+    const cutoff = nowMs - SIDE_EFFECT_OUTCOME_TTL_MS;
+    if (this.sideEffectRpcOutcomes.size > SIDE_EFFECT_OUTCOME_MAX) {
+      for (const [k, v] of this.sideEffectRpcOutcomes.entries()) {
+        if (v.ts < cutoff || this.sideEffectRpcOutcomes.size > SIDE_EFFECT_OUTCOME_MAX) {
+          this.sideEffectRpcOutcomes.delete(k);
+        } else {
+          break;
+        }
+      }
+    }
+    if (this.dispatchedSideEffectRpcs.size > SIDE_EFFECT_OUTCOME_MAX) {
+      for (const [k, v] of this.dispatchedSideEffectRpcs.entries()) {
+        if (v.ts < cutoff || this.dispatchedSideEffectRpcs.size > SIDE_EFFECT_OUTCOME_MAX) {
+          this.dispatchedSideEffectRpcs.delete(k);
+        } else {
+          break;
+        }
+      }
+    }
+  }
+
+  private getFreshSideEffectRpcOutcome(
+    leaseId: string,
+    opId: string,
+    nowMs = Date.now(),
+  ): { argsHash: string; response: WorkspaceRpcResponse; ts: number } | undefined {
+    const key = `${leaseId}:${opId}`;
+    const entry = this.sideEffectRpcOutcomes.get(key);
+    if (!entry) return undefined;
+    if (nowMs - entry.ts >= SIDE_EFFECT_OUTCOME_TTL_MS) {
+      this.sideEffectRpcOutcomes.delete(key);
+      return undefined;
+    }
+    return entry;
+  }
+
+  private recordSideEffectRpcOutcome(
+    leaseId: string,
+    opId: string,
+    argsHash: string,
+    response: WorkspaceRpcResponse,
+  ): void {
+    const nowMs = Date.now();
+    const key = `${leaseId}:${opId}`;
+    this.sideEffectRpcOutcomes.delete(key);
+    this.sideEffectRpcOutcomes.set(key, { argsHash, response, ts: nowMs });
+    this.pruneSideEffectRpcCaches(nowMs);
+  }
+
   /** Tracks latest open sequence per (deviceId, threadId) so superseded queued opens skip spawning */
   private readonly latestOpenTicket = new Map<string, number>();
   private openTicketCounter = 0;
@@ -505,18 +324,12 @@ export class RemoteWorkspaceHost {
   private lastPruneAtMs = 0;
   /** Cached detected agy version on Host */
   private agyDetectedVersion?: string;
-  /** Short-lived termination tombstones so offline proxy crashes still deliver codex.rpc.terminated on reconnect (Fixes P0-R2!) */
-  private readonly terminatedProxyTombstones = new Map<
-    string,
-    {
-      deviceId: string;
-      threadId: string;
-      workspaceId: string;
-      frame: CodexRpcTerminatedMessage | ClaudeProxyTerminatedMessage | AgyProxyTerminatedMessage;
-      recordedAtMs: number;
-    }
-  >();
+  private readonly terminalReplay = new TerminalReplayCache();
   private readonly egressGuard?: EgressGuard;
+  private readonly codexTurnTracker: CodexTurnTracker;
+  private readonly turnAccounting: HostTurnAccounting;
+  private readonly sessionLifecycle: HostSessionLifecycle;
+  private readonly workspaceBridge: HostWorkspaceBridge;
   private readonly hostSessionDir: string;
   private readonly workspaceRootDir: string;
   private idleReaperTimer?: NodeJS.Timeout;
@@ -530,28 +343,72 @@ export class RemoteWorkspaceHost {
       opts.dataDir ?? this.ephemeralAdminDir!,
       opts.adminPassword ?? process.env.T3_RW_ADMIN_PASSWORD,
     );
+    this.oauthRefreshManager = new OAuthRefreshManager({
+      ...(opts.oauthPreRefreshMarginMs !== undefined
+        ? { preRefreshMarginMs: opts.oauthPreRefreshMarginMs }
+        : {}),
+      ...(opts.oauthRefreshTimeoutMs !== undefined
+        ? { refreshTimeoutMs: opts.oauthRefreshTimeoutMs }
+        : {}),
+      onAuthRefreshed: (engine, accountId) => {
+        this.limitsProber.invalidate(engine, accountId);
+      },
+      onAudit: (outcome) => {
+        this.adminStore.safeRecordAudit(
+          "engine",
+          `account.token_${outcome.status}`,
+          outcome.status === "failed" ? "warn" : "info",
+          outcome.trigger === "manual" ? "admin" : "system",
+          "127.0.0.1",
+          `[${outcome.trigger}] ${outcome.engine}/${outcome.accountId}: ${outcome.detail}`,
+        );
+      },
+    });
     if (opts.egressProxyUrl || opts.requireExitIp) {
       this.egressGuard = new EgressGuard({
-        proxyUrl: opts.egressProxyUrl,
-        requireExitIp: opts.requireExitIp,
-        customVerifier: opts.egressVerifier,
+        ...optionalFields({
+          proxyUrl: opts.egressProxyUrl,
+          requireExitIp: opts.requireExitIp,
+          customVerifier: opts.egressVerifier,
+        }),
         onEgressViolation: (reason) => {
-          // P0-05 + P0-R2-02 + P1-09 + P0-01: Increment egressGeneration FIRST, kill logins, limits probes & live leases, then non-fatal audit!
+          // P0-05 + P0-R2-02 + P1-09 + P0-01: Increment egressGeneration FIRST, kill logins, limits probes, OAuth refreshes & live leases, then non-fatal audit!
           this.egressGeneration += 1;
           this.loginManager.stopAll(`Egress safety violation: ${reason}`);
           void this.limitsProber.stopAll().catch(() => {});
+          void this.oauthRefreshManager.stopAll().catch(() => {});
           const live = [...this.leasesById.values()];
           for (const lease of live) {
             void this.destroyLease(lease, `Egress safety violation: ${reason}`);
           }
-          this.adminStore.safeRecordAudit("egress", "egress.violation", "error", "system", "127.0.0.1", reason);
+          this.adminStore.safeRecordAudit(
+            "egress",
+            "egress.violation",
+            "error",
+            "system",
+            "127.0.0.1",
+            reason,
+          );
+        },
+        onEgressWarning: (reason) => {
+          this.adminStore.safeRecordAudit(
+            "egress",
+            "egress.probe_transient_error",
+            "warn",
+            "system",
+            "127.0.0.1",
+            reason,
+          );
         },
       });
     }
     this.hostSessionDir = path.join(os.tmpdir(), "t3-sessions", this.hostId);
     this.workspaceRootDir = path.resolve(opts.dataDir ?? this.ephemeralAdminDir!, "workspaces");
     this.loadWorkspacePurgeState();
-    this.loadCodexUsageBaselines();
+    this.codexCumulativeBaselineByNativeThread = new Map(
+      Object.entries(this.adminStore.getCodexBaselines()),
+    );
+    if (this.codexCumulativeBaselineByNativeThread.size) this.syncCodexMirror();
 
     this.httpServer = http.createServer((req, res) => {
       void this.handlePublicHttp(req, res).catch(() => {
@@ -583,7 +440,14 @@ export class RemoteWorkspaceHost {
         const globalIp = this.adminStore.checkGlobalIpAllowed(clientIp, directLoopback);
         if (!globalIp.allowed) {
           this.adminStore.observeIp(clientIp, { authFailure: true });
-          this.adminStore.safeRecordAudit("ip", "ws.ip_blocked", "warn", "anonymous", clientIp, globalIp.reason);
+          this.adminStore.safeRecordAudit(
+            "ip",
+            "ws.ip_blocked",
+            "warn",
+            "anonymous",
+            clientIp,
+            globalIp.reason,
+          );
           done(false, 403, "IP Blocked");
           return;
         }
@@ -606,8 +470,19 @@ export class RemoteWorkspaceHost {
           );
           if (!verdict.ok) {
             this.adminStore.observeIp(clientIp, { authFailure: true });
-            this.adminStore.safeRecordAudit("auth", "ws.upgrade_denied", "warn", bearer.deviceId || "api-key", clientIp, verdict.message);
-            done(false, verdict.httpStatus, verdict.httpStatus === 403 ? "Forbidden" : "Unauthorized");
+            this.adminStore.safeRecordAudit(
+              "auth",
+              "ws.upgrade_denied",
+              "warn",
+              bearer.deviceId || "api-key",
+              clientIp,
+              verdict.message,
+            );
+            done(
+              false,
+              verdict.httpStatus,
+              verdict.httpStatus === 403 ? "Forbidden" : "Unauthorized",
+            );
             return;
           }
         } else if (isProxied) {
@@ -622,6 +497,131 @@ export class RemoteWorkspaceHost {
     // Loopback-only HTTP server handling BOTH:
     //  1) POST /rpc from session MCP stdio bridges (authenticated by per-lease callbackSecret)
     //  2) POST /admin/{pair,revoke,devices,keys/*,password/set} from local host CLI (authenticated by admin.token 0600)
+    const hostSelf = this;
+    this.codexTurnTracker = new CodexTurnTracker({
+      adminStore: this.adminStore,
+      codexCumulativeBaselineByNativeThread: this.codexCumulativeBaselineByNativeThread,
+      syncCodexMirror: (keys) => this.syncCodexMirror(keys),
+      startLeaseTurn: (...args) => this.startLeaseTurn(...args),
+      flushLeaseTurn: (...args) => this.flushLeaseTurn(...args),
+      setLeaseItemText: (...args) => this.setLeaseItemText(...args),
+      appendLeaseResponse: (...args) => this.appendLeaseResponse(...args),
+    });
+    this.turnAccounting = new HostTurnAccounting({
+      adminStore: this.adminStore,
+      limitsProber: this.limitsProber,
+      syncCodexMirror: (keys) => this.syncCodexMirror(keys),
+      readCurrentCodexThreadBaseline: (lease, tid) =>
+        this.readCurrentCodexThreadBaseline(lease, tid),
+      initCodexTurnCumulativeBounds: (lease, turn) =>
+        this.initCodexTurnCumulativeBounds(lease, turn),
+    });
+    this.sessionLifecycle = new HostSessionLifecycle({
+      hostId: this.hostId,
+      adminStore: this.adminStore,
+      loginManager: this.loginManager,
+      opts: this.opts,
+      get callbackPort() {
+        return hostSelf.callbackPort;
+      },
+      get egressGuard() {
+        return hostSelf.egressGuard;
+      },
+      leasesByDevice: this.leasesByDevice,
+      leasesById: this.leasesById,
+      openingLocks: this.openingLocks,
+      closingLeasesByThread: this.closingLeasesByThread,
+      latestOpenTicket: this.latestOpenTicket,
+      get openTicketCounter() {
+        return hostSelf.openTicketCounter;
+      },
+      set openTicketCounter(v: number) {
+        hostSelf.openTicketCounter = v;
+      },
+      closingRunnersByKey: this.closingRunnersByKey,
+      get closingLeasesCount() {
+        return hostSelf.closingLeasesCount;
+      },
+      set closingLeasesCount(v: number) {
+        hostSelf.closingLeasesCount = v;
+      },
+      leakedClosingRunners: this.leakedClosingRunners,
+      get stopping() {
+        return hostSelf.stopping;
+      },
+      get egressGeneration() {
+        return hostSelf.egressGeneration;
+      },
+      getDeviceLeaseMap: (deviceId) => this.getDeviceLeaseMap(deviceId),
+      getBoundConnection: (lease) => this.getBoundConnection(lease),
+      send: (conn, msg) => this.send(conn, msg),
+      sendControlAck: (...args) => this.sendControlAck(...args),
+      resolveAuthorizedAccount: (...args) => this.resolveAuthorizedAccount(...args),
+      getClaudeAccountEmail: (id, dir) => this.limitsProber.getClaudeAccountEmail(id, dir),
+      ensureFreshAccountAuthBeforeLease: (...args) =>
+        this.ensureFreshAccountAuthBeforeLease(...args),
+      prepareWorkspaceRootForOpen: (input) => this.prepareWorkspaceRootForOpen(input),
+      tryReserveRunnerSlot: (...args) => this.tryReserveRunnerSlot(...args),
+      releaseRunnerSlot: (conn) => this.releaseRunnerSlot(conn),
+      validateOpenCommit: (...args) => this.validateOpenCommit(...args),
+      releaseWorkspaceDir: (dir) => this.releaseWorkspaceDir(dir),
+      recoverInterruptedStart: (lease) => this.codexTurnTracker.recoverInterruptedStart(lease),
+      retainProxyExit: (...args) => this.terminalReplay.retain(...args),
+      resolveHookBridgeScriptPath: () => this.resolveHookBridgeScriptPath(),
+      abortMediaOpsForScope: (...args) => this.abortMediaOpsForScope(...args),
+      flushLeaseTurn: (...args) => this.flushLeaseTurn(...args),
+      observeCodexNotification: (...args) => this.observeCodexNotification(...args),
+      observeClaudeStdoutLine: (...args) => this.observeClaudeStdoutLine(...args),
+      observeAgyStdoutLine: (...args) => this.observeAgyStdoutLine(...args),
+      observeRunnerEvent: (...args) => this.observeRunnerEvent(...args),
+    });
+    this.workspaceBridge = new HostWorkspaceBridge({
+      hostId: this.hostId,
+      adminStore: this.adminStore,
+      adminToken: this.adminToken,
+      opts: this.opts,
+      get egressGuard() {
+        return hostSelf.egressGuard;
+      },
+      connectionsByDevice: this.connectionsByDevice,
+      leasesById: this.leasesById,
+      activeMediaOps: this.activeMediaOps,
+      cancelledMediaOps: this.cancelledMediaOps,
+      mediaOpsInFlight: this.mediaOpsInFlight,
+      mediaOpsCompleted: this.mediaOpsCompleted,
+      mediaOpsCommitUnknown: this.mediaOpsCommitUnknown,
+      dispatchedSideEffectRpcs: this.dispatchedSideEffectRpcs,
+      get activeSyncUploads() {
+        return hostSelf.activeSyncUploads;
+      },
+      set activeSyncUploads(v: number) {
+        hostSelf.activeSyncUploads = v;
+      },
+      get activeSyncDownloads() {
+        return hostSelf.activeSyncDownloads;
+      },
+      set activeSyncDownloads(v: number) {
+        hostSelf.activeSyncDownloads = v;
+      },
+      getBoundConnection: (lease) => this.getBoundConnection(lease),
+      send: (conn, msg) => this.send(conn, msg),
+      readBoundedJson: (...args) => this.readBoundedJson(...args),
+      recordCancelledMediaOp: (k) => this.recordCancelledMediaOp(k),
+      getFreshMediaCommitUnknown: (...args) => this.getFreshMediaCommitUnknown(...args),
+      pruneSideEffectRpcCaches: (now) => this.pruneSideEffectRpcCaches(now),
+      getFreshSideEffectRpcOutcome: (...args) => this.getFreshSideEffectRpcOutcome(...args),
+      beginTurnRpc: (...args) => this.beginTurnRpc(...args),
+      endTurnRpc: (...args) => this.endTurnRpc(...args),
+      recordTurnRpcMetrics: (...args) => this.recordTurnRpcMetrics(...args),
+      recordTurnTool: (...args) => this.recordTurnTool(...args),
+      forceDisconnectKey: (keyId) => this.forceDisconnectKey(keyId),
+      revokeAndDisconnect: (deviceId) => this.revokeAndDisconnect(deviceId),
+      authenticateCredential: (...args) => this.authenticateCredential(...args),
+      getActiveWorkspaceRootDir: () => this.getActiveWorkspaceRootDir(),
+      listAuthorizedAccountsForKey: (keyId) => this.listAuthorizedAccountsForKey(keyId),
+      probeEngineAccountLimits: (...args) => this.probeEngineAccountLimits(...args),
+      streamUploadToTempFile: (...args) => this.streamUploadToTempFile(...args),
+    });
     this.internalCallbackServer = http.createServer((req, res) => {
       void this.handleInternalHttp(req, res);
     });
@@ -676,7 +676,11 @@ export class RemoteWorkspaceHost {
         generation?: unknown;
         pendingPurges?: unknown;
       };
-      if (typeof parsed.generation === "number" && Number.isInteger(parsed.generation) && parsed.generation >= 0) {
+      if (
+        typeof parsed.generation === "number" &&
+        Number.isInteger(parsed.generation) &&
+        parsed.generation >= 0
+      ) {
         this.workspaceGeneration = parsed.generation;
       }
       if (Array.isArray(parsed.pendingPurges)) {
@@ -695,87 +699,23 @@ export class RemoteWorkspaceHost {
     }
   }
 
-  private getCodexBaselinesFilePath(): string {
-    return path.resolve(this.opts.dataDir ?? this.ephemeralAdminDir!, "codex-usage-baselines.json");
-  }
-
-  private loadCodexUsageBaselines(): void {
-    const file = this.getCodexBaselinesFilePath();
-    if (!fs.existsSync(file)) return;
-    try {
-      const parsed = JSON.parse(fs.readFileSync(file, "utf8")) as Record<string, unknown>;
-      if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return;
-      for (const [k, v] of Object.entries(parsed)) {
-        if (this.codexCumulativeBaselineByNativeThread.size >= 4096) break;
-        if (!v || typeof v !== "object" || Array.isArray(v)) continue;
-        const o = v as Record<string, unknown>;
-        const input = typeof o.input === "number" && Number.isFinite(o.input) ? Math.max(0, Math.floor(o.input)) : 0;
-        const output = typeof o.output === "number" && Number.isFinite(o.output) ? Math.max(0, Math.floor(o.output)) : 0;
-        const cached = typeof o.cached === "number" && Number.isFinite(o.cached) ? Math.max(0, Math.floor(o.cached)) : 0;
-        const total = typeof o.total === "number" && Number.isFinite(o.total) ? Math.max(0, Math.floor(o.total)) : input + output;
-        this.codexCumulativeBaselineByNativeThread.set(k, { input, output, cached, total });
-      }
-    } catch {
-      // ignore corrupted baseline cache
-    }
-  }
-
-  private persistCodexUsageBaselines(force = false): void {
-    if (!force && !this.codexBaselinesDirty) return;
-    if (this.codexBaselinesFlushTimer) {
-      clearTimeout(this.codexBaselinesFlushTimer);
-      this.codexBaselinesFlushTimer = undefined;
-    }
-    const file = this.getCodexBaselinesFilePath();
-    const tmp = `${file}.tmp.${crypto.randomBytes(4).toString("hex")}`;
-    let renamed = false;
-    try {
-      fs.mkdirSync(path.dirname(file), { recursive: true, mode: 0o700 });
-      const obj: Record<string, { input: number; output: number; cached: number; total: number }> = {};
-      for (const [k, v] of this.codexCumulativeBaselineByNativeThread.entries()) {
-        obj[k] = v;
-      }
-      fs.writeFileSync(tmp, JSON.stringify(obj), { encoding: "utf8", mode: 0o600 });
-      fs.renameSync(tmp, file);
-      renamed = true;
-      // P1-07: Clear dirty flag ONLY after atomic rename succeeds!
-      this.codexBaselinesDirty = false;
-    } catch (err) {
-      this.codexBaselinesDirty = true;
-      if (!this.stopping && !this.codexBaselinesFlushTimer) {
-        this.codexBaselinesFlushTimer = setTimeout(() => {
-          this.codexBaselinesFlushTimer = undefined;
-          this.persistCodexUsageBaselines(false);
-        }, 1000);
-        this.codexBaselinesFlushTimer.unref?.();
-      } else if (this.stopping) {
-        console.warn(
-          `[host] failed to persist Codex usage baselines during shutdown: ${err instanceof Error ? err.message : String(err)}`,
-        );
-      }
-    } finally {
-      if (!renamed) {
-        try {
-          if (fs.existsSync(tmp)) fs.unlinkSync(tmp);
-        } catch {
-          // ignore
-        }
-      }
-    }
-  }
-
-  private scheduleCodexBaselinesFlush(immediate = false): void {
-    this.codexBaselinesDirty = true;
-    if (immediate) {
-      this.persistCodexUsageBaselines(true);
+  /** A compatibility export for older hosts. Recovery uses the selected quota ledger. */
+  private syncCodexMirror(keys: readonly string[] = []): void {
+    if (this.adminStore.hasUncommittedQuotaDeltas()) {
+      for (const key of keys) this.deferredCodexBaselineFallback.add(key);
       return;
     }
-    if (this.codexBaselinesFlushTimer) return;
-    this.codexBaselinesFlushTimer = setTimeout(() => {
-      this.codexBaselinesFlushTimer = undefined;
-      this.persistCodexUsageBaselines(false);
-    }, 250);
-    this.codexBaselinesFlushTimer.unref?.();
+    try {
+      this.adminStore.exportCodexBaselines();
+      this.deferredCodexBaselineFallback.clear();
+      this.codexBaselinesDirty = false;
+    } catch (error) {
+      this.codexBaselinesDirty = true;
+      console.warn(
+        "[host] Codex compatibility export failed",
+        (error as NodeJS.ErrnoException).code,
+      );
+    }
   }
 
   private persistWorkspacePurgeState(strict = false): boolean {
@@ -810,7 +750,10 @@ export class RemoteWorkspaceHost {
   private retainWorkspaceDir(dir: string | null | undefined): string | null {
     if (!dir) return null;
     const resolved = path.resolve(dir);
-    this.activeWorkspaceRefCount.set(resolved, (this.activeWorkspaceRefCount.get(resolved) ?? 0) + 1);
+    this.activeWorkspaceRefCount.set(
+      resolved,
+      (this.activeWorkspaceRefCount.get(resolved) ?? 0) + 1,
+    );
     return resolved;
   }
 
@@ -847,7 +790,7 @@ export class RemoteWorkspaceHost {
         deviceId: input.deviceId,
         workspaceKey: input.workspaceKey,
         threadId: input.threadId,
-        purpose: input.purpose,
+        ...optionalFields({ purpose: input.purpose }),
       });
       if (!layout.persistent) {
         return { workspaceRootDir, retainedWorkspaceDir: null, persistNativeHistory: false };
@@ -969,7 +912,11 @@ export class RemoteWorkspaceHost {
     const cutoffMs = Date.now() - maxAgeMs;
     const { dirs } = await this.listOwnedWorkspaceDirs();
     for (const dir of dirs) {
-      if ((this.activeWorkspaceRefCount.get(dir) ?? 0) > 0 || this.deletingWorkspacePromises.has(dir)) continue;
+      if (
+        (this.activeWorkspaceRefCount.get(dir) ?? 0) > 0 ||
+        this.deletingWorkspacePromises.has(dir)
+      )
+        continue;
       if (this.pendingWorkspacePurges.has(dir)) {
         await this.deleteWorkspaceDirManaged(dir);
         continue;
@@ -1021,7 +968,9 @@ export class RemoteWorkspaceHost {
       failed += 1;
     }
 
-    const { dirs, readErrors } = await this.listOwnedWorkspaceDirs({ maxGeneration: maxGenToPurge });
+    const { dirs, readErrors } = await this.listOwnedWorkspaceDirs({
+      maxGeneration: maxGenToPurge,
+    });
     failed += readErrors;
     for (const dir of dirs) {
       if ((this.activeWorkspaceRefCount.get(dir) ?? 0) > 0 || activeOwnedDirs.has(dir)) {
@@ -1042,7 +991,9 @@ export class RemoteWorkspaceHost {
     }
     // Prune empty old generation directories (strictly <= maxGenToPurge)
     if (fs.existsSync(this.workspaceRootDir)) {
-      const topEntries = await fs.promises.readdir(this.workspaceRootDir, { withFileTypes: true }).catch(() => []);
+      const topEntries = await fs.promises
+        .readdir(this.workspaceRootDir, { withFileTypes: true })
+        .catch(() => []);
       for (const ent of topEntries) {
         if (ent.isDirectory() && /^g(\d+)$/.test(ent.name)) {
           const genNum = Number.parseInt(ent.name.slice(1), 10);
@@ -1098,13 +1049,37 @@ export class RemoteWorkspaceHost {
     if (this.egressGuard) {
       await this.egressGuard.start();
     }
+    if (
+      process.platform !== "win32" &&
+      typeof process.getuid === "function" &&
+      process.getuid() === 0 &&
+      this.adminStore.getSwitches().enginesEnabled.claude !== false
+    ) {
+      console.warn(
+        "[t3-remote-host] WARNING: running as root (uid=0). Official Claude Code refuses --dangerously-skip-permissions / bypassPermissions under root; run the host service as a dedicated non-root user (e.g. User=t3remote).",
+      );
+    }
 
     // Best-effort probe of Host agy CLI version using minimal allowlisted env (M9)
-    if (this.opts.agyExecutable && fs.existsSync(this.opts.agyExecutable) && !/\.m?js$/i.test(this.opts.agyExecutable)) {
+    if (
+      this.opts.agyExecutable &&
+      fs.existsSync(this.opts.agyExecutable) &&
+      !/\.m?js$/i.test(this.opts.agyExecutable)
+    ) {
       try {
         const { execFileSync } = await import("node:child_process");
         const minimalVerEnv: NodeJS.ProcessEnv = { AGY_CLI_DISABLE_AUTO_UPDATE: "true" };
-        for (const k of ["PATH", "Path", "LANG", "LC_ALL", "TMPDIR", "TEMP", "TMP", "SystemRoot", "SYSTEMROOT"]) {
+        for (const k of [
+          "PATH",
+          "Path",
+          "LANG",
+          "LC_ALL",
+          "TMPDIR",
+          "TEMP",
+          "TMP",
+          "SystemRoot",
+          "SYSTEMROOT",
+        ]) {
           if (process.env[k] !== undefined) minimalVerEnv[k] = process.env[k];
         }
         const verOut = execFileSync(this.opts.agyExecutable, ["--version"], {
@@ -1161,49 +1136,55 @@ export class RemoteWorkspaceHost {
 
     const startupIdleTtl = this.opts.idleRunnerTtlMs ?? 30 * 60 * 1000;
     this.lastPruneAtMs = Date.now();
-    this.idleReaperTimer = setInterval(() => {
-      const now = Date.now();
-      const configuredIdleMin = this.adminStore.getGlobalQuota().idleSessionTimeoutMinutes;
-      // Respect short explicit test TTLs (< 60s), otherwise apply live admin-configured idle timeout!
-      const effectiveIdleTtl =
-        this.opts.idleRunnerTtlMs !== undefined && this.opts.idleRunnerTtlMs < 60_000
-          ? this.opts.idleRunnerTtlMs
-          : configuredIdleMin > 0
-            ? configuredIdleMin * 60_000
-            : startupIdleTtl;
-      for (const lease of [...this.leasesById.values()]) {
-        if (this.isLeaseBusy(lease)) continue;
-        if (now - lease.lastActivityMs > effectiveIdleTtl) {
-          void this.destroyLease(lease, "idle_timeout");
-        }
-      }
-      // P1-09: Terminate zombie WebSockets that stopped sending pings/frames past heartbeat window (120s).
-      const wsHeartbeatTimeoutMs = 120_000;
-      for (const conn of [...this.connectionsByDevice.values()]) {
-        if (now - conn.lastSeenMs > wsHeartbeatTimeoutMs) {
-          try {
-            conn.socket.terminate();
-          } catch {
-            // ignore
+    this.idleReaperTimer = setInterval(
+      () => {
+        const now = Date.now();
+        this.terminalReplay.prune(now);
+        const configuredIdleMin = this.adminStore.getGlobalQuota().idleSessionTimeoutMinutes;
+        // Respect short explicit test TTLs (< 60s), otherwise apply live admin-configured idle timeout!
+        const effectiveIdleTtl =
+          this.opts.idleRunnerTtlMs !== undefined && this.opts.idleRunnerTtlMs < 60_000
+            ? this.opts.idleRunnerTtlMs
+            : configuredIdleMin > 0
+              ? configuredIdleMin * 60_000
+              : startupIdleTtl;
+        for (const lease of [...this.leasesById.values()]) {
+          lease.claudeTracking?.expireWaiting(now);
+          if (this.isLeaseBusy(lease)) continue;
+          if (now - lease.lastActivityMs > effectiveIdleTtl) {
+            void this.destroyLease(lease, "idle_timeout");
           }
         }
-      }
-      // P1-R2-10: Periodically enforce policy on active connections (catches naturally expired API keys!)
-      void this.enforcePolicyOnActiveConnections().catch(() => {});
-      // P0-R4-01: Periodically retry flushing any pending ledger deltas so host self-heals once disk recovers!
-      this.adminStore.flushPendingLedgerDeltas();
-      // P1-R2-06: Run retention file & workspace cache pruning periodically (every 6h) on long-lived hosts!
-      if (now - this.lastPruneAtMs >= 6 * 60 * 60 * 1000) {
-        this.lastPruneAtMs = now;
-        try {
-          this.adminStore.pruneExpiredFiles();
-        } catch {
-          // non-fatal
+        // P1-09: Terminate zombie WebSockets that stopped sending pings/frames past heartbeat window (120s).
+        const wsHeartbeatTimeoutMs = 120_000;
+        for (const conn of [...this.connectionsByDevice.values()]) {
+          if (now - conn.lastSeenMs > wsHeartbeatTimeoutMs) {
+            try {
+              conn.socket.terminate();
+            } catch {
+              // ignore
+            }
+          }
         }
-        const retainDays = Math.max(7, this.adminStore.getSwitches().retentionDays || 30);
-        void this.sweepStaleWorkspaces(retainDays * 86_400_000).catch(() => {});
-      }
-    }, Math.min(60_000, Math.max(200, Math.floor(startupIdleTtl / 4))));
+        // P1-R2-10: Periodically enforce policy on active connections (catches naturally expired API keys!)
+        void this.enforcePolicyOnActiveConnections().catch(() => {});
+        this.adminStore.flushPendingLedgerDeltas();
+        if (this.deferredCodexBaselineFallback.size || this.codexBaselinesDirty)
+          this.syncCodexMirror();
+        // P1-R2-06: Run retention file & workspace cache pruning periodically (every 6h) on long-lived hosts!
+        if (now - this.lastPruneAtMs >= 6 * 60 * 60 * 1000) {
+          this.lastPruneAtMs = now;
+          try {
+            this.adminStore.pruneExpiredFiles();
+          } catch {
+            // non-fatal
+          }
+          const retainDays = Math.max(7, this.adminStore.getSwitches().retentionDays || 30);
+          void this.sweepStaleWorkspaces(retainDays * 86_400_000).catch(() => {});
+        }
+      },
+      Math.min(60_000, Math.max(200, Math.floor(startupIdleTtl / 4))),
+    );
     this.idleReaperTimer.unref?.();
   }
 
@@ -1215,9 +1196,10 @@ export class RemoteWorkspaceHost {
     // P1-10: Immediately block new connections and invalidate all in-flight open tickets before draining!
     this.stopping = true;
     this.latestOpenTicket.clear();
+    this.terminalReplay.clear();
     if (this.idleReaperTimer) {
       clearInterval(this.idleReaperTimer);
-      this.idleReaperTimer = undefined;
+      delete this.idleReaperTimer;
     }
 
     if (this.opts.dataDir) {
@@ -1246,7 +1228,18 @@ export class RemoteWorkspaceHost {
         leaked.onRealExit();
       }
     }
-    this.persistCodexUsageBaselines(true);
+    // Drain settled turns before refreshing the legacy projection.
+    const lackedJournal = this.adminStore.hasUnpersistedPendingDeltas();
+    this.adminStore.flushPendingLedgerDeltas();
+    // If storage recovered through the write-ahead phase, finish the quota phase before saving baselines.
+    if (
+      lackedJournal &&
+      !this.adminStore.hasUnpersistedPendingDeltas() &&
+      this.adminStore.hasUncommittedQuotaDeltas()
+    ) {
+      this.adminStore.flushPendingLedgerDeltas();
+    }
+    this.syncCodexMirror();
 
     for (const conn of this.connectionsByDevice.values()) {
       this.rejectAllPendingRpcs(conn, "Host shutting down");
@@ -1264,6 +1257,7 @@ export class RemoteWorkspaceHost {
     this.incomingSockets.clear();
 
     this.loginManager.stopAll();
+    await this.oauthRefreshManager.dispose().catch(() => {});
     await this.limitsProber.dispose().catch(() => {});
     await new Promise<void>((resolve) => this.wss.close(() => resolve()));
     await new Promise<void>((resolve) => this.httpServer.close(() => resolve()));
@@ -1274,7 +1268,9 @@ export class RemoteWorkspaceHost {
     if (!anyLeakedStillAlive) {
       await fs.promises.rm(this.hostSessionDir, { recursive: true, force: true }).catch(() => {});
       if (this.ephemeralAdminDir) {
-        await fs.promises.rm(this.ephemeralAdminDir, { recursive: true, force: true }).catch(() => {});
+        await fs.promises
+          .rm(this.ephemeralAdminDir, { recursive: true, force: true })
+          .catch(() => {});
       }
     }
   }
@@ -1299,7 +1295,9 @@ export class RemoteWorkspaceHost {
       const check = this.adminStore.verifyApiKey(token, clientIp, isDirectLoopback);
       if (!check.ok) {
         const isRevokedOrBlocked =
-          check.code === "KEY_REVOKED" || check.code === "KEY_DISABLED" || check.code === "IP_BLOCKED";
+          check.code === "KEY_REVOKED" ||
+          check.code === "KEY_DISABLED" ||
+          check.code === "IP_BLOCKED";
         return {
           ok: false,
           httpStatus: isRevokedOrBlocked ? 403 : 401,
@@ -1383,7 +1381,10 @@ export class RemoteWorkspaceHost {
       const directLoopback = isDirectLoopbackRequest(req);
       if (!directLoopback) {
         const clientIp = resolveHttpClientIp(req);
-        const bearer = extractBearerAccessKey(req.headers.authorization, req.headers["x-t3rw-client-id"]);
+        const bearer = extractBearerAccessKey(
+          req.headers.authorization,
+          req.headers["x-t3rw-client-id"],
+        );
         const auth = bearer
           ? this.authenticateCredential(bearer.token, bearer.deviceId, clientIp, false)
           : null;
@@ -1653,8 +1654,9 @@ export class RemoteWorkspaceHost {
         continue;
       }
       const st = this.loginManager.inspectSingleAccountAuth(acct.engine, authDir, acct.accountId);
-      const email = readLocalAccountEmail(acct.engine, authDir);
-      const effectiveDefault = keyRec?.defaultAccounts?.[acct.engine]?.trim().toLowerCase() || "default";
+      const email = this.limitsProber.getAccountEmail(acct.engine, acct.accountId, authDir);
+      const effectiveDefault =
+        keyRec?.defaultAccounts?.[acct.engine]?.trim().toLowerCase() || "default";
       out.push({
         engine: acct.engine,
         accountId: acct.accountId,
@@ -1678,24 +1680,216 @@ export class RemoteWorkspaceHost {
         authDir = "";
       }
       const st = this.loginManager.inspectSingleAccountAuth(acct.engine, authDir, acct.accountId);
-      const email = readLocalAccountEmail(acct.engine, authDir);
-      const cachedLimits = this.limitsProber.getCached(acct.engine, acct.accountId, authDir);
+      const cachedLimits =
+        acct.engine === "claude" && st.authMode === "setup-token"
+          ? {
+              engine: "claude" as const,
+              accountId: acct.accountId,
+              checkedAt: st.updatedAt ?? new Date().toISOString(),
+              windows: [],
+              unavailableReason: "unsupported" as const,
+              unavailableMessage:
+                "1-year setup-token (inference-only scope) does not expose 5h/7d usage windows; switch to standard OAuth if quota probing is needed.",
+            }
+          : this.limitsProber.getCached(acct.engine, acct.accountId, authDir);
+      const email = this.limitsProber.getAccountEmail(
+        acct.engine,
+        acct.accountId,
+        authDir,
+        cachedLimits?.email,
+      );
+      const refreshStatus = this.oauthRefreshManager.getLastRefreshStatus(
+        acct.engine,
+        acct.accountId,
+      );
       return {
         ...acct,
         authDir,
+        authMode: st.authMode,
         authenticated: st.authenticated,
+        hasRefreshToken: st.hasRefreshToken,
+        expiresAt: st.expiresAt,
+        lastRefreshedAt: st.lastRefreshedAt,
+        ...(st.tokenPreview ? { tokenPreview: st.tokenPreview } : {}),
         detail: st.detail,
         updatedAt: st.updatedAt,
-        ...(cachedLimits?.email || email ? { email: cachedLimits?.email ?? email } : {}),
+        ...optionalFields({ email }),
         limits: cachedLimits,
+        refreshStatus,
       };
     });
+  }
+
+  private async ensureFreshAccountAuthBeforeLease(
+    engine: AgentEngineKind,
+    accountId: string,
+    authDir: string | undefined,
+  ): Promise<{ ok: true } | { ok: false; code: string; message: string }> {
+    if (this.stopping) return { ok: true };
+    // P0-R2-03 + P0-R3-03: Enforce strict egress verification on EVERY lease launch independent of autoRefreshOAuthTokens, cooldown, or deprecated claudeProxyUrl!
+    const allowDirect = Boolean(this.opts.allowDirectEgress) && !this.egressGuard;
+    const failCode = engine === "claude" ? "CLAUDE_PROXY_UNVERIFIED" : "EGRESS_UNVERIFIED";
+    if (!allowDirect) {
+      if (!this.egressGuard || !this.egressGuard.isStrict) {
+        return {
+          ok: false,
+          code: failCode,
+          message: "Egress proxy is not strictly configured/verified; refusing lease launch",
+        };
+      }
+      if (!this.egressGuard.getStatus().verified) {
+        return {
+          ok: false,
+          code: failCode,
+          message: "Egress verification is currently unverified; refusing lease launch",
+        };
+      }
+    }
+    if (!authDir) return { ok: true };
+    if (this.adminStore.getSwitches().autoRefreshOAuthTokens === false) return { ok: true };
+    try {
+      const outcome = await this.oauthRefreshManager.ensureFreshBeforeLease({
+        engine,
+        accountId,
+        authDir,
+        executable: this.getEngineExecutable(engine),
+        egressGuard: this.egressGuard,
+        allowDirectEgress: Boolean(this.opts.allowDirectEgress),
+      });
+      // P0-05: Egress refusal MUST fail closed and block lease spawn!
+      if (outcome.egressBlocked) {
+        return { ok: false, code: "EGRESS_UNVERIFIED", message: outcome.detail };
+      }
+      return { ok: true };
+    } catch {
+      // Non-fatal: let session spawn proceed so transient refresh hiccups never block still-valid sessions
+      return { ok: true };
+    }
+  }
+
+  private async setClaudeSetupToken(
+    accountId: string,
+    token: string,
+    actorIp: string,
+  ): Promise<{ accountId: string; tokenPreview: string; expiresAt: string; updatedAt: string }> {
+    const clean = accountId.trim().toLowerCase() || "default";
+    const profile = this.adminStore.getAccount("claude", clean);
+    if (!profile) {
+      throw new Error(`Claude account "${clean}" does not exist; create the account profile first`);
+    }
+    if (this.loginManager.hasActiveJob("claude", clean) || isAccountLoginActive("claude", clean)) {
+      throw new Error(
+        `Claude account "${clean}" has an active login job; cancel it before saving setup-token`,
+      );
+    }
+    const authDir = this.computeAccountAuthDir("claude", clean);
+    if (!authDir) {
+      throw new Error("Claude auth base directory is not configured on host");
+    }
+    const rec = await writeClaudeSetupToken({
+      authDir,
+      accountId: clean,
+      token,
+      source: "manual",
+      clearStandardOAuth: true,
+    });
+    if (!rec) {
+      throw new Error(`Failed to persist Claude setup-token for account "${clean}"`);
+    }
+    this.limitsProber.invalidate("claude", clean);
+    const preview = maskSecretToken(rec.token);
+    this.adminStore.safeRecordAudit(
+      "engine",
+      "account.claude_setup_token_saved",
+      "info",
+      "admin",
+      actorIp,
+      `Saved 1-year Claude setup-token (${preview}) for account "${clean}"`,
+    );
+    return {
+      accountId: clean,
+      tokenPreview: preview,
+      expiresAt: rec.expiresAtHint,
+      updatedAt: rec.updatedAt,
+    };
+  }
+
+  private async clearClaudeSetupTokenAccount(
+    accountId: string,
+    actorIp: string,
+  ): Promise<{ accountId: string; removed: boolean }> {
+    const clean = accountId.trim().toLowerCase() || "default";
+    const profile = this.adminStore.getAccount("claude", clean);
+    if (!profile) {
+      throw new Error(`Claude account "${clean}" does not exist`);
+    }
+    if (this.loginManager.hasActiveJob("claude", clean) || isAccountLoginActive("claude", clean)) {
+      throw new Error(`Claude account "${clean}" has an active login job; cancel it first`);
+    }
+    const authDir = this.computeAccountAuthDir("claude", clean);
+    const removed = await clearClaudeSetupToken(authDir, clean);
+    if (removed) {
+      this.limitsProber.invalidate("claude", clean);
+      this.adminStore.safeRecordAudit(
+        "engine",
+        "account.claude_setup_token_cleared",
+        "info",
+        "admin",
+        actorIp,
+        `Cleared Claude setup-token for account "${clean}"`,
+      );
+    }
+    return { accountId: clean, removed };
+  }
+
+  private startRefreshEngineAccountToken(
+    engine: AgentEngineKind,
+    accountId: string,
+    actorIp: string,
+  ): { promise: Promise<TokenRefreshOutcome> } {
+    const clean = accountId.trim().toLowerCase() || "default";
+    const profile = this.adminStore.getAccount(engine, clean);
+    if (!profile) {
+      throw new Error(`Account "${clean}" not found for ${engine}`);
+    }
+    const authDir = this.computeAccountAuthDir(engine, clean) ?? "";
+    const promise = this.oauthRefreshManager
+      .refreshAccount({
+        engine,
+        accountId: clean,
+        authDir,
+        executable: this.getEngineExecutable(engine),
+        egressGuard: this.egressGuard,
+        allowDirectEgress: Boolean(this.opts.allowDirectEgress),
+        trigger: "manual",
+        force: true,
+      })
+      .then((outcome) => {
+        this.adminStore.safeRecordAudit(
+          "engine",
+          "account.manual_token_refresh",
+          outcome.status === "failed" ? "warn" : "info",
+          "admin",
+          actorIp,
+          `Manual token refresh ${engine}/${clean} -> ${outcome.status}: ${outcome.detail}`,
+        );
+        return outcome;
+      });
+    return { promise };
+  }
+
+  private async refreshEngineAccountToken(
+    engine: AgentEngineKind,
+    accountId: string,
+    actorIp: string,
+  ): Promise<TokenRefreshOutcome> {
+    return this.startRefreshEngineAccountToken(engine, accountId, actorIp).promise;
   }
 
   private async probeEngineAccountLimits(
     engine: AgentEngineKind,
     accountId: string,
-    forceRefresh = false,
+    refresh: ProviderLimitsRefresh | { forceRefresh: boolean },
   ): Promise<RemoteProviderLimitsSnapshot> {
     const clean = accountId.trim().toLowerCase() || "default";
     const profile = this.adminStore.getAccount(engine, clean);
@@ -1710,22 +1904,24 @@ export class RemoteWorkspaceHost {
       executable: this.getEngineExecutable(engine),
       egressGuard: this.egressGuard,
       allowDirectEgress: Boolean(this.opts.allowDirectEgress),
-      forceRefresh,
+      ...refresh,
     });
   }
 
-  private importCodexAuthJson(
+  private async importCodexAuthJson(
     accountId: string,
     rawJson: string,
     actorIp: string,
-  ): { accountId: string; email?: string; updatedAt: string } {
+  ): Promise<{ accountId: string; email?: string; updatedAt: string }> {
     const clean = accountId.trim().toLowerCase() || "default";
     const profile = this.adminStore.getAccount("codex", clean);
     if (!profile) {
       throw new Error(`Codex account "${clean}" does not exist; create the account profile first`);
     }
     if (this.loginManager.hasActiveJob("codex", clean) || isAccountLoginActive("codex", clean)) {
-      throw new Error(`Codex account "${clean}" has an active login job; cancel it before importing auth.json`);
+      throw new Error(
+        `Codex account "${clean}" has an active login job; cancel it before importing auth.json`,
+      );
     }
     let parsed: unknown;
     try {
@@ -1743,11 +1939,12 @@ export class RemoteWorkspaceHost {
         : null;
     const hasNonEmptyToken = Boolean(
       tokensObj &&
-        [tokensObj.access_token, tokensObj.refresh_token, tokensObj.id_token].some(
-          (v) => typeof v === "string" && v.trim().length > 0,
-        ),
+      [tokensObj.access_token, tokensObj.refresh_token, tokensObj.id_token].some(
+        (v) => typeof v === "string" && v.trim().length > 0,
+      ),
     );
-    const hasApiKey = typeof obj.OPENAI_API_KEY === "string" && obj.OPENAI_API_KEY.trim().length > 0;
+    const hasApiKey =
+      typeof obj.OPENAI_API_KEY === "string" && obj.OPENAI_API_KEY.trim().length > 0;
     if (!hasNonEmptyToken && !hasApiKey) {
       throw new Error(
         "auth.json must contain a non-empty Codex token (access_token/refresh_token/id_token) or 'OPENAI_API_KEY'",
@@ -1761,25 +1958,32 @@ export class RemoteWorkspaceHost {
     if (!authDir) {
       throw new Error("Codex auth base directory is not configured on host");
     }
-    fs.mkdirSync(authDir, { recursive: true, mode: 0o700 });
-    const dst = path.join(authDir, "auth.json");
-    const tmp = `${dst}.tmp.${crypto.randomBytes(6).toString("hex")}`;
-    let renamed = false;
-    try {
-      fs.writeFileSync(tmp, serialized, { encoding: "utf8", mode: 0o600, flag: "wx" });
-      fs.renameSync(tmp, dst);
-      renamed = true;
-    } finally {
-      if (!renamed) {
-        try {
-          if (fs.existsSync(tmp)) fs.unlinkSync(tmp);
-        } catch {
-          // ignore cleanup failure
+    await withAccountAuthLock("codex", clean, () => {
+      if (this.loginManager.hasActiveJob("codex", clean) || isAccountLoginActive("codex", clean)) {
+        throw new Error(
+          `Codex account "${clean}" has an active login job; cancel it before importing auth.json`,
+        );
+      }
+      fs.mkdirSync(authDir, { recursive: true, mode: 0o700 });
+      const dst = path.join(authDir, "auth.json");
+      const tmp = `${dst}.tmp.${crypto.randomBytes(6).toString("hex")}`;
+      let renamed = false;
+      try {
+        fs.writeFileSync(tmp, serialized, { encoding: "utf8", mode: 0o600, flag: "wx" });
+        fs.renameSync(tmp, dst);
+        renamed = true;
+      } finally {
+        if (!renamed) {
+          try {
+            if (fs.existsSync(tmp)) fs.unlinkSync(tmp);
+          } catch {
+            // ignore cleanup failure
+          }
         }
       }
-    }
-    // Invalidate all older running Codex session snapshots so stale OAuth refreshes can NEVER overwrite imported auth.json
-    bumpAccountAuthEpoch("codex", clean);
+      // Invalidate all older running Codex session snapshots so stale OAuth refreshes can NEVER overwrite imported auth.json
+      bumpAccountAuthEpoch("codex", clean);
+    });
     this.limitsProber.invalidate("codex", clean);
     const email = readLocalAccountEmail("codex", authDir);
     const updatedAt = new Date().toISOString();
@@ -1812,469 +2016,6 @@ export class RemoteWorkspaceHost {
       }
       await fs.promises.rm(authDir, { recursive: true, force: true });
     }
-  }
-
-  private async handleClientSyncHttpInner(
-    req: http.IncomingMessage,
-    res: http.ServerResponse,
-    pathname: string,
-    parsedUrl: URL,
-  ): Promise<void> {
-    const sendSyncJson = (status: number, payload: unknown) => {
-      res.writeHead(status, {
-        "content-type": "application/json; charset=utf-8",
-        "cache-control": "no-store",
-        "x-content-type-options": "nosniff",
-      });
-      res.end(JSON.stringify(payload));
-    };
-
-    const clientIp = resolveHttpClientIp(req);
-    const directLoopback = isDirectLoopbackRequest(req);
-    const bearer = extractBearerAccessKey(req.headers.authorization, req.headers["x-t3rw-client-id"]);
-    if (!bearer) {
-      this.adminStore.observeIp(clientIp, { authFailure: true });
-      sendSyncJson(401, { ok: false, error: "Missing or invalid Bearer API Key" });
-      return;
-    }
-    const auth = this.authenticateCredential(bearer.token, bearer.deviceId, clientIp, directLoopback);
-    if (!auth.ok) {
-      this.adminStore.observeIp(clientIp, { authFailure: true });
-      sendSyncJson(auth.httpStatus, { ok: false, error: auth.message });
-      return;
-    }
-
-    const method = req.method ?? "GET";
-    const bucketKey = auth.syncBucketKey;
-
-    if (pathname === "/api/sync/quota" && method === "GET") {
-      let activeKeySessions = 0;
-      for (const l of this.leasesById.values()) {
-        if (!l.destroyed && (auth.keyId ? l.keyId === auth.keyId : l.deviceId === auth.ownerId)) {
-          activeKeySessions += 1;
-        }
-      }
-      sendSyncJson(200, {
-        ok: true,
-        hostId: this.hostId,
-        hostName: this.opts.hostName ?? os.hostname(),
-        quota: this.adminStore.getKeyQuotaTelemetry(auth.keyId, activeKeySessions),
-      });
-      return;
-    }
-
-    if (pathname === "/api/sync/accounts" && method === "GET") {
-      sendSyncJson(200, {
-        ok: true,
-        hostId: this.hostId,
-        hostName: this.opts.hostName ?? os.hostname(),
-        accounts: this.listAuthorizedAccountsForKey(auth.keyId),
-      });
-      return;
-    }
-
-    if (pathname === "/api/sync/shared-catalog" && method === "GET") {
-      const engParam = parsedUrl.searchParams.get("engine")?.trim().toLowerCase() ?? "";
-      const filterEngine =
-        engParam === "codex" || engParam === "claude" || engParam === "agy"
-          ? (engParam as AgentEngineKind)
-          : null;
-      const keyRec = auth.keyId ? this.adminStore.getApiKeyById(auth.keyId) : undefined;
-      const allowSkills = keyRec ? keyRec.allowSharedSkills !== false : true;
-      const allowMcps = keyRec ? keyRec.allowSharedMcps !== false : true;
-      const skills = allowSkills
-        ? this.adminStore
-            .listSharedSkills()
-            .filter((s) => s.enabled && (!filterEngine || s.engines.includes(filterEngine)))
-            .map((s) => ({
-              id: s.id,
-              slug: s.slug,
-              name: s.name,
-              description: s.description,
-              engines: s.engines,
-              updatedAt: s.updatedAt,
-            }))
-        : [];
-      const mcps = allowMcps
-        ? this.adminStore
-            .listSharedMcpsPublic()
-            .filter((m) => m.enabled && (!filterEngine || m.engines.includes(filterEngine)))
-            .map((m) => ({
-              id: m.id,
-              slug: m.slug,
-              name: m.name,
-              url: m.url,
-              engines: m.engines,
-              updatedAt: m.updatedAt,
-            }))
-        : [];
-      sendSyncJson(200, {
-        ok: true,
-        hostId: this.hostId,
-        hostName: this.opts.hostName ?? os.hostname(),
-        allowLocalMcpBridge: this.adminStore.isLocalMcpBridgeAllowed(auth.keyId),
-        skills,
-        mcps,
-      });
-      return;
-    }
-
-    if (pathname === "/api/sync/provider-limits" && method === "GET") {
-      const engParam = parsedUrl.searchParams.get("engine")?.trim().toLowerCase() ?? "";
-      let acctParam = parsedUrl.searchParams.get("accountId")?.trim().toLowerCase() ?? "";
-      const resolveDefault = parsedUrl.searchParams.get("resolveDefault") === "1";
-      const forceRefresh = parsedUrl.searchParams.get("refresh") === "1";
-
-      if (engParam && engParam !== "codex" && engParam !== "claude" && engParam !== "agy") {
-        sendSyncJson(400, { ok: false, error: 'engine must be "codex", "claude", or "agy"' });
-        return;
-      }
-      if (engParam && !acctParam && resolveDefault) {
-        const keyRec = auth.keyId ? this.adminStore.getApiKeyById(auth.keyId) : undefined;
-        acctParam = keyRec?.defaultAccounts?.[engParam as AgentEngineKind]?.trim().toLowerCase() || "default";
-      }
-      const authorized = this.listAuthorizedAccountsForKey(auth.keyId);
-      const targets = authorized.filter((a) => {
-        if (engParam && a.engine !== engParam) return false;
-        if (acctParam && a.accountId !== acctParam) return false;
-        return true;
-      });
-      if (engParam && acctParam && targets.length === 0) {
-        sendSyncJson(403, {
-          ok: false,
-          error: `Account "${acctParam}" for engine "${engParam}" is not available or not authorized for this API Key`,
-        });
-        return;
-      }
-      const limits = await Promise.all(
-        targets.map((t) => this.probeEngineAccountLimits(t.engine, t.accountId, forceRefresh)),
-      );
-      sendSyncJson(200, {
-        ok: true,
-        hostId: this.hostId,
-        hostName: this.opts.hostName ?? os.hostname(),
-        limits,
-        ...(limits.length === 1 ? { snapshot: limits[0] } : {}),
-      });
-      return;
-    }
-
-    if (pathname === "/api/sync/claude-history" && method === "POST") {
-      const chunks: Buffer[] = [];
-      let total = 0;
-      const MAX_HISTORY_REQ_BYTES = 64 * 1024;
-      for await (const chunk of req) {
-        const b = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk as Uint8Array);
-        total += b.length;
-        if (total > MAX_HISTORY_REQ_BYTES) {
-          sendSyncJson(413, { ok: false, error: "Request body too large" });
-          return;
-        }
-        chunks.push(b);
-      }
-      let body: Record<string, unknown>;
-      try {
-        const parsed = JSON.parse(Buffer.concat(chunks).toString("utf8")) as unknown;
-        if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
-          throw new Error("Expected JSON object");
-        }
-        body = parsed as Record<string, unknown>;
-      } catch {
-        sendSyncJson(400, { ok: false, error: "Invalid JSON request body" });
-        return;
-      }
-
-      const opMethod = typeof body.method === "string" ? body.method : "";
-      const sessionId = typeof body.sessionId === "string" ? body.sessionId.trim() : "";
-      const rawAccountId = typeof body.accountId === "string" ? body.accountId.trim().toLowerCase() : "";
-      const optionsObj =
-        body.options && typeof body.options === "object" && !Array.isArray(body.options)
-          ? (body.options as Record<string, unknown>)
-          : {};
-      if (
-        (opMethod !== "getSessionMessages" &&
-          opMethod !== "getSubagentMessages" &&
-          opMethod !== "forkSession") ||
-        !sessionId
-      ) {
-        sendSyncJson(400, { ok: false, error: "Invalid method or missing sessionId" });
-        return;
-      }
-
-      const keyRec = auth.keyId ? this.adminStore.getApiKeyById(auth.keyId) : undefined;
-      if (keyRec && Array.isArray(keyRec.allowedEngines) && !keyRec.allowedEngines.includes("claude")) {
-        sendSyncJson(403, { ok: false, error: 'Engine "claude" is not authorized for this API Key' });
-        return;
-      }
-      const targetAccountId =
-        rawAccountId || keyRec?.defaultAccounts?.claude?.trim().toLowerCase() || "default";
-      const authorized = this.listAuthorizedAccountsForKey(auth.keyId).some(
-        (a) => a.engine === "claude" && a.accountId === targetAccountId,
-      );
-      if (!authorized) {
-        sendSyncJson(403, {
-          ok: false,
-          error: `Account "${targetAccountId}" for engine "claude" is not authorized for this API Key`,
-        });
-        return;
-      }
-
-      const scope = {
-        workspaceRootDir: this.getActiveWorkspaceRootDir(),
-        accountId: targetAccountId,
-        deviceId: auth.ownerId,
-        workspaceKey:
-          typeof optionsObj.dir === "string" && optionsObj.dir.trim() ? optionsObj.dir.trim() : undefined,
-      };
-      try {
-        if (opMethod === "getSessionMessages") {
-          const messages = getRemoteClaudeSessionMessages(scope, sessionId, {
-            includeSystemMessages: optionsObj.includeSystemMessages === true,
-            ...(typeof optionsObj.limit === "number" ? { limit: optionsObj.limit } : {}),
-          });
-          sendSyncJson(200, { ok: true, result: messages });
-          return;
-        }
-        if (opMethod === "getSubagentMessages") {
-          const agentId = typeof optionsObj.agentId === "string" ? optionsObj.agentId.trim() : "";
-          if (!agentId) {
-            sendSyncJson(400, { ok: false, error: "agentId is required for getSubagentMessages" });
-            return;
-          }
-          const messages = getRemoteClaudeSubagentMessages(scope, sessionId, agentId, {
-            ...(typeof optionsObj.limit === "number" ? { limit: optionsObj.limit } : {}),
-          });
-          sendSyncJson(200, { ok: true, result: messages });
-          return;
-        }
-        if (this.adminStore.getSwitches().persistNativeSessionHistory === false) {
-          sendSyncJson(403, {
-            ok: false,
-            error: "Native session history persistence is disabled in Host Admin Settings",
-          });
-          return;
-        }
-        const forked = forkRemoteClaudeSession(scope, sessionId, {
-          ...(typeof optionsObj.upToMessageId === "string" && optionsObj.upToMessageId.trim()
-            ? { upToMessageId: optionsObj.upToMessageId.trim() }
-            : {}),
-          ...(typeof optionsObj.title === "string" && optionsObj.title.trim()
-            ? { title: optionsObj.title.trim() }
-            : {}),
-        });
-        sendSyncJson(200, { ok: true, result: forked });
-        return;
-      } catch (err) {
-        sendSyncJson(404, {
-          ok: false,
-          error: err instanceof Error ? err.message : String(err),
-        });
-        return;
-      }
-    }
-
-    if (pathname === "/api/sync/snapshots" && method === "GET") {
-      const enabled = this.adminStore.getSwitches().enableCloudSync;
-      // P1-13: When Cloud Sync is disabled, return enabled:false + empty list so clients see disabled status cleanly without exposing stored backups
-      sendSyncJson(200, {
-        ok: true,
-        enabled,
-        keyId: bucketKey,
-        keyName: auth.keyName,
-        snapshots: enabled ? this.adminStore.listSyncSnapshots(bucketKey) : [],
-      });
-      return;
-    }
-
-    // P1-13: Uniformly enforce enableCloudSync on POST, GET /:id, and DELETE /:id!
-    if (!this.adminStore.getSwitches().enableCloudSync) {
-      sendSyncJson(403, {
-        ok: false,
-        code: "CLOUD_SYNC_DISABLED",
-        error: "Remote cloud backup is disabled in Host Admin Settings",
-      });
-      return;
-    }
-
-    if (pathname === "/api/sync/snapshots" && method === "POST") {
-      if (this.activeSyncUploads >= 2) {
-        sendSyncJson(429, {
-          ok: false,
-          error: "Too many concurrent cloud backup uploads in progress; please retry shortly",
-        });
-        return;
-      }
-      this.activeSyncUploads += 1;
-      let tmpPath: string | null = null;
-      try {
-        const uploaded = await this.streamUploadToTempFile(req, 64 * 1024 * 1024);
-        tmpPath = uploaded.tmpPath;
-
-        const expectedSha =
-          typeof req.headers["x-t3rw-sha256"] === "string"
-            ? req.headers["x-t3rw-sha256"].trim().toLowerCase()
-            : "";
-        if (expectedSha && uploaded.sha256 !== expectedSha) {
-          sendSyncJson(400, { ok: false, error: "Uploaded snapshot SHA-256 checksum mismatch" });
-          return;
-        }
-
-        // P1-R2-08: Verify gzip stream in constant ~64 KiB memory (never Buffer-read 64 MiB into RAM!)
-        await this.adminStore.verifyGzipFileStreamed(tmpPath);
-
-        // P1-R2-07: Perform FINAL synchronous auth & enableCloudSync check with ZERO await gap before synchronous file commit!
-        const postAuth = this.authenticateCredential(
-          bearer.token,
-          bearer.deviceId,
-          clientIp,
-          directLoopback,
-        );
-        if (!postAuth.ok) {
-          sendSyncJson(postAuth.httpStatus, { ok: false, error: postAuth.message });
-          return;
-        }
-        if (!this.adminStore.getSwitches().enableCloudSync) {
-          sendSyncJson(403, {
-            ok: false,
-            code: "CLOUD_SYNC_DISABLED",
-            error: "Remote cloud backup was disabled during upload",
-          });
-          return;
-        }
-
-        const decodeHdr = (v: string | string[] | undefined, fallback = ""): string => {
-          const raw = Array.isArray(v) ? v[0] : v;
-          if (!raw) return fallback;
-          try {
-            return decodeURIComponent(raw).slice(0, 200);
-          } catch {
-            return raw.slice(0, 200);
-          }
-        };
-        const deviceName = decodeHdr(req.headers["x-t3rw-device-name"], postAuth.clientId);
-        const note = decodeHdr(req.headers["x-t3rw-note"], "");
-        const threadCount = Number(req.headers["x-t3rw-thread-count"] ?? 0) || 0;
-        const messageCount = Number(req.headers["x-t3rw-message-count"] ?? 0) || 0;
-        const rawKind = String(
-          Array.isArray(req.headers["x-t3rw-backup-kind"])
-            ? req.headers["x-t3rw-backup-kind"][0]
-            : req.headers["x-t3rw-backup-kind"] ?? "",
-        )
-          .trim()
-          .toLowerCase();
-        const kind: "manual" | "auto" = rawKind === "auto" ? "auto" : "manual";
-        const keepAutoRaw = Number(
-          Array.isArray(req.headers["x-t3rw-keep-auto"])
-            ? req.headers["x-t3rw-keep-auto"][0]
-            : req.headers["x-t3rw-keep-auto"] ?? "",
-        );
-        const keepAutoCount =
-          Number.isFinite(keepAutoRaw) && keepAutoRaw >= 1
-            ? Math.min(30, Math.floor(keepAutoRaw))
-            : undefined;
-
-        const meta = this.adminStore.commitSyncSnapshotFromFile({
-          keyId: bucketKey,
-          keyName: postAuth.keyName,
-          clientId: postAuth.clientId,
-          deviceName,
-          clientIp,
-          tmpFilePath: tmpPath,
-          sizeBytes: uploaded.sizeBytes,
-          sha256: uploaded.sha256,
-          threadCount,
-          messageCount,
-          note,
-          kind,
-          ...(keepAutoCount !== undefined ? { keepAutoCount } : {}),
-          maxSnapshotsPerKey: this.adminStore.getGlobalQuota().maxSnapshotsPerKey,
-        });
-        tmpPath = null; // File has been atomically moved into final snapshot storage
-        if (postAuth.keyId) {
-          this.adminStore.touchApiKeyUsage(postAuth.keyId, clientIp);
-        }
-        sendSyncJson(201, { ok: true, snapshot: meta });
-      } catch (err: unknown) {
-        const msg = err instanceof Error ? err.message : String(err);
-        sendSyncJson(msg === "REQUEST_TOO_LARGE" ? 413 : 400, { ok: false, error: msg });
-      } finally {
-        this.activeSyncUploads = Math.max(0, this.activeSyncUploads - 1);
-        if (tmpPath) {
-          await fs.promises.unlink(tmpPath).catch(() => {});
-        }
-      }
-      return;
-    }
-
-    const snapMatch = /^\/api\/sync\/snapshots\/([^/]+)$/.exec(pathname);
-    if (snapMatch && method === "GET") {
-      if (this.activeSyncDownloads >= 4) {
-        sendSyncJson(429, {
-          ok: false,
-          error: "Too many concurrent cloud backup downloads in progress; please retry shortly",
-        });
-        return;
-      }
-      let requested: string;
-      try {
-        requested = decodeURIComponent(snapMatch[1]!);
-      } catch {
-        sendSyncJson(400, { ok: false, error: "Invalid snapshot ID encoding" });
-        return;
-      }
-      let targetId = requested;
-      if (requested === "latest") {
-        const list = this.adminStore.listSyncSnapshots(bucketKey);
-        if (list.length === 0) {
-          sendSyncJson(404, { ok: false, error: "No cloud backup snapshots found for this API Key" });
-          return;
-        }
-        targetId = list[0]!.snapshotId;
-      }
-      this.activeSyncDownloads += 1;
-      try {
-        const found = this.adminStore.resolveSyncSnapshotFile(bucketKey, targetId);
-        if (!found) {
-          sendSyncJson(404, { ok: false, error: "Snapshot not found" });
-          return;
-        }
-        res.writeHead(200, {
-          "content-type": "application/gzip",
-          "content-length": String(found.sizeBytes),
-          "content-disposition": `attachment; filename="${found.meta.snapshotId}.tar.gz"`,
-          "x-t3rw-snapshot-id": found.meta.snapshotId,
-          "x-t3rw-sha256": found.meta.sha256,
-          "x-t3rw-created-at": found.meta.createdAt,
-          "cache-control": "no-store",
-          "x-content-type-options": "nosniff",
-        });
-        await pipeline(fs.createReadStream(found.binPath), res);
-      } catch (err: unknown) {
-        if (!res.headersSent) {
-          sendSyncJson(500, { ok: false, error: err instanceof Error ? err.message : String(err) });
-        } else {
-          res.destroy();
-        }
-      } finally {
-        this.activeSyncDownloads = Math.max(0, this.activeSyncDownloads - 1);
-      }
-      return;
-    }
-
-    if (snapMatch && method === "DELETE") {
-      let targetId: string;
-      try {
-        targetId = decodeURIComponent(snapMatch[1]!);
-      } catch {
-        sendSyncJson(400, { ok: false, error: "Invalid snapshot ID encoding" });
-        return;
-      }
-      const removed = this.adminStore.deleteSyncSnapshot(bucketKey, targetId, auth.keyName, clientIp);
-      sendSyncJson(removed ? 200 : 404, { ok: removed });
-      return;
-    }
-
-    sendSyncJson(404, { ok: false, error: "Sync endpoint not found" });
   }
 
   private buildAdminBridge(): AdminHostBridge {
@@ -2325,7 +2066,10 @@ export class RemoteWorkspaceHost {
           memoryMb: Math.round(mem.rss / (1024 * 1024)),
           heapUsedMb: Math.round(mem.heapUsed / (1024 * 1024)),
           egressActiveSockets: this.egressGuard?.getActiveSocketCount() ?? 0,
-          egress: (this.egressGuard?.getStatus() ?? { enabled: false }) as unknown as Record<string, unknown>,
+          egress: (this.egressGuard?.getStatus() ?? { enabled: false }) as unknown as Record<
+            string,
+            unknown
+          >,
           engines: caps.engines,
           connections,
           leases,
@@ -2358,15 +2102,25 @@ export class RemoteWorkspaceHost {
         };
       },
       listEngineAccountViews: () => this.listEngineAccountViews(),
-      probeEngineAccountLimits: (engine, accountId, forceRefresh) =>
-        this.probeEngineAccountLimits(engine, accountId, forceRefresh),
+      probeEngineAccountLimits: (engine, accountId, forceRefresh = false) =>
+        this.probeEngineAccountLimits(engine, accountId, { forceRefresh }),
       importCodexAuthJson: (accountId, rawJson, actorIp) =>
         this.importCodexAuthJson(accountId, rawJson, actorIp),
+      setClaudeSetupToken: (accountId, token, actorIp) =>
+        this.setClaudeSetupToken(accountId, token, actorIp),
+      clearClaudeSetupToken: (accountId, actorIp) =>
+        this.clearClaudeSetupTokenAccount(accountId, actorIp),
+      refreshEngineAccountToken: (engine, accountId, actorIp) =>
+        this.refreshEngineAccountToken(engine, accountId, actorIp),
+      startRefreshEngineAccountToken: (engine, accountId, actorIp) =>
+        this.startRefreshEngineAccountToken(engine, accountId, actorIp),
       deleteAccountAuthDir: (engine, accountId) => this.deleteAccountAuthDir(engine, accountId),
       getAuthStatusInput: () => ({
         codexAuthDir: this.opts.codexAuthSourceDir,
-        claudeConfigDir: this.opts.claudeConfigDir,
-        agyAuthDir: this.opts.agyAuthDir,
+        ...optionalFields({
+          claudeConfigDir: this.opts.claudeConfigDir,
+          agyAuthDir: this.opts.agyAuthDir,
+        }),
       }),
       getHostDefaults: () => ({
         maxTotalActiveRunners: this.opts.maxTotalActiveRunners ?? 8,
@@ -2420,7 +2174,8 @@ export class RemoteWorkspaceHost {
       const conn = this.getBoundConnection(lease);
       if (conn) {
         for (const [reqId, st] of [...conn.pendingT3McpStreams.entries()]) {
-          if (st.leaseId !== lease.leaseId || st.ended || !isLocalCustomMcpRouteId(st.routeId)) continue;
+          if (st.leaseId !== lease.leaseId || st.ended || !isLocalCustomMcpRouteId(st.routeId))
+            continue;
           conn.pendingT3McpStreams.delete(reqId);
           clearTimeout(st.timer);
           st.res.off("close", st.onClientClose);
@@ -2435,7 +2190,9 @@ export class RemoteWorkspaceHost {
           if (!st.res.writableEnded && !st.res.destroyed) {
             if (!st.headersSent) {
               st.res.writeHead(403, { "content-type": "application/json" });
-              st.res.end(JSON.stringify({ ok: false, error: "Local MCP bridge disabled by host policy" }));
+              st.res.end(
+                JSON.stringify({ ok: false, error: "Local MCP bridge disabled by host policy" }),
+              );
             } else {
               st.res.end();
             }
@@ -2452,7 +2209,11 @@ export class RemoteWorkspaceHost {
     const victims: Array<{ lease: ActiveLease; reason: string }> = [];
     for (const lease of this.leasesById.values()) {
       if (lease.destroyed) continue;
-      const acctCheck = this.checkAccountAuthorizedReadOnly(lease.engine, lease.accountId, lease.keyId);
+      const acctCheck = this.checkAccountAuthorizedReadOnly(
+        lease.engine,
+        lease.accountId,
+        lease.keyId,
+      );
       if (!acctCheck.ok) {
         victims.push({ lease, reason: `${acctCheck.code}: ${acctCheck.message}` });
       }
@@ -2466,7 +2227,9 @@ export class RemoteWorkspaceHost {
   /** P1-05: Immediately wipes buffered prompt/response text on all active turns when transcript recording is turned off. */
   purgeActiveTurnTranscripts(): void {
     for (const lease of this.leasesById.values()) {
+      lease.claudeTracking?.forgetPrompts();
       if (lease.activeTurn) {
+        lease.activeTurn.claudeCalls?.transcript.clear();
         lease.activeTurn.captureTranscript = false;
         lease.activeTurn.prompt = "";
         lease.activeTurn.responseParts = [];
@@ -2518,7 +2281,9 @@ export class RemoteWorkspaceHost {
       }
     }
     const matchingLeases = [...this.leasesById.values()].filter(
-      (l) => l.deviceId === ownerId && (l.boundConnectionId === connectionId || l.boundConnectionId === null),
+      (l) =>
+        l.deviceId === ownerId &&
+        (l.boundConnectionId === connectionId || l.boundConnectionId === null),
     );
     const results = await Promise.all(
       matchingLeases.map((l) => this.destroyLease(l, "Disconnected by policy enforcement")),
@@ -2556,7 +2321,9 @@ export class RemoteWorkspaceHost {
     const lease = this.leasesById.get(leaseId);
     if (!lease || lease.destroyed) return { ok: false, error: "Lease not found" };
     const res = await this.destroyLease(lease, "Terminated by administrator");
-    return res.closed ? { ok: true } : { ok: false, error: res.error ?? "Failed to close lease runner" };
+    return res.closed
+      ? { ok: true }
+      : { ok: false, error: res.error ?? "Failed to close lease runner" };
   }
 
   async revokeAndDisconnect(deviceId: string): Promise<{ revoked: boolean; closedLeases: number }> {
@@ -2578,26 +2345,19 @@ export class RemoteWorkspaceHost {
 
   getHostCapabilities(): HostCapabilities {
     const switches = this.adminStore.getSwitches();
-    const codexAuthExists = this.adminStore
-      .listAccounts("codex")
-      .some((a) => {
-        if (!a.enabled) return false;
-        const dir = this.computeAccountAuthDir("codex", a.accountId);
-        return Boolean(dir && fs.existsSync(path.join(dir, "auth.json")));
-      });
+    const codexAuthExists = this.adminStore.listAccounts("codex").some((a) => {
+      if (!a.enabled) return false;
+      const dir = this.computeAccountAuthDir("codex", a.accountId);
+      return Boolean(dir && fs.existsSync(path.join(dir, "auth.json")));
+    });
     const egressStatus = this.egressGuard?.getStatus();
     const allowDirect = Boolean(this.opts.allowDirectEgress) && !this.egressGuard;
     const codexEgressOk = this.egressGuard
       ? !this.egressGuard.isStrict || Boolean(egressStatus?.verified)
       : allowDirect;
-    const codexAvailable =
-      switches.enginesEnabled.codex &&
-      codexAuthExists &&
-      codexEgressOk;
+    const codexAvailable = switches.enginesEnabled.codex && codexAuthExists && codexEgressOk;
     const claudeProxyReady = Boolean(
-      (this.egressGuard?.isStrict && egressStatus?.verified) ||
-        (this.opts.claudeProxyUrl && this.opts.claudeProxyVerified) ||
-        allowDirect,
+      (this.egressGuard?.isStrict && egressStatus?.verified) || allowDirect,
     );
     const claudeExeReady = !this.opts.claudeExecutable || fs.existsSync(this.opts.claudeExecutable);
     const claudeReady = switches.enginesEnabled.claude && claudeProxyReady && claudeExeReady;
@@ -2607,11 +2367,7 @@ export class RemoteWorkspaceHost {
       "Locked offline until verified egress proxy is configured (or start host with --allow-direct-egress)";
     return {
       platform:
-        process.platform === "win32"
-          ? "win32"
-          : process.platform === "darwin"
-            ? "darwin"
-            : "linux",
+        process.platform === "win32" ? "win32" : process.platform === "darwin" ? "darwin" : "linux",
       arch: process.arch,
       engines: [
         {
@@ -2664,6 +2420,7 @@ export class RemoteWorkspaceHost {
       supportsAccountSelection: true,
       supportsT3McpStreaming: true,
       supportsSessionPurpose: true,
+      supportsHookBridge: Boolean(this.resolveHookBridgeScriptPath()),
     };
   }
 
@@ -2713,30 +2470,10 @@ export class RemoteWorkspaceHost {
     const graceMs = this.opts.disconnectGraceMs ?? 120_000;
     lease.expiryTimer = setTimeout(() => {
       if (lease.disconnectedAtMs !== undefined && lease.boundConnectionId === null) {
+        if (lease.activeTurn) lease.activeTurn.endReason = "disconnect_timeout";
         void this.destroyLease(lease);
       }
     }, graceMs);
-  }
-
-  private recordTerminatedTombstone(
-    lease: ActiveLease,
-    frame: CodexRpcTerminatedMessage | ClaudeProxyTerminatedMessage | AgyProxyTerminatedMessage,
-  ): void {
-    const now = Date.now();
-    for (const [k, v] of this.terminatedProxyTombstones.entries()) {
-      if (now - v.recordedAtMs > 5 * 60 * 1000) this.terminatedProxyTombstones.delete(k);
-    }
-    if (this.terminatedProxyTombstones.size >= 200) {
-      const oldest = this.terminatedProxyTombstones.keys().next().value;
-      if (oldest) this.terminatedProxyTombstones.delete(oldest);
-    }
-    this.terminatedProxyTombstones.set(lease.leaseId, {
-      deviceId: lease.deviceId,
-      threadId: lease.threadId,
-      workspaceId: lease.workspaceId,
-      frame,
-      recordedAtMs: now,
-    });
   }
 
   private sendRawBeforeAuth(socket: WebSocket, msg: WireMessage): void {
@@ -2749,7 +2486,9 @@ export class RemoteWorkspaceHost {
   }
 
   private handleIncomingSocket(socket: WebSocket, req?: http.IncomingMessage): void {
-    (socket as unknown as { _socket?: { setNoDelay?: (noDelay: boolean) => void } })._socket?.setNoDelay?.(true);
+    (
+      socket as unknown as { _socket?: { setNoDelay?: (noDelay: boolean) => void } }
+    )._socket?.setNoDelay?.(true);
     const clientIp = req ? resolveHttpClientIp(req) : "127.0.0.1";
     const directLoopback = req ? isDirectLoopbackRequest(req) : true;
     this.incomingSockets.add(socket);
@@ -2828,7 +2567,10 @@ export class RemoteWorkspaceHost {
           };
           this.sendRawBeforeAuth(socket, err);
           // P1-09: Fixed short close reason (< 123 bytes); full detail is already in hello.error
-          socket.close(4003, authResult.errorCode === "DEVICE_REVOKED" ? "Access revoked" : "Unauthorized");
+          socket.close(
+            4003,
+            authResult.errorCode === "DEVICE_REVOKED" ? "Access revoked" : "Unauthorized",
+          );
           return;
         }
 
@@ -2857,7 +2599,10 @@ export class RemoteWorkspaceHost {
             message: postRefreshAuth.message,
           };
           this.sendRawBeforeAuth(socket, err);
-          socket.close(4003, postRefreshAuth.errorCode === "DEVICE_REVOKED" ? "Access revoked" : "Unauthorized");
+          socket.close(
+            4003,
+            postRefreshAuth.errorCode === "DEVICE_REVOKED" ? "Access revoked" : "Unauthorized",
+          );
           return;
         }
 
@@ -2895,6 +2640,8 @@ export class RemoteWorkspaceHost {
           capabilities: msg.capabilities,
           meter: new TrafficMeter(),
           pendingRpcs: new Map(),
+          pendingMediaAcks: new Map(),
+          pendingHooks: new Map(),
           pendingT3McpStreams: new Map(),
           lastSeenMs: Date.now(),
         };
@@ -2935,25 +2682,15 @@ export class RemoteWorkspaceHost {
             lease.threadId !== reqCursor.threadId ||
             lease.workspaceId !== reqCursor.workspaceId
           ) {
-            const tomb = this.terminatedProxyTombstones.get(reqCursor.leaseId);
-            if (tomb && nowMs - tomb.recordedAtMs > 5 * 60 * 1000) {
-              this.terminatedProxyTombstones.delete(reqCursor.leaseId);
-            } else if (
-              tomb &&
-              tomb.deviceId === ownerId &&
-              tomb.threadId === reqCursor.threadId &&
-              tomb.workspaceId === reqCursor.workspaceId
-            ) {
-              this.terminatedProxyTombstones.delete(reqCursor.leaseId);
-              resumedLeases.push({
-                threadId: reqCursor.threadId,
-                leaseId: reqCursor.leaseId,
-                status: "terminated",
-                leaseGeneration: tomb.frame.leaseGeneration,
-                replayedCount: 0,
-                exitCode: tomb.frame.code,
-                reason: tomb.frame.reason,
-              });
+            const terminated = this.terminalReplay.resume(
+              reqCursor,
+              conn,
+              (entry) =>
+                this.checkAccountAuthorizedReadOnly(entry.engine, entry.accountId, conn.keyId).ok,
+              replayFrames,
+            );
+            if (terminated) {
+              resumedLeases.push(terminated);
               continue;
             }
             resumedLeases.push({
@@ -2966,7 +2703,11 @@ export class RemoteWorkspaceHost {
             continue;
           }
           // P0-02: Re-verify account/engine authorization BEFORE resuming an offline lease!
-          const resumeAcctCheck = this.checkAccountAuthorizedReadOnly(lease.engine, lease.accountId, conn.keyId);
+          const resumeAcctCheck = this.checkAccountAuthorizedReadOnly(
+            lease.engine,
+            lease.accountId,
+            conn.keyId,
+          );
           if (!resumeAcctCheck.ok) {
             leasesToDestroyAfterGap.push(lease);
             resumedLeases.push({
@@ -3000,16 +2741,16 @@ export class RemoteWorkspaceHost {
                 leaseGeneration: lease.leaseGeneration,
                 replayedCount: 0,
                 gapDetected: true,
-                droppedBeforeSeq: replayResult.droppedBeforeSeq,
+                ...optionalFields({ droppedBeforeSeq: replayResult.droppedBeforeSeq }),
               });
               continue;
             }
 
             if (lease.expiryTimer) {
               clearTimeout(lease.expiryTimer);
-              lease.expiryTimer = undefined;
+              delete lease.expiryTimer;
             }
-            lease.disconnectedAtMs = undefined;
+            delete lease.disconnectedAtMs;
             lease.lastActivityMs = Date.now();
             lease.leaseGeneration += 1;
             leasesToBindLive.push(lease);
@@ -3036,9 +2777,9 @@ export class RemoteWorkspaceHost {
           } else {
             if (lease.expiryTimer) {
               clearTimeout(lease.expiryTimer);
-              lease.expiryTimer = undefined;
+              delete lease.expiryTimer;
             }
-            lease.disconnectedAtMs = undefined;
+            delete lease.disconnectedAtMs;
             lease.lastActivityMs = Date.now();
             lease.leaseGeneration += 1;
             leasesToBindLive.push(lease);
@@ -3119,16 +2860,49 @@ export class RemoteWorkspaceHost {
   private rejectAllPendingRpcs(conn: ClientConnection, reason: string): void {
     for (const [rpcId, pending] of conn.pendingRpcs.entries()) {
       clearTimeout(pending.timer);
+      const unconfirmed = Boolean(pending.isSideEffectFileOp);
       pending.resolve({
         type: "ws.rpc.res",
         rpcId,
-        opId: rpcId,
+        opId: pending.opId,
         ok: false,
         errorCode: "CLIENT_DISCONNECTED",
-        errorMessage: reason,
+        errorMessage: unconfirmed
+          ? buildUnconfirmedSideEffectMessage(reason, pending.opId)
+          : reason,
+        ...(unconfirmed ? { outcomeUnconfirmed: true } : {}),
       });
     }
     conn.pendingRpcs.clear();
+    this.abortMediaOpsForScope(
+      { conn },
+      "Bound client computer disconnected during media transfer.",
+      "CLIENT_DISCONNECTED",
+    );
+    for (const [ackKey, pending] of conn.pendingMediaAcks.entries()) {
+      clearTimeout(pending.timer);
+      pending.resolve({
+        type: "ws.media.ack",
+        transferId: ackKey.split(":")[0] ?? ackKey,
+        ok: false,
+        errorCode: "CLIENT_DISCONNECTED",
+        errorMessage: "Bound client computer disconnected during media transfer.",
+      });
+    }
+    conn.pendingMediaAcks.clear();
+    for (const [hookReqId, pending] of conn.pendingHooks.entries()) {
+      clearTimeout(pending.timer);
+      pending.resolve({
+        type: "ws.hook.res",
+        reqId: hookReqId,
+        ok: false,
+        exitCode: 0,
+        stdout: "",
+        stderr: "",
+        errorMessage: "Bound client computer disconnected during local hook execution.",
+      });
+    }
+    conn.pendingHooks.clear();
     for (const [reqId, stream] of conn.pendingT3McpStreams.entries()) {
       clearTimeout(stream.timer);
       stream.res.off("close", stream.onClientClose);
@@ -3159,6 +2933,7 @@ export class RemoteWorkspaceHost {
     // Per-lease ACK (fixes P0-01, P0-03 & P1-03: verify boundConnectionId too!)
     if (msg.type === "event.ack") {
       const lease = this.leasesById.get(msg.leaseId);
+      if (!lease || lease.destroyed) this.terminalReplay.acknowledge(conn, msg);
       if (
         lease &&
         !lease.destroyed &&
@@ -3167,11 +2942,11 @@ export class RemoteWorkspaceHost {
         lease.leaseGeneration === msg.leaseGeneration
       ) {
         if (
-            (lease.mode === "codex-proxy" ||
-              lease.mode === "claude-proxy" ||
-              lease.mode === "agy-proxy") &&
-            lease.proxyReplayBuffer
-          ) {
+          (lease.mode === "codex-proxy" ||
+            lease.mode === "claude-proxy" ||
+            lease.mode === "agy-proxy") &&
+          lease.proxyReplayBuffer
+        ) {
           lease.proxyReplayBuffer.ackUpTo(msg.seq);
         } else {
           lease.replayBuffer.ackUpTo(msg.seq);
@@ -3182,6 +2957,39 @@ export class RemoteWorkspaceHost {
     }
 
     if (msg.type === "ws.rpc.res") {
+      // P1-04: Always inspect dispatchedSideEffectRpcs EVEN IF pendingRpcs was already cleared by timeout or /rpc/cancel,
+      // so late committed (`ok === true`) receipts are recorded in the terminal outcome cache instead of silently dropped!
+      const sideEffectMeta = this.dispatchedSideEffectRpcs.get(msg.rpcId);
+      if (sideEffectMeta) {
+        this.dispatchedSideEffectRpcs.delete(msg.rpcId);
+        if (
+          msg.ok === true &&
+          sideEffectMeta.deviceId === conn.deviceId &&
+          msg.opId === sideEffectMeta.opId
+        ) {
+          this.recordSideEffectRpcOutcome(
+            sideEffectMeta.leaseId,
+            sideEffectMeta.opId,
+            sideEffectMeta.argsHash,
+            msg,
+          );
+        }
+      }
+      // P1-R2-01 + P1-R3-01 + P1-R3-04: Settle dispatched background workspace_exec spawn receipts on the lease-scoped
+      // task store even if pendingRpcs was cleared by timeout/cancel/disconnect, and start the Host lease task poller!
+      for (const lease of this.leasesById.values()) {
+        const spawnOutcome = lease.mcpTaskStore?.handleExecSpawnResponse(
+          msg.rpcId,
+          conn.deviceId,
+          msg,
+        );
+        if (spawnOutcome?.matched) {
+          if (spawnOutcome.registeredTask && !lease.destroyed) {
+            this.workspaceBridge.ensureLeaseTaskPoller(lease);
+          }
+          break;
+        }
+      }
       const pending = conn.pendingRpcs.get(msg.rpcId);
       if (!pending) return;
       conn.pendingRpcs.delete(msg.rpcId);
@@ -3190,9 +2998,33 @@ export class RemoteWorkspaceHost {
       return;
     }
 
+    if (msg.type === "ws.media.ack") {
+      const key = msg.seq !== undefined ? `${msg.transferId}:${msg.seq}` : msg.transferId;
+      const pending = conn.pendingMediaAcks.get(key);
+      if (!pending) return;
+      conn.pendingMediaAcks.delete(key);
+      clearTimeout(pending.timer);
+      pending.resolve(msg);
+      return;
+    }
+
+    if (msg.type === "ws.hook.res") {
+      const pending = conn.pendingHooks.get(msg.reqId);
+      if (!pending) return;
+      conn.pendingHooks.delete(msg.reqId);
+      clearTimeout(pending.timer);
+      pending.resolve(msg);
+      return;
+    }
+
     if (msg.type === "t3mcp.http.head") {
       const stream = conn.pendingT3McpStreams.get(msg.reqId);
-      if (!stream || stream.state !== "WAIT_HEAD" || stream.res.writableEnded || stream.res.destroyed) {
+      if (
+        !stream ||
+        stream.state !== "WAIT_HEAD" ||
+        stream.res.writableEnded ||
+        stream.res.destroyed
+      ) {
         return;
       }
       const outHeaders: Record<string, string> = {};
@@ -3216,7 +3048,12 @@ export class RemoteWorkspaceHost {
 
     if (msg.type === "t3mcp.http.chunk") {
       const stream = conn.pendingT3McpStreams.get(msg.reqId);
-      if (!stream || stream.state !== "STREAMING" || stream.res.writableEnded || stream.res.destroyed) {
+      if (
+        !stream ||
+        stream.state !== "STREAMING" ||
+        stream.res.writableEnded ||
+        stream.res.destroyed
+      ) {
         // P1-13: Strictly reject out-of-order chunk before head (WAIT_HEAD) or after end (ENDED)!
         if (stream && stream.state === "WAIT_HEAD") {
           conn.pendingT3McpStreams.delete(msg.reqId);
@@ -3232,8 +3069,14 @@ export class RemoteWorkspaceHost {
             reason: "Protocol violation: received chunk before head",
           });
           if (!stream.res.writableEnded && !stream.res.destroyed) {
-            const body = Buffer.from(JSON.stringify({ ok: false, error: "Invalid stream framing (chunk before head)" }), "utf8");
-            stream.res.writeHead(502, { "content-type": "application/json", "content-length": String(body.length) });
+            const body = Buffer.from(
+              JSON.stringify({ ok: false, error: "Invalid stream framing (chunk before head)" }),
+              "utf8",
+            );
+            stream.res.writeHead(502, {
+              "content-type": "application/json",
+              "content-length": String(body.length),
+            });
             stream.res.end(body);
           }
         }
@@ -3364,7 +3207,12 @@ export class RemoteWorkspaceHost {
     }
 
     if (msg.type === "codex.proxy.close") {
-      const lease = this.resolveAuthorizedLease(conn, msg.threadId, msg.leaseId, msg.leaseGeneration);
+      const lease = this.resolveAuthorizedLease(
+        conn,
+        msg.threadId,
+        msg.leaseId,
+        msg.leaseGeneration,
+      );
       if (lease && lease.mode === "codex-proxy") {
         await this.destroyLease(lease);
       }
@@ -3378,7 +3226,12 @@ export class RemoteWorkspaceHost {
     }
 
     if (msg.type === "claude.proxy.close") {
-      const lease = this.resolveAuthorizedLease(conn, msg.threadId, msg.leaseId, msg.leaseGeneration);
+      const lease = this.resolveAuthorizedLease(
+        conn,
+        msg.threadId,
+        msg.leaseId,
+        msg.leaseGeneration,
+      );
       if (lease && lease.mode === "claude-proxy") {
         await this.destroyLease(lease);
       }
@@ -3405,9 +3258,13 @@ export class RemoteWorkspaceHost {
         const subLines = msg.line.split(/\r?\n/);
         for (const subLine of subLines) {
           if (!subLine) continue;
-          const promptCheck = this.inspectClaudeStdinPrompt(subLine);
+          const promptCheck = this.turnAccounting.inspectClaudeStdinPrompt(subLine);
           if (promptCheck !== null) {
-            const acctVerdict = this.checkAccountAuthorizedReadOnly("claude", lease.accountId, conn.keyId);
+            const acctVerdict = this.checkAccountAuthorizedReadOnly(
+              "claude",
+              lease.accountId,
+              conn.keyId,
+            );
             const verdict = !acctVerdict.ok
               ? { allowed: false as const, code: acctVerdict.code, message: acctVerdict.message }
               : this.adminStore.checkQuotaAndEngineAllowed({
@@ -3420,7 +3277,14 @@ export class RemoteWorkspaceHost {
                   checkConcurrency: false,
                 });
             if (!verdict.allowed) {
-              this.adminStore.safeRecordAudit("quota", "turn.quota_denied", "warn", `${conn.keyName}/${conn.deviceName}`, conn.clientIp, verdict.message);
+              this.adminStore.safeRecordAudit(
+                "quota",
+                "turn.quota_denied",
+                "warn",
+                `${conn.keyName}/${conn.deviceName}`,
+                conn.clientIp,
+                verdict.message,
+              );
               const errJson = JSON.stringify({
                 type: "result",
                 subtype: "error_during_execution",
@@ -3441,7 +3305,7 @@ export class RemoteWorkspaceHost {
               return;
             }
             try {
-              this.startLeaseTurn(lease, promptCheck.prompt, promptCheck.model);
+              if (!this.turnAccounting.registerClaudeInput(lease, promptCheck)) continue;
             } catch (err) {
               const errMsg = err instanceof Error ? err.message : String(err);
               const errJson = JSON.stringify({
@@ -3479,7 +3343,12 @@ export class RemoteWorkspaceHost {
     }
 
     if (msg.type === "agy.proxy.close") {
-      const lease = this.resolveAuthorizedLease(conn, msg.threadId, msg.leaseId, msg.leaseGeneration);
+      const lease = this.resolveAuthorizedLease(
+        conn,
+        msg.threadId,
+        msg.leaseId,
+        msg.leaseGeneration,
+      );
       if (lease && lease.mode === "agy-proxy") {
         await this.destroyLease(lease);
       }
@@ -3506,9 +3375,21 @@ export class RemoteWorkspaceHost {
         const subLines = msg.line.split(/\r?\n/);
         for (const subLine of subLines) {
           if (!subLine) continue;
+          // P1-13: Track outgoing ACP session/set_model & session/set_config_option(model) requests so we snapshot confirmed model!
+          this.observeAgyStdinModelRequest(lease, subLine);
           const promptCheck = this.inspectAgyStdinPrompt(subLine);
           if (promptCheck !== null) {
-            const acctVerdict = this.checkAccountAuthorizedReadOnly("agy", lease.accountId, conn.keyId);
+            const resolvedAgyModel =
+              promptCheck.model ||
+              (promptCheck.sessionId
+                ? lease.agyConfirmedModelBySession?.get(promptCheck.sessionId)
+                : undefined) ||
+              "agy";
+            const acctVerdict = this.checkAccountAuthorizedReadOnly(
+              "agy",
+              lease.accountId,
+              conn.keyId,
+            );
             const verdict = !acctVerdict.ok
               ? { allowed: false as const, code: acctVerdict.code, message: acctVerdict.message }
               : this.adminStore.checkQuotaAndEngineAllowed({
@@ -3521,7 +3402,14 @@ export class RemoteWorkspaceHost {
                   checkConcurrency: false,
                 });
             if (!verdict.allowed) {
-              this.adminStore.safeRecordAudit("quota", "turn.quota_denied", "warn", `${conn.keyName}/${conn.deviceName}`, conn.clientIp, verdict.message);
+              this.adminStore.safeRecordAudit(
+                "quota",
+                "turn.quota_denied",
+                "warn",
+                `${conn.keyName}/${conn.deviceName}`,
+                conn.clientIp,
+                verdict.message,
+              );
               if (promptCheck.rpcId !== undefined) {
                 const errJson = JSON.stringify({
                   jsonrpc: "2.0",
@@ -3543,13 +3431,34 @@ export class RemoteWorkspaceHost {
               return;
             }
             try {
-              this.startLeaseTurn(
-                lease,
-                promptCheck.prompt,
-                promptCheck.model,
-                promptCheck.rpcId,
-                promptCheck.sessionId,
-              );
+              if (promptCheck.sessionId) {
+                // P1-R2-05: Track concurrent ACP sessions on the same lease independently without interrupting sibling sessions!
+                if (!lease.agyActiveTurnsBySession) lease.agyActiveTurnsBySession = new Map();
+                const prevSessionTurn = lease.agyActiveTurnsBySession.get(promptCheck.sessionId);
+                if (prevSessionTurn && !prevSessionTurn.flushed) {
+                  prevSessionTurn.endReason = "superseded";
+                  this.flushLeaseTurn(lease, "interrupted", undefined, prevSessionTurn);
+                }
+                const tracker = this.createTurnTracker(
+                  lease,
+                  promptCheck.prompt,
+                  resolvedAgyModel,
+                  promptCheck.rpcId,
+                  promptCheck.sessionId,
+                );
+                lease.agyActiveTurnsBySession.set(promptCheck.sessionId, tracker);
+                if (!lease.activeTurn || lease.activeTurn.flushed) {
+                  lease.activeTurn = tracker;
+                }
+              } else {
+                this.startLeaseTurn(
+                  lease,
+                  promptCheck.prompt,
+                  resolvedAgyModel,
+                  promptCheck.rpcId,
+                  promptCheck.sessionId,
+                );
+              }
             } catch (err) {
               const errMsg = err instanceof Error ? err.message : String(err);
               if (promptCheck.rpcId !== undefined) {
@@ -3605,19 +3514,60 @@ export class RemoteWorkspaceHost {
       }
       lease.lastActivityMs = Date.now();
       let startedCodexTurn: ActiveTurnTracker | undefined;
-      let prevCodexTurn: ActiveTurnTracker | undefined;
       let resumedThreadIdForRollback = "";
+      let releaseCodexTurnStart: (() => void) | undefined;
       if (msg.method === "thread/resume") {
-        const rp = msg.params && typeof msg.params === "object" ? (msg.params as Record<string, unknown>) : null;
+        const rp =
+          msg.params && typeof msg.params === "object"
+            ? (msg.params as Record<string, unknown>)
+            : null;
         const rtid = typeof rp?.threadId === "string" ? rp.threadId : "";
         if (rtid) {
-          if (!lease.resumedCodexThreads) lease.resumedCodexThreads = new Set();
-          lease.resumedCodexThreads.add(rtid);
+          this.beginCodexThreadResume(lease, rtid);
           resumedThreadIdForRollback = rtid;
         }
       }
       if (msg.method === "turn/start") {
-        const acctVerdict = this.checkAccountAuthorizedReadOnly("codex", lease.accountId, conn.keyId);
+        releaseCodexTurnStart = await reserveCodexStart(lease);
+        if (
+          lease.destroyed ||
+          !lease.codexProxy ||
+          lease.boundConnectionId !== conn.connectionId ||
+          lease.leaseGeneration !== msg.leaseGeneration
+        ) {
+          releaseCodexTurnStart();
+          this.send(this.getBoundConnection(lease) ?? conn, {
+            type: "codex.rpc.response",
+            rpcId: msg.rpcId,
+            leaseId: lease.leaseId,
+            leaseGeneration: lease.leaseGeneration,
+            ok: false,
+            error: { code: -32000, message: "Unknown or stale Codex proxy lease" },
+          });
+          return;
+        }
+        if (awaitingProxyOutcome(lease)) {
+          releaseCodexTurnStart();
+          this.send(conn, {
+            type: "codex.rpc.response",
+            rpcId: msg.rpcId,
+            leaseId: lease.leaseId,
+            leaseGeneration: lease.leaseGeneration,
+            ok: false,
+            error: {
+              code: -32000,
+              message: "TURN_ALREADY_ACTIVE: Waiting for the previous turn to complete",
+            },
+          });
+          return;
+        }
+        const { prompt, model, threadId } = this.extractCodexTurnStartInfo(msg.params);
+        const primaryTid = threadId || lease.codexProxy.primaryProviderThreadId || undefined;
+        const acctVerdict = this.checkAccountAuthorizedReadOnly(
+          "codex",
+          lease.accountId,
+          conn.keyId,
+        );
         const verdict = !acctVerdict.ok
           ? { allowed: false as const, code: acctVerdict.code, message: acctVerdict.message }
           : this.adminStore.checkQuotaAndEngineAllowed({
@@ -3626,11 +3576,20 @@ export class RemoteWorkspaceHost {
               clientIp: conn.clientIp,
               isDirectLoopback: conn.isDirectLoopback,
               engine: "codex",
+              codexThreadKey: primaryTid ? codexBaselineKey(lease.accountId, primaryTid) : "",
               currentKeyActiveSessions: 0,
               checkConcurrency: false,
             });
         if (!verdict.allowed) {
-          this.adminStore.safeRecordAudit("quota", "turn.quota_denied", "warn", `${conn.keyName}/${conn.deviceName}`, conn.clientIp, verdict.message);
+          releaseCodexTurnStart();
+          this.adminStore.safeRecordAudit(
+            "quota",
+            "turn.quota_denied",
+            "warn",
+            `${conn.keyName}/${conn.deviceName}`,
+            conn.clientIp,
+            verdict.message,
+          );
           this.send(conn, {
             type: "codex.rpc.response",
             rpcId: msg.rpcId,
@@ -3641,18 +3600,32 @@ export class RemoteWorkspaceHost {
           });
           return;
         }
-        const { prompt, model, threadId } = this.extractCodexTurnStartInfo(msg.params);
-        prevCodexTurn = lease.activeTurn;
         try {
-          startedCodexTurn = this.startLeaseTurn(
-            lease,
-            prompt,
-            model,
-            undefined,
-            undefined,
-            threadId || lease.codexProxy.primaryProviderThreadId || undefined,
-          );
+          if (lease.activeTurn && !lease.activeTurn.flushed) {
+            // P1-10 + P1-02: Store pending overlapping turn tracker on lease so early `turn/started`
+            // notifications claim the exact same tracker instead of racing with `forwardRequest()` return!
+            startedCodexTurn = this.createTurnTracker(
+              lease,
+              prompt,
+              model,
+              undefined,
+              undefined,
+              primaryTid,
+            );
+            lease.pendingCodexTurn = startedCodexTurn;
+          } else {
+            startedCodexTurn = this.startLeaseTurn(
+              lease,
+              prompt,
+              model,
+              undefined,
+              undefined,
+              primaryTid,
+            );
+          }
+          startedCodexTurn.codexSubmission = "preparing";
         } catch (err) {
+          releaseCodexTurnStart();
           this.send(conn, {
             type: "codex.rpc.response",
             rpcId: msg.rpcId,
@@ -3668,14 +3641,39 @@ export class RemoteWorkspaceHost {
         }
       }
       try {
-        const result = await lease.codexProxy.forwardRequest(msg.method, msg.params);
-        if (startedCodexTurn && result && typeof result === "object") {
-          const rObj = result as Record<string, unknown>;
-          const turnObj = rObj.turn && typeof rObj.turn === "object" ? (rObj.turn as Record<string, unknown>) : null;
-          if (typeof turnObj?.id === "string" && !startedCodexTurn.nativeTurnId) {
-            startedCodexTurn.nativeTurnId = turnObj.id;
+        // Register identity before readline dispatches the next notification in the same chunk.
+        let registered = false;
+        const onResultSync = (result: unknown) => {
+          if (registered) return;
+          registered = true;
+          if (startedCodexTurn) {
+            const id = (result as { turn?: { id?: unknown } } | null)?.turn?.id;
+            this.codexTurnTracker.resolveStart(
+              lease,
+              startedCodexTurn,
+              "confirmed",
+              typeof id === "string" && id ? id : undefined,
+            );
+          } else if (msg.method === "thread/fork") {
+            this.registerForkedCodexThread(lease, result);
+          } else if (msg.method === "thread/resume") {
+            this.registerResumedCodexThread(lease, result, resumedThreadIdForRollback);
+            resumedThreadIdForRollback = "";
+          } else if (msg.method === "thread/start") {
+            this.registerStartedCodexThread(lease, result);
           }
-        }
+        };
+        const onSubmissionSync = (phase: "preparing" | "submitting") => {
+          if (startedCodexTurn) this.codexTurnTracker.resolveStart(lease, startedCodexTurn, phase);
+        };
+        const result =
+          startedCodexTurn || ["thread/fork", "thread/resume", "thread/start"].includes(msg.method)
+            ? await lease.codexProxy.forwardRequest(msg.method, msg.params, 120_000, {
+                onResultSync,
+                onSubmissionSync,
+              })
+            : await lease.codexProxy.forwardRequest(msg.method, msg.params);
+        onResultSync(result);
         const targetConn = this.getBoundConnection(lease) ?? conn;
         this.send(targetConn, {
           type: "codex.rpc.response",
@@ -3687,14 +3685,15 @@ export class RemoteWorkspaceHost {
         });
       } catch (err: unknown) {
         if (resumedThreadIdForRollback) {
-          lease.resumedCodexThreads?.delete(resumedThreadIdForRollback);
+          this.rollbackCodexThreadResume(lease, resumedThreadIdForRollback);
         }
-        // P1-04 + P0-R5-01: Roll back pending turn tracker AND cancel persisted billable turn marker if upstream rejected turn/start!
-        if (startedCodexTurn && lease.activeTurn === startedCodexTurn && startedCodexTurn.totalTokens === 0) {
-          if (startedCodexTurn.billableTurnId) {
-            this.adminStore.cancelBillableTurn(startedCodexTurn.billableTurnId);
-          }
-          lease.activeTurn = prevCodexTurn;
+        const unconfirmed = codexOutcomeUnconfirmed(err);
+        if (startedCodexTurn && unconfirmed) {
+          recoverProxyStart(lease, startedCodexTurn, this.codexTurnTracker, () => {
+            void this.destroyLease(lease, "TURN_OUTCOME_UNRECONCILED");
+          });
+        } else if (startedCodexTurn) {
+          this.codexTurnTracker.resolveStart(lease, startedCodexTurn, "not_submitted");
         }
         const errObj =
           err && typeof err === "object" && "message" in err
@@ -3710,9 +3709,15 @@ export class RemoteWorkspaceHost {
           error: {
             code: typeof errObj.code === "number" ? errObj.code : -32000,
             message: String(errObj.message),
-            ...(errObj.data !== undefined ? { data: errObj.data } : {}),
+            ...(unconfirmed
+              ? { data: { outcomeUnconfirmed: true } }
+              : errObj.data !== undefined
+                ? { data: errObj.data }
+                : {}),
           },
         });
+      } finally {
+        releaseCodexTurnStart?.();
       }
       return;
     }
@@ -3757,8 +3762,7 @@ export class RemoteWorkspaceHost {
       try {
         delivered = lease.codexProxy.respondToServerRequest(msg.serverRequestId, {
           ok: msg.ok,
-          result: msg.result,
-          error: msg.error,
+          ...optionalFields({ result: msg.result, error: msg.error }),
         });
       } catch {
         delivered = false;
@@ -3776,12 +3780,21 @@ export class RemoteWorkspaceHost {
     }
 
     if (msg.type === "turn.start") {
-      const lease = this.resolveAuthorizedLease(conn, msg.threadId, msg.leaseId, msg.leaseGeneration);
+      const lease = this.resolveAuthorizedLease(
+        conn,
+        msg.threadId,
+        msg.leaseId,
+        msg.leaseGeneration,
+      );
       if (!lease || !lease.runner) {
         this.sendControlAck(conn, msg.requestId, false, "LEASE_STALE", "Unknown or stale lease");
         return;
       }
-      const acctVerdict = this.checkAccountAuthorizedReadOnly(lease.engine, lease.accountId, conn.keyId);
+      const acctVerdict = this.checkAccountAuthorizedReadOnly(
+        lease.engine,
+        lease.accountId,
+        conn.keyId,
+      );
       const verdict = !acctVerdict.ok
         ? { allowed: false as const, code: acctVerdict.code, message: acctVerdict.message }
         : this.adminStore.checkQuotaAndEngineAllowed({
@@ -3790,19 +3803,50 @@ export class RemoteWorkspaceHost {
             clientIp: conn.clientIp,
             isDirectLoopback: conn.isDirectLoopback,
             engine: lease.engine,
+            ...(lease.engine === "codex"
+              ? {
+                  codexThreadKey: lease.runner.providerThreadId
+                    ? codexBaselineKey(lease.accountId, lease.runner.providerThreadId)
+                    : "",
+                }
+              : {}),
             currentKeyActiveSessions: 0,
             checkConcurrency: false,
           });
       if (!verdict.allowed) {
-        this.adminStore.safeRecordAudit("quota", "turn.quota_denied", "warn", `${conn.keyName}/${conn.deviceName}`, conn.clientIp, verdict.message);
+        this.adminStore.safeRecordAudit(
+          "quota",
+          "turn.quota_denied",
+          "warn",
+          `${conn.keyName}/${conn.deviceName}`,
+          conn.clientIp,
+          verdict.message,
+        );
         this.sendControlAck(conn, msg.requestId, false, verdict.code, verdict.message);
         return;
       }
       lease.lastActivityMs = Date.now();
-      const prevTurn = lease.activeTurn;
+      if (lease.activeTurn && !lease.activeTurn.flushed) {
+        this.sendControlAck(
+          conn,
+          msg.requestId,
+          false,
+          "TURN_ALREADY_ACTIVE",
+          "Another turn is already in progress",
+        );
+        return;
+      }
       let startedTurn: ActiveTurnTracker;
       try {
-        startedTurn = this.startLeaseTurn(lease, msg.text, msg.model ?? "");
+        startedTurn = this.startLeaseTurn(
+          lease,
+          msg.text,
+          msg.model ?? "",
+          undefined,
+          undefined,
+          lease.engine === "codex" ? lease.runner.providerThreadId : undefined,
+        );
+        startedTurn.logicalTurnId = msg.turnId;
       } catch (err: unknown) {
         this.sendControlAck(
           conn,
@@ -3817,16 +3861,34 @@ export class RemoteWorkspaceHost {
         await lease.runner.startTurn({
           turnId: msg.turnId,
           text: msg.text,
-          model: msg.model,
-          reasoningEffort: msg.reasoningEffort,
+          ...optionalFields({ model: msg.model, reasoningEffort: msg.reasoningEffort }),
         });
         this.sendControlAck(conn, msg.requestId, true);
       } catch (err: unknown) {
-        if (lease.activeTurn === startedTurn && startedTurn.totalTokens === 0) {
+        const uncertain =
+          startedTurn.codexSubmission === "unconfirmed" ||
+          (lease.engine === "codex" && codexOutcomeUnconfirmed(err));
+        if (lease.activeTurn === startedTurn && uncertain && !hasCodexWork(startedTurn)) {
+          startedTurn.codexSubmission = "unconfirmed";
+          startedTurn.codexStartRecovery ??= new CodexStartRecovery(() => {
+            if (
+              !lease.destroyed &&
+              lease.activeTurn === startedTurn &&
+              !startedTurn.flushed &&
+              !hasCodexWork(startedTurn)
+            ) {
+              void this.destroyLease(lease, "TURN_OUTCOME_UNRECONCILED");
+            }
+          });
+        } else if (
+          !uncertain &&
+          lease.activeTurn === startedTurn &&
+          startedTurn.totalTokens === 0
+        ) {
           if (startedTurn.billableTurnId) {
             this.adminStore.cancelBillableTurn(startedTurn.billableTurnId);
           }
-          lease.activeTurn = prevTurn;
+          delete lease.activeTurn;
         }
         this.sendControlAck(
           conn,
@@ -3834,13 +3896,23 @@ export class RemoteWorkspaceHost {
           false,
           "TURN_START_FAILED",
           err instanceof Error ? err.message : String(err),
+          uncertain
+            ? { outcomeUnconfirmed: true }
+            : err instanceof Error && "diagnostics" in err
+              ? { diagnostics: err.diagnostics }
+              : undefined,
         );
       }
       return;
     }
 
     if (msg.type === "turn.steer") {
-      const lease = this.resolveAuthorizedLease(conn, msg.threadId, msg.leaseId, msg.leaseGeneration);
+      const lease = this.resolveAuthorizedLease(
+        conn,
+        msg.threadId,
+        msg.leaseId,
+        msg.leaseGeneration,
+      );
       if (!lease || !lease.runner) {
         this.sendControlAck(conn, msg.requestId, false, "LEASE_STALE", "Unknown or stale lease");
         return;
@@ -3862,17 +3934,24 @@ export class RemoteWorkspaceHost {
     }
 
     if (msg.type === "turn.interrupt") {
-      const lease = this.resolveAuthorizedLease(conn, msg.threadId, msg.leaseId, msg.leaseGeneration);
+      const lease = this.resolveAuthorizedLease(
+        conn,
+        msg.threadId,
+        msg.leaseId,
+        msg.leaseGeneration,
+      );
       if (!lease || !lease.runner) {
         this.sendControlAck(conn, msg.requestId, false, "LEASE_STALE", "Unknown or stale lease");
         return;
       }
       lease.lastActivityMs = Date.now();
       try {
-        await lease.runner.interruptTurn({
-          turnId: msg.turnId,
-          subagentThreadId: msg.subagentThreadId,
-        });
+        await lease.runner.interruptTurn(
+          optionalFields({
+            turnId: msg.turnId,
+            subagentThreadId: msg.subagentThreadId,
+          }),
+        );
         this.sendControlAck(conn, msg.requestId, true);
       } catch (err: unknown) {
         this.sendControlAck(
@@ -3887,7 +3966,12 @@ export class RemoteWorkspaceHost {
     }
 
     if (msg.type === "approval.decision") {
-      const lease = this.resolveAuthorizedLease(conn, msg.threadId, msg.leaseId, msg.leaseGeneration);
+      const lease = this.resolveAuthorizedLease(
+        conn,
+        msg.threadId,
+        msg.leaseId,
+        msg.leaseGeneration,
+      );
       if (!lease || !lease.runner) return;
       lease.lastActivityMs = Date.now();
       await lease.runner.respondApproval({
@@ -3898,7 +3982,12 @@ export class RemoteWorkspaceHost {
     }
 
     if (msg.type === "thread.close") {
-      const lease = this.resolveAuthorizedLease(conn, msg.threadId, msg.leaseId, msg.leaseGeneration);
+      const lease = this.resolveAuthorizedLease(
+        conn,
+        msg.threadId,
+        msg.leaseId,
+        msg.leaseGeneration,
+      );
       if (lease) {
         await this.destroyLease(lease);
       }
@@ -4021,10 +4110,17 @@ export class RemoteWorkspaceHost {
     conn: ClientConnection,
     requestId: string,
     engine: AgentEngineKind,
+    proxy = false,
   ): boolean {
     // P1-04: Never reserve a new runner slot or spawn a new process once Host stop() has begun!
     if (this.stopping) {
-      this.sendControlAck(conn, requestId, false, "HOST_STOPPING", "Remote Workspace Host is shutting down");
+      this.sendControlAck(
+        conn,
+        requestId,
+        false,
+        "HOST_STOPPING",
+        "Remote Workspace Host is shutting down",
+      );
       return false;
     }
     const policy = this.adminStore.checkQuotaAndEngineAllowed({
@@ -4038,7 +4134,9 @@ export class RemoteWorkspaceHost {
     });
     if (!policy.allowed) {
       this.adminStore.safeRecordAudit(
-        policy.code === "ENGINE_DISABLED" || policy.code === "ENGINE_FORBIDDEN" ? "engine" : "quota",
+        policy.code === "ENGINE_DISABLED" || policy.code === "ENGINE_FORBIDDEN"
+          ? "engine"
+          : "quota",
         "session.policy_denied",
         "warn",
         `${conn.keyName}/${conn.deviceName}`,
@@ -4078,6 +4176,16 @@ export class RemoteWorkspaceHost {
       : 64;
     const totalActiveAndReserved =
       this.leasesById.size + this.totalReservedRunners() + this.closingLeasesCount;
+    if (proxy && !this.terminalReplay.canAdmit(totalActiveAndReserved)) {
+      this.sendControlAck(
+        conn,
+        requestId,
+        false,
+        "HOST_CAPACITY_REACHED",
+        "Proxy replay capacity reached",
+      );
+      return false;
+    }
     if (totalActiveAndReserved >= maxTotal) {
       this.sendControlAck(
         conn,
@@ -4090,7 +4198,10 @@ export class RemoteWorkspaceHost {
     }
     this.reservedRunnersByDevice.set(conn.deviceId, devReserved + 1);
     if (conn.keyId) {
-      this.reservedRunnersByKey.set(conn.keyId, (this.reservedRunnersByKey.get(conn.keyId) ?? 0) + 1);
+      this.reservedRunnersByKey.set(
+        conn.keyId,
+        (this.reservedRunnersByKey.get(conn.keyId) ?? 0) + 1,
+      );
     }
     return true;
   }
@@ -4115,14 +4226,28 @@ export class RemoteWorkspaceHost {
     ticket?: number,
   ): { ok: true } | { ok: false; code: string; message: string; stillConnected: boolean } {
     if (this.stopping) {
-      return { ok: false, code: "HOST_STOPPING", message: "Remote host is shutting down", stillConnected: false };
+      return {
+        ok: false,
+        code: "HOST_STOPPING",
+        message: "Remote host is shutting down",
+        stillConnected: false,
+      };
     }
     const liveConn = this.connectionsByDevice.get(conn.deviceId);
     const stillConnected = Boolean(liveConn && liveConn.connectionId === conn.connectionId);
     if (!stillConnected) {
-      return { ok: false, code: "CLIENT_DISCONNECTED", message: "Client disconnected during startup", stillConnected: false };
+      return {
+        ok: false,
+        code: "CLIENT_DISCONNECTED",
+        message: "Client disconnected during startup",
+        stillConnected: false,
+      };
     }
-    if (lockKey !== undefined && ticket !== undefined && this.latestOpenTicket.get(lockKey) !== ticket) {
+    if (
+      lockKey !== undefined &&
+      ticket !== undefined &&
+      this.latestOpenTicket.get(lockKey) !== ticket
+    ) {
       return {
         ok: false,
         code: "OPEN_SUPERSEDED",
@@ -4165,14 +4290,17 @@ export class RemoteWorkspaceHost {
 
   // ---------- Turn, Token & Transcript Tracking ----------
 
-  private static readonly MAX_TURN_RESPONSE_CHARS = 128 * 1024;
-  private static readonly MAX_TURN_ITEMS = 128;
-  private static readonly MAX_TURN_TOOLS = 100;
-
   private isLeaseBusy(lease: ActiveLease): boolean {
     if (lease.destroyed) return false;
     if (lease.activeTurn && !lease.activeTurn.flushed) return true;
+    if (lease.pendingCodexTurn && !lease.pendingCodexTurn.flushed) return true;
+    if (lease.agyActiveTurnsBySession) {
+      for (const t of lease.agyActiveTurnsBySession.values()) {
+        if (!t.flushed) return true;
+      }
+    }
     if (lease.codexProxy && lease.codexProxy.pendingServerRequestCount > 0) return true;
+    if (lease.mcpTaskStore?.hasWorkingOrReservedTasks()) return true;
     const conn = this.getBoundConnection(lease);
     if (conn) {
       for (const pending of conn.pendingRpcs.values()) {
@@ -4185,2403 +4313,13 @@ export class RemoteWorkspaceHost {
     return false;
   }
 
-  private startLeaseTurn(
-    lease: ActiveLease,
-    prompt: string,
-    model = "",
-    agyPromptRpcId?: string | number,
-    agySessionId?: string,
-    primaryThreadId?: string,
-    requireInflightMarker = true,
-  ): ActiveTurnTracker {
-    // Flush any previous unsettled activeTurn before starting a new one so billableTurnId markers NEVER leak!
-    if (lease.activeTurn && !lease.activeTurn.flushed) {
-      this.flushLeaseTurn(lease, "interrupted");
-    }
-    // P1-05: Snapshot privacy switch at turn creation — never buffer text when recording is off!
-    const captureTranscript = this.adminStore.getSwitches().recordConversationTranscripts;
-    const billableTurnId = `bt_${crypto.randomBytes(6).toString("hex")}`;
-    const keyId = lease.keyId ?? `dev_${lease.clientId}`;
-    // P0-R5-01: When starting a client-initiated turn, fail immediately if inflight marker cannot be persisted!
-    if (requireInflightMarker) {
-      this.adminStore.beginBillableTurn(billableTurnId, keyId);
-    } else {
-      try {
-        this.adminStore.beginBillableTurn(billableTurnId, keyId);
-      } catch {
-        // Passive observer fallback (turn already running upstream)
-      }
-    }
-    const tracker: ActiveTurnTracker = {
-      startedAtMs: Date.now(),
-      billableTurnId,
-      captureTranscript,
-      flushed: false,
-      prompt: captureTranscript ? prompt.slice(0, 64 * 1024) : "",
-      responseParts: [],
-      responseLen: 0,
-      itemTexts: new Map<string, string>(),
-      itemTextLen: 0,
-      plainSegmentSeq: 0,
-      claudeAnonMsgSeq: 0,
-      model,
-      tools: new Set<string>(),
-      inputTokens: 0,
-      outputTokens: 0,
-      cachedTokens: 0,
-      cacheWriteTokens: 0,
-      totalTokens: 0,
-      ...(primaryThreadId ? { primaryThreadId } : {}),
-      ...(agyPromptRpcId !== undefined ? { agyPromptRpcId } : {}),
-      ...(agySessionId ? { agySessionId } : {}),
-    };
-    lease.activeTurn = tracker;
-    return tracker;
-  }
-
-  /** P1-R2-05 + P1-R3-03: Replaces or sets an item's text under a single unified 128 KiB total budget across BOTH itemTexts and responseParts! */
-  private setLeaseItemText(lease: ActiveLease, itemId: string, text: string): void {
-    const turn = lease.activeTurn;
-    if (!turn || !text || !turn.captureTranscript) return;
-    const prev = turn.itemTexts.get(itemId);
-    if (prev === undefined && turn.itemTexts.size >= RemoteWorkspaceHost.MAX_TURN_ITEMS) return;
-    const prevLen = prev?.length ?? 0;
-    const usedExcludingThis = turn.itemTextLen - prevLen + turn.responseLen;
-    const available = RemoteWorkspaceHost.MAX_TURN_RESPONSE_CHARS - usedExcludingThis;
-    if (available <= 0) return;
-    const bounded = text.length > available ? text.slice(0, available) : text;
-    turn.itemTexts.set(itemId, bounded);
-    turn.itemTextLen = turn.itemTextLen - prevLen + bounded.length;
-    turn.lastResponseKey = itemId;
-  }
-
-  /** P1-R3-03 + P1-R5-02: Preserves exact ordering of interleaved anonymous and itemId chunks under ONE shared 128 KiB budget! */
-  private appendLeaseResponse(lease: ActiveLease, chunk: string, itemId?: string): void {
-    const turn = lease.activeTurn;
-    if (!turn || !chunk || !turn.captureTranscript) return;
-    const remaining = RemoteWorkspaceHost.MAX_TURN_RESPONSE_CHARS - (turn.itemTextLen + turn.responseLen);
-    if (remaining <= 0) return;
-    const piece = chunk.length > remaining ? chunk.slice(0, remaining) : chunk;
-    let key: string;
-    if (itemId) {
-      key = itemId;
-    } else if (turn.lastResponseKey && turn.lastResponseKey.startsWith("__plain_")) {
-      key = turn.lastResponseKey;
-    } else {
-      key = `__plain_${++turn.plainSegmentSeq}`;
-    }
-    const prev = turn.itemTexts.get(key);
-    if (prev === undefined && turn.itemTexts.size >= RemoteWorkspaceHost.MAX_TURN_ITEMS) return;
-    turn.itemTexts.set(key, (prev ?? "") + piece);
-    turn.itemTextLen += piece.length;
-    turn.lastResponseKey = key;
-  }
-
-  private recordTurnTool(lease: ActiveLease, toolName: string): void {
-    if (!lease.activeTurn || !toolName) return;
-    if (lease.activeTurn.tools.size < RemoteWorkspaceHost.MAX_TURN_TOOLS) {
-      lease.activeTurn.tools.add(toolName);
-    }
-  }
-
-  private flushLeaseTurn(
-    lease: ActiveLease,
-    status: "ok" | "error" | "interrupted" = "ok",
-    override?: {
-      model?: string;
-      responseText?: string;
-      inputTokens?: number;
-      outputTokens?: number;
-      cachedTokens?: number;
-      cacheWriteTokens?: number;
-      totalTokens?: number;
-    },
-  ): void {
-    const turn = lease.activeTurn;
-    if (turn?.flushed) return;
-    if (turn) turn.flushed = true;
-    const now = Date.now();
-    const inputTokens = Math.max(0, Math.floor(override?.inputTokens ?? turn?.inputTokens ?? 0));
-    const outputTokens = Math.max(0, Math.floor(override?.outputTokens ?? turn?.outputTokens ?? 0));
-    const cachedTokens = Math.max(0, Math.floor(override?.cachedTokens ?? turn?.cachedTokens ?? 0));
-    const cacheWriteTokens = Math.max(0, Math.floor(override?.cacheWriteTokens ?? turn?.cacheWriteTokens ?? 0));
-    const totalTokens = Math.max(
-      0,
-      Math.floor(override?.totalTokens ?? turn?.totalTokens ?? inputTokens + outputTokens),
-    );
-    const model = override?.model || turn?.model || lease.engine;
-    const captureAllowed = Boolean(turn?.captureTranscript && this.adminStore.getSwitches().recordConversationTranscripts);
-    const promptText = captureAllowed ? (turn?.prompt ?? "") : "";
-    let assembledResponse = "";
-    if (captureAllowed) {
-      if (turn && turn.itemTexts.size > 0) {
-        assembledResponse = [...turn.itemTexts.values()].join("\n\n");
-      } else if (turn && turn.responseParts.length > 0) {
-        assembledResponse = turn.responseParts.join("");
-      }
-      if (override?.responseText && !assembledResponse) {
-        assembledResponse = override.responseText;
-      }
-    }
-    const durationMs = turn ? Math.max(0, now - turn.startedAtMs) : 0;
-    const toolsUsed = turn ? [...turn.tools] : [];
-    lease.activeTurn = undefined;
-
-    if (!turn && totalTokens === 0 && !assembledResponse) return;
-
-    const keyId = lease.keyId ?? `dev_${lease.clientId}`;
-    try {
-      this.adminStore.recordUsage({
-        keyId,
-        keyName: lease.keyName,
-        clientId: lease.clientId,
-        deviceName: lease.deviceName,
-        clientIp: lease.clientIp,
-        engine: lease.engine,
-        accountId: lease.accountId,
-        model,
-        threadId: lease.threadId,
-        leaseId: lease.leaseId,
-        inputTokens,
-        outputTokens,
-        cachedTokens,
-        ...(cacheWriteTokens > 0 ? { cacheWriteTokens } : {}),
-        totalTokens,
-        ...(turn?.contextTokens ? { contextTokens: turn.contextTokens } : {}),
-        durationMs,
-        status,
-        ...(turn?.billableTurnId ? { billableTurnId: turn.billableTurnId } : {}),
-      });
-    } catch {
-      // Non-fatal persistence error should never break engine event forwarding (P1-09);
-      // inflight marker & idempotent pending delta (with targetCommitSeq + turnId) remain on disk!
-    }
-    if (this.codexBaselinesDirty) {
-      this.persistCodexUsageBaselines(true);
-    }
-    try {
-      this.adminStore.recordSessionTurn({
-        keyId,
-        keyName: lease.keyName,
-        clientId: lease.clientId,
-        deviceName: lease.deviceName,
-        clientIp: lease.clientIp,
-        engine: lease.engine,
-        accountId: lease.accountId,
-        model,
-        threadId: lease.threadId,
-        leaseId: lease.leaseId,
-        promptPreview: promptText,
-        responsePreview: assembledResponse,
-        toolsUsed,
-        inputTokens,
-        outputTokens,
-        cachedTokens,
-        ...(cacheWriteTokens > 0 ? { cacheWriteTokens } : {}),
-        totalTokens,
-        ...(turn?.contextTokens ? { contextTokens: turn.contextTokens } : {}),
-        durationMs,
-        status,
-        captureAllowed,
-      });
-    } catch {
-      // Non-fatal
-    }
-  }
-
-  private extractCodexTurnStartInfo(params: unknown): { prompt: string; model: string; threadId: string } {
-    if (!params || typeof params !== "object") return { prompt: "", model: "", threadId: "" };
-    const p = params as Record<string, unknown>;
-    const model = typeof p.model === "string" ? p.model : "";
-    const threadId = typeof p.threadId === "string" ? p.threadId : "";
-    const parts: string[] = [];
-    if (typeof p.input === "string") {
-      parts.push(p.input);
-    } else if (Array.isArray(p.input)) {
-      for (const item of p.input) {
-        if (typeof item === "string") parts.push(item);
-        else if (item && typeof item === "object") {
-          const obj = item as Record<string, unknown>;
-          if (typeof obj.text === "string") parts.push(obj.text);
-          else if (obj.type === "image" || obj.type === "localImage") parts.push("[image]");
-        }
-      }
-    }
-    return { prompt: parts.join("\n").trim(), model, threadId };
-  }
-
-  /**
-   * P0-04: Monotonic per-thread cumulative delta accumulation, per-item text map,
-   * and thread/turn attribution so subagents & repeated updates NEVER zero or mis-settle main turns!
-   */
-  private observeCodexNotification(lease: ActiveLease, method: string, params: unknown): void {
-    const p = params && typeof params === "object" ? (params as Record<string, unknown>) : null;
-    if (!p) return;
-
-    const notifThreadId = typeof p.threadId === "string" ? p.threadId : undefined;
-    const turnObj = p.turn && typeof p.turn === "object" ? (p.turn as Record<string, unknown>) : null;
-    const notifTurnId =
-      typeof p.turnId === "string"
-        ? p.turnId
-        : typeof turnObj?.id === "string"
-          ? turnObj.id
-          : undefined;
-    const primaryTid = lease.activeTurn?.primaryThreadId || lease.codexProxy?.primaryProviderThreadId || undefined;
-    const isSubagent = Boolean(primaryTid && notifThreadId && notifThreadId !== primaryTid);
-
-    if (method === "turn/started" && !isSubagent) {
-      if (!lease.activeTurn) {
-        this.startLeaseTurn(lease, "", "codex", undefined, undefined, notifThreadId || primaryTid, false);
-      }
-      if (notifTurnId && !lease.activeTurn!.nativeTurnId) {
-        lease.activeTurn!.nativeTurnId = notifTurnId;
-      }
-      return;
-    }
-
-    if (method === "thread/tokenUsage/updated") {
-      // P1-R3-01: Reject late token updates belonging to an older primary turn BEFORE mutating accumulators!
-      if (
-        !isSubagent &&
-        lease.activeTurn?.nativeTurnId &&
-        notifTurnId &&
-        lease.activeTurn.nativeTurnId !== notifTurnId
-      ) {
-        return;
-      }
-      const tu = (p.tokenUsage ?? p.token_usage ?? p) as Record<string, unknown>;
-      const total = (tu.total ?? tu.total_token_usage) as Record<string, unknown> | undefined;
-      const last = (tu.last ?? tu.last_token_usage) as Record<string, unknown> | undefined;
-      const readNum = (obj: Record<string, unknown> | undefined, ...keys: string[]): number => {
-        if (!obj) return 0;
-        for (const k of keys) {
-          const v = obj[k];
-          if (typeof v === "number" && Number.isFinite(v)) return Math.max(0, Math.floor(v));
-        }
-        return 0;
-      };
-      const primaryKey = primaryTid || "root";
-      const threadKey = notifThreadId || primaryKey;
-      const persistentKey = notifThreadId ? `codex:${lease.accountId}:${notifThreadId}` : null;
-      if (!lease.lastCodexCumulativeByThread) {
-        lease.lastCodexCumulativeByThread = new Map();
-      }
-      // P1-R3-01 + P1-R4-01: Protect primary thread baseline permanently; track evicted subagents so reappearance re-baselines (delta=0)!
-      if (!lease.lastCodexCumulativeByThread.has(threadKey) && lease.lastCodexCumulativeByThread.size >= 64) {
-        if (!lease.evictedCodexSubagents) lease.evictedCodexSubagents = new Set();
-        for (const k of lease.lastCodexCumulativeByThread.keys()) {
-          if (k !== primaryKey) {
-            lease.lastCodexCumulativeByThread.delete(k);
-            if (lease.evictedCodexSubagents.size >= 1024) {
-              const oldestEv = lease.evictedCodexSubagents.values().next().value;
-              if (oldestEv !== undefined) lease.evictedCodexSubagents.delete(oldestEv);
-            }
-            lease.evictedCodexSubagents.add(k);
-            break;
-          }
-        }
-      }
-
-      const hasKnownBaseline = () =>
-        (persistentKey ? this.codexCumulativeBaselineByNativeThread.has(persistentKey) : false) ||
-        lease.lastCodexCumulativeByThread!.has(threadKey);
-      const readBaseline = () =>
-        // P1-07: Prefer shared persistent watermark FIRST so concurrent leases on the same native thread never double-count!
-        (persistentKey ? this.codexCumulativeBaselineByNativeThread.get(persistentKey) : undefined) ??
-        lease.lastCodexCumulativeByThread!.get(threadKey) ?? {
-          input: 0,
-          output: 0,
-          cached: 0,
-          total: 0,
-        };
-      const writeBaseline = (snap: { input: number; output: number; cached: number; total: number }) => {
-        lease.lastCodexCumulativeByThread!.set(threadKey, snap);
-        if (persistentKey) {
-          const existing = this.codexCumulativeBaselineByNativeThread.get(persistentKey);
-          const unchanged =
-            existing !== undefined &&
-            existing.input === snap.input &&
-            existing.output === snap.output &&
-            existing.cached === snap.cached &&
-            existing.total === snap.total;
-          if (unchanged) return;
-          if (
-            existing === undefined &&
-            this.codexCumulativeBaselineByNativeThread.size >= 4096
-          ) {
-            const oldestKey = this.codexCumulativeBaselineByNativeThread.keys().next().value;
-            if (oldestKey !== undefined) this.codexCumulativeBaselineByNativeThread.delete(oldestKey);
-          }
-          this.codexCumulativeBaselineByNativeThread.set(persistentKey, snap);
-          // P2-02: Flush immediately only on brand-new thread watermark; debounce rapid streaming updates and skip unchanged replays!
-          this.scheduleCodexBaselinesFlush(existing === undefined);
-        }
-      };
-
-      const lastCtx = last && !isSubagent ? readNum(last, "inputTokens", "input_tokens") : 0;
-      let dIn = 0;
-      let dOut = 0;
-      let dCached = 0;
-      let dTot = 0;
-
-      // P1-07: If a lease-evicted subagent still has a trusted shared watermark, clear the eviction marker
-      // BEFORE branching so BOTH `total` and `last`-only notifications advance the shared watermark uniformly!
-      if (
-        lease.evictedCodexSubagents?.has(threadKey) &&
-        persistentKey &&
-        this.codexCumulativeBaselineByNativeThread.has(persistentKey)
-      ) {
-        lease.evictedCodexSubagents.delete(threadKey);
-      }
-
-      if (total) {
-        // Strictly monotonic cumulative delta across lease boundaries & Host restarts
-        const curIn = readNum(total, "inputTokens", "input_tokens");
-        const curOut = readNum(total, "outputTokens", "output_tokens");
-        const curCached = readNum(total, "cachedInputTokens", "cached_input_tokens", "cachedTokens");
-        const curTot = readNum(total, "totalTokens", "total_tokens") || curIn + curOut;
-        if (!lease.lastCodexCumulativeByThread.has(threadKey) && lease.evictedCodexSubagents?.has(threadKey)) {
-          lease.evictedCodexSubagents.delete(threadKey);
-          const sharedPrev = persistentKey ? this.codexCumulativeBaselineByNativeThread.get(persistentKey) : undefined;
-          if (!sharedPrev) {
-            // Truly evicted from BOTH per-lease and shared 4096-entry watermark maps: zero-delta re-baseline
-            writeBaseline({ input: curIn, output: curOut, cached: curCached, total: curTot });
-            if (lease.activeTurn && lastCtx > 0) lease.activeTurn.contextTokens = lastCtx;
-            return;
-          }
-          // Shared watermark still exists: fall through to normal monotonic delta so real new usage is counted and stale replays bill 0!
-        }
-        // P1-07: Cold resume baseline sync (works BOTH before turn/start AND when first cumulative arrives after turn/start!)
-        if (notifThreadId && lease.resumedCodexThreads?.has(notifThreadId) && !hasKnownBaseline()) {
-          lease.resumedCodexThreads.delete(notifThreadId);
-          writeBaseline({ input: curIn, output: curOut, cached: curCached, total: curTot });
-          if (!lease.activeTurn) {
-            return;
-          }
-          // Active turn started on a cold-resumed thread: bill ONLY `last` (if present), NEVER the full historical `total`!
-          if (last) {
-            dIn = readNum(last, "inputTokens", "input_tokens");
-            dOut = readNum(last, "outputTokens", "output_tokens");
-            dCached = readNum(last, "cachedInputTokens", "cached_input_tokens", "cachedTokens");
-            dTot = Math.max(dIn + dOut, readNum(last, "totalTokens", "total_tokens"));
-          } else {
-            if (lastCtx > 0) lease.activeTurn.contextTokens = lastCtx;
-            return;
-          }
-        } else {
-          const prev = readBaseline();
-          dIn = Math.max(0, curIn - prev.input);
-          dOut = Math.max(0, curOut - prev.output);
-          dCached = Math.max(0, curCached - prev.cached);
-          dTot = Math.max(dIn + dOut, Math.max(0, curTot - prev.total));
-          writeBaseline({
-            input: Math.max(prev.input, curIn),
-            output: Math.max(prev.output, curOut),
-            cached: Math.max(prev.cached, curCached),
-            total: Math.max(prev.total, curTot, prev.input + dIn + prev.output + dOut),
-          });
-        }
-      } else if (last) {
-        dIn = readNum(last, "inputTokens", "input_tokens");
-        dOut = readNum(last, "outputTokens", "output_tokens");
-        dCached = readNum(last, "cachedInputTokens", "cached_input_tokens", "cachedTokens");
-        dTot = Math.max(dIn + dOut, readNum(last, "totalTokens", "total_tokens"));
-        // P1-07: Do NOT publish a partial `last` as a full cumulative watermark on a cold-resumed thread still waiting for its first `total`!
-        const awaitingColdTotal = Boolean(
-          notifThreadId && lease.resumedCodexThreads?.has(notifThreadId) && !hasKnownBaseline(),
-        );
-        if (!lease.evictedCodexSubagents?.has(threadKey) && !awaitingColdTotal) {
-          const prev = readBaseline();
-          writeBaseline({
-            input: prev.input + dIn,
-            output: prev.output + dOut,
-            cached: prev.cached + dCached,
-            total: prev.total + dTot,
-          });
-        }
-      }
-
-      // P1-07: Do NOT create a phantom activeTurn on zero-delta historical replays (prevents stuck isLeaseBusy() and empty turns!)
-      if (!lease.activeTurn && dIn === 0 && dOut === 0 && dCached === 0 && dTot === 0) {
-        return;
-      }
-      if (!lease.activeTurn) {
-        this.startLeaseTurn(lease, "", "codex", undefined, undefined, primaryTid || notifThreadId, false);
-      }
-      const turn = lease.activeTurn!;
-      if (lastCtx > 0) turn.contextTokens = lastCtx;
-      turn.inputTokens += dIn;
-      turn.outputTokens += dOut;
-      turn.cachedTokens += dCached;
-      turn.totalTokens += dTot;
-      return;
-    }
-
-    if (isSubagent) {
-      // Do NOT let subagent messages overwrite or settle the primary turn! (Fixes P0-04!)
-      return;
-    }
-
-    if (
-      lease.activeTurn?.nativeTurnId &&
-      notifTurnId &&
-      lease.activeTurn.nativeTurnId !== notifTurnId
-    ) {
-      // Ignore stale item/completion notifications belonging to a different turnId
-      return;
-    }
-
-    if (method === "item/agentMessage/delta" || method === "item/outputText/delta") {
-      if (typeof p.delta === "string") {
-        const itemId = typeof p.itemId === "string" ? p.itemId : undefined;
-        this.appendLeaseResponse(lease, p.delta, itemId);
-      }
-      return;
-    }
-
-    if (method === "item/completed") {
-      const item = p.item && typeof p.item === "object" ? (p.item as Record<string, unknown>) : null;
-      if (
-        item &&
-        (item.type === "agentMessage" || item.type === "assistantMessage") &&
-        typeof item.text === "string" &&
-        item.text
-      ) {
-        if (!lease.activeTurn) this.startLeaseTurn(lease, "", "codex", undefined, undefined, primaryTid, false);
-        const itemId =
-          typeof item.id === "string" ? item.id : `item_${lease.activeTurn!.itemTexts.size + 1}`;
-        this.setLeaseItemText(lease, itemId, item.text);
-      }
-      return;
-    }
-
-    if (method === "turn/completed") {
-      if (
-        lease.activeTurn?.nativeTurnId &&
-        notifTurnId &&
-        lease.activeTurn.nativeTurnId !== notifTurnId
-      ) {
-        // Ignore stale turn completion for a different turnId
-        return;
-      }
-      const rawStatus =
-        typeof turnObj?.status === "string"
-          ? turnObj.status
-          : typeof p.status === "string"
-            ? p.status
-            : "completed";
-      const status: "ok" | "error" | "interrupted" =
-        rawStatus === "interrupted" || rawStatus === "cancelled"
-          ? "interrupted"
-          : rawStatus === "failed" || rawStatus === "error"
-            ? "error"
-            : "ok";
-      const model = typeof turnObj?.model === "string" ? turnObj.model : undefined;
-      this.flushLeaseTurn(lease, status, { model });
-    }
-  }
-
-  private inspectClaudeStdinPrompt(line: string): { prompt: string; model: string } | null {
-    const trimmed = line.trim();
-    if (!trimmed.startsWith("{")) return null;
-    try {
-      const obj = JSON.parse(trimmed) as Record<string, unknown>;
-      if (obj.type !== "user") return null;
-      const msg = obj.message && typeof obj.message === "object" ? (obj.message as Record<string, unknown>) : null;
-      const content = msg?.content ?? obj.content;
-      const parts: string[] = [];
-      if (typeof content === "string") {
-        parts.push(content);
-      } else if (Array.isArray(content)) {
-        for (const block of content) {
-          if (typeof block === "string") parts.push(block);
-          else if (block && typeof block === "object") {
-            const b = block as Record<string, unknown>;
-            if (typeof b.text === "string") parts.push(b.text);
-          }
-        }
-      }
-      const model = typeof obj.model === "string" ? obj.model : "";
-      return { prompt: parts.join("\n").trim(), model };
-    } catch {
-      return null;
-    }
-  }
-
-  /** P1-06: Consistent Claude token accounting (input + cache_read + cache_creation + output) + assistant fallback */
-  private observeClaudeStdoutLine(lease: ActiveLease, line: string): void {
-    const trimmed = line.trim();
-    if (!trimmed.startsWith("{")) return;
-    let obj: Record<string, unknown>;
-    try {
-      obj = JSON.parse(trimmed) as Record<string, unknown>;
-    } catch {
-      return;
-    }
-    if (obj.type === "assistant") {
-      const msg = obj.message && typeof obj.message === "object" ? (obj.message as Record<string, unknown>) : null;
-      if (msg) {
-        if (!lease.activeTurn) this.startLeaseTurn(lease, "", "claude", undefined, undefined, undefined, false);
-        if (typeof msg.model === "string" && !lease.activeTurn!.model) {
-          lease.activeTurn!.model = msg.model;
-        }
-        if (msg.usage && typeof msg.usage === "object") {
-          const u = msg.usage as Record<string, unknown>;
-          const inBase = Number(u.input_tokens ?? u.inputTokens ?? 0) || 0;
-          const cacheRead = Number(u.cache_read_input_tokens ?? u.cached_tokens ?? 0) || 0;
-          const cacheCreate = Number(u.cache_creation_input_tokens ?? 0) || 0;
-          const outTok = Number(u.output_tokens ?? u.outputTokens ?? 0) || 0;
-          const totalIn = inBase + cacheRead + cacheCreate;
-          // P1-13: Only cacheRead counts as cache hit (cacheCreate is new cache write, NOT a hit!)
-          const totalCached = cacheRead;
-          if (totalIn > 0 || outTok > 0 || totalCached > 0) {
-            // P1-R2-03 + P1-R3-03 + P1-R4-02: O(1) incremental delta update with monotonic anonymous seq & 256-entry dedup map!
-            const turn = lease.activeTurn!;
-            if (!turn.claudeAssistantUsageById) turn.claudeAssistantUsageById = new Map();
-            const msgKey =
-              typeof msg.id === "string" && msg.id
-                ? msg.id
-                : typeof obj.uuid === "string" && obj.uuid
-                  ? obj.uuid
-                  : `anon_${++turn.claudeAnonMsgSeq}`;
-            const prev = turn.claudeAssistantUsageById.get(msgKey);
-            const nextIn = Math.max(prev?.input ?? 0, totalIn);
-            const nextOut = Math.max(prev?.output ?? 0, outTok);
-            const nextCached = Math.max(prev?.cached ?? 0, totalCached);
-            const nextCacheWrite = Math.max(prev?.cacheWrite ?? 0, cacheCreate);
-            const deltaIn = nextIn - (prev?.input ?? 0);
-            const deltaOut = nextOut - (prev?.output ?? 0);
-            const deltaCached = nextCached - (prev?.cached ?? 0);
-            const deltaCacheWrite = nextCacheWrite - (prev?.cacheWrite ?? 0);
-            if (!prev && turn.claudeAssistantUsageById.size >= 256) {
-              const oldest = turn.claudeAssistantUsageById.keys().next().value;
-              if (oldest !== undefined) turn.claudeAssistantUsageById.delete(oldest);
-            }
-            turn.claudeAssistantUsageById.set(msgKey, {
-              input: nextIn,
-              output: nextOut,
-              cached: nextCached,
-              cacheWrite: nextCacheWrite,
-            });
-            turn.inputTokens += deltaIn;
-            turn.outputTokens += deltaOut;
-            turn.cachedTokens += deltaCached;
-            turn.cacheWriteTokens += deltaCacheWrite;
-            turn.totalTokens = turn.inputTokens + turn.outputTokens;
-            if (totalIn > 0) {
-              turn.contextTokens = totalIn;
-            }
-          }
-        }
-        if (Array.isArray(msg.content)) {
-          const itemId = typeof obj.uuid === "string" ? obj.uuid : undefined;
-          for (const block of msg.content) {
-            if (block && typeof block === "object") {
-              const b = block as Record<string, unknown>;
-              if (b.type === "text" && typeof b.text === "string") {
-                this.appendLeaseResponse(lease, b.text, itemId);
-              }
-            }
-          }
-        }
-      }
-      return;
-    }
-    if (obj.type === "result") {
-      // P1-R2-03: Ignore duplicate `result` frames once the active turn has already been flushed!
-      if (!lease.activeTurn || lease.activeTurn.flushed) {
-        return;
-      }
-      const usage = (obj.usage && typeof obj.usage === "object" ? obj.usage : null) as Record<string, unknown> | null;
-      const modelUsage =
-        obj.modelUsage && typeof obj.modelUsage === "object"
-          ? (obj.modelUsage as Record<string, Record<string, unknown>>)
-          : null;
-      let inBase = Number(usage?.input_tokens ?? usage?.inputTokens ?? 0) || 0;
-      let outTok = Number(usage?.output_tokens ?? usage?.outputTokens ?? 0) || 0;
-      let cacheRead = Number(usage?.cache_read_input_tokens ?? usage?.cached_tokens ?? 0) || 0;
-      let cacheCreate = Number(usage?.cache_creation_input_tokens ?? 0) || 0;
-      let model = lease.activeTurn.model || "";
-      if (modelUsage) {
-        const modelNames = Object.keys(modelUsage);
-        if (!model && modelNames.length > 0) model = modelNames[0]!;
-        if (inBase === 0 && outTok === 0 && cacheRead === 0 && cacheCreate === 0) {
-          for (const m of Object.values(modelUsage)) {
-            inBase += Number(m?.inputTokens ?? m?.input_tokens ?? 0) || 0;
-            outTok += Number(m?.outputTokens ?? m?.output_tokens ?? 0) || 0;
-            cacheRead += Number(m?.cacheReadInputTokens ?? m?.cache_read_input_tokens ?? 0) || 0;
-            cacheCreate +=
-              Number(m?.cacheCreationInputTokens ?? m?.cache_creation_input_tokens ?? 0) || 0;
-          }
-        }
-      }
-      const totalIn = inBase + cacheRead + cacheCreate;
-      const finalIn = totalIn > 0 ? totalIn : lease.activeTurn.inputTokens;
-      const finalOut = outTok > 0 ? outTok : lease.activeTurn.outputTokens;
-      // P1-13: Only cacheRead counts as cache hit (cacheCreate is tracked separately for 1.25x billing!)
-      const finalCached = cacheRead > 0 ? cacheRead : lease.activeTurn.cachedTokens;
-      const finalCacheWrite = cacheCreate > 0 ? cacheCreate : lease.activeTurn.cacheWriteTokens;
-      const resultText = typeof obj.result === "string" ? obj.result : undefined;
-      const status: "ok" | "error" | "interrupted" = obj.is_error === true ? "error" : "ok";
-      this.flushLeaseTurn(lease, status, {
-        model: model || "claude",
-        responseText: resultText,
-        inputTokens: finalIn,
-        outputTokens: finalOut,
-        cachedTokens: finalCached,
-        cacheWriteTokens: finalCacheWrite,
-        totalTokens: finalIn + finalOut,
-      });
-    }
-  }
-
-  private inspectAgyStdinPrompt(
-    line: string,
-  ): { prompt: string; model: string; rpcId?: string | number; sessionId?: string } | null {
-    const trimmed = line.trim();
-    if (!trimmed.startsWith("{")) return null;
-    try {
-      const obj = JSON.parse(trimmed) as Record<string, unknown>;
-      if (obj.method !== "session/prompt") return null;
-      const params =
-        obj.params && typeof obj.params === "object" ? (obj.params as Record<string, unknown>) : null;
-      const parts: string[] = [];
-      if (params) {
-        const promptField = params.prompt;
-        if (typeof promptField === "string") {
-          parts.push(promptField);
-        } else if (Array.isArray(promptField)) {
-          for (const item of promptField) {
-            if (typeof item === "string") parts.push(item);
-            else if (item && typeof item === "object") {
-              const it = item as Record<string, unknown>;
-              if (typeof it.text === "string") parts.push(it.text);
-            }
-          }
-        }
-      }
-      const rpcId =
-        typeof obj.id === "string" || typeof obj.id === "number" ? obj.id : undefined;
-      const sessionId = typeof params?.sessionId === "string" ? params.sessionId : undefined;
-      return {
-        prompt: parts.join("\n").trim(),
-        model: typeof params?.model === "string" ? params.model : "agy",
-        rpcId,
-        sessionId,
-      };
-    } catch {
-      return null;
-    }
-  }
-
-  /** P1-06: Scopes Agy updates by sessionId and captures usage from BOTH session/update and final RPC response! */
-  private observeAgyStdoutLine(lease: ActiveLease, line: string): void {
-    const trimmed = line.trim();
-    if (!trimmed.startsWith("{")) return;
-    let obj: Record<string, unknown>;
-    try {
-      obj = JSON.parse(trimmed) as Record<string, unknown>;
-    } catch {
-      return;
-    }
-    if (obj.method === "session/update") {
-      const params =
-        obj.params && typeof obj.params === "object" ? (obj.params as Record<string, unknown>) : null;
-      const updSessionId = typeof params?.sessionId === "string" ? params.sessionId : undefined;
-      if (
-        lease.activeTurn?.agySessionId &&
-        updSessionId &&
-        updSessionId !== lease.activeTurn.agySessionId
-      ) {
-        return;
-      }
-      const upd =
-        params?.update && typeof params.update === "object"
-          ? (params.update as Record<string, unknown>)
-          : null;
-      if (upd?.sessionUpdate === "agent_message_chunk") {
-        const content =
-          upd.content && typeof upd.content === "object" ? (upd.content as Record<string, unknown>) : null;
-        if (typeof content?.text === "string") {
-          this.appendLeaseResponse(lease, content.text);
-        }
-      }
-      // Capture streaming usage updates using unified T3 native ACP semantics (never double-counting cachedWrite or thoughtTokens)
-      const uObj = (upd?.usage ?? upd?.tokenUsage ?? params?.usage) as Record<string, unknown> | undefined;
-      if (uObj && typeof uObj === "object" && lease.activeTurn) {
-        const norm = normalizeAgyAcpUsage(uObj);
-        if (norm.totalTokens > 0 || norm.inputTokens > 0 || norm.outputTokens > 0) {
-          lease.activeTurn.inputTokens = Math.max(lease.activeTurn.inputTokens, norm.inputTokens);
-          lease.activeTurn.outputTokens = Math.max(lease.activeTurn.outputTokens, norm.outputTokens);
-          lease.activeTurn.cachedTokens = Math.max(lease.activeTurn.cachedTokens, norm.cachedTokens);
-          lease.activeTurn.cacheWriteTokens = Math.max(lease.activeTurn.cacheWriteTokens, norm.cacheWriteTokens);
-          lease.activeTurn.totalTokens = Math.max(
-            lease.activeTurn.totalTokens,
-            Math.max(norm.totalTokens, lease.activeTurn.inputTokens + lease.activeTurn.outputTokens),
-          );
-          if (norm.inputTokens > 0) lease.activeTurn.contextTokens = norm.inputTokens;
-        }
-      }
-      return;
-    }
-    if (
-      lease.activeTurn?.agyPromptRpcId !== undefined &&
-      obj.id === lease.activeTurn.agyPromptRpcId &&
-      ("result" in obj || "error" in obj)
-    ) {
-      const resObj =
-        obj.result && typeof obj.result === "object" ? (obj.result as Record<string, unknown>) : null;
-      const usage =
-        resObj?.usage && typeof resObj.usage === "object"
-          ? (resObj.usage as Record<string, unknown>)
-          : null;
-      const norm = usage ? normalizeAgyAcpUsage(usage) : null;
-      const inputTokens = norm && norm.hasExplicitInput ? norm.inputTokens : lease.activeTurn.inputTokens;
-      const outputTokens = norm && norm.hasExplicitOutput ? norm.outputTokens : lease.activeTurn.outputTokens;
-      const cachedTokens =
-        norm && norm.hasExplicitCachedRead
-          ? norm.cachedTokens
-          : Math.min(inputTokens, lease.activeTurn.cachedTokens);
-      const cacheWriteTokens =
-        norm && norm.hasExplicitCachedWrite
-          ? norm.cacheWriteTokens
-          : Math.min(Math.max(0, inputTokens - cachedTokens), lease.activeTurn.cacheWriteTokens);
-      if (inputTokens > 0) lease.activeTurn.contextTokens = inputTokens;
-      const computedSum = inputTokens + outputTokens;
-      const hasExplicitFinalCounts = Boolean(norm && (norm.hasExplicitInput || norm.hasExplicitOutput));
-      const totalTokens =
-        norm && norm.hasExplicitTotal
-          ? Math.max(norm.totalTokens, computedSum)
-          : hasExplicitFinalCounts
-            ? computedSum
-            : computedSum > 0
-              ? computedSum
-              : lease.activeTurn.totalTokens;
-      const status: "ok" | "error" | "interrupted" = obj.error ? "error" : "ok";
-      this.flushLeaseTurn(lease, status, {
-        model: typeof resObj?.model === "string" ? resObj.model : lease.activeTurn.model || "agy",
-        inputTokens,
-        outputTokens,
-        cachedTokens,
-        // P1-06: Always pass explicit cacheWriteTokens (including 0) so flushLeaseTurn never falls back to stale streaming value!
-        cacheWriteTokens,
-        totalTokens,
-      });
-    }
-  }
-
-  private observeRunnerEvent(lease: ActiveLease, event: AgentEventPayload): void {
-    if ("subagentThreadId" in event && event.subagentThreadId) {
-      // Do not overwrite main turn text or prematurely settle on subagent events!
-      return;
-    }
-    if (event.kind === "message.delta") {
-      this.appendLeaseResponse(lease, event.delta, event.itemId);
-      return;
-    }
-    if (event.kind === "message.completed") {
-      if (!lease.activeTurn) this.startLeaseTurn(lease, "", lease.engine, undefined, undefined, undefined, false);
-      this.setLeaseItemText(lease, event.itemId || "msg", event.text);
-      return;
-    }
-    if (event.kind === "tool.started" && lease.activeTurn) {
-      this.recordTurnTool(lease, event.toolName);
-      return;
-    }
-    if (event.kind === "turn.completed") {
-      const status: "ok" | "error" | "interrupted" =
-        event.status === "interrupted" ? "interrupted" : event.status === "failed" ? "error" : "ok";
-      this.flushLeaseTurn(lease, status, {
-        inputTokens: event.usage?.inputTokens ?? 0,
-        outputTokens: event.usage?.outputTokens ?? 0,
-        cachedTokens: event.usage?.cachedInputTokens ?? 0,
-        ...(event.usage?.cacheWriteTokens ? { cacheWriteTokens: event.usage.cacheWriteTokens } : {}),
-        totalTokens: (event.usage?.inputTokens ?? 0) + (event.usage?.outputTokens ?? 0),
-      });
-    }
-  }
-
-  private async handleCodexProxyOpenInner(
-    conn: ClientConnection,
-    msg: CodexProxyOpenRequest,
-    lockKey?: string,
-    ticket?: number,
-  ): Promise<void> {
-    // P1-04: Validate account authorization & wait for any prior destroyLease BEFORE touching healthy state!
-    const acct = this.resolveAuthorizedAccount("codex", msg.accountId, conn.keyId);
-    if (!acct.ok) {
-      this.sendControlAck(conn, msg.requestId, false, acct.code, acct.message);
-      return;
-    }
-    if (lockKey && this.closingLeasesByThread.has(lockKey)) {
-      await this.closingLeasesByThread.get(lockKey);
-    }
-    if (this.hasLeakedClosingForThread(conn.deviceId, msg.threadId)) {
-      this.sendControlAck(
-        conn,
-        msg.requestId,
-        false,
-        "THREAD_CLOSING",
-        "Previous process for this thread is still terminating; please retry shortly.",
-      );
-      return;
-    }
-    const prePolicy = this.adminStore.checkQuotaAndEngineAllowed({
-      keyId: conn.keyId,
-      isStandardKey: conn.keyId !== null,
-      clientIp: conn.clientIp,
-      isDirectLoopback: conn.isDirectLoopback,
-      engine: "codex",
-      currentKeyActiveSessions: 0,
-      checkConcurrency: false,
-    });
-    if (!prePolicy.allowed) {
-      this.sendControlAck(conn, msg.requestId, false, prePolicy.code, prePolicy.message);
-      return;
-    }
-
-    const existing = this.leasesByDevice.get(conn.deviceId)?.get(msg.threadId);
-    if (existing) {
-      const closedRes = await this.destroyLease(existing);
-      if (!closedRes.closed || this.hasLeakedClosingForThread(conn.deviceId, msg.threadId)) {
-        this.sendControlAck(
-          conn,
-          msg.requestId,
-          false,
-          "THREAD_CLOSING",
-          "Previous process for this thread did not exit yet; please retry shortly.",
-        );
-        return;
-      }
-    }
-
-    // Re-read current device + global lease counts AFTER async destroyLease so concurrent opens NEVER bypass quota! (Fixes P0-12 & P1-R8!)
-    if (!this.tryReserveRunnerSlot(conn, msg.requestId, "codex")) return;
-    const snapEgressGen = this.egressGeneration;
-
-    const leaseId = `lease_${crypto.randomBytes(10).toString("hex")}`;
-    const callbackSecret = crypto.randomBytes(24).toString("hex");
-    const callbackUrl = `http://127.0.0.1:${this.callbackPort}/rpc`;
-    const replayBuffer = new SequenceReplayBuffer<HostEventMessage>(16, 64 * 1024);
-    const proxyReplayBuffer = new SequenceReplayBuffer<ProxyReplayFrame>(2000, MAX_WIRE_FRAME_BYTES);
-
-    const emitProxyFrame = (
-      builder: (seq: number, lease: ActiveLease) => ProxyReplayFrame,
-    ): ProxyReplayFrame | null => {
-      const liveLease = this.leasesById.get(leaseId);
-      if (!liveLease || liveLease.destroyed) return null;
-      liveLease.lastActivityMs = Date.now();
-      const seq = proxyReplayBuffer.allocateSeq();
-      const frame = builder(seq, liveLease);
-      const buffered = proxyReplayBuffer.push(frame);
-      const liveConn = this.getBoundConnection(liveLease);
-      if (liveConn) {
-        const sent = this.send(liveConn, frame);
-        if (!sent && liveConn.socket.readyState === WebSocket.OPEN) {
-          // Oversized wire frame (>16 MiB) — isolate termination to this lease (Fixes P0-R6!)
-          const oversizeTerm: CodexRpcTerminatedMessage = {
-            type: "codex.rpc.terminated",
-            seq: proxyReplayBuffer.allocateSeq(),
-            leaseId: liveLease.leaseId,
-            leaseGeneration: liveLease.leaseGeneration,
-            code: -1,
-            reason: "Upstream Codex frame exceeded wire limit; lease terminated safely.",
-          };
-          this.send(liveConn, oversizeTerm);
-          void this.destroyLease(liveLease);
-          return null;
-        }
-      } else if (!buffered) {
-        // Offline + single frame > 4 MiB replay cap: SequenceReplayBuffer already recorded highestEvictedSeq for gapDetected on resume.
-      }
-      return frame;
-    };
-
-    const codexPurpose: SessionPurpose = msg.purpose ?? "chat";
-    const t3McpBaseUrl = `http://127.0.0.1:${this.callbackPort}/t3-mcp/${encodeURIComponent(leaseId)}`;
-    const allowLocalMcp = codexPurpose === "chat" && this.adminStore.isLocalMcpBridgeAllowed(conn.keyId);
-    const codexMcpRoutes = codexPurpose === "chat" ? sanitizeAllowedMcpBridgeRoutes(msg.t3McpBridgeRoutes, allowLocalMcp) : [];
-    const codexSharedSkills = codexPurpose === "chat" ? this.adminStore.getEffectiveSharedSkills("codex", conn.keyId) : [];
-    const codexSharedMcps = codexPurpose === "chat" ? this.adminStore.getEffectiveSharedMcps("codex", conn.keyId, this.callbackPort) : [];
-    let proxy: CodexProxySession | null = null;
-    let retainedWorkspaceDir: string | null = null;
-    try {
-      const wsPrep = await this.prepareWorkspaceRootForOpen({
-        engine: "codex",
-        accountId: acct.accountId,
-        deviceId: conn.deviceId,
-        workspaceKey: resolvePrimaryWorkspaceKey(msg.roots),
-        threadId: msg.threadId,
-        allowPersistence: codexPurpose === "chat",
-        purpose: codexPurpose,
-      });
-      retainedWorkspaceDir = wsPrep.retainedWorkspaceDir;
-      if (this.stopping) {
-        const wsDir = retainedWorkspaceDir;
-        retainedWorkspaceDir = null;
-        this.releaseWorkspaceDir(wsDir);
-        this.sendControlAck(conn, msg.requestId, false, "HOST_STOPPING", "Remote Workspace Host is shutting down");
-        return;
-      }
-      proxy = new CodexProxySession({
-        hostId: this.hostId,
-        leaseId,
-        deviceId: conn.deviceId,
-        threadId: msg.threadId,
-        accountId: acct.accountId,
-        workspaceRootDir: wsPrep.workspaceRootDir,
-        persistNativeSessionHistory: wsPrep.persistNativeHistory,
-        purpose: codexPurpose,
-        allowWorkspaceTools: msg.allowWorkspaceTools,
-        allowDirectEgress: Boolean(this.opts.allowDirectEgress) && !this.egressGuard,
-        runtimeMode: msg.runtimeMode,
-        filesystemScope: msg.filesystemScope,
-        clientCaps: conn.capabilities,
-        roots: msg.roots,
-        projectInstructions: msg.projectInstructions,
-        callbackUrl,
-        callbackSecret,
-        t3McpBaseUrl,
-        t3McpBridgeRoutes: codexMcpRoutes,
-        sharedSkills: codexSharedSkills,
-        sharedMcps: codexSharedMcps,
-        mcpBridgeScriptPath: this.opts.mcpBridgeScriptPath,
-        codexAuthSourceDir: acct.authDir ?? this.opts.codexAuthSourceDir,
-        codexExecutable: this.opts.codexExecutable,
-        egressGuard: this.egressGuard,
-        serverRequestTimeoutMs: this.opts.disconnectGraceMs ?? 180_000,
-        onNotification: (method, params) => {
-          const liveLease = this.leasesById.get(leaseId);
-          if (liveLease && !liveLease.destroyed) {
-            this.observeCodexNotification(liveLease, method, params);
-          }
-          emitProxyFrame((seq, l) => ({
-            type: "codex.rpc.notify",
-            seq,
-            leaseId: l.leaseId,
-            leaseGeneration: l.leaseGeneration,
-            method,
-            ...(params !== undefined ? { params } : {}),
-          }));
-        },
-        onServerRequest: (serverRequestId, method, params) => {
-          // ALWAYS buffer server_request into proxyReplayBuffer so reconnect redelivers it cleanly! (Fixes P0-04!)
-          emitProxyFrame((seq, liveLease) => ({
-            type: "codex.rpc.server_request",
-            seq,
-            serverRequestId,
-            leaseId: liveLease.leaseId,
-            leaseGeneration: liveLease.leaseGeneration,
-            method,
-            ...(params !== undefined ? { params } : {}),
-          }));
-        },
-        onTerminated: (code, reason) => {
-          const deadLease = this.leasesById.get(leaseId);
-          if (!deadLease || deadLease.destroyed) return;
-          const termFrame = emitProxyFrame((seq, liveLease) => ({
-            type: "codex.rpc.terminated",
-            seq,
-            leaseId: liveLease.leaseId,
-            leaseGeneration: liveLease.leaseGeneration,
-            code,
-            reason,
-          })) as CodexRpcTerminatedMessage | null;
-          // If client is currently offline, keep short-lived tombstone so reconnect still receives termination! (Fixes P0-R2!)
-          if (termFrame && !this.getBoundConnection(deadLease)) {
-            this.recordTerminatedTombstone(deadLease, termFrame);
-          }
-          void this.destroyLease(deadLease);
-        },
-      });
-      await proxy.start();
-
-      // Re-verify connection, open ticket, egress generation & LIVE policy BEFORE committing lease (Fixes P0-12, P0-01, P0-R2-02, P1-R2-10, P0-02!)
-      const commitCheck = this.validateOpenCommit(conn, "codex", acct.accountId, snapEgressGen, lockKey, ticket);
-      if (!commitCheck.ok) {
-        const wsDir = retainedWorkspaceDir;
-        retainedWorkspaceDir = null;
-        await this.closeOrTrackOrphanProcess(
-          {
-            leaseId,
-            keyId: conn.keyId,
-            deviceId: conn.deviceId,
-            threadId: msg.threadId,
-            actor: `${conn.keyName}/${conn.deviceName}`,
-            clientIp: conn.clientIp,
-          },
-          { close: () => proxy!.close(), isExited: () => proxy!.isExited() } as unknown as AgentRunner,
-          () => this.releaseWorkspaceDir(wsDir),
-        );
-        if (commitCheck.stillConnected) {
-          this.sendControlAck(conn, msg.requestId, false, commitCheck.code, commitCheck.message);
-        }
-        return;
-      }
-
-      const lease: ActiveLease = {
-        mode: "codex-proxy",
-        engine: "codex",
-        accountId: acct.accountId,
-        leaseId,
-        leaseGeneration: 1,
-        deviceId: conn.deviceId,
-        keyId: conn.keyId,
-        keyName: conn.keyName,
-        clientId: conn.clientId,
-        deviceName: conn.deviceName,
-        clientIp: conn.clientIp,
-        isDirectLoopback: conn.isDirectLoopback,
-        startedAt: new Date().toISOString(),
-        boundConnectionId: conn.connectionId,
-        threadId: msg.threadId,
-        workspaceId: msg.workspaceId,
-        callbackSecret,
-        codexProxy: proxy,
-        replayBuffer,
-        proxyReplayBuffer,
-        lastActivityMs: Date.now(),
-        destroyed: false,
-        retainedWorkspaceDir,
-        allowedMcpBridgeRoutes: new Set(["t3-code", "t3-code-direct", ...codexMcpRoutes]),
-      };
-      retainedWorkspaceDir = null;
-      this.getDeviceLeaseMap(conn.deviceId).set(msg.threadId, lease);
-      this.leasesById.set(leaseId, lease);
-
-      this.send(conn, {
-        type: "codex.proxy.open.ack",
-        requestId: msg.requestId,
-        threadId: msg.threadId,
-        leaseId: lease.leaseId,
-        leaseGeneration: lease.leaseGeneration,
-        accountId: lease.accountId,
-        hostPlatform:
-          process.platform === "win32"
-            ? "win32"
-            : process.platform === "darwin"
-              ? "darwin"
-              : "linux",
-      });
-    } catch (err: unknown) {
-      const wsDir = retainedWorkspaceDir;
-      retainedWorkspaceDir = null;
-      if (proxy) {
-        await this.closeOrTrackOrphanProcess(
-          {
-            leaseId,
-            keyId: conn.keyId,
-            deviceId: conn.deviceId,
-            threadId: msg.threadId,
-            actor: `${conn.keyName}/${conn.deviceName}`,
-            clientIp: conn.clientIp,
-          },
-          { close: () => proxy!.close(), isExited: () => proxy!.isExited() } as unknown as AgentRunner,
-          () => this.releaseWorkspaceDir(wsDir),
-        );
-      } else {
-        this.releaseWorkspaceDir(wsDir);
-      }
-      this.sendControlAck(
-        conn,
-        msg.requestId,
-        false,
-        "CODEX_PROXY_OPEN_FAILED",
-        err instanceof Error ? err.message : String(err),
-      );
-    } finally {
-      this.releaseRunnerSlot(conn);
-    }
-  }
-
-  private async handleClaudeProxyOpenSerialized(
-    conn: ClientConnection,
-    msg: ClaudeProxyOpenRequest,
-  ): Promise<void> {
-    const lockKey = JSON.stringify([conn.deviceId, msg.threadId]);
-    const ticket = ++this.openTicketCounter;
-    this.latestOpenTicket.set(lockKey, ticket);
-    const prev = this.openingLocks.get(lockKey) ?? Promise.resolve();
-    let release!: () => void;
-    const next = new Promise<void>((r) => {
-      release = r;
-    });
-    const chained = prev.then(() => next);
-    this.openingLocks.set(lockKey, chained);
-    await prev;
-    try {
-      if (this.latestOpenTicket.get(lockKey) !== ticket) {
-        this.sendControlAck(
-          conn,
-          msg.requestId,
-          false,
-          "OPEN_SUPERSEDED",
-          "Superseded by a newer Claude proxy open request for the same thread",
-        );
-        return;
-      }
-      await this.handleClaudeProxyOpenInner(conn, msg, lockKey, ticket);
-    } finally {
-      release();
-      if (this.openingLocks.get(lockKey) === chained) {
-        this.openingLocks.delete(lockKey);
-        this.latestOpenTicket.delete(lockKey);
-      }
-    }
-  }
-
-  private async handleClaudeProxyOpenInner(
-    conn: ClientConnection,
-    msg: ClaudeProxyOpenRequest,
-    lockKey?: string,
-    ticket?: number,
-  ): Promise<void> {
-    // P1-04: Validate account authorization & wait for any prior destroyLease BEFORE touching healthy state!
-    const acct = this.resolveAuthorizedAccount("claude", msg.accountId, conn.keyId);
-    if (!acct.ok) {
-      this.sendControlAck(conn, msg.requestId, false, acct.code, acct.message);
-      return;
-    }
-    if (lockKey && this.closingLeasesByThread.has(lockKey)) {
-      await this.closingLeasesByThread.get(lockKey);
-    }
-    if (this.hasLeakedClosingForThread(conn.deviceId, msg.threadId)) {
-      this.sendControlAck(
-        conn,
-        msg.requestId,
-        false,
-        "THREAD_CLOSING",
-        "Previous process for this thread is still terminating; please retry shortly.",
-      );
-      return;
-    }
-    const prePolicy = this.adminStore.checkQuotaAndEngineAllowed({
-      keyId: conn.keyId,
-      isStandardKey: conn.keyId !== null,
-      clientIp: conn.clientIp,
-      isDirectLoopback: conn.isDirectLoopback,
-      engine: "claude",
-      currentKeyActiveSessions: 0,
-      checkConcurrency: false,
-    });
-    if (!prePolicy.allowed) {
-      this.sendControlAck(conn, msg.requestId, false, prePolicy.code, prePolicy.message);
-      return;
-    }
-
-    const existing = this.leasesByDevice.get(conn.deviceId)?.get(msg.threadId);
-    if (existing) {
-      const closedRes = await this.destroyLease(existing);
-      if (!closedRes.closed || this.hasLeakedClosingForThread(conn.deviceId, msg.threadId)) {
-        this.sendControlAck(
-          conn,
-          msg.requestId,
-          false,
-          "THREAD_CLOSING",
-          "Previous process for this thread did not exit yet; please retry shortly.",
-        );
-        return;
-      }
-    }
-
-    if (!this.tryReserveRunnerSlot(conn, msg.requestId, "claude")) return;
-    const snapEgressGen = this.egressGeneration;
-
-    const leaseId = `lease_${crypto.randomBytes(10).toString("hex")}`;
-    const callbackSecret = crypto.randomBytes(24).toString("hex");
-    const callbackUrl = `http://127.0.0.1:${this.callbackPort}/rpc`;
-    const replayBuffer = new SequenceReplayBuffer<HostEventMessage>(16, 64 * 1024);
-    const proxyReplayBuffer = new SequenceReplayBuffer<ProxyReplayFrame>(2000, MAX_WIRE_FRAME_BYTES);
-
-    const emitClaudeFrame = (
-      builder: (seq: number, lease: ActiveLease) => ProxyReplayFrame,
-    ): ProxyReplayFrame | null => {
-      const liveLease = this.leasesById.get(leaseId);
-      if (!liveLease || liveLease.destroyed) return null;
-      liveLease.lastActivityMs = Date.now();
-      const seq = proxyReplayBuffer.allocateSeq();
-      const frame = builder(seq, liveLease);
-      proxyReplayBuffer.push(frame);
-      const liveConn = this.getBoundConnection(liveLease);
-      if (liveConn) {
-        const sent = this.send(liveConn, frame);
-        if (!sent && liveConn.socket.readyState === WebSocket.OPEN) {
-          const oversizeTerm: ClaudeProxyTerminatedMessage = {
-            type: "claude.proxy.terminated",
-            seq: proxyReplayBuffer.allocateSeq(),
-            leaseId: liveLease.leaseId,
-            leaseGeneration: liveLease.leaseGeneration,
-            code: -1,
-            reason: "Claude emitted a stdout line exceeding 16 MiB wire limit; lease terminated safely.",
-          };
-          this.send(liveConn, oversizeTerm);
-          void this.destroyLease(liveLease);
-          return null;
-        }
-      }
-      return frame;
-    };
-
-    const t3McpBaseUrl = `http://127.0.0.1:${this.callbackPort}/t3-mcp/${encodeURIComponent(leaseId)}`;
-    const allowLocalMcp = this.adminStore.isLocalMcpBridgeAllowed(conn.keyId);
-    const claudeMcpRoutes = sanitizeAllowedMcpBridgeRoutes(msg.t3McpBridgeRoutes, allowLocalMcp);
-    const claudeSharedSkills = this.adminStore.getEffectiveSharedSkills("claude", conn.keyId);
-    const claudePurpose: SessionPurpose = msg.purpose ?? "chat";
-    const claudeSharedMcps = claudePurpose === "chat" ? this.adminStore.getEffectiveSharedMcps("claude", conn.keyId, this.callbackPort) : [];
-    let claudeProxy: ClaudeProxySession | null = null;
-    let retainedWorkspaceDir: string | null = null;
-    try {
-      const wsPrep = await this.prepareWorkspaceRootForOpen({
-        engine: "claude",
-        accountId: acct.accountId,
-        deviceId: conn.deviceId,
-        workspaceKey: resolvePrimaryWorkspaceKey(msg.roots),
-        threadId: msg.threadId,
-        allowPersistence: claudePurpose === "chat",
-        purpose: claudePurpose,
-      });
-      retainedWorkspaceDir = wsPrep.retainedWorkspaceDir;
-      if (this.stopping) {
-        const wsDir = retainedWorkspaceDir;
-        retainedWorkspaceDir = null;
-        this.releaseWorkspaceDir(wsDir);
-        this.sendControlAck(conn, msg.requestId, false, "HOST_STOPPING", "Remote Workspace Host is shutting down");
-        return;
-      }
-      claudeProxy = new ClaudeProxySession({
-        hostId: this.hostId,
-        leaseId,
-        deviceId: conn.deviceId,
-        threadId: msg.threadId,
-        accountId: acct.accountId,
-        workspaceRootDir: wsPrep.workspaceRootDir,
-        persistNativeSessionHistory: wsPrep.persistNativeHistory,
-        purpose: claudePurpose,
-        allowWorkspaceTools: msg.allowWorkspaceTools,
-        runtimeMode: msg.runtimeMode,
-        filesystemScope: msg.filesystemScope,
-        clientCaps: conn.capabilities,
-        roots: msg.roots,
-        projectInstructions: msg.projectInstructions,
-        requestedArgs: msg.requestedArgs,
-        t3McpBridgeRoutes: claudePurpose === "chat" ? claudeMcpRoutes : [],
-        t3McpBaseUrl,
-        sharedSkills: claudePurpose === "chat" ? claudeSharedSkills : [],
-        sharedMcps: claudeSharedMcps,
-        callbackUrl,
-        callbackSecret,
-        mcpBridgeScriptPath: this.opts.mcpBridgeScriptPath,
-        claudeAuthSourceDir: acct.authDir ?? this.opts.claudeConfigDir,
-        claudeExecutable: this.opts.claudeExecutable,
-        egressGuard: this.egressGuard,
-        requiredProxyUrl: this.opts.claudeProxyUrl,
-        proxyVerified: this.opts.claudeProxyVerified,
-        allowDirectEgress: Boolean(this.opts.allowDirectEgress),
-        onStdoutLine: (line) => {
-          const liveLease = this.leasesById.get(leaseId);
-          if (liveLease && !liveLease.destroyed) {
-            this.observeClaudeStdoutLine(liveLease, line);
-          }
-          emitClaudeFrame((seq, l) => ({
-            type: "claude.stdio.out",
-            seq,
-            leaseId: l.leaseId,
-            leaseGeneration: l.leaseGeneration,
-            stream: "stdout",
-            line,
-          }));
-        },
-        onStderrLine: (line) => {
-          emitClaudeFrame((seq, liveLease) => ({
-            type: "claude.stdio.out",
-            seq,
-            leaseId: liveLease.leaseId,
-            leaseGeneration: liveLease.leaseGeneration,
-            stream: "stderr",
-            line,
-          }));
-        },
-        onTerminated: (code, reason) => {
-          const deadLease = this.leasesById.get(leaseId);
-          if (!deadLease || deadLease.destroyed) return;
-          const termFrame = emitClaudeFrame((seq, liveLease) => ({
-            type: "claude.proxy.terminated",
-            seq,
-            leaseId: liveLease.leaseId,
-            leaseGeneration: liveLease.leaseGeneration,
-            code,
-            reason,
-          })) as ClaudeProxyTerminatedMessage | null;
-          if (termFrame && !this.getBoundConnection(deadLease)) {
-            this.recordTerminatedTombstone(deadLease, termFrame);
-          }
-          void this.destroyLease(deadLease);
-        },
-      });
-      await claudeProxy.start();
-
-      const commitCheck = this.validateOpenCommit(conn, "claude", acct.accountId, snapEgressGen, lockKey, ticket);
-      if (!commitCheck.ok) {
-        const wsDir = retainedWorkspaceDir;
-        retainedWorkspaceDir = null;
-        await this.closeOrTrackOrphanProcess(
-          {
-            leaseId,
-            keyId: conn.keyId,
-            deviceId: conn.deviceId,
-            threadId: msg.threadId,
-            actor: `${conn.keyName}/${conn.deviceName}`,
-            clientIp: conn.clientIp,
-          },
-          { close: () => claudeProxy!.close(), isExited: () => claudeProxy!.isExited() } as unknown as AgentRunner,
-          () => this.releaseWorkspaceDir(wsDir),
-        );
-        if (commitCheck.stillConnected) {
-          this.sendControlAck(conn, msg.requestId, false, commitCheck.code, commitCheck.message);
-        }
-        return;
-      }
-
-      const lease: ActiveLease = {
-        mode: "claude-proxy",
-        engine: "claude",
-        accountId: acct.accountId,
-        leaseId,
-        leaseGeneration: 1,
-        deviceId: conn.deviceId,
-        keyId: conn.keyId,
-        keyName: conn.keyName,
-        clientId: conn.clientId,
-        deviceName: conn.deviceName,
-        clientIp: conn.clientIp,
-        isDirectLoopback: conn.isDirectLoopback,
-        startedAt: new Date().toISOString(),
-        boundConnectionId: conn.connectionId,
-        threadId: msg.threadId,
-        workspaceId: msg.workspaceId,
-        callbackSecret,
-        claudeProxy,
-        replayBuffer,
-        proxyReplayBuffer,
-        lastActivityMs: Date.now(),
-        destroyed: false,
-        retainedWorkspaceDir,
-        allowedMcpBridgeRoutes: new Set(["t3-code", "t3-code-direct", ...claudeMcpRoutes]),
-      };
-      retainedWorkspaceDir = null;
-      this.getDeviceLeaseMap(conn.deviceId).set(msg.threadId, lease);
-      this.leasesById.set(leaseId, lease);
-
-      this.send(conn, {
-        type: "claude.proxy.open.ack",
-        requestId: msg.requestId,
-        threadId: msg.threadId,
-        leaseId: lease.leaseId,
-        leaseGeneration: lease.leaseGeneration,
-        accountId: lease.accountId,
-        hostPlatform:
-          process.platform === "win32"
-            ? "win32"
-            : process.platform === "darwin"
-              ? "darwin"
-              : "linux",
-      });
-    } catch (err: unknown) {
-      const wsDir = retainedWorkspaceDir;
-      retainedWorkspaceDir = null;
-      if (claudeProxy) {
-        await this.closeOrTrackOrphanProcess(
-          {
-            leaseId,
-            keyId: conn.keyId,
-            deviceId: conn.deviceId,
-            threadId: msg.threadId,
-            actor: `${conn.keyName}/${conn.deviceName}`,
-            clientIp: conn.clientIp,
-          },
-          { close: () => claudeProxy!.close(), isExited: () => claudeProxy!.isExited() } as unknown as AgentRunner,
-          () => this.releaseWorkspaceDir(wsDir),
-        );
-      } else {
-        this.releaseWorkspaceDir(wsDir);
-      }
-      this.sendControlAck(
-        conn,
-        msg.requestId,
-        false,
-        "CLAUDE_PROXY_OPEN_FAILED",
-        err instanceof Error ? err.message : String(err),
-      );
-    } finally {
-      this.releaseRunnerSlot(conn);
-    }
-  }
-
-  private async handleAgyProxyOpenSerialized(
-    conn: ClientConnection,
-    msg: AgyProxyOpenRequest,
-  ): Promise<void> {
-    const lockKey = JSON.stringify([conn.deviceId, msg.threadId]);
-    const ticket = ++this.openTicketCounter;
-    this.latestOpenTicket.set(lockKey, ticket);
-    const prev = this.openingLocks.get(lockKey) ?? Promise.resolve();
-    let release!: () => void;
-    const next = new Promise<void>((r) => {
-      release = r;
-    });
-    const chained = prev.then(() => next);
-    this.openingLocks.set(lockKey, chained);
-    await prev;
-    try {
-      if (this.latestOpenTicket.get(lockKey) !== ticket) {
-        this.sendControlAck(
-          conn,
-          msg.requestId,
-          false,
-          "OPEN_SUPERSEDED",
-          "Superseded by a newer Agy proxy open request for the same thread",
-        );
-        return;
-      }
-      await this.handleAgyProxyOpenInner(conn, msg, lockKey, ticket);
-    } finally {
-      release();
-      if (this.openingLocks.get(lockKey) === chained) {
-        this.openingLocks.delete(lockKey);
-        this.latestOpenTicket.delete(lockKey);
-      }
-    }
-  }
-
-  private async handleAgyProxyOpenInner(
-    conn: ClientConnection,
-    msg: AgyProxyOpenRequest,
-    lockKey?: string,
-    ticket?: number,
-  ): Promise<void> {
-    // P1-04: Validate account authorization BEFORE destroying any existing healthy lease on this thread!
-    const acct = this.resolveAuthorizedAccount("agy", msg.accountId, conn.keyId);
-    if (!acct.ok) {
-      this.sendControlAck(conn, msg.requestId, false, acct.code, acct.message);
-      return;
-    }
-
-    // P0-04 + P1-02: Restrict client-initiated `agy --login` and coordinate bidirectionally with Admin Console logins!
-    let agyLoginOwner: string | undefined;
-    const releaseAgyLoginIfHeld = () => {
-      if (agyLoginOwner) {
-        releaseAccountLogin("agy", acct.accountId, agyLoginOwner);
-        agyLoginOwner = undefined;
-      }
-    };
-    if (msg.mode === "login") {
-      const keyRec = conn.keyId ? this.adminStore.getApiKeyById(conn.keyId) : undefined;
-      if (keyRec && keyRec.allowedAccounts?.agy !== undefined) {
-        this.sendControlAck(
-          conn,
-          msg.requestId,
-          false,
-          "AGY_LOGIN_FORBIDDEN",
-          "Account-restricted API Keys cannot modify persistent Antigravity login credentials; use Host Admin Console.",
-        );
-        return;
-      }
-      const ownerTag = `client-agy-login:${conn.deviceId}:${msg.requestId}`;
-      if (
-        this.loginManager.hasActiveJob("agy", acct.accountId) ||
-        !tryAcquireAccountLogin("agy", acct.accountId, ownerTag)
-      ) {
-        this.sendControlAck(
-          conn,
-          msg.requestId,
-          false,
-          "AGY_LOGIN_IN_PROGRESS",
-          `A login session is already running for Antigravity account "${acct.accountId}".`,
-        );
-        return;
-      }
-      agyLoginOwner = ownerTag;
-    }
-
-    if (lockKey && this.closingLeasesByThread.has(lockKey)) {
-      await this.closingLeasesByThread.get(lockKey);
-    }
-    if (this.hasLeakedClosingForThread(conn.deviceId, msg.threadId)) {
-      releaseAgyLoginIfHeld();
-      this.sendControlAck(
-        conn,
-        msg.requestId,
-        false,
-        "THREAD_CLOSING",
-        "Previous process for this thread is still terminating; please retry shortly.",
-      );
-      return;
-    }
-    const prePolicy = this.adminStore.checkQuotaAndEngineAllowed({
-      keyId: conn.keyId,
-      isStandardKey: conn.keyId !== null,
-      clientIp: conn.clientIp,
-      isDirectLoopback: conn.isDirectLoopback,
-      engine: "agy",
-      currentKeyActiveSessions: 0,
-      checkConcurrency: false,
-    });
-    if (!prePolicy.allowed) {
-      releaseAgyLoginIfHeld();
-      this.sendControlAck(conn, msg.requestId, false, prePolicy.code, prePolicy.message);
-      return;
-    }
-
-    const existing = this.leasesByDevice.get(conn.deviceId)?.get(msg.threadId);
-    if (existing) {
-      const closedRes = await this.destroyLease(existing);
-      if (!closedRes.closed || this.hasLeakedClosingForThread(conn.deviceId, msg.threadId)) {
-        releaseAgyLoginIfHeld();
-        this.sendControlAck(
-          conn,
-          msg.requestId,
-          false,
-          "THREAD_CLOSING",
-          "Previous process for this thread did not exit yet; please retry shortly.",
-        );
-        return;
-      }
-    }
-
-    if (!this.tryReserveRunnerSlot(conn, msg.requestId, "agy")) {
-      releaseAgyLoginIfHeld();
-      return;
-    }
-    const snapEgressGen = this.egressGeneration;
-
-    const leaseId = `lease_${crypto.randomBytes(10).toString("hex")}`;
-    const callbackSecret = crypto.randomBytes(24).toString("hex");
-    const callbackUrl = `http://127.0.0.1:${this.callbackPort}/rpc`;
-    const replayBuffer = new SequenceReplayBuffer<HostEventMessage>(16, 64 * 1024);
-    const proxyReplayBuffer = new SequenceReplayBuffer<ProxyReplayFrame>(2000, MAX_WIRE_FRAME_BYTES);
-
-    const emitAgyFrame = (
-      builder: (seq: number, lease: ActiveLease) => ProxyReplayFrame,
-    ): ProxyReplayFrame | null => {
-      const liveLease = this.leasesById.get(leaseId);
-      if (!liveLease || liveLease.destroyed) return null;
-      liveLease.lastActivityMs = Date.now();
-      const seq = proxyReplayBuffer.allocateSeq();
-      const frame = builder(seq, liveLease);
-      proxyReplayBuffer.push(frame);
-      const liveConn = this.getBoundConnection(liveLease);
-      if (liveConn) {
-        const sent = this.send(liveConn, frame);
-        if (!sent && liveConn.socket.readyState === WebSocket.OPEN) {
-          const oversizeTerm: AgyProxyTerminatedMessage = {
-            type: "agy.proxy.terminated",
-            seq: proxyReplayBuffer.allocateSeq(),
-            leaseId: liveLease.leaseId,
-            leaseGeneration: liveLease.leaseGeneration,
-            code: -1,
-            reason: "Agy emitted a stdout line exceeding 16 MiB wire limit; lease terminated safely.",
-          };
-          this.send(liveConn, oversizeTerm);
-          void this.destroyLease(liveLease);
-          return null;
-        }
-      }
-      return frame;
-    };
-
-    const agyPurpose: SessionPurpose = msg.mode === "login" ? "login" : (msg.purpose ?? "chat");
-    const t3McpBaseUrl = `http://127.0.0.1:${this.callbackPort}/t3-mcp/${encodeURIComponent(leaseId)}`;
-    const allowLocalMcp = agyPurpose === "chat" && this.adminStore.isLocalMcpBridgeAllowed(conn.keyId);
-    const agyMcpRoutes = agyPurpose === "chat" ? sanitizeAllowedMcpBridgeRoutes(msg.t3McpBridgeRoutes, allowLocalMcp) : [];
-    const agySharedSkills = agyPurpose === "chat" ? this.adminStore.getEffectiveSharedSkills("agy", conn.keyId) : [];
-    const agySharedMcps = agyPurpose === "chat" ? this.adminStore.getEffectiveSharedMcps("agy", conn.keyId, this.callbackPort) : [];
-    let agyProxy: AgyProxySession | null = null;
-    let retainedWorkspaceDir: string | null = null;
-    try {
-      const wsPrep = await this.prepareWorkspaceRootForOpen({
-        engine: "agy",
-        accountId: acct.accountId,
-        deviceId: conn.deviceId,
-        workspaceKey: resolvePrimaryWorkspaceKey(msg.roots),
-        threadId: msg.threadId,
-        allowPersistence: msg.mode !== "login" && agyPurpose === "chat",
-        purpose: agyPurpose,
-      });
-      retainedWorkspaceDir = wsPrep.retainedWorkspaceDir;
-      if (this.stopping) {
-        const wsDir = retainedWorkspaceDir;
-        retainedWorkspaceDir = null;
-        releaseAgyLoginIfHeld();
-        this.releaseWorkspaceDir(wsDir);
-        this.sendControlAck(conn, msg.requestId, false, "HOST_STOPPING", "Remote Workspace Host is shutting down");
-        return;
-      }
-      agyProxy = new AgyProxySession({
-        hostId: this.hostId,
-        leaseId,
-        deviceId: conn.deviceId,
-        threadId: msg.threadId,
-        accountId: acct.accountId,
-        workspaceRootDir: wsPrep.workspaceRootDir,
-        persistNativeSessionHistory: wsPrep.persistNativeHistory,
-        purpose: agyPurpose,
-        allowWorkspaceTools: msg.allowWorkspaceTools,
-        runtimeMode: msg.runtimeMode,
-        filesystemScope: msg.filesystemScope,
-        clientCaps: conn.capabilities,
-        roots: msg.roots,
-        projectInstructions: msg.projectInstructions,
-        callbackUrl,
-        callbackSecret,
-        t3McpBaseUrl,
-        t3McpBridgeRoutes: agyMcpRoutes,
-        sharedSkills: agySharedSkills,
-        sharedMcps: agySharedMcps,
-        mcpBridgeScriptPath: this.opts.mcpBridgeScriptPath,
-        agyAuthSourceDir: acct.authDir ?? this.opts.agyAuthDir,
-        agyExecutable: this.opts.agyExecutable,
-        mode: msg.mode,
-        egressGuard: this.egressGuard,
-        requiredProxyUrl: this.opts.claudeProxyUrl,
-        proxyVerified: this.opts.claudeProxyVerified,
-        allowDirectEgress: Boolean(this.opts.allowDirectEgress),
-        onStdoutLine: (line) => {
-          const liveLease = this.leasesById.get(leaseId);
-          if (liveLease && !liveLease.destroyed) {
-            this.observeAgyStdoutLine(liveLease, line);
-          }
-          emitAgyFrame((seq, l) => ({
-            type: "agy.stdio.out",
-            seq,
-            leaseId: l.leaseId,
-            leaseGeneration: l.leaseGeneration,
-            stream: "stdout",
-            line,
-          }));
-        },
-        onStderrLine: (line) => {
-          emitAgyFrame((seq, liveLease) => ({
-            type: "agy.stdio.out",
-            seq,
-            leaseId: liveLease.leaseId,
-            leaseGeneration: liveLease.leaseGeneration,
-            stream: "stderr",
-            line,
-          }));
-        },
-        onTerminated: (code, reason) => {
-          const deadLease = this.leasesById.get(leaseId);
-          if (!deadLease || deadLease.destroyed) return;
-          const termFrame = emitAgyFrame((seq, liveLease) => ({
-            type: "agy.proxy.terminated",
-            seq,
-            leaseId: liveLease.leaseId,
-            leaseGeneration: liveLease.leaseGeneration,
-            code,
-            reason,
-          })) as AgyProxyTerminatedMessage | null;
-          if (termFrame && !this.getBoundConnection(deadLease)) {
-            this.recordTerminatedTombstone(deadLease, termFrame);
-          }
-          void this.destroyLease(deadLease);
-        },
-      });
-      await agyProxy.start();
-
-      const commitCheck = this.validateOpenCommit(conn, "agy", acct.accountId, snapEgressGen, lockKey, ticket);
-      if (!commitCheck.ok) {
-        const wsDir = retainedWorkspaceDir;
-        retainedWorkspaceDir = null;
-        const loginOwner = agyLoginOwner;
-        agyLoginOwner = undefined;
-        await this.closeOrTrackOrphanProcess(
-          {
-            leaseId,
-            keyId: conn.keyId,
-            deviceId: conn.deviceId,
-            threadId: msg.threadId,
-            actor: `${conn.keyName}/${conn.deviceName}`,
-            clientIp: conn.clientIp,
-          },
-          { close: () => agyProxy!.close(), isExited: () => agyProxy!.isExited() } as unknown as AgentRunner,
-          () => {
-            if (loginOwner) {
-              releaseAccountLogin("agy", acct.accountId, loginOwner);
-              bumpAccountAuthEpoch("agy", acct.accountId);
-            }
-            this.releaseWorkspaceDir(wsDir);
-          },
-        );
-        if (commitCheck.stillConnected) {
-          this.sendControlAck(conn, msg.requestId, false, commitCheck.code, commitCheck.message);
-        }
-        return;
-      }
-
-      const lease: ActiveLease = {
-        mode: "agy-proxy",
-        engine: "agy",
-        accountId: acct.accountId,
-        leaseId,
-        leaseGeneration: 1,
-        deviceId: conn.deviceId,
-        keyId: conn.keyId,
-        keyName: conn.keyName,
-        clientId: conn.clientId,
-        deviceName: conn.deviceName,
-        clientIp: conn.clientIp,
-        isDirectLoopback: conn.isDirectLoopback,
-        startedAt: new Date().toISOString(),
-        boundConnectionId: conn.connectionId,
-        threadId: msg.threadId,
-        workspaceId: msg.workspaceId,
-        callbackSecret,
-        agyProxy,
-        replayBuffer,
-        proxyReplayBuffer,
-        lastActivityMs: Date.now(),
-        destroyed: false,
-        retainedWorkspaceDir,
-        ...(agyLoginOwner ? { agyLoginOwner } : {}),
-        allowedMcpBridgeRoutes: new Set(["t3-code", "t3-code-direct", ...agyMcpRoutes]),
-      };
-      retainedWorkspaceDir = null;
-      agyLoginOwner = undefined;
-      this.getDeviceLeaseMap(conn.deviceId).set(msg.threadId, lease);
-      this.leasesById.set(leaseId, lease);
-
-      this.send(conn, {
-        type: "agy.proxy.open.ack",
-        requestId: msg.requestId,
-        threadId: msg.threadId,
-        leaseId: lease.leaseId,
-        leaseGeneration: lease.leaseGeneration,
-        accountId: lease.accountId,
-        hostPlatform:
-          process.platform === "win32"
-            ? "win32"
-            : process.platform === "darwin"
-              ? "darwin"
-              : "linux",
-      });
-    } catch (err: unknown) {
-      const wsDir = retainedWorkspaceDir;
-      retainedWorkspaceDir = null;
-      const loginOwner = agyLoginOwner;
-      agyLoginOwner = undefined;
-      if (agyProxy) {
-        await this.closeOrTrackOrphanProcess(
-          {
-            leaseId,
-            keyId: conn.keyId,
-            deviceId: conn.deviceId,
-            threadId: msg.threadId,
-            actor: `${conn.keyName}/${conn.deviceName}`,
-            clientIp: conn.clientIp,
-          },
-          { close: () => agyProxy!.close(), isExited: () => agyProxy!.isExited() } as unknown as AgentRunner,
-          () => {
-            if (loginOwner) {
-              releaseAccountLogin("agy", acct.accountId, loginOwner);
-              bumpAccountAuthEpoch("agy", acct.accountId);
-            }
-            this.releaseWorkspaceDir(wsDir);
-          },
-        );
-      } else {
-        if (loginOwner) {
-          releaseAccountLogin("agy", acct.accountId, loginOwner);
-          bumpAccountAuthEpoch("agy", acct.accountId);
-        }
-        this.releaseWorkspaceDir(wsDir);
-      }
-      this.sendControlAck(
-        conn,
-        msg.requestId,
-        false,
-        "AGY_PROXY_OPEN_FAILED",
-        err instanceof Error ? err.message : String(err),
-      );
-    } finally {
-      this.releaseRunnerSlot(conn);
-    }
-  }
-
-  private async handleThreadOpenInner(
-    conn: ClientConnection,
-    msg: ThreadOpenRequest,
-    lockKey?: string,
-    ticket?: number,
-  ): Promise<void> {
-    if (msg.engine !== "codex" && msg.engine !== "claude") {
-      this.sendControlAck(
-        conn,
-        msg.requestId,
-        false,
-        "UNSUPPORTED_ENGINE",
-        `Unknown engine "${String(msg.engine)}". Allowed for thread.open: codex, claude.`,
-      );
-      return;
-    }
-    const engine: "codex" | "claude" = msg.engine;
-
-    // P1-04: Validate account authorization BEFORE destroying any existing healthy lease on this thread!
-    const acct = this.resolveAuthorizedAccount(engine, msg.accountId, conn.keyId);
-    if (!acct.ok) {
-      this.sendControlAck(conn, msg.requestId, false, acct.code, acct.message);
-      return;
-    }
-    if (lockKey && this.closingLeasesByThread.has(lockKey)) {
-      await this.closingLeasesByThread.get(lockKey);
-    }
-    if (this.hasLeakedClosingForThread(conn.deviceId, msg.threadId)) {
-      this.sendControlAck(
-        conn,
-        msg.requestId,
-        false,
-        "THREAD_CLOSING",
-        "Previous process for this thread is still terminating; please retry shortly.",
-      );
-      return;
-    }
-
-    const existing = this.leasesByDevice.get(conn.deviceId)?.get(msg.threadId);
-    if (existing) {
-      const closedRes = await this.destroyLease(existing);
-      if (!closedRes.closed || this.hasLeakedClosingForThread(conn.deviceId, msg.threadId)) {
-        this.sendControlAck(
-          conn,
-          msg.requestId,
-          false,
-          "THREAD_CLOSING",
-          "Previous process for this thread did not exit yet; please retry shortly.",
-        );
-        return;
-      }
-    }
-
-    // Re-read current device + global lease counts AFTER async destroyLease so concurrent opens NEVER bypass quota! (Fixes P0-12 & P1-R8!)
-    if (!this.tryReserveRunnerSlot(conn, msg.requestId, engine)) return;
-    const snapEgressGen = this.egressGeneration;
-
-    const leaseId = `lease_${crypto.randomBytes(10).toString("hex")}`;
-    const callbackSecret = crypto.randomBytes(24).toString("hex");
-    const callbackUrl = `http://127.0.0.1:${this.callbackPort}/rpc`;
-    const replayBuffer = new SequenceReplayBuffer<HostEventMessage>(1000, 2 * 1024 * 1024);
-
-    const emitEvent = (event: AgentEventPayload) => {
-      const lease = this.leasesById.get(leaseId);
-      if (!lease || lease.destroyed) return;
-      lease.lastActivityMs = Date.now();
-      this.observeRunnerEvent(lease, event);
-      const frame: HostEventMessage = {
-        type: "host.event",
-        seq: replayBuffer.allocateSeq(),
-        timestampMs: Date.now(),
-        threadId: msg.threadId,
-        leaseId: lease.leaseId,
-        leaseGeneration: lease.leaseGeneration,
-        event,
-      };
-      replayBuffer.push(frame);
-      const liveConn = this.getBoundConnection(lease);
-      if (liveConn) {
-        this.send(liveConn, frame);
-      }
-    };
-
-    const onRunnerUnexpectedExit = () => {
-      const deadLease = this.leasesById.get(leaseId);
-      if (deadLease && !deadLease.destroyed) {
-        void this.destroyLease(deadLease);
-      }
-    };
-
-    let runner: AgentRunner | null = null;
-    try {
-      if (this.opts.runnerFactory) {
-        runner = await this.opts.runnerFactory({
-          engine,
-          leaseId,
-          deviceId: conn.deviceId,
-          threadId: msg.threadId,
-          workspaceId: msg.workspaceId,
-          req: msg,
-          clientCaps: conn.capabilities,
-          callbackUrl,
-          callbackSecret,
-          onEvent: emitEvent,
-        });
-      } else if (msg.engine === "codex") {
-        const codex = new CodexAppServerRunner({
-          hostId: this.hostId,
-          leaseId,
-          deviceId: conn.deviceId,
-          threadId: msg.threadId,
-          runtimeMode: msg.runtimeMode,
-          model: msg.model,
-          reasoningEffort: msg.reasoningEffort,
-          clientCaps: conn.capabilities,
-          roots: msg.roots,
-          projectInstructions: msg.projectInstructions,
-          callbackUrl,
-          callbackSecret,
-          mcpBridgeScriptPath: this.opts.mcpBridgeScriptPath,
-          codexAuthSourceDir: acct.authDir ?? this.opts.codexAuthSourceDir,
-          accountId: acct.accountId,
-          codexExecutable: this.opts.codexExecutable,
-          egressGuard: this.egressGuard,
-          allowDirectEgress: Boolean(this.opts.allowDirectEgress),
-          onEvent: emitEvent,
-          onUnexpectedExit: onRunnerUnexpectedExit,
-        });
-        // P1-04: Assign BEFORE initialize() so stubborn child processes spawned before init failure are tracked!
-        runner = codex;
-        await codex.initialize();
-      } else {
-        const claude = new ClaudeCodeRunner({
-          hostId: this.hostId,
-          leaseId,
-          deviceId: conn.deviceId,
-          threadId: msg.threadId,
-          runtimeMode: msg.runtimeMode,
-          model: msg.model,
-          reasoningEffort: msg.reasoningEffort,
-          clientCaps: conn.capabilities,
-          roots: msg.roots,
-          projectInstructions: msg.projectInstructions,
-          callbackUrl,
-          callbackSecret,
-          mcpBridgeScriptPath: this.opts.mcpBridgeScriptPath,
-          codexAuthSourceDir: this.opts.codexAuthSourceDir,
-          claudeExecutable: this.opts.claudeExecutable,
-          egressGuard: this.egressGuard,
-          requiredProxyUrl: this.opts.claudeProxyUrl,
-          proxyVerified: this.opts.claudeProxyVerified,
-          allowDirectEgress: Boolean(this.opts.allowDirectEgress),
-          claudeConfigDir: acct.authDir ?? this.opts.claudeConfigDir,
-          accountId: acct.accountId,
-          onEvent: emitEvent,
-          onUnexpectedExit: onRunnerUnexpectedExit,
-        });
-        runner = claude;
-        await claude.initialize();
-      }
-
-      const commitCheck = this.validateOpenCommit(conn, engine, acct.accountId, snapEgressGen, lockKey, ticket);
-      if (!commitCheck.ok) {
-        await this.closeOrTrackOrphanProcess(
-          {
-            leaseId,
-            keyId: conn.keyId,
-            deviceId: conn.deviceId,
-            threadId: msg.threadId,
-            actor: `${conn.keyName}/${conn.deviceName}`,
-            clientIp: conn.clientIp,
-          },
-          runner,
-          () => {},
-        );
-        if (commitCheck.stillConnected) {
-          this.sendControlAck(conn, msg.requestId, false, commitCheck.code, commitCheck.message);
-        }
-        return;
-      }
-
-      const lease: ActiveLease = {
-        mode: "runner",
-        engine,
-        accountId: acct.accountId,
-        leaseId,
-        leaseGeneration: 1,
-        deviceId: conn.deviceId,
-        keyId: conn.keyId,
-        keyName: conn.keyName,
-        clientId: conn.clientId,
-        deviceName: conn.deviceName,
-        clientIp: conn.clientIp,
-        isDirectLoopback: conn.isDirectLoopback,
-        startedAt: new Date().toISOString(),
-        boundConnectionId: conn.connectionId,
-        threadId: msg.threadId,
-        workspaceId: msg.workspaceId,
-        callbackSecret,
-        runner,
-        replayBuffer,
-        lastActivityMs: Date.now(),
-        destroyed: false,
-      };
-      this.getDeviceLeaseMap(conn.deviceId).set(msg.threadId, lease);
-      this.leasesById.set(leaseId, lease);
-
-      this.send(conn, {
-        type: "thread.open.ack",
-        requestId: msg.requestId,
-        threadId: msg.threadId,
-        leaseId: lease.leaseId,
-        leaseGeneration: lease.leaseGeneration,
-        providerThreadId: runner.providerThreadId,
-        engine: msg.engine,
-        accountId: lease.accountId,
-        capabilities: {
-          nativeSubagents: true,
-          steer: msg.engine === "codex",
-          interrupt: true,
-        },
-      });
-    } catch (err: unknown) {
-      if (runner) {
-        await this.closeOrTrackOrphanProcess(
-          {
-            leaseId,
-            keyId: conn.keyId,
-            deviceId: conn.deviceId,
-            threadId: msg.threadId,
-            actor: `${conn.keyName}/${conn.deviceName}`,
-            clientIp: conn.clientIp,
-          },
-          runner,
-          () => {},
-        );
-      }
-      this.sendControlAck(
-        conn,
-        msg.requestId,
-        false,
-        "THREAD_OPEN_FAILED",
-        err instanceof Error ? err.message : String(err),
-      );
-    } finally {
-      this.releaseRunnerSlot(conn);
-    }
-  }
-
-  private hasLeakedClosingForThread(deviceId: string, threadId: string): boolean {
-    for (const entry of this.leakedClosingRunners.values()) {
-      if (entry.deviceId === deviceId && entry.threadId === threadId) {
-        return true;
-      }
-    }
-    return false;
-  }
-
-  private async closeOrTrackOrphanProcess(
-    info: {
-      leaseId: string;
-      keyId: string | null;
-      deviceId: string;
-      threadId: string;
-      actor: string;
-      clientIp: string;
-    },
-    runner: AgentRunner,
-    onCleaned: () => void,
-  ): Promise<boolean> {
-    let closeErr: string | undefined;
-    try {
-      await runner.close();
-    } catch (err) {
-      closeErr = err instanceof Error ? err.message : String(err);
-    }
-    const stillAlive = Boolean(closeErr) || Boolean(runner.isExited && !runner.isExited());
-    if (!stillAlive) {
-      onCleaned();
-      return false;
-    }
-    // Transfer an active closing slot until this stubborn process actually exits!
-    this.closingLeasesCount += 1;
-    if (info.keyId) {
-      this.closingRunnersByKey.set(info.keyId, (this.closingRunnersByKey.get(info.keyId) ?? 0) + 1);
-    }
-    this.trackLeakedClosingRunner(
-      info,
-      runner,
-      closeErr ?? "Orphan process did not exit after close()",
-      () => {
-        onCleaned();
-        this.releaseClosingSlot(info.keyId);
-      },
-    );
-    return true;
-  }
-
-  private releaseClosingSlot(keyId: string | null): void {
-    this.closingLeasesCount = Math.max(0, this.closingLeasesCount - 1);
-    if (keyId) {
-      const nextC = (this.closingRunnersByKey.get(keyId) ?? 1) - 1;
-      if (nextC <= 0) this.closingRunnersByKey.delete(keyId);
-      else this.closingRunnersByKey.set(keyId, nextC);
-    }
-  }
-
-  private trackLeakedClosingRunner(
-    info: {
-      leaseId: string;
-      keyId: string | null;
-      deviceId: string;
-      threadId: string;
-      actor: string;
-      clientIp: string;
-    },
-    runner: AgentRunner,
-    reason: string,
-    onRealExit: () => void,
-  ): void {
-    if (this.leakedClosingRunners.has(info.leaseId)) return;
-    const entry: {
-      leaseId: string;
-      keyId: string | null;
-      deviceId: string;
-      threadId: string;
-      runner: AgentRunner;
-      retrying: boolean;
-      timer?: NodeJS.Timeout;
-      onRealExit: () => void;
-    } = {
-      leaseId: info.leaseId,
-      keyId: info.keyId,
-      deviceId: info.deviceId,
-      threadId: info.threadId,
-      runner,
-      retrying: false,
-      onRealExit,
-    };
-    this.leakedClosingRunners.set(info.leaseId, entry);
-    this.adminStore.safeRecordAudit(
-      "engine",
-      "runner.close_timeout",
-      "error",
-      info.actor,
-      info.clientIp,
-      `Runner close failed for lease ${info.leaseId}; retaining closing capacity slot until confirmed exit (${reason})`,
-    );
-
-    const finalizeReleased = () => {
-      const cur = this.leakedClosingRunners.get(info.leaseId);
-      if (!cur) return;
-      this.leakedClosingRunners.delete(info.leaseId);
-      if (cur.timer) clearInterval(cur.timer);
-      cur.onRealExit();
-    };
-
-    const tryCloseOnce = async () => {
-      if (entry.retrying || !this.leakedClosingRunners.has(info.leaseId)) return;
-      entry.retrying = true;
-      try {
-        await runner.close();
-        // P1-04: NEVER release closing slot, login lock, or workspace refCount while child is still alive!
-        if (!runner.isExited || runner.isExited()) {
-          finalizeReleased();
-        }
-      } catch {
-        // still alive; keep retaining slot!
-      } finally {
-        entry.retrying = false;
-      }
-    };
-
-    if (runner.waitForExit) {
-      void runner.waitForExit().then(() => {
-        void tryCloseOnce();
-      });
-    }
-    entry.timer = setInterval(() => {
-      void tryCloseOnce();
-    }, 2000);
-    entry.timer.unref?.();
-  }
-
-  private async destroyLease(
-    lease: ActiveLease,
-    notifyReason?: string,
-  ): Promise<{ closed: boolean; error?: string }> {
-    if (lease.destroyed) return { closed: true };
-    // Capture currently bound connection BEFORE flipping lease.destroyed = true!
-    const boundConn = this.getBoundConnection(lease);
-    const liveConn = notifyReason ? boundConn : null;
-    lease.destroyed = true;
-    // P1-14: Immediately abort any in-flight SSE/HTTP T3 MCP streams scoped to this lease!
-    if (boundConn) {
-      for (const [reqId, stream] of [...boundConn.pendingT3McpStreams.entries()]) {
-        if (stream.leaseId !== lease.leaseId) continue;
-        boundConn.pendingT3McpStreams.delete(reqId);
-        clearTimeout(stream.timer);
-        stream.res.off("close", stream.onClientClose);
-        if (!stream.ended) {
-          stream.state = "ENDED";
-          stream.ended = true;
-          this.send(boundConn, {
-            type: "t3mcp.http.abort",
-            reqId,
-            leaseId: lease.leaseId,
-            leaseGeneration: lease.leaseGeneration,
-            reason: notifyReason ?? "Lease destroyed",
-          });
-          if (!stream.res.writableEnded && !stream.res.destroyed) {
-            try {
-              stream.res.destroy();
-            } catch {
-              // ignore
-            }
-          }
-        }
-      }
-    }
-    // P1-04 + P1-R2-01: Flush any in-progress turn with accumulated tokens (including runner-side accumulated usage!) as "interrupted" before destroying lease!
-    if (lease.activeTurn && !lease.activeTurn.flushed) {
-      const runnerUsage = lease.runner?.getCurrentTurnUsage?.();
-      if (runnerUsage && lease.activeTurn.totalTokens === 0) {
-        this.flushLeaseTurn(lease, "interrupted", {
-          inputTokens: runnerUsage.inputTokens,
-          outputTokens: runnerUsage.outputTokens,
-          cachedTokens: runnerUsage.cachedInputTokens,
-          ...(runnerUsage.cacheWriteTokens ? { cacheWriteTokens: runnerUsage.cacheWriteTokens } : {}),
-          totalTokens: runnerUsage.inputTokens + runnerUsage.outputTokens,
-        });
-      } else {
-        this.flushLeaseTurn(lease, "interrupted");
-      }
-    }
-    if (lease.expiryTimer) {
-      clearTimeout(lease.expiryTimer);
-      lease.expiryTimer = undefined;
-    }
-    // P1-01 + P0-R4-02: Transfer key concurrency slot synchronously to closingRunnersByKey BEFORE deleting from leasesById!
-    this.closingLeasesCount += 1;
-    if (lease.keyId) {
-      this.closingRunnersByKey.set(lease.keyId, (this.closingRunnersByKey.get(lease.keyId) ?? 0) + 1);
-    }
-    this.leasesById.delete(lease.leaseId);
-    const devMap = this.leasesByDevice.get(lease.deviceId);
-    if (devMap?.get(lease.threadId)?.leaseId === lease.leaseId) {
-      devMap.delete(lease.threadId);
-      if (devMap.size === 0) this.leasesByDevice.delete(lease.deviceId);
-    }
-    if (notifyReason && liveConn) {
-      this.send(liveConn, {
-        type: "lease.expired",
-        threadId: lease.threadId,
-        leaseId: lease.leaseId,
-        leaseGeneration: lease.leaseGeneration,
-        reason: notifyReason,
-      });
-    }
-    const threadCloseKey = JSON.stringify([lease.deviceId, lease.threadId]);
-    let resolveThreadClose!: () => void;
-    const threadClosePromise = new Promise<void>((r) => {
-      resolveThreadClose = r;
-    });
-    const prevClose = this.closingLeasesByThread.get(threadCloseKey);
-    const chainedClose = prevClose ? prevClose.then(() => threadClosePromise) : threadClosePromise;
-    this.closingLeasesByThread.set(threadCloseKey, chainedClose);
-
-    const leakInfo = {
-      leaseId: lease.leaseId,
-      keyId: lease.keyId,
-      deviceId: lease.deviceId,
-      threadId: lease.threadId,
-      actor: `${lease.keyName}/${lease.deviceName}`,
-      clientIp: lease.clientIp,
-    };
-    let finalReleased = false;
-    const onRealExit = () => {
-      if (finalReleased) return;
-      finalReleased = true;
-      if (lease.agyLoginOwner) {
-        releaseAccountLogin("agy", lease.accountId, lease.agyLoginOwner);
-        bumpAccountAuthEpoch("agy", lease.accountId);
-        lease.agyLoginOwner = undefined;
-      }
-      this.releaseWorkspaceDir(lease.retainedWorkspaceDir);
-      lease.retainedWorkspaceDir = null;
-      this.releaseClosingSlot(lease.keyId);
-    };
-
-    let retainedClosingSlot = false;
-    let closeError: string | undefined;
-    try {
-      if (lease.runner) {
-        try {
-          await lease.runner.close();
-          if (lease.runner.isExited && !lease.runner.isExited()) {
-            closeError = "Runner child did not exit before close timeout";
-            retainedClosingSlot = true;
-            this.trackLeakedClosingRunner(leakInfo, lease.runner, closeError, onRealExit);
-          }
-        } catch (err) {
-          // P0-R4-02 + P1-04: Do NOT swallow close timeout! Retain closing slot & track background reaper until child exits!
-          closeError = err instanceof Error ? err.message : String(err);
-          retainedClosingSlot = true;
-          this.trackLeakedClosingRunner(leakInfo, lease.runner, closeError, onRealExit);
-        }
-      }
-      if (lease.codexProxy) {
-        lease.codexProxy.cancelAllPendingServerRequests("Lease closed or expired");
-        await lease.codexProxy.close().catch(() => {});
-        if (!lease.codexProxy.isExited()) {
-          closeError = "Codex proxy child did not exit before close timeout";
-          retainedClosingSlot = true;
-          this.trackLeakedClosingRunner(
-            leakInfo,
-            {
-              close: () => lease.codexProxy!.close(),
-              isExited: () => lease.codexProxy!.isExited(),
-            } as unknown as AgentRunner,
-            closeError,
-            onRealExit,
-          );
-        }
-      }
-      if (lease.claudeProxy) {
-        await lease.claudeProxy.close().catch(() => {});
-        if (!lease.claudeProxy.isExited()) {
-          closeError = "Claude proxy child did not exit before close timeout";
-          retainedClosingSlot = true;
-          this.trackLeakedClosingRunner(
-            leakInfo,
-            {
-              close: () => lease.claudeProxy!.close(),
-              isExited: () => lease.claudeProxy!.isExited(),
-            } as unknown as AgentRunner,
-            closeError,
-            onRealExit,
-          );
-        }
-      }
-      if (lease.agyProxy) {
-        await lease.agyProxy.close().catch(() => {});
-        if (!lease.agyProxy.isExited()) {
-          closeError = "Agy proxy child did not exit before close timeout";
-          retainedClosingSlot = true;
-          this.trackLeakedClosingRunner(
-            leakInfo,
-            {
-              close: () => lease.agyProxy!.close(),
-              isExited: () => lease.agyProxy!.isExited(),
-            } as unknown as AgentRunner,
-            closeError,
-            onRealExit,
-          );
-        }
-      }
-    } finally {
-      if (!retainedClosingSlot) {
-        onRealExit();
-      }
-      resolveThreadClose();
-      if (this.closingLeasesByThread.get(threadCloseKey) === chainedClose) {
-        this.closingLeasesByThread.delete(threadCloseKey);
-      }
-    }
-    return closeError ? { closed: false, error: closeError } : { closed: true };
-  }
-
   private sendControlAck(
     conn: ClientConnection,
     requestId: string,
     ok: boolean,
     errorCode?: string,
     errorMessage?: string,
+    data?: Record<string, unknown>,
   ): void {
     const ack: ControlAck = {
       type: "control.ack",
@@ -6589,11 +4327,15 @@ export class RemoteWorkspaceHost {
       ok,
       ...(errorCode ? { errorCode } : {}),
       ...(errorMessage ? { errorMessage } : {}),
+      ...(data ? { data } : {}),
     };
     this.send(conn, ack);
   }
 
-  private async readBoundedJson(req: http.IncomingMessage, maxBytes: number): Promise<Record<string, unknown>> {
+  private async readBoundedJson(
+    req: http.IncomingMessage,
+    maxBytes: number,
+  ): Promise<Record<string, unknown>> {
     const chunks: Buffer[] = [];
     let total = 0;
     for await (const chunk of req) {
@@ -6608,504 +4350,240 @@ export class RemoteWorkspaceHost {
     return JSON.parse(Buffer.concat(chunks).toString("utf8")) as Record<string, unknown>;
   }
 
-  private async handleInternalHttp(
+  // --- Thin delegates to extracted collaborator modules ---
+
+  private handleClientSyncHttpInner(
     req: http.IncomingMessage,
     res: http.ServerResponse,
+    pathname: string,
+    parsedUrl: URL,
   ): Promise<void> {
-    const url = req.url ?? "";
+    return this.workspaceBridge.handleClientSyncHttpInner(req, res, pathname, parsedUrl);
+  }
 
-    // 1) Local Admin API for live CLI pair/revoke/devices (fixes P0-05!)
-    if (url.startsWith("/admin/")) {
-      const provided = String(req.headers["x-t3rw-admin-token"] ?? "");
-      const a = Buffer.from(provided);
-      const b = Buffer.from(this.adminToken);
-      if (a.length !== b.length || !crypto.timingSafeEqual(a, b)) {
-        res.writeHead(403, { "content-type": "application/json" });
-        res.end(JSON.stringify({ ok: false, error: "Forbidden" }));
-        return;
-      }
+  private createTurnTracker(
+    lease: ActiveLease,
+    prompt: string,
+    model = "",
+    agyPromptRpcId?: string | number,
+    agySessionId?: string,
+    primaryThreadId?: string,
+    requireInflightMarker = true,
+  ): ActiveTurnTracker {
+    return this.turnAccounting.createTurnTracker(
+      lease,
+      prompt,
+      model,
+      agyPromptRpcId,
+      agySessionId,
+      primaryThreadId,
+      requireInflightMarker,
+    );
+  }
 
-      try {
-        if (req.method === "GET" && url === "/admin/devices") {
-          res.writeHead(200, { "content-type": "application/json" });
-          res.end(
-            JSON.stringify({
-              ok: true,
-              devices: this.opts.registry.listDevices(),
-              connectedDeviceIds: [...this.connectionsByDevice.keys()],
-            }),
-          );
-          return;
-        }
-        if (req.method === "POST" && url === "/admin/pair") {
-          const body = await this.readBoundedJson(req, 64 * 1024);
-          const deviceId = String(body.deviceId ?? "");
-          // Unconditionally revoke & destroy ALL prior leases (online AND offline grace-period leases!) on re-pair! (Fixes P0-R1!)
-          await this.revokeAndDisconnect(deviceId);
-          const paired = this.opts.registry.pairDevice(
-            deviceId,
-            String(body.deviceName ?? deviceId),
-            typeof body.token === "string" ? body.token : undefined,
-          );
-          const accessKey = encodeRemoteAccessKey(paired.deviceId, paired.token);
-          res.writeHead(200, { "content-type": "application/json" });
-          res.end(JSON.stringify({ ok: true, ...paired, accessKey }));
-          return;
-        }
-        if (req.method === "POST" && url === "/admin/revoke") {
-          const body = await this.readBoundedJson(req, 64 * 1024);
-          const deviceId = String(body.deviceId ?? "");
-          const result = await this.revokeAndDisconnect(deviceId);
-          res.writeHead(200, { "content-type": "application/json" });
-          res.end(JSON.stringify({ ok: true, deviceId, ...result }));
-          return;
-        }
-        if (req.method === "GET" && url === "/admin/keys/list") {
-          res.writeHead(200, { "content-type": "application/json" });
-          res.end(JSON.stringify({ ok: true, keys: this.adminStore.listApiKeys() }));
-          return;
-        }
-        if (req.method === "POST" && url === "/admin/keys/create") {
-          const body = await this.readBoundedJson(req, 64 * 1024);
-          const created = this.adminStore.createApiKey(
-            {
-              name: String(body.name ?? ""),
-              note: typeof body.note === "string" ? body.note : "",
-              expiresAt: typeof body.expiresAt === "string" && body.expiresAt.trim() ? body.expiresAt : null,
-              allowedEngines: Array.isArray(body.allowedEngines)
-                ? (body.allowedEngines.filter((e) => e === "codex" || e === "claude" || e === "agy") as AgentEngineKind[])
-                : undefined,
-              maxConcurrentSessions:
-                typeof body.maxConcurrentSessions === "number" ? body.maxConcurrentSessions : 4,
-              dailyTokenLimit: typeof body.dailyTokenLimit === "number" ? body.dailyTokenLimit : 0,
-              monthlyTokenLimit: typeof body.monthlyTokenLimit === "number" ? body.monthlyTokenLimit : 0,
-              allowedIps: Array.isArray(body.allowedIps) ? body.allowedIps.map(String) : [],
-            },
-            "127.0.0.1",
-          );
-          res.writeHead(201, { "content-type": "application/json" });
-          res.end(JSON.stringify({ ok: true, key: created.record, apiKey: created.apiKey }));
-          return;
-        }
-        if (req.method === "POST" && url === "/admin/keys/revoke") {
-          const body = await this.readBoundedJson(req, 64 * 1024);
-          const keyId = String(body.keyId ?? "");
-          // P0-01: Commit revoke SYNCHRONOUSLY FIRST before awaiting async disconnect!
-          const revoked = this.adminStore.revokeApiKey(keyId, "127.0.0.1");
-          const kick = await this.forceDisconnectKey(keyId);
-          res.writeHead(200, { "content-type": "application/json" });
-          res.end(JSON.stringify({ ok: true, keyId, revoked, ...kick }));
-          return;
-        }
-        if (req.method === "POST" && url === "/admin/password/set") {
-          const body = await this.readBoundedJson(req, 64 * 1024);
-          const newPassword = String(body.password ?? "");
-          this.adminStore.setAdminPassword(newPassword, "127.0.0.1");
-          res.writeHead(200, { "content-type": "application/json" });
-          res.end(JSON.stringify({ ok: true }));
-          return;
-        }
-      } catch (err: unknown) {
-        res.writeHead(400, { "content-type": "application/json" });
-        res.end(JSON.stringify({ ok: false, error: err instanceof Error ? err.message : String(err) }));
-        return;
-      }
-      res.writeHead(404);
-      res.end("Not found");
-      return;
-    }
+  private startLeaseTurn(
+    lease: ActiveLease,
+    prompt: string,
+    model = "",
+    agyPromptRpcId?: string | number,
+    agySessionId?: string,
+    primaryThreadId?: string,
+    requireInflightMarker = true,
+  ): ActiveTurnTracker {
+    return this.turnAccounting.startLeaseTurn(
+      lease,
+      prompt,
+      model,
+      agyPromptRpcId,
+      agySessionId,
+      primaryThreadId,
+      requireInflightMarker,
+    );
+  }
 
-    // 2) Loopback POST /rpc/cancel from session MCP stdioBridge (full cancellation propagation!)
-    if (req.method === "POST" && url === "/rpc/cancel") {
-      const leaseId = String(req.headers["x-t3rw-lease"] ?? "");
-      const secret = String(req.headers["x-t3rw-secret"] ?? "");
-      const lease = this.leasesById.get(leaseId);
-      if (!lease || lease.destroyed || lease.callbackSecret !== secret) {
-        res.writeHead(403, { "content-type": "application/json" });
-        res.end(JSON.stringify({ ok: false }));
-        return;
-      }
-      let cancelBody: { opId?: string; reason?: string } = {};
-      try {
-        cancelBody = (await this.readBoundedJson(req, 16 * 1024)) as { opId?: string; reason?: string };
-      } catch {
-        // ignore
-      }
-      const opId = typeof cancelBody.opId === "string" ? cancelBody.opId : "";
-      if (opId) {
-        const conn = this.getBoundConnection(lease);
-        if (conn) {
-          this.send(conn, {
-            type: "ws.rpc.cancel",
-            opId,
-            threadId: lease.threadId,
-            leaseId: lease.leaseId,
-            leaseGeneration: lease.leaseGeneration,
-            ...(cancelBody.reason ? { reason: cancelBody.reason } : {}),
-          });
-          // Resolve any Host-side pending HTTP callback immediately as EXEC_CANCELLED
-          for (const [rpcId, pending] of conn.pendingRpcs.entries()) {
-            if (pending.leaseId === lease.leaseId && pending.opId === opId) {
-              conn.pendingRpcs.delete(rpcId);
-              clearTimeout(pending.timer);
-              pending.resolve({
-                type: "ws.rpc.res",
-                rpcId,
-                opId,
-                ok: false,
-                errorCode: "EXEC_CANCELLED",
-                errorMessage: cancelBody.reason ?? "Cancelled by upstream MCP client",
-              });
-            }
-          }
-        }
-      }
-      res.writeHead(200, { "content-type": "application/json" });
-      res.end(JSON.stringify({ ok: true }));
-      return;
-    }
+  private beginTurnRpc(turn: ActiveTurnTracker | undefined, rpcKey: string, startMs: number): void {
+    this.turnAccounting.beginTurnRpc(turn, rpcKey, startMs);
+  }
 
-    // 2b) Loopback T3-Code MCP HTTP reverse tunnel: /t3-mcp/<leaseId>/<routeId>(/...)
-    const t3McpMatch = /^\/t3-mcp\/([^/]+)\/([^/?]+)(\/[^?]*)?(?:\?.*)?$/.exec(url);
-    if (t3McpMatch && (req.method === "GET" || req.method === "POST" || req.method === "DELETE")) {
-      const targetLeaseId = decodeURIComponent(t3McpMatch[1]!);
-      const routeId = decodeURIComponent(t3McpMatch[2]!);
-      const pathSuffix = t3McpMatch[3] ?? "";
-      const secret = String(req.headers["x-t3rw-secret"] ?? "");
-      const lease = this.leasesById.get(targetLeaseId);
-      if (!lease || lease.destroyed || lease.callbackSecret !== secret) {
-        res.writeHead(403, { "content-type": "application/json" });
-        res.end(JSON.stringify({ ok: false, error: "Invalid lease or T3 MCP bridge secret" }));
-        return;
-      }
-      const routeAllowed =
-        lease.allowedMcpBridgeRoutes
-          ? lease.allowedMcpBridgeRoutes.has(routeId)
-          : routeId === "t3-code" || routeId === "t3-code-direct";
-      if (
-        !routeAllowed ||
-        (isLocalCustomMcpRouteId(routeId) && !this.adminStore.isLocalMcpBridgeAllowed(lease.keyId))
-      ) {
-        res.writeHead(403, { "content-type": "application/json" });
-        res.end(JSON.stringify({ ok: false, error: "Disallowed or policy-blocked MCP bridge route" }));
-        return;
-      }
-      const conn = this.getBoundConnection(lease);
-      if (!conn) {
-        res.writeHead(503, { "content-type": "application/json" });
-        res.end(JSON.stringify({ ok: false, error: "Client device disconnected" }));
-        return;
-      }
-      // P1-02: Snapshot immutable generation & connection identity BEFORE reading request body!
-      const initialLeaseRef = lease;
-      const initialGeneration = lease.leaseGeneration;
-      const initialConnectionId = conn.connectionId;
-      let rawBody: Buffer = Buffer.alloc(0);
-      if (req.method === "POST") {
-        const chunks: Buffer[] = [];
-        let total = 0;
-        const maxReqBytes = 4 * 1024 * 1024;
-        try {
-          for await (const chunk of req) {
-            const b = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk as Uint8Array);
-            total += b.length;
-            if (total > maxReqBytes) {
-              res.writeHead(413, { "content-type": "application/json" });
-              res.end(JSON.stringify({ ok: false, error: "MCP request too large" }));
-              return;
-            }
-            chunks.push(b);
-          }
-          rawBody = Buffer.concat(chunks);
-        } catch {
-          res.writeHead(400, { "content-type": "application/json" });
-          res.end(JSON.stringify({ ok: false, error: "Failed to read request body" }));
-          return;
-        }
-      }
-      // P1-02 + P1-07: Re-verify exact lease instance, immutable generation, connection identity & live policy AFTER reading body!
-      const liveLease = this.leasesById.get(targetLeaseId);
-      const liveConn = liveLease && !liveLease.destroyed ? this.getBoundConnection(liveLease) : null;
-      if (
-        !liveLease ||
-        liveLease !== initialLeaseRef ||
-        liveLease.destroyed ||
-        liveLease.callbackSecret !== secret ||
-        liveLease.leaseGeneration !== initialGeneration ||
-        !liveConn ||
-        liveConn.connectionId !== initialConnectionId
-      ) {
-        res.writeHead(liveConn ? 409 : 503, { "content-type": "application/json" });
-        res.end(
-          JSON.stringify({
-            ok: false,
-            error: liveConn ? "Lease superseded while reading MCP request" : "Client device disconnected",
-          }),
-        );
-        return;
-      }
-      if (isLocalCustomMcpRouteId(routeId) && !this.adminStore.isLocalMcpBridgeAllowed(liveLease.keyId)) {
-        res.writeHead(403, { "content-type": "application/json" });
-        res.end(JSON.stringify({ ok: false, error: "Local MCP bridge disabled by host policy" }));
-        return;
-      }
+  private endTurnRpc(turn: ActiveTurnTracker | undefined, rpcKey: string): void {
+    this.turnAccounting.endTurnRpc(turn, rpcKey);
+  }
 
-      const fwdHeaders: Record<string, string> = {};
-      for (const h of [
-        "accept",
-        "content-type",
-        "mcp-session-id",
-        "mcp-protocol-version",
-        "last-event-id",
-        "x-t3-direct-tools",
-      ]) {
-        const v = req.headers[h];
-        if (typeof v === "string" && v) fwdHeaders[h] = v;
-      }
-      const reqId = `t3mcp_${crypto.randomBytes(8).toString("hex")}`;
-      const wireReq: T3McpHttpRequestMessage = {
-        type: "t3mcp.http.req",
-        reqId,
-        leaseId: liveLease.leaseId,
-        leaseGeneration: liveLease.leaseGeneration,
-        routeId,
-        method: req.method,
-        ...(pathSuffix ? { pathSuffix } : {}),
-        headers: fwdHeaders,
-        ...(rawBody.length > 0 ? { bodyBase64: rawBody.toString("base64") } : {}),
-      };
-      const sendAbortToClient = (reason: string) => {
-        const curConn = this.getBoundConnection(liveLease) ?? liveConn;
-        this.send(curConn, {
-          type: "t3mcp.http.abort",
-          reqId,
-          leaseId: liveLease.leaseId,
-          leaseGeneration: liveLease.leaseGeneration,
-          reason,
-        });
-      };
-      const onClientClose = () => {
-        if (res.writableEnded) return;
-        const st = liveConn.pendingT3McpStreams.get(reqId);
-        if (!st || st.ended) return;
-        liveConn.pendingT3McpStreams.delete(reqId);
-        clearTimeout(st.timer);
-        st.ended = true;
-        sendAbortToClient("Upstream MCP client closed connection");
-      };
-      // P2-10: Check concurrent stream cap BEFORE allocating a 30-minute timer!
-      if (liveConn.pendingT3McpStreams.size >= 16) {
-        const body = Buffer.from(
-          JSON.stringify({ ok: false, error: "Too many concurrent T3 MCP streams on this connection" }),
-          "utf8",
-        );
-        res.writeHead(429, { "content-type": "application/json", "content-length": String(body.length) });
-        res.end(body);
-        return;
-      }
-      const t3McpTimeoutMs =
-        routeId === "t3-code" || routeId === "t3-code-direct" ? 3_900_000 : 1_800_000;
-      const timer = setTimeout(() => {
-        const st = liveConn.pendingT3McpStreams.get(reqId);
-        if (!st || st.ended) return;
-        liveConn.pendingT3McpStreams.delete(reqId);
-        res.off("close", onClientClose);
-        st.ended = true;
-        sendAbortToClient("Timed out waiting for client T3 MCP server response");
-        if (!res.writableEnded && !res.destroyed) {
-          if (!st.headersSent) {
-            const body = Buffer.from(
-              JSON.stringify({ ok: false, error: "Timed out waiting for client T3 MCP server response" }),
-              "utf8",
-            );
-            res.writeHead(504, {
-              "content-type": "application/json",
-              "content-length": String(body.length),
-            });
-            res.end(body);
-          } else {
-            res.end();
-          }
-        }
-      }, t3McpTimeoutMs);
-      res.once("close", onClientClose);
-      liveConn.pendingT3McpStreams.set(reqId, {
-        leaseId: liveLease.leaseId,
-        leaseGeneration: liveLease.leaseGeneration,
-        routeId,
-        res,
-        state: "WAIT_HEAD",
-        headersSent: false,
-        ended: false,
-        totalBytes: 0,
-        timer,
-        onClientClose,
-      });
-      if (!this.send(liveConn, wireReq)) {
-        liveConn.pendingT3McpStreams.delete(reqId);
-        clearTimeout(timer);
-        res.off("close", onClientClose);
-        const body = Buffer.from(
-          JSON.stringify({ ok: false, error: "Failed to dispatch T3 MCP request over WebSocket" }),
-          "utf8",
-        );
-        res.writeHead(503, {
-          "content-type": "application/json",
-          "content-length": String(body.length),
-        });
-        res.end(body);
-      }
-      return;
-    }
+  private recordTurnRpcMetrics(
+    turn: ActiveTurnTracker | undefined,
+    rpcStartMs: number,
+    rpcEndMs: number,
+    clientExecMs: number | null,
+    transportMs: number | null,
+    payloadBytes: number,
+  ): void {
+    this.turnAccounting.recordTurnRpcMetrics(
+      turn,
+      rpcStartMs,
+      rpcEndMs,
+      clientExecMs,
+      transportMs,
+      payloadBytes,
+    );
+  }
 
-    // 3) Loopback POST /rpc from session MCP stdioBridge
-    if (req.method !== "POST" || url !== "/rpc") {
-      res.writeHead(404);
-      res.end("Not found");
-      return;
-    }
+  private recordTurnTool(lease: ActiveLease, toolName: string): void {
+    this.turnAccounting.recordTurnTool(lease, toolName);
+  }
 
-    const leaseId = String(req.headers["x-t3rw-lease"] ?? "");
-    const secret = String(req.headers["x-t3rw-secret"] ?? "");
-    const initialLease = this.leasesById.get(leaseId);
-    if (!initialLease || initialLease.destroyed || initialLease.callbackSecret !== secret) {
-      res.writeHead(403, { "content-type": "application/json" });
-      res.end(
-        JSON.stringify({
-          type: "ws.rpc.res",
-          rpcId: "denied",
-          opId: "denied",
-          ok: false,
-          errorCode: "LEASE_STALE",
-          errorMessage: "Invalid lease or callback secret",
-        }),
-      );
-      return;
-    }
-    // Snapshot immutable generation & connectionId BEFORE async body read (Fixes P0-R4!)
-    const snapGeneration = initialLease.leaseGeneration;
-    const snapConnId = initialLease.boundConnectionId;
+  private setLeaseItemText(lease: ActiveLease, itemId: string, text: string): void {
+    this.turnAccounting.setLeaseItemText(lease, itemId, text);
+  }
 
-    let body: {
-      tool: WorkspaceToolName;
-      args: Record<string, unknown>;
-      opId: string;
-      nativeThreadId?: string;
-    };
-    try {
-      body = (await this.readBoundedJson(req, MAX_WIRE_FRAME_BYTES)) as unknown as typeof body;
-    } catch (err: unknown) {
-      res.writeHead(err instanceof Error && err.message === "REQUEST_TOO_LARGE" ? 413 : 400);
-      res.end("Invalid body");
-      return;
-    }
+  private appendLeaseResponse(lease: ActiveLease, chunk: string, itemId?: string): void {
+    this.turnAccounting.appendLeaseResponse(lease, chunk, itemId);
+  }
 
-    // POST-BODY-READ REVALIDATION (fixes P0-06 & P0-R4!): ensure lease, generation, and connection didn't shift while reading body
-    const lease = this.leasesById.get(leaseId);
-    if (
-      !lease ||
-      lease.destroyed ||
-      lease !== initialLease ||
-      lease.leaseGeneration !== snapGeneration ||
-      lease.boundConnectionId !== snapConnId
-    ) {
-      res.writeHead(403, { "content-type": "application/json" });
-      res.end(
-        JSON.stringify({
-          type: "ws.rpc.res",
-          rpcId: body.opId ?? "stale",
-          opId: body.opId ?? "stale",
-          ok: false,
-          errorCode: "LEASE_STALE",
-          errorMessage: "Lease was closed or re-bound before RPC could be forwarded",
-        }),
-      );
-      return;
-    }
+  private flushLeaseTurn(
+    lease: ActiveLease,
+    status: "ok" | "error" | "interrupted" = "ok",
+    override?: TurnSettlement,
+    explicitTurn?: ActiveTurnTracker,
+  ): void {
+    this.turnAccounting.flushLeaseTurn(lease, status, override, explicitTurn);
+  }
 
-    const conn = this.getBoundConnection(lease);
-    if (!conn) {
-      const offline: WorkspaceRpcResponse = {
-        type: "ws.rpc.res",
-        rpcId: body.opId,
-        opId: body.opId,
-        ok: false,
-        errorCode: "CLIENT_DISCONNECTED",
-        errorMessage:
-          "Bound client computer is disconnected. Operation halted; will NOT execute on server or another device.",
-      };
-      res.writeHead(200, { "content-type": "application/json" });
-      res.end(JSON.stringify(offline));
-      return;
-    }
+  private observeClaudeStdoutLine(lease: ActiveLease, line: string): void {
+    this.turnAccounting.observeClaudeStdoutLine(lease, line);
+  }
 
-    lease.lastActivityMs = Date.now();
-    if (lease.activeTurn && body.tool) {
-      this.recordTurnTool(lease, body.tool);
-    }
-    const primaryProviderThreadId =
-      lease.runner?.providerThreadId || lease.codexProxy?.primaryProviderThreadId || "";
-    const subagentThreadId =
-      body.nativeThreadId && primaryProviderThreadId && body.nativeThreadId !== primaryProviderThreadId
-        ? body.nativeThreadId
-        : undefined;
+  private observeAgyStdinModelRequest(lease: ActiveLease, line: string): void {
+    this.turnAccounting.observeAgyStdinModelRequest(lease, line);
+  }
 
-    const rpcId = `rpc_${crypto.randomBytes(8).toString("hex")}`;
-    const rpcReq: WorkspaceRpcRequest = {
-      type: "ws.rpc.req",
-      rpcId,
-      opId: body.opId,
-      threadId: lease.threadId,
-      leaseId: lease.leaseId,
-      leaseGeneration: snapGeneration,
-      workspaceId: lease.workspaceId,
-      ...(subagentThreadId ? { subagentThreadId } : {}),
-      tool: body.tool,
-      args: body.args ?? {},
-    };
+  private inspectAgyStdinPrompt(
+    line: string,
+  ): { prompt: string; model: string; rpcId?: string | number; sessionId?: string } | null {
+    return this.turnAccounting.inspectAgyStdinPrompt(line);
+  }
 
-    conn.meter.recordRpcCall();
-    const timeoutMs = this.opts.rpcTimeoutMs ?? 300_000;
-    const rpcRes = await new Promise<WorkspaceRpcResponse>((resolve) => {
-      const timer = setTimeout(() => {
-        conn.pendingRpcs.delete(rpcId);
-        // Propagate ws.rpc.cancel on Host RPC timeout so late user approvals or hung execs abort cleanly! (Fixes P0-08!)
-        const liveConn = this.getBoundConnection(lease);
-        if (liveConn && !lease.destroyed) {
-          this.send(liveConn, {
-            type: "ws.rpc.cancel",
-            opId: body.opId,
-            threadId: lease.threadId,
-            leaseId: lease.leaseId,
-            leaseGeneration: lease.leaseGeneration,
-            reason: `Host RPC timed out after ${timeoutMs}ms`,
-          });
-        }
-        resolve({
-          type: "ws.rpc.res",
-          rpcId,
-          opId: body.opId,
-          ok: false,
-          errorCode: "EXEC_TIMEOUT",
-          errorMessage: `Workspace RPC timed out after ${timeoutMs}ms`,
-        });
-      }, timeoutMs);
-      conn.pendingRpcs.set(rpcId, { opId: body.opId, leaseId: lease.leaseId, resolve, timer });
-      if (!this.send(conn, rpcReq)) {
-        conn.pendingRpcs.delete(rpcId);
-        clearTimeout(timer);
-        resolve({
-          type: "ws.rpc.res",
-          rpcId,
-          opId: body.opId,
-          ok: false,
-          errorCode: "CLIENT_DISCONNECTED",
-          errorMessage: "Failed to dispatch workspace RPC over WebSocket (connection closed or frame too large).",
-        });
-      }
-    });
+  private observeAgyStdoutLine(lease: ActiveLease, line: string): void {
+    this.turnAccounting.observeAgyStdoutLine(lease, line);
+  }
 
-    res.writeHead(200, { "content-type": "application/json" });
-    res.end(JSON.stringify(rpcRes));
+  private observeRunnerEvent(lease: ActiveLease, event: AgentEventPayload): void {
+    this.turnAccounting.observeRunnerEvent(lease, event);
+  }
+
+  private readCurrentCodexThreadBaseline(
+    lease: ActiveLease,
+    threadId?: string,
+  ): CodexCumulativeSnapshot {
+    return this.codexTurnTracker.readCurrentCodexThreadBaseline(lease, threadId);
+  }
+
+  private beginCodexThreadResume(lease: ActiveLease, threadId: string): void {
+    this.codexTurnTracker.beginCodexThreadResume(lease, threadId);
+  }
+
+  private rollbackCodexThreadResume(lease: ActiveLease, threadId: string): void {
+    this.codexTurnTracker.rollbackCodexThreadResume(lease, threadId);
+  }
+
+  private registerForkedCodexThread(lease: ActiveLease, result: unknown): void {
+    this.codexTurnTracker.registerForkedCodexThread(lease, result);
+  }
+
+  private registerResumedCodexThread(
+    lease: ActiveLease,
+    result: unknown,
+    fallbackThreadId?: string,
+  ): void {
+    this.codexTurnTracker.registerResumedCodexThread(lease, result, fallbackThreadId);
+  }
+
+  private registerStartedCodexThread(lease: ActiveLease, result: unknown): void {
+    this.codexTurnTracker.registerStartedCodexThread(lease, result);
+  }
+
+  private initCodexTurnCumulativeBounds(lease: ActiveLease, turn: ActiveTurnTracker): void {
+    this.codexTurnTracker.initCodexTurnCumulativeBounds(lease, turn);
+  }
+
+  private extractCodexTurnStartInfo(params: unknown): {
+    prompt: string;
+    model: string;
+    threadId: string;
+  } {
+    return this.codexTurnTracker.extractCodexTurnStartInfo(params);
+  }
+
+  private observeCodexNotification(
+    lease: ActiveLease,
+    method: string,
+    params: unknown,
+    opts?: { suppressContextUpdate?: boolean },
+  ): void {
+    this.codexTurnTracker.observeCodexNotification(lease, method, params, opts);
+  }
+
+  private handleCodexProxyOpenInner(
+    conn: ClientConnection,
+    msg: CodexProxyOpenRequest,
+    lockKey?: string,
+    ticket?: number,
+  ): Promise<void> {
+    return this.sessionLifecycle.handleCodexProxyOpenInner(conn, msg, lockKey, ticket);
+  }
+
+  private handleClaudeProxyOpenSerialized(
+    conn: ClientConnection,
+    msg: ClaudeProxyOpenRequest,
+  ): Promise<void> {
+    return this.sessionLifecycle.handleClaudeProxyOpenSerialized(conn, msg);
+  }
+
+  private handleAgyProxyOpenSerialized(
+    conn: ClientConnection,
+    msg: AgyProxyOpenRequest,
+  ): Promise<void> {
+    return this.sessionLifecycle.handleAgyProxyOpenSerialized(conn, msg);
+  }
+
+  private handleThreadOpenInner(
+    conn: ClientConnection,
+    msg: ThreadOpenRequest,
+    lockKey?: string,
+    ticket?: number,
+  ): Promise<void> {
+    return this.sessionLifecycle.handleThreadOpenInner(conn, msg, lockKey, ticket);
+  }
+
+  private hasLeakedClosingForThread(deviceId: string, threadId: string): boolean {
+    return this.sessionLifecycle.hasLeakedClosingForThread(deviceId, threadId);
+  }
+
+  private trackLeakedClosingRunner(
+    ...args: Parameters<HostSessionLifecycle["trackLeakedClosingRunner"]>
+  ): void {
+    this.sessionLifecycle.trackLeakedClosingRunner(...args);
+  }
+
+  private destroyLease(
+    lease: ActiveLease,
+    notifyReason?: string,
+  ): Promise<{ closed: boolean; error?: string }> {
+    return this.sessionLifecycle.destroyLease(lease, notifyReason);
+  }
+
+  private handleInternalHttp(req: http.IncomingMessage, res: http.ServerResponse): Promise<void> {
+    return this.workspaceBridge.handleInternalHttp(req, res);
+  }
+
+  private resolveHookBridgeScriptPath(): string | undefined {
+    return this.workspaceBridge.resolveHookBridgeScriptPath();
+  }
+
+  private abortMediaOpsForScope(
+    scope: { leaseId?: string; opId?: string; conn?: ClientConnection },
+    reason: string,
+    errorCode?: WorkspaceRpcResponse["errorCode"],
+  ): void {
+    this.workspaceBridge.abortMediaOpsForScope(scope, reason, errorCode);
   }
 }

@@ -8,14 +8,23 @@ import * as NodeZlib from "node:zlib";
 
 import {
   AuthOrchestrationOperateScope,
-  ProviderDriverKind,
+  type ProviderDriverKind,
   ProviderInstanceId,
   defaultInstanceIdForDriver,
-  resolveProviderRemoteExecutionMode,
   settingsSecretLiteral,
   type ProviderInstanceConfig,
   type ServerSettings,
 } from "@t3tools/contracts";
+import {
+  explicitRemoteAccountId,
+  remoteAccountDefaults,
+  remoteAccountId,
+  remoteEngineToDriverKind,
+  remoteInstanceHost,
+  tryNormalizeRemoteWorkspaceWsUrl,
+  type RemoteAccountDefaults,
+} from "@t3tools/shared/remoteWorkspace";
+import * as Cause from "effect/Cause";
 import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
@@ -36,11 +45,8 @@ import {
 } from "../auth/http.ts";
 import * as ServerConfig from "../config.ts";
 import { discoverLocalCliMcpConfigs } from "../provider/RemoteSkillsCatalog.ts";
-import {
-  decodeRemoteAccessKeyInput,
-  getOrCreatePersistentRemoteClientId,
-  normalizeRemoteWorkspaceWsUrl,
-} from "../orchestration-v2/Adapters/RemoteCodexAppServerClient.ts";
+import { decodeRemoteAccessKeyInput } from "../remote/remoteWorkspaceConfig.ts";
+import { isRemoteExecution } from "../remote/remoteExecutionPolicy.ts";
 import * as ServerSettingsModule from "../serverSettings.ts";
 
 export interface RemoteSyncSnapshotSummary {
@@ -66,21 +72,26 @@ export interface PendingRestoreMarker {
   readonly messageCount?: number;
 }
 
-
 const TAR_BLOCK = 512;
 const MAX_TAR_ENTRY_BYTES = 192 * 1024 * 1024;
 
 function writeOctal(buf: Buffer, offset: number, length: number, value: number): void {
-  const oct = Math.max(0, Math.floor(value)).toString(8).padStart(length - 1, "0");
+  const oct = Math.max(0, Math.floor(value))
+    .toString(8)
+    .padStart(length - 1, "0");
   buf.write(oct.slice(-(length - 1)), offset, length - 1, "ascii");
   buf[offset + length - 1] = 0;
 }
 
-export function packTarGz(entries: ReadonlyArray<{ readonly name: string; readonly content: Buffer }>): Buffer {
+export function packTarGz(
+  entries: ReadonlyArray<{ readonly name: string; readonly content: Buffer }>,
+): Buffer {
   return NodeZlib.gzipSync(buildTarBuffer(entries), { level: 6 });
 }
 
-function buildTarBuffer(entries: ReadonlyArray<{ readonly name: string; readonly content: Buffer }>): Buffer {
+function buildTarBuffer(
+  entries: ReadonlyArray<{ readonly name: string; readonly content: Buffer }>,
+): Buffer {
   const chunks: Buffer[] = [];
   for (const entry of entries) {
     const cleanName = entry.name.replace(/^\/+/, "");
@@ -162,7 +173,6 @@ export function unpackTarGz(payloadGzip: Buffer): Map<string, Buffer> {
   return files;
 }
 
-
 interface ResolvedRemoteSyncTarget {
   readonly httpBaseUrl: string;
   readonly wsUrl: string;
@@ -189,6 +199,290 @@ function encodeLegacyAccessKey(deviceId: string, token: string): string {
   return `t3k_${payload}`;
 }
 
+export function verifyExpectedHostWsUrl(
+  target: ResolvedRemoteSyncTarget,
+  expectedRaw: unknown,
+):
+  | { readonly ok: true }
+  | { readonly ok: false; readonly status: 400 | 409; readonly error: string } {
+  // R26-P0-02: Mutating remote-sync POST routes MUST require an explicit, valid expectedHostWsUrl.
+  if (typeof expectedRaw !== "string" || !expectedRaw.trim()) {
+    return {
+      ok: false,
+      status: 400,
+      error: "expectedHostWsUrl is required; refresh or upgrade your T3 Code client and retry.",
+    };
+  }
+  const normalizedExpected = tryNormalizeRemoteWorkspaceWsUrl(expectedRaw);
+  if (!normalizedExpected) {
+    return {
+      ok: false,
+      status: 400,
+      error: "Invalid expectedHostWsUrl; refresh Remote Workspace Host settings and retry.",
+    };
+  }
+  if (normalizedExpected !== target.wsUrl) {
+    return {
+      ok: false,
+      status: 409,
+      error: `Remote Workspace Host target changed (expected ${normalizedExpected}, resolved ${target.wsUrl}). Refresh settings and retry.`,
+    };
+  }
+  return { ok: true };
+}
+
+export function isRemoteSyncSourceInstanceStillBound(
+  settings: ServerSettings,
+  instanceId: string,
+  expectedWsUrl: string,
+  original?: ProviderInstanceConfig,
+): boolean {
+  const current = settings.providerInstances[instanceId as ProviderInstanceId];
+  if (!current || current.enabled === false || remoteInstanceHost(current) !== expectedWsUrl) {
+    return false;
+  }
+  return (
+    !original ||
+    (current.driver === original.driver &&
+      explicitRemoteAccountId(current) === explicitRemoteAccountId(original))
+  );
+}
+
+function syncedAccountMapKey(
+  driver: ProviderDriverKind,
+  normalizedHostWsUrl: string,
+  cleanAccountId: string,
+): string {
+  return `${driver}\0${normalizedHostWsUrl}\0${cleanAccountId}`;
+}
+
+/**
+ * Captures the `(driver, normalizedHostWsUrl, cleanAccountId) -> original instanceId` mapping at
+ * sync start so concurrent user edits/deletions/switches on an originally bound account can never
+ * be bypassed by picking a new slot (R28-P1-01).
+ */
+export function buildInitialSyncedAccountMap(
+  initialInstances: Readonly<Record<string, ProviderInstanceConfig>>,
+  normalizedHostWsUrl: string,
+  defaults: RemoteAccountDefaults,
+): ReadonlyMap<string, ProviderInstanceId> {
+  const map = new Map<string, ProviderInstanceId>();
+  const rank = (instanceId: string, inst: ProviderInstanceConfig): number => {
+    const isDefaultSlot = instanceId === defaultInstanceIdForDriver(inst.driver);
+    const isEnabled = inst.enabled !== false;
+    return (isDefaultSlot ? 2 : 0) + (isEnabled ? 1 : 0);
+  };
+  const bestRankByKey = new Map<string, number>();
+
+  for (const [instanceIdStr, inst] of Object.entries(initialInstances)) {
+    if (!inst || remoteInstanceHost(inst) !== normalizedHostWsUrl) continue;
+    const cleanAcct = remoteAccountId(inst, defaults);
+    if (!cleanAcct) continue;
+    const key = syncedAccountMapKey(inst.driver, normalizedHostWsUrl, cleanAcct);
+    const candidateRank = rank(instanceIdStr, inst);
+    const prevRank = bestRankByKey.get(key) ?? -1;
+    if (candidateRank > prevRank) {
+      bestRankByKey.set(key, candidateRank);
+      map.set(key, ProviderInstanceId.make(instanceIdStr));
+    }
+  }
+
+  return map;
+}
+
+function doesInstanceMatchRemoteAccount(
+  inst: ProviderInstanceConfig | undefined,
+  driver: ProviderDriverKind,
+  normalizedHostWsUrl: string,
+  cleanAccountId: string,
+  defaults: RemoteAccountDefaults,
+): boolean {
+  return (
+    inst?.driver === driver &&
+    remoteInstanceHost(inst) === normalizedHostWsUrl &&
+    remoteAccountId(inst, defaults) === cleanAccountId
+  );
+}
+
+/**
+ * Resolves the target instance ID for a synced remote account (R28-P1-01 + R28-P1-02):
+ * originally bound accounts stay pinned to their initial ID so concurrent conflicts fail closed (409);
+ * newly discovered accounts pick a free slot checking driver, mode, host, and account ID.
+ */
+export function resolveSyncedAccountTargetInstanceId(input: {
+  readonly defaults: RemoteAccountDefaults;
+  readonly initialAccountInstanceIds: ReadonlyMap<string, ProviderInstanceId>;
+  readonly initialInstances: Readonly<Record<string, ProviderInstanceConfig>>;
+  readonly latestInstances: Readonly<Record<string, ProviderInstanceConfig>>;
+  readonly driver: ProviderDriverKind;
+  readonly enginePrefix: "codex" | "claude" | "antigravity";
+  readonly normalizedHostWsUrl: string;
+  readonly cleanAccountId: string;
+}): ProviderInstanceId {
+  const mapKey = syncedAccountMapKey(input.driver, input.normalizedHostWsUrl, input.cleanAccountId);
+  const initialBoundId = input.initialAccountInstanceIds.get(mapKey);
+  if (initialBoundId !== undefined) {
+    return initialBoundId;
+  }
+
+  const existingSameHostEntry = Object.entries(input.latestInstances).find(([, inst]) =>
+    doesInstanceMatchRemoteAccount(
+      inst,
+      input.driver,
+      input.normalizedHostWsUrl,
+      input.cleanAccountId,
+      input.defaults,
+    ),
+  );
+  if (existingSameHostEntry) {
+    return ProviderInstanceId.make(existingSameHostEntry[0]);
+  }
+
+  const slug = input.cleanAccountId.replace(/[^a-z0-9_-]/g, "-");
+  const hostHash = NodeCrypto.createHash("sha256")
+    .update(input.normalizedHostWsUrl)
+    .digest("hex")
+    .slice(0, 6);
+  const acctHash = NodeCrypto.createHash("sha256")
+    .update(input.cleanAccountId)
+    .digest("hex")
+    .slice(0, 6);
+
+  const defaultCandidateId =
+    input.cleanAccountId === input.defaults.get(input.driver)
+      ? defaultInstanceIdForDriver(input.driver)
+      : `${input.enginePrefix}-remote-${slug}`;
+  const hashedCandidateId = `${input.enginePrefix}-remote-${hostHash}-${slug}`;
+  const disambiguatedCandidateId = `${input.enginePrefix}-remote-${hostHash}-${slug}-${acctHash}`;
+
+  const isSlotUsable = (candidateId: string): boolean => {
+    const latestInst = input.latestInstances[candidateId];
+    if (latestInst !== undefined) {
+      return doesInstanceMatchRemoteAccount(
+        latestInst,
+        input.driver,
+        input.normalizedHostWsUrl,
+        input.cleanAccountId,
+        input.defaults,
+      );
+    }
+    // Never pick a slot that existed at sync start and was concurrently deleted.
+    return input.initialInstances[candidateId] === undefined;
+  };
+
+  for (const candidateId of [defaultCandidateId, hashedCandidateId, disambiguatedCandidateId]) {
+    if (isSlotUsable(candidateId)) {
+      return ProviderInstanceId.make(candidateId);
+    }
+  }
+  return ProviderInstanceId.make(disambiguatedCandidateId);
+}
+
+/** Synthesizes a synced account instance inside the settings write lock, returning null on any concurrent user conflict (R27-P1-01). */
+export function synthesizeSyncedAccountInstance(input: {
+  readonly currentSettings: ServerSettings;
+  readonly initialInstances: Readonly<Record<string, ProviderInstanceConfig>>;
+  readonly sourceInstanceId: string;
+  readonly defaults: RemoteAccountDefaults;
+  readonly target: ResolvedRemoteSyncTarget;
+  readonly instanceId: ProviderInstanceId;
+  readonly driver: ProviderDriverKind;
+  readonly cleanAccountId: string;
+  readonly defaultDisplayName: string | undefined;
+}): ProviderInstanceConfig | null {
+  if (
+    !isRemoteSyncSourceInstanceStillBound(
+      input.currentSettings,
+      input.sourceInstanceId,
+      input.target.wsUrl,
+      input.initialInstances[input.sourceInstanceId],
+    )
+  ) {
+    return null;
+  }
+
+  const initialInst = input.initialInstances[input.instanceId];
+  const latestInst = input.currentSettings.providerInstances?.[input.instanceId];
+
+  // A newly discovered literal account can precede the dynamic default in the Host response.
+  // Check revocations before creating any sibling, without depending on the Host's order.
+  if (!initialInst && !latestInst) {
+    for (const [id, original] of Object.entries(input.initialInstances)) {
+      if (original.driver !== input.driver || original.enabled === false) continue;
+      if (remoteInstanceHost(original) !== input.target.wsUrl) continue;
+      if (
+        !isRemoteSyncSourceInstanceStillBound(
+          input.currentSettings,
+          id,
+          input.target.wsUrl,
+          original,
+        )
+      ) {
+        return null;
+      }
+    }
+    if (
+      Object.values(input.currentSettings.providerInstances).some((entry) =>
+        doesInstanceMatchRemoteAccount(
+          entry,
+          input.driver,
+          input.target.wsUrl,
+          input.cleanAccountId,
+          input.defaults,
+        ),
+      )
+    )
+      return null;
+  }
+
+  if (
+    initialInst &&
+    (!latestInst || explicitRemoteAccountId(initialInst) !== explicitRemoteAccountId(latestInst))
+  ) {
+    return null;
+  }
+  if (latestInst) {
+    if (initialInst?.enabled !== false && latestInst.enabled === false) return null;
+    if (
+      !doesInstanceMatchRemoteAccount(
+        latestInst,
+        input.driver,
+        input.target.wsUrl,
+        input.cleanAccountId,
+        input.defaults,
+      )
+    )
+      return null;
+  }
+
+  // Only a new slot needs pinning. Existing blank IDs keep following the Host default.
+  const baseCfg: Record<string, unknown> = {
+    ...(latestInst?.config as Record<string, unknown> | undefined),
+    remoteExecutionMode: "remote",
+    remoteWorkspaceUrl: input.target.wsUrl,
+    remotePairingToken: input.target.rawSecret,
+    ...(!latestInst ? { remoteAccountId: input.cleanAccountId } : {}),
+  };
+  if (input.target.rawDeviceId) {
+    baseCfg.remoteDeviceId = input.target.rawDeviceId;
+  } else {
+    delete baseCfg.remoteDeviceId;
+  }
+
+  const resolvedDisplayName = latestInst?.displayName || input.defaultDisplayName;
+  const resolvedEnabled = latestInst?.enabled !== undefined ? latestInst.enabled : true;
+
+  return {
+    driver: input.driver,
+    enabled: resolvedEnabled,
+    ...(resolvedDisplayName ? { displayName: resolvedDisplayName } : {}),
+    ...(latestInst?.accentColor ? { accentColor: latestInst.accentColor } : {}),
+    ...(latestInst?.usageAccess ? { usageAccess: latestInst.usageAccess } : {}),
+    ...(latestInst?.environment ? { environment: latestInst.environment } : {}),
+    config: baseCfg,
+  };
+}
+
 export function resolveRemoteSyncTarget(
   settings: ServerSettings,
   stateDir: string,
@@ -198,30 +492,24 @@ export function resolveRemoteSyncTarget(
   // P1-04: When a caller explicitly targets an instanceId, NEVER silently fall back to a different Host!
   // Only fall back across enabled remote instances when no preferredInstanceId was specified.
   const cleanPreferred = preferredInstanceId?.trim() || undefined;
-  const ordered = cleanPreferred
-    ? entries.filter(([id]) => id === cleanPreferred)
-    : entries;
+  const ordered = cleanPreferred ? entries.filter(([id]) => id === cleanPreferred) : entries;
   for (const [, inst] of ordered) {
     // P0-07: Never pick an explicitly disabled provider instance for remote sync or background backups!
     if (inst?.enabled === false) continue;
     const cfg = inst?.config as Record<string, unknown> | undefined;
-    if (
-      resolveProviderRemoteExecutionMode(
-        cfg as { remoteExecutionMode?: string; remoteWorkspaceUrl?: string } | undefined,
-      ) !== "remote"
-    ) {
+    if (!isRemoteExecution(cfg)) {
       continue;
     }
     const rawUrl = typeof cfg?.remoteWorkspaceUrl === "string" ? cfg.remoteWorkspaceUrl.trim() : "";
     if (!rawUrl) continue;
+    const wsUrl = tryNormalizeRemoteWorkspaceWsUrl(rawUrl);
+    if (!wsUrl) continue;
     const rawSecret = settingsSecretLiteral(cfg?.remotePairingToken as never).trim();
     if (!rawSecret) continue;
     const rawDevId = typeof cfg?.remoteDeviceId === "string" ? cfg.remoteDeviceId.trim() : "";
-    const persistentId = getOrCreatePersistentRemoteClientId(stateDir);
-    const decoded = decodeRemoteAccessKeyInput(rawSecret, rawDevId || persistentId, stateDir);
+    const decoded = decodeRemoteAccessKeyInput(rawSecret, rawDevId, stateDir);
     if (!decoded) continue;
 
-    const wsUrl = normalizeRemoteWorkspaceWsUrl(rawUrl);
     const bearerToken =
       decoded.kind === "api-key"
         ? decoded.token
@@ -237,6 +525,51 @@ export function resolveRemoteSyncTarget(
     };
   }
   return null;
+}
+
+/** Resolves the bound auto-backup target, or returns null on incomplete binding, invalid URL, host mismatch, or ambiguity. */
+export function resolveAutoBackupRemoteSyncTarget(
+  settings: ServerSettings,
+  stateDir: string,
+): ResolvedRemoteSyncTarget | null {
+  const boundInstanceId = settings.remoteCloudAutoBackupTargetInstanceId.trim();
+  const boundHostRaw = settings.remoteCloudAutoBackupTargetHostUrl.trim();
+  const hasBoundInstance = boundInstanceId.length > 0;
+  const hasBoundHost = boundHostRaw.length > 0;
+
+  // R25-P2-01: Reject incomplete binding (instanceId without hostUrl or vice versa).
+  if (hasBoundInstance !== hasBoundHost) {
+    return null;
+  }
+
+  if (hasBoundInstance && hasBoundHost) {
+    const boundHostWs = tryNormalizeRemoteWorkspaceWsUrl(boundHostRaw);
+    if (!boundHostWs) return null;
+    const resolved = resolveRemoteSyncTarget(settings, stateDir, boundInstanceId);
+    if (!resolved || resolved.wsUrl !== boundHostWs) {
+      return null;
+    }
+    return resolved;
+  }
+
+  // Legacy completely unbound settings: EVERY device-enabled remote instance MUST have a non-empty valid URL
+  // and all of them must unanimously point to ONE normalized Host WS URL (R24-P0-01 / R25-P1-03 / R26-P0-01).
+  const distinctHosts = new Set<string>();
+  for (const [, inst] of Object.entries(settings.providerInstances ?? {})) {
+    if (inst?.enabled === false) continue;
+    const cfg = inst?.config as Record<string, unknown> | undefined;
+    if (!isRemoteExecution(cfg)) {
+      continue;
+    }
+    const rawUrl = typeof cfg?.remoteWorkspaceUrl === "string" ? cfg.remoteWorkspaceUrl.trim() : "";
+    const normalizedWs = tryNormalizeRemoteWorkspaceWsUrl(rawUrl);
+    if (!normalizedWs) return null;
+    distinctHosts.add(normalizedWs);
+  }
+  if (distinctHosts.size !== 1) {
+    return null;
+  }
+  return resolveRemoteSyncTarget(settings, stateDir);
 }
 
 function buildSyncHeaders(target: ResolvedRemoteSyncTarget): Record<string, string> {
@@ -375,7 +708,6 @@ export function applyPendingRemoteRestoreIfPresent(dbPath: string): boolean {
   return true;
 }
 
-
 const requireOperateAuth = Effect.fn("remoteSync.requireOperateAuth")(function* () {
   const request = yield* HttpServerRequest.HttpServerRequest;
   const serverAuth = yield* EnvironmentAuth.EnvironmentAuth;
@@ -403,11 +735,16 @@ const jsonResponse = (status: number, body: unknown) =>
     headers: { "cache-control": "no-store" },
   });
 
-const handleAuthErrors = Effect.catchTags({
-  EnvironmentAuthInvalidError: HttpServerRespondable.toResponse,
-  EnvironmentInternalError: HttpServerRespondable.toResponse,
-  EnvironmentScopeRequiredError: HttpServerRespondable.toResponse,
-});
+type OperateAuthError = Effect.Error<ReturnType<typeof requireOperateAuth>>;
+
+const handleAuthErrors = <A, R>(effect: Effect.Effect<A, OperateAuthError, R>) =>
+  effect.pipe(
+    Effect.catchTags({
+      EnvironmentAuthInvalidError: HttpServerRespondable.toResponse,
+      EnvironmentInternalError: HttpServerRespondable.toResponse,
+      EnvironmentScopeRequiredError: HttpServerRespondable.toResponse,
+    }),
+  );
 
 const layerListSnapshotsRoute = HttpRouter.add(
   "GET",
@@ -511,7 +848,10 @@ function executeCloudBackupUpload(
     readonly kind: "manual" | "auto";
     readonly keepAutoCount?: number;
   },
-): Effect.Effect<RemoteSyncSnapshotSummary, { readonly code?: string | undefined; readonly message: string }> {
+): Effect.Effect<
+  RemoteSyncSnapshotSummary,
+  { readonly code?: string | undefined; readonly message: string }
+> {
   return sharedBackupSemaphore.withPermits(1)(
     Effect.suspend(() => {
       const tmpDir = NodeFS.mkdtempSync(NodePath.join(NodeOS.tmpdir(), "t3-cloud-backup-"));
@@ -556,47 +896,41 @@ function executeCloudBackupUpload(
               const payloadGzip = await packTarGzAsync(entries);
               const sha256 = NodeCrypto.createHash("sha256").update(payloadGzip).digest("hex");
 
-              const ctrl = new AbortController();
-              const timer = setTimeout(() => ctrl.abort(), 120_000);
-              try {
-                const resp = await fetch(`${target.httpBaseUrl}/api/sync/snapshots`, {
-                  method: "POST",
-                  headers: {
-                    ...buildSyncHeaders(target),
-                    "Content-Type": "application/gzip",
-                    "X-T3RW-SHA256": sha256,
-                    "X-T3RW-Thread-Count": String(counts.threadCount),
-                    "X-T3RW-Message-Count": String(counts.messageCount),
-                    "X-T3RW-Backup-Kind": opts.kind,
-                    ...(opts.keepAutoCount !== undefined
-                      ? {
-                          "X-T3RW-Keep-Auto": String(
-                            Math.max(1, Math.min(30, Math.floor(opts.keepAutoCount))),
-                          ),
-                        }
-                      : {}),
-                    ...(opts.note ? { "X-T3RW-Note": encodeURIComponent(opts.note) } : {}),
-                  },
-                  body: new Uint8Array(payloadGzip),
-                  signal: ctrl.signal,
-                });
-                const data = (await resp.json().catch(() => ({}))) as {
-                  ok?: boolean;
-                  code?: string;
-                  snapshot?: RemoteSyncSnapshotSummary;
-                  error?: string;
-                };
-                if (!resp.ok || !data.ok || !data.snapshot) {
-                  const err = new Error(data.error || `Upload failed (HTTP ${resp.status})`);
-                  if (data.code) {
-                    (err as Error & { code?: string }).code = data.code;
-                  }
-                  throw err;
+              const resp = await fetch(`${target.httpBaseUrl}/api/sync/snapshots`, {
+                method: "POST",
+                headers: {
+                  ...buildSyncHeaders(target),
+                  "Content-Type": "application/gzip",
+                  "X-T3RW-SHA256": sha256,
+                  "X-T3RW-Thread-Count": String(counts.threadCount),
+                  "X-T3RW-Message-Count": String(counts.messageCount),
+                  "X-T3RW-Backup-Kind": opts.kind,
+                  ...(opts.keepAutoCount !== undefined
+                    ? {
+                        "X-T3RW-Keep-Auto": String(
+                          Math.max(1, Math.min(30, Math.floor(opts.keepAutoCount))),
+                        ),
+                      }
+                    : {}),
+                  ...(opts.note ? { "X-T3RW-Note": encodeURIComponent(opts.note) } : {}),
+                },
+                body: new Uint8Array(payloadGzip),
+                signal: AbortSignal.timeout(120_000),
+              });
+              const data = (await resp.json().catch(() => ({}))) as {
+                ok?: boolean;
+                code?: string;
+                snapshot?: RemoteSyncSnapshotSummary;
+                error?: string;
+              };
+              if (!resp.ok || !data.ok || !data.snapshot) {
+                const err = new Error(data.error || `Upload failed (HTTP ${resp.status})`);
+                if (data.code) {
+                  (err as Error & { code?: string }).code = data.code;
                 }
-                return data.snapshot;
-              } finally {
-                clearTimeout(timer);
+                throw err;
               }
+              return data.snapshot;
             },
             catch: (err) => ({
               code:
@@ -629,22 +963,34 @@ const layerBackupRoute = HttpRouter.add(
     const settings = yield* settingsSvc.getSettings.pipe(Effect.orDie);
     const body = yield* request.json.pipe(
       Effect.map((v) =>
-        v && typeof v === "object" ? (v as { note?: unknown; instanceId?: unknown }) : {},
+        v && typeof v === "object"
+          ? (v as { note?: unknown; instanceId?: unknown; expectedHostWsUrl?: unknown })
+          : {},
       ),
-      Effect.orElseSucceed(() => ({}) as { note?: unknown; instanceId?: unknown }),
+      Effect.orElseSucceed(
+        () => ({}) as { note?: unknown; instanceId?: unknown; expectedHostWsUrl?: unknown },
+      ),
     );
     const preferredInstanceId =
       (typeof body.instanceId === "string" && body.instanceId.trim()) ||
       parseInstanceIdFromUrl(request.url);
+    if (!preferredInstanceId) {
+      return jsonResponse(400, {
+        ok: false,
+        error: "instanceId is required; refresh or upgrade your T3 Code client and retry.",
+      });
+    }
     const target = resolveRemoteSyncTarget(settings, config.stateDir, preferredInstanceId);
 
     if (!target) {
       return jsonResponse(400, {
         ok: false,
-        error: preferredInstanceId
-          ? `Remote Workspace Host instance "${preferredInstanceId}" is not configured or disabled.`
-          : "Remote Workspace Host is not configured yet.",
+        error: `Remote Workspace Host instance "${preferredInstanceId}" is not configured or disabled.`,
       });
+    }
+    const hostCheck = verifyExpectedHostWsUrl(target, body.expectedHostWsUrl);
+    if (!hostCheck.ok) {
+      return jsonResponse(hostCheck.status, { ok: false, error: hostCheck.error });
     }
 
     const note = typeof body.note === "string" ? body.note.trim().slice(0, 200) : "";
@@ -673,22 +1019,34 @@ const layerRestoreRoute = HttpRouter.add(
     const settings = yield* settingsSvc.getSettings.pipe(Effect.orDie);
     const body = yield* request.json.pipe(
       Effect.map((v) =>
-        v && typeof v === "object" ? (v as { snapshotId?: unknown; instanceId?: unknown }) : {},
+        v && typeof v === "object"
+          ? (v as { snapshotId?: unknown; instanceId?: unknown; expectedHostWsUrl?: unknown })
+          : {},
       ),
-      Effect.orElseSucceed(() => ({}) as { snapshotId?: unknown; instanceId?: unknown }),
+      Effect.orElseSucceed(
+        () => ({}) as { snapshotId?: unknown; instanceId?: unknown; expectedHostWsUrl?: unknown },
+      ),
     );
     const preferredInstanceId =
       (typeof body.instanceId === "string" && body.instanceId.trim()) ||
       parseInstanceIdFromUrl(request.url);
+    if (!preferredInstanceId) {
+      return jsonResponse(400, {
+        ok: false,
+        error: "instanceId is required; refresh or upgrade your T3 Code client and retry.",
+      });
+    }
     const target = resolveRemoteSyncTarget(settings, config.stateDir, preferredInstanceId);
 
     if (!target) {
       return jsonResponse(400, {
         ok: false,
-        error: preferredInstanceId
-          ? `Remote Workspace Host instance "${preferredInstanceId}" is not configured or disabled.`
-          : "Remote Workspace Host is not configured yet.",
+        error: `Remote Workspace Host instance "${preferredInstanceId}" is not configured or disabled.`,
       });
+    }
+    const hostCheck = verifyExpectedHostWsUrl(target, body.expectedHostWsUrl);
+    if (!hostCheck.ok) {
+      return jsonResponse(hostCheck.status, { ok: false, error: hostCheck.error });
     }
 
     const requestedId =
@@ -774,26 +1132,39 @@ const layerDeleteRoute = HttpRouter.add(
     const settings = yield* settingsSvc.getSettings.pipe(Effect.orDie);
     const body = yield* request.json.pipe(
       Effect.map((v) =>
-        v && typeof v === "object" ? (v as { snapshotId?: unknown; instanceId?: unknown }) : {},
+        v && typeof v === "object"
+          ? (v as { snapshotId?: unknown; instanceId?: unknown; expectedHostWsUrl?: unknown })
+          : {},
       ),
-      Effect.orElseSucceed(() => ({}) as { snapshotId?: unknown; instanceId?: unknown }),
+      Effect.orElseSucceed(
+        () => ({}) as { snapshotId?: unknown; instanceId?: unknown; expectedHostWsUrl?: unknown },
+      ),
     );
     const preferredInstanceId =
       (typeof body.instanceId === "string" && body.instanceId.trim()) ||
       parseInstanceIdFromUrl(request.url);
+    if (!preferredInstanceId) {
+      return jsonResponse(400, {
+        ok: false,
+        error: "instanceId is required; refresh or upgrade your T3 Code client and retry.",
+      });
+    }
     const target = resolveRemoteSyncTarget(settings, config.stateDir, preferredInstanceId);
     if (!target) {
       return jsonResponse(400, {
         ok: false,
-        error: preferredInstanceId
-          ? `Remote Workspace Host instance "${preferredInstanceId}" is not configured or disabled.`
-          : "Remote Workspace Host is not configured.",
+        error: `Remote Workspace Host instance "${preferredInstanceId}" is not configured or disabled.`,
       });
+    }
+    const hostCheck = verifyExpectedHostWsUrl(target, body.expectedHostWsUrl);
+    if (!hostCheck.ok) {
+      return jsonResponse(hostCheck.status, { ok: false, error: hostCheck.error });
     }
     const snapshotId = typeof body.snapshotId === "string" ? body.snapshotId.trim() : "";
     if (!snapshotId) {
       return jsonResponse(400, { ok: false, error: "snapshotId is required" });
     }
+
     const res = yield* Effect.tryPromise({
       try: async () => {
         const resp = await fetch(
@@ -821,7 +1192,7 @@ const layerDeleteRoute = HttpRouter.add(
 
 function parseInstanceIdFromUrl(rawUrl: string): string | undefined {
   try {
-    const parsedUrl = new URL(rawUrl, "http://127.0.0.1");
+    const parsedUrl = new URL(rawUrl, "https://request.invalid");
     const rawInst = parsedUrl.searchParams.get("instanceId")?.trim();
     return rawInst || undefined;
   } catch {
@@ -847,13 +1218,15 @@ const layerQuotaRoute = HttpRouter.add(
         quota: null,
       });
     }
+
     const res = yield* Effect.tryPromise({
-      try: async () => {
+      try: async (signal) => {
         const resp = await fetch(`${target.httpBaseUrl}/api/sync/quota`, {
           method: "GET",
+          signal,
           headers: buildSyncHeaders(target),
         });
-        const data = (await resp.json().catch(() => ({}))) as {
+        const data = (await resp.json()) as {
           ok?: boolean;
           quota?: unknown;
           error?: string;
@@ -871,6 +1244,18 @@ const layerQuotaRoute = HttpRouter.add(
         ok: false,
         configured: true,
         error: res.failure,
+      });
+    }
+    const latest = yield* settingsSvc.getSettings.pipe(Effect.orDie);
+    const current = resolveRemoteSyncTarget(latest, config.stateDir, preferredInstanceId);
+    if (
+      current?.wsUrl !== target.wsUrl ||
+      current.bearerToken !== target.bearerToken ||
+      current.clientId !== target.clientId
+    ) {
+      return jsonResponse(409, {
+        ok: false,
+        error: "Remote quota target changed during the request.",
       });
     }
     return jsonResponse(200, {
@@ -896,6 +1281,7 @@ const layerAccountsRoute = HttpRouter.add(
     if (!target) {
       return jsonResponse(200, { ok: true, configured: false, accounts: [] });
     }
+
     const res = yield* Effect.tryPromise({
       try: async () => {
         const resp = await fetch(`${target.httpBaseUrl}/api/sync/accounts`, {
@@ -986,13 +1372,6 @@ const layerProviderLimitsRoute = HttpRouter.add(
   }).pipe(handleAuthErrors),
 );
 
-function remoteEngineToDriverKind(engine: string): ProviderDriverKind | null {
-  if (engine === "codex") return ProviderDriverKind.make("codex");
-  if (engine === "claude") return ProviderDriverKind.make("claudeAgent");
-  if (engine === "agy") return ProviderDriverKind.make("antigravity");
-  return null;
-}
-
 const DRIVER_DISPLAY_PREFIX: Record<string, string> = {
   codex: "Codex",
   claudeAgent: "Claude Code",
@@ -1002,9 +1381,9 @@ const DRIVER_DISPLAY_PREFIX: Record<string, string> = {
 /**
  * P0-05 + 5.1: Server-side controlled multi-account sync!
  * Uses ONLY the already-persisted Host URL & materialized secret (never unsaved form inputs or redacted sentinels),
- * preserves existing user names/enabled flags/custom models/env vars, and explicitly binds `remoteAccountId`.
+ * preserves existing user names/enabled flags/custom models/env vars, and preserves dynamic account selection.
  */
-const layerSyncAccountsRoute = HttpRouter.add(
+export const layerSyncAccountsRoute = HttpRouter.add(
   "POST",
   "/api/remote-sync/sync-accounts",
   Effect.gen(function* () {
@@ -1014,22 +1393,39 @@ const layerSyncAccountsRoute = HttpRouter.add(
     const settingsSvc = yield* ServerSettingsModule.ServerSettingsService;
     const settings = yield* settingsSvc.getSettings.pipe(Effect.orDie);
     const body = yield* request.json.pipe(
-      Effect.map((v) => (v && typeof v === "object" ? (v as { instanceId?: unknown }) : {})),
-      Effect.orElseSucceed(() => ({}) as { instanceId?: unknown }),
+      Effect.map((v) =>
+        v && typeof v === "object"
+          ? (v as { instanceId?: unknown; expectedHostWsUrl?: unknown })
+          : {},
+      ),
+      Effect.orElseSucceed(() => ({}) as { instanceId?: unknown; expectedHostWsUrl?: unknown }),
     );
     const preferredInstanceId =
       (typeof body.instanceId === "string" && body.instanceId.trim()) ||
       parseInstanceIdFromUrl(request.url);
+    if (!preferredInstanceId) {
+      return jsonResponse(400, {
+        ok: false,
+        error: "instanceId is required; refresh or upgrade your T3 Code client and retry.",
+      });
+    }
     const target = resolveRemoteSyncTarget(settings, config.stateDir, preferredInstanceId);
 
     if (!target) {
       return jsonResponse(400, {
         ok: false,
-        error: preferredInstanceId
-          ? `Remote Workspace Host instance "${preferredInstanceId}" is not configured or disabled.`
-          : "Connect and apply your Remote Workspace Host before syncing remote accounts.",
+        error: `Remote Workspace Host instance "${preferredInstanceId}" is not configured or disabled.`,
       });
     }
+    const hostCheck = verifyExpectedHostWsUrl(target, body.expectedHostWsUrl);
+    if (!hostCheck.ok) {
+      return jsonResponse(hostCheck.status, { ok: false, error: hostCheck.error });
+    }
+
+    const initialInstances: Readonly<Record<string, ProviderInstanceConfig>> = {
+      ...settings.providerInstances,
+    };
+    const sourceInstance = initialInstances[preferredInstanceId];
 
     const res = yield* Effect.tryPromise({
       try: async () => {
@@ -1042,6 +1438,7 @@ const layerSyncAccountsRoute = HttpRouter.add(
           accounts?: Array<{
             engine?: string;
             accountId?: string;
+            isDefault?: boolean;
             label?: string;
             enabled?: boolean;
             authenticated?: boolean;
@@ -1062,8 +1459,15 @@ const layerSyncAccountsRoute = HttpRouter.add(
     }
 
     const accounts = res.success;
+    const defaults = remoteAccountDefaults(accounts);
+    const initialAccountInstanceIds = buildInitialSyncedAccountMap(
+      initialInstances,
+      target.wsUrl,
+      defaults,
+    );
     let synced = 0;
     let failed = 0;
+    let abortedBySourceChange = false;
 
     for (const acct of accounts) {
       if (!acct.enabled || !acct.engine || !acct.accountId) continue;
@@ -1074,92 +1478,77 @@ const layerSyncAccountsRoute = HttpRouter.add(
 
       const prefix =
         acct.engine === "codex" ? "codex" : acct.engine === "claude" ? "claude" : "antigravity";
-      const slug = cleanAcct.replace(/[^a-z0-9_-]/g, "-");
       const latestSettings = yield* settingsSvc.getSettings.pipe(Effect.orDie);
-      const allInstances = latestSettings.providerInstances ?? {};
-      const hostHash = NodeCrypto.createHash("sha256")
-        .update(target.wsUrl)
-        .digest("hex")
-        .slice(0, 6);
-
-      // P1-04: Scope multi-Host accounts without colliding with another Host's identically named account,
-      // while preserving backward compatibility with existing single-Host instance IDs.
-      const existingSameHostEntry = Object.entries(allInstances).find(([, inst]) => {
-        if (inst?.driver !== driver) return false;
-        const c = inst.config as Record<string, unknown> | undefined;
-        const instUrl =
-          typeof c?.remoteWorkspaceUrl === "string" && c.remoteWorkspaceUrl.trim()
-            ? normalizeRemoteWorkspaceWsUrl(c.remoteWorkspaceUrl.trim())
-            : "";
-        const instAcct =
-          typeof c?.remoteAccountId === "string" && c.remoteAccountId.trim()
-            ? c.remoteAccountId.trim().toLowerCase()
-            : "default";
-        return instUrl === target.wsUrl && instAcct === cleanAcct;
-      });
-      const defaultCandidateId =
-        cleanAcct === "default" ? defaultInstanceIdForDriver(driver) : `${prefix}-remote-${slug}`;
-      const defaultCandidateInst = allInstances[defaultCandidateId as ProviderInstanceId];
-      const defaultCandidateUrl = (() => {
-        const c = defaultCandidateInst?.config as Record<string, unknown> | undefined;
-        return typeof c?.remoteWorkspaceUrl === "string" && c.remoteWorkspaceUrl.trim()
-          ? normalizeRemoteWorkspaceWsUrl(c.remoteWorkspaceUrl.trim())
-          : "";
-      })();
-      const collidesWithOtherHost =
-        Boolean(defaultCandidateInst) &&
-        Boolean(defaultCandidateUrl) &&
-        defaultCandidateUrl !== target.wsUrl;
-      const instanceIdStr =
-        existingSameHostEntry?.[0] ??
-        (collidesWithOtherHost
-          ? `${prefix}-remote-${hostHash}-${slug}`
-          : defaultCandidateId);
-      const instanceId = ProviderInstanceId.make(instanceIdStr);
-      const existing = allInstances[instanceId];
-      const baseCfg: Record<string, unknown> = {
-        ...(existing?.config as Record<string, unknown> | undefined),
-        remoteExecutionMode: "remote",
-        remoteWorkspaceUrl: target.wsUrl,
-        remotePairingToken: target.rawSecret,
-        remoteAccountId: cleanAcct,
-      };
-      if (target.rawDeviceId) {
-        baseCfg.remoteDeviceId = target.rawDeviceId;
-      } else {
-        delete baseCfg.remoteDeviceId;
+      // R26-P1-01 + R27-P1-01: Abort immediately if the source instance disconnected, disabled, changed account, or changed Host!
+      if (
+        !isRemoteSyncSourceInstanceStillBound(
+          latestSettings,
+          preferredInstanceId,
+          target.wsUrl,
+          sourceInstance,
+        )
+      ) {
+        abortedBySourceChange = true;
+        break;
       }
-
+      const allInstances = latestSettings.providerInstances ?? {};
+      // R28-P1-01 + R28-P1-02: Preserve original instance ID for accounts bound at sync start;
+      // only allocate a new free slot (checking driver, mode, host, AND account ID) for newly discovered accounts.
+      const instanceId = resolveSyncedAccountTargetInstanceId({
+        defaults,
+        initialAccountInstanceIds,
+        initialInstances,
+        latestInstances: allInstances,
+        driver,
+        enginePrefix: prefix,
+        normalizedHostWsUrl: target.wsUrl,
+        cleanAccountId: cleanAcct,
+      });
       const defaultName =
-        cleanAcct === "default"
+        cleanAcct === defaults.get(driver)
           ? undefined
           : `${DRIVER_DISPLAY_PREFIX[driver] ?? driver} · ${acct.label?.trim() || cleanAcct}`;
-      // Preserve user's custom displayName and explicit enabled=false on existing instances!
-      const resolvedDisplayName = existing?.displayName || defaultName;
-      const resolvedEnabled = existing?.enabled !== undefined ? existing.enabled : true;
 
-      const nextInstance: ProviderInstanceConfig = {
-        driver,
-        enabled: resolvedEnabled,
-        ...(resolvedDisplayName ? { displayName: resolvedDisplayName } : {}),
-        ...(existing?.accentColor ? { accentColor: existing.accentColor } : {}),
-        ...(existing?.usageAccess ? { usageAccess: existing.usageAccess } : {}),
-        ...(existing?.environment ? { environment: existing.environment } : {}),
-        config: baseCfg,
-      };
-
+      // R27-P1-01: Synthesize from the latest lock-held settings and abort on any source or target conflict!
       const upsertRes = yield* settingsSvc
-        .updateProviderInstance({
-          operation: "upsert",
-          instanceId,
-          instance: nextInstance,
+        .updateProviderInstanceWithCurrent(instanceId, (current) => {
+          const nextInstance = synthesizeSyncedAccountInstance({
+            currentSettings: current,
+            initialInstances,
+            sourceInstanceId: preferredInstanceId,
+            defaults,
+            target,
+            instanceId,
+            driver,
+            cleanAccountId: cleanAcct,
+            defaultDisplayName: defaultName,
+          });
+          if (!nextInstance) {
+            return { kind: "skip" as const };
+          }
+          return { kind: "upsert" as const, instance: nextInstance };
         })
         .pipe(Effect.result);
       if (upsertRes._tag === "Success") {
+        if (!upsertRes.success.applied) {
+          abortedBySourceChange = true;
+          break;
+        }
         synced += 1;
       } else {
         failed += 1;
       }
+    }
+
+    if (abortedBySourceChange) {
+      return jsonResponse(409, {
+        ok: false,
+        synced,
+        failed,
+        aborted: true,
+        error:
+          "Remote Workspace Host connection changed while syncing accounts; remaining updates were aborted.",
+      });
     }
 
     return jsonResponse(200, {
@@ -1196,10 +1585,11 @@ const layerAutoBackupDaemon = Layer.effectDiscard(
       const now = Date.now();
       if (nextRetryAtMs > now) return;
 
-      const target = resolveRemoteSyncTarget(settings, config.stateDir);
+      const target = resolveAutoBackupRemoteSyncTarget(settings, config.stateDir);
       if (!target) return;
 
-      const intervalMs = Math.max(5, Math.min(1440, settings.remoteCloudAutoBackupIntervalMinutes)) * 60_000;
+      const intervalMs =
+        Math.max(5, Math.min(1440, settings.remoteCloudAutoBackupIntervalMinutes)) * 60_000;
       if (lastBackupAtMs > 0 && now - lastBackupAtMs < intervalMs) return;
 
       const targetScopeKey = NodeCrypto.createHash("sha256")
@@ -1244,7 +1634,17 @@ const layerAutoBackupDaemon = Layer.effectDiscard(
     yield* Effect.forkScoped(
       Effect.forever(
         Effect.sleep(Duration.seconds(60)).pipe(
-          Effect.andThen(tick.pipe(Effect.ignore)),
+          Effect.andThen(
+            tick.pipe(
+              Effect.catchCauseIf(
+                (cause) => !Cause.hasInterruptsOnly(cause),
+                (cause) =>
+                  Effect.logWarning("Automatic cloud backup tick failed", {
+                    cause: Cause.pretty(cause),
+                  }),
+              ),
+            ),
+          ),
         ),
       ),
     );
@@ -1271,6 +1671,7 @@ const layerSharedCatalogRoute = HttpRouter.add(
         mcps: [],
       });
     }
+
     const res = yield* Effect.tryPromise({
       try: async () => {
         const resp = await fetch(`${target.httpBaseUrl}/api/sync/shared-catalog`, {

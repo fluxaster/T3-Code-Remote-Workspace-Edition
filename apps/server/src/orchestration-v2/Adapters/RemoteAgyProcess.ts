@@ -1,12 +1,15 @@
+// oxlint-disable effecttsgo/node-builtin-import -- ACP permission callbacks synchronously normalize native paths and key operation parameters.
 import * as NodeCrypto from "node:crypto";
 import * as NodeFS from "node:fs";
+import * as HostProcess from "@t3tools/shared/HostProcess";
 import * as NodePath from "node:path";
 
+import type { AntigravitySettings } from "@t3tools/contracts";
 import {
-  resolveProviderRemoteExecutionMode,
-  type AntigravitySettings,
-} from "@t3tools/contracts";
-import type { SessionPurpose } from "@t3tools/remote-workspace/client";
+  discoverLocalSkillsForEngine,
+  type SessionPurpose,
+} from "@t3tools/remote-workspace/client";
+import * as Clock from "effect/Clock";
 import * as Cause from "effect/Cause";
 import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
@@ -17,74 +20,19 @@ import * as Sink from "effect/Sink";
 import * as Stream from "effect/Stream";
 import * as ChildProcessSpawner from "effect/process/ChildProcessSpawner";
 
+import { resolveRemoteWorkspaceConfig } from "../../remote/remoteWorkspaceConfig.ts";
 import {
-  acquirePooledRemoteClient,
-  getActiveLocalMcpTargetsForDriver,
-  getActiveRemoteFilesystemScope,
-  resolveRemoteWorkspaceConfig,
-  subscribeRemoteFilesystemScopeChanges,
+  acquireRemoteResource,
+  type RemoteWorkspaceRuntime,
   type RemoteAgyProxyHandleLike,
   type RemoteFilesystemScope,
-  type ResolvedRemoteCodexConfig,
   type WorkspacePathMapperLike,
-} from "./RemoteCodexAppServerClient.ts";
+} from "../../remote/remoteWorkspaceRuntime.ts";
 
 const textEncoder = new TextEncoder();
 
 /** Virtual PID base outside realistic low local PIDs; taskkill is intercepted as a no-op anyway. */
 let nextVirtualPid = 900_000;
-
-export function isRemoteAntigravitySettings(
-  settings:
-    | (Pick<AntigravitySettings, "remoteWorkspaceUrl"> & {
-        readonly remoteExecutionMode?: string | undefined;
-      })
-    | null
-    | undefined,
-): boolean {
-  return (
-    resolveProviderRemoteExecutionMode(settings) === "remote" &&
-    Boolean(settings?.remoteWorkspaceUrl && settings.remoteWorkspaceUrl.trim().length > 0)
-  );
-}
-
-export function resolveRemoteAntigravityConfig(
-  settings: AntigravitySettings,
-): ResolvedRemoteCodexConfig {
-  return resolveRemoteWorkspaceConfig(settings, "Antigravity");
-}
-
-export interface RemoteAgyProbeResult {
-  readonly available: boolean;
-  readonly proxyEnforced: boolean;
-  readonly hostName: string;
-  readonly version?: string;
-  readonly reason?: string;
-}
-
-/**
- * Probes the Remote Workspace Host for Antigravity (`agy`) availability & egress verification
- * WITHOUT requiring a local `agy` CLI binary or local Node runtime on Client B!
- */
-export async function probeRemoteAgyHost(
-  settings: AntigravitySettings,
-): Promise<RemoteAgyProbeResult> {
-  const cfg = resolveRemoteAntigravityConfig(settings);
-  const pooled = await acquirePooledRemoteClient(cfg);
-  try {
-    const caps = pooled.entry.client.capabilities;
-    const agyEngine = caps?.engines?.find((e) => e.kind === "agy");
-    return {
-      available: Boolean(agyEngine?.available),
-      proxyEnforced: Boolean(agyEngine?.proxyEnforced),
-      hostName: pooled.entry.client.remoteHostName || cfg.serverUrl,
-      ...(agyEngine?.version ? { version: agyEngine.version } : {}),
-      ...(agyEngine?.reason ? { reason: agyEngine.reason } : {}),
-    };
-  } finally {
-    pooled.release();
-  }
-}
 
 function makeSystemPlatformError(method: string, cause: unknown): PlatformError.PlatformError {
   return PlatformError.systemError({
@@ -95,8 +43,6 @@ function makeSystemPlatformError(method: string, cause: unknown): PlatformError.
     cause,
   });
 }
-
-// ---------- Strict shared MCP identity & full-parameter operation-binding helpers (Fixes P0-02, P0-04, P0-R6-03!) ----------
 
 const KNOWN_WORKSPACE_TOOLS = new Set<string>([
   "workspace_info",
@@ -147,7 +93,8 @@ function normalizePathToken(
   }
   const clean = normalized === "." ? "." : normalized.replace(/^\.\//, "");
   // Preserve exact case on case-sensitive Linux filesystems; fold only on win32/darwin (Fixes P1-02!)
-  return process.platform === "win32" || process.platform === "darwin" ? clean.toLowerCase() : clean;
+  const platform = HostProcess.Platform.defaultValue();
+  return platform === "win32" || platform === "darwin" ? clean.toLowerCase() : clean;
 }
 
 function sha256Canonical(obj: unknown): string {
@@ -276,7 +223,8 @@ export function computeWorkspaceOperationTargetKey(
     const cwd = normalizePathToken(cwdRaw, pathMapper, "resolve");
     if (!cwd) return null;
     const argv = Array.isArray(args.argv) && args.argv.length > 0 ? args.argv.map(String) : null;
-    const cmd = typeof args.command === "string" && args.command.trim() ? args.command.trim() : null;
+    const cmd =
+      typeof args.command === "string" && args.command.trim() ? args.command.trim() : null;
     if (!argv && !cmd) return null;
     return `exec:${sha256Canonical({
       cwd,
@@ -335,8 +283,12 @@ export function extractWorkspacePermissionBinding(
   let effectiveArgs: Record<string, unknown> | undefined = rawInput;
 
   const toolFields = [
-    typeof rawInput?.toolName === "string" && rawInput.toolName ? rawInput.toolName.toLowerCase() : null,
-    typeof rawInput?.ToolName === "string" && rawInput.ToolName ? rawInput.ToolName.toLowerCase() : null,
+    typeof rawInput?.toolName === "string" && rawInput.toolName
+      ? rawInput.toolName.toLowerCase()
+      : null,
+    typeof rawInput?.ToolName === "string" && rawInput.ToolName
+      ? rawInput.ToolName.toLowerCase()
+      : null,
   ].filter((v): v is string => v !== null);
   if (toolFields.length > 1 && new Set(toolFields).size > 1) {
     return null;
@@ -494,17 +446,10 @@ const MAX_RELIABLE_STDOUT_ITEMS = 4096;
 const MAX_RELIABLE_STDOUT_BYTES = 16 * 1024 * 1024;
 const MAX_STDERR_SLIDING_ITEMS = 256;
 
-/**
- * Creates an Effect `ChildProcessSpawner` backed by `RemoteWorkspaceClient.openAgyProxy()`.
- *
- * Hardened against all Round-6 fault-injection findings:
- *  - P0-R6-03: Tickets bind full canonical operation parameter digest (content/edits/command/shell) AND live `proxy.leaseGeneration`!
- *  - P0-R6-04: Monotonic `modeRevision` rejects stale out-of-order mode responses, parses server-confirmed `configOptions`, and clears pending upgrades on cancel/reconnect/new-session!
- *  - P0-R6-06: Reliable non-dropping stdout protocol queue with hard cap fail-closed termination (NEVER silently drops ACP JSON-RPC frames via Queue.sliding!); stderr retains sliding cap.
- *  - P1-05: Per-process isolated `TextDecoder` and on-demand `Stream.merge` for `all`.
- */
+/** The host owns the process. Each proxy has its own decoder and approval lease. */
 export function makeRemoteAgyChildProcessSpawner(input: {
   readonly settings: AntigravitySettings;
+  readonly remoteWorkspace: RemoteWorkspaceRuntime;
   readonly cwd: string;
   readonly extraRoots?: ReadonlyArray<string>;
   readonly attachmentsDir?: string;
@@ -512,11 +457,13 @@ export function makeRemoteAgyChildProcessSpawner(input: {
   readonly purpose?: SessionPurpose;
   readonly allowWorkspaceTools?: boolean;
 }): ChildProcessSpawner.ChildProcessSpawner["Service"] {
+  const runtime = input.remoteWorkspace;
   return ChildProcessSpawner.make((command) =>
     Effect.gen(function* () {
       if (command._tag !== "StandardCommand") {
-        return yield* Effect.fail(
-          makeSystemPlatformError("spawn", "Remote Antigravity spawner only supports standard commands."),
+        return yield* makeSystemPlatformError(
+          "spawn",
+          "Remote Antigravity spawner only supports standard commands.",
         );
       }
 
@@ -544,19 +491,16 @@ export function makeRemoteAgyChildProcessSpawner(input: {
       const threadId = `agy_${NodeCrypto.randomBytes(8).toString("hex")}`;
       const effectiveCwd = command.options.cwd || input.cwd || process.cwd();
 
+      const onError = (cause: unknown) => makeSystemPlatformError("spawn", cause);
       const cfg = yield* Effect.try({
-        try: () => resolveRemoteAntigravityConfig(input.settings),
-        catch: (cause) => makeSystemPlatformError("spawn", cause),
+        try: () => resolveRemoteWorkspaceConfig(input.settings, "Antigravity", runtime.stateDir),
+        catch: onError,
       });
-
-      const pooled = yield* Effect.tryPromise({
-        try: () => acquirePooledRemoteClient(cfg),
-        catch: (cause) => makeSystemPlatformError("spawn", cause),
-      });
+      const pooled = yield* runtime.acquireScoped(cfg, onError);
 
       const localTextDecoder = new TextDecoder();
       const effectiveFilesystemScope: RemoteFilesystemScope =
-        input.filesystemScope ?? getActiveRemoteFilesystemScope();
+        input.filesystemScope ?? runtime.getActiveRemoteFilesystemScope();
       const extraRootSpecs: Array<{ id: string; dir: string; readOnly?: boolean }> = (
         input.extraRoots ?? []
       ).map((dir, i) => ({
@@ -565,13 +509,14 @@ export function makeRemoteAgyChildProcessSpawner(input: {
         readOnly: false,
       }));
       if (input.attachmentsDir) {
-        try {
-          NodeFS.mkdirSync(input.attachmentsDir, { recursive: true });
-          extraRootSpecs.push({ id: "@attachments", dir: input.attachmentsDir, readOnly: true });
-        } catch {
-          // ignore if attachment dir cannot be prepared
-        }
+        const dir = input.attachmentsDir;
+        yield* Effect.try({
+          try: () => NodeFS.mkdirSync(dir, { recursive: true }),
+          catch: onError,
+        });
+        extraRootSpecs.push({ id: "@attachments", dir, readOnly: true });
       }
+      const clock = yield* Clock.clockWith(Effect.succeed);
       let livePathMapper: WorkspacePathMapperLike | null = null;
       const rebuildLivePathMapper = (scope: RemoteFilesystemScope) => {
         if (!pooled.entry.WorkspacePathMapper) return;
@@ -590,7 +535,6 @@ export function makeRemoteAgyChildProcessSpawner(input: {
       const approvalTickets: ApprovalTicket[] = [];
       let activeSessionMode: AgyModeLevel = "default";
       let modeRevision = 0;
-      let appliedModeRevision = 0;
       let liveProxyRef: RemoteAgyProxyHandleLike | null = null;
       let lastObservedGen = 0;
 
@@ -610,7 +554,7 @@ export function makeRemoteAgyChildProcessSpawner(input: {
         approvalTickets.length = 0;
         pendingPerms.clear();
         pendingModeRequests.clear();
-        appliedModeRevision = ++modeRevision;
+        modeRevision++;
       };
 
       const syncLiveGeneration = (): { leaseId: string; leaseGeneration: number } | null => {
@@ -639,7 +583,7 @@ export function makeRemoteAgyChildProcessSpawner(input: {
           return "decline";
         }
 
-        const now = Date.now();
+        const now = clock.currentTimeMillisUnsafe();
         while (approvalTickets.length > 0 && approvalTickets[0]!.expiresAtMs < now) {
           approvalTickets.shift();
         }
@@ -677,61 +621,41 @@ export function makeRemoteAgyChildProcessSpawner(input: {
         return "decline";
       };
 
-      pooled.entry.approvalHandlersByThread.set(threadId, approvalHandler);
-
-      // Register scope cleanup immediately so failure OR fiber interruption during openAgyProxy ALWAYS releases
-      // the approval handler and pooled client reference (fixes Astra P1-06 & P1-07!).
-      let releasedPool = false;
-      const releasePoolAndHandler = () => {
-        if (pooled.entry.approvalHandlersByThread.get(threadId) === approvalHandler) {
-          pooled.entry.approvalHandlersByThread.delete(threadId);
-        }
-        if (!releasedPool) {
-          releasedPool = true;
-          pooled.release();
-        }
-      };
-      yield* Effect.addFinalizer(() => Effect.sync(releasePoolAndHandler));
-
-      let openCancelled = false;
+      pooled.registerApproval(threadId, approvalHandler);
+      let closeTask: Promise<void> | undefined;
+      const closeProxy = (opened: RemoteAgyProxyHandleLike) => (closeTask ??= opened.close(false));
       const accountId = input.settings.remoteAccountId?.trim() || undefined;
       const sessionPurpose: SessionPurpose = isLogin ? "login" : (input.purpose ?? "chat");
       const localMcpTargets =
-        sessionPurpose === "chat" ? getActiveLocalMcpTargetsForDriver("antigravity") : {};
-      const proxy = yield* Effect.acquireRelease(
-        Effect.tryPromise({
-          try: async () => {
-            const opened = await pooled.entry.client.openAgyProxy({
-              threadId,
-              primaryDir: effectiveCwd,
-              extraRoots: extraRootSpecs,
-              ...(accountId ? { accountId } : {}),
-              runtimeMode: "approval-required",
-              filesystemScope: effectiveFilesystemScope,
-              purpose: sessionPurpose,
-              ...(input.allowWorkspaceTools !== undefined
-                ? { allowWorkspaceTools: input.allowWorkspaceTools }
-                : {}),
-              autoDiscoverInstructions: sessionPurpose === "chat",
-              mode: isLogin ? "login" : "acp",
-              ...(Object.keys(localMcpTargets).length > 0 ? { localMcpTargets } : {}),
-            });
-            if (openCancelled) {
-              void opened.close(false).catch(() => {});
-              throw new Error("Agy proxy open cancelled before completion");
-            }
-            return opened;
-          },
-          catch: (cause) => makeSystemPlatformError("spawn", cause),
-        }).pipe(
-          Effect.onInterrupt(() =>
-            Effect.sync(() => {
-              openCancelled = true;
-            }),
-          ),
-        ),
-        (opened) => Effect.promise(() => opened.close(false).catch(() => {})),
-      );
+        sessionPurpose === "chat" ? runtime.getActiveLocalMcpTargetsForDriver("antigravity") : {};
+      const localSkills =
+        sessionPurpose === "chat" && input.settings.remoteSyncLocalSkills !== false
+          ? discoverLocalSkillsForEngine("agy", {
+              cwd: effectiveCwd,
+              customSkillsDir: input.settings.remoteLocalSkillsPath,
+            })
+          : [];
+      const proxy = yield* acquireRemoteResource(
+        () =>
+          pooled.entry.client.openAgyProxy({
+            threadId,
+            primaryDir: effectiveCwd,
+            extraRoots: extraRootSpecs,
+            ...(accountId ? { accountId } : {}),
+            runtimeMode: "approval-required",
+            filesystemScope: effectiveFilesystemScope,
+            purpose: sessionPurpose,
+            ...(input.allowWorkspaceTools !== undefined
+              ? { allowWorkspaceTools: input.allowWorkspaceTools }
+              : {}),
+            autoDiscoverInstructions: sessionPurpose === "chat",
+            mode: isLogin ? "login" : "acp",
+            ...(Object.keys(localMcpTargets).length > 0 ? { localMcpTargets } : {}),
+            ...(localSkills.length > 0 ? { localSkills } : {}),
+          }),
+        closeProxy,
+        onError,
+      ).pipe(Effect.onError(() => Effect.sync(pooled.release)));
       liveProxyRef = proxy;
       lastObservedGen = proxy.leaseGeneration;
 
@@ -746,7 +670,7 @@ export function makeRemoteAgyChildProcessSpawner(input: {
       let running = true;
       let cleanedUp = false;
 
-      const unsubScope = subscribeRemoteFilesystemScopeChanges((nextScope) => {
+      const unsubScope = runtime.subscribeRemoteFilesystemScopeChanges((nextScope) => {
         rebuildLivePathMapper(nextScope);
         invalidateTransientAuthState();
       });
@@ -762,7 +686,7 @@ export function makeRemoteAgyChildProcessSpawner(input: {
         Queue.endUnsafe(stdoutQueue);
         Queue.endUnsafe(stderrQueue);
         Deferred.doneUnsafe(exitDeferred, Exit.succeed(status));
-        releasePoolAndHandler();
+        pooled.release();
       };
 
       const applyServerTightenOnlyMode = (extracted: ExtractedServerMode) => {
@@ -786,11 +710,7 @@ export function makeRemoteAgyChildProcessSpawner(input: {
         if (!isLogin) {
           try {
             const parsed = JSON.parse(line) as Record<string, unknown>;
-            // A. Confirm pending permission mode requests (upgrades, same-level, AND downgrades!)
-            //    strictly by LATEST revision === modeRevision AND clamp server-confirmed mode so server
-            //    can ONLY lower (NEVER raise!) above user's requested ceiling; unrecognized mode -> default!
-            //    AND for ANY other successful response carrying configOptions/mode (e.g. model switch returning mode=default),
-            //    tighten-only so T3's config cache and local bridge NEVER diverge! (Fixes P0-02, P0-R8-01 & P0-R9-01!)
+            // Only the current revision may upgrade. An unsolicited response may only tighten the mode.
             if (parsed && parsed.id !== undefined && parsed.method === undefined) {
               const reqKey = String(parsed.id);
               const pending = pendingModeRequests.get(reqKey);
@@ -819,7 +739,6 @@ export function makeRemoteAgyChildProcessSpawner(input: {
                   }
                   activeSessionMode = effectiveMode;
                   syncBridgeRuntimeMode();
-                  appliedModeRevision = pending.revision;
                 }
               } else if (!parsed.error) {
                 applyServerTightenOnlyMode(extractConfirmedModeFromResponse(parsed.result));
@@ -881,7 +800,7 @@ export function makeRemoteAgyChildProcessSpawner(input: {
           queuedStdoutBytes + bytes.byteLength > MAX_RELIABLE_STDOUT_BYTES
         ) {
           finish(-1);
-          void proxy.close(false).catch(() => {});
+          void closeProxy(proxy);
           return;
         }
         queuedStdoutItems += 1;
@@ -906,10 +825,11 @@ export function makeRemoteAgyChildProcessSpawner(input: {
           unsubOut();
           unsubErr();
           unsubTerm();
-          if (running) {
-            await proxy.close(false).catch(() => {});
+          try {
+            if (running) await closeProxy(proxy);
+          } finally {
+            finish(0);
           }
-          finish(0);
         }),
       );
 
@@ -922,7 +842,6 @@ export function makeRemoteAgyChildProcessSpawner(input: {
         if (MODE_RANK[targetMode] <= MODE_RANK[activeSessionMode]) {
           activeSessionMode = targetMode;
           syncBridgeRuntimeMode();
-          appliedModeRevision = rev;
           approvalTickets.length = 0;
           pendingPerms.clear();
         }
@@ -946,8 +865,9 @@ export function makeRemoteAgyChildProcessSpawner(input: {
               const perm = pendingPerms.get(String(parsed.id));
               if (perm) {
                 pendingPerms.delete(String(parsed.id));
-                const outcome = (parsed.result as Record<string, unknown> | undefined)
-                  ?.outcome as Record<string, unknown> | undefined;
+                const outcome = (parsed.result as Record<string, unknown> | undefined)?.outcome as
+                  | Record<string, unknown>
+                  | undefined;
                 if (
                   perm.leaseGeneration === proxy.leaseGeneration &&
                   outcome?.outcome === "selected" &&
@@ -959,7 +879,7 @@ export function makeRemoteAgyChildProcessSpawner(input: {
                     leaseGeneration: proxy.leaseGeneration,
                     toolName: perm.toolName,
                     targetKey: perm.targetKey,
-                    expiresAtMs: Date.now() + APPROVAL_TICKET_TTL_MS,
+                    expiresAtMs: clock.currentTimeMillisUnsafe() + APPROVAL_TICKET_TTL_MS,
                   });
                 }
               }
@@ -1057,7 +977,7 @@ export function makeRemoteAgyChildProcessSpawner(input: {
         kill: () =>
           Effect.promise(async () => {
             if (!running) return;
-            await proxy.close(false).catch(() => {});
+            await closeProxy(proxy);
             finish(0);
           }),
         stdin: stdinSink,

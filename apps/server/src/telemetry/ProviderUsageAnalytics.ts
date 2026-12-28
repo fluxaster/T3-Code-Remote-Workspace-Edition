@@ -6,11 +6,11 @@
  */
 import type {
   ModelSelection,
-  OrchestrationV2Actor,
-  OrchestrationV2CreationSource,
   OrchestrationV2ProviderTurn,
   OrchestrationV2RunAttempt,
   ProviderInteractionMode,
+  ProviderTurnOrigin,
+  ProviderTurnSource,
   RunId,
   RuntimeMode,
   TurnTokenUsage,
@@ -24,24 +24,9 @@ import {
   getModelSelectionBooleanOptionValue,
   getModelSelectionStringOptionValue,
 } from "@t3tools/shared/model";
-import * as ProviderRegistry from "../provider/ProviderRegistry.ts";
-import * as AnalyticsService from "./AnalyticsService.ts";
-import { modelLabel } from "./ProviderDimensions.ts";
 
 // Bump when a field changes meaning, so reports can split old and new rows.
 const REPORT_VERSION = 2;
-
-/**
- * Where the run's starting message came from. Most turns start without a
- * person (provider continuations, agent sends, delegated subagents), so
- * reports need this to tell user turns apart.
- */
-export interface ProviderTurnOrigin {
-  readonly createdBy: OrchestrationV2Actor;
-  readonly creationSource: OrchestrationV2CreationSource;
-  readonly scheduled: boolean;
-  readonly subagent: boolean;
-}
 
 /** What started this provider turn inside its run. */
 export type ProviderTurnSegment =
@@ -49,14 +34,12 @@ export type ProviderTurnSegment =
   | "continuation"
   | "native_child";
 
-export interface ProviderTurnAnalyticsContext {
+export interface ProviderTurnAnalyticsContext extends ProviderTurnSource {
   readonly runId?: RunId;
   readonly modelSelection: ModelSelection;
   readonly runtimeMode?: RuntimeMode;
   readonly interactionMode?: ProviderInteractionMode;
-  readonly origin?: ProviderTurnOrigin;
   readonly segment?: ProviderTurnSegment;
-  readonly restartContinuation?: boolean;
 }
 
 export interface ProviderTurnReport {
@@ -263,7 +246,7 @@ const MAX_TRACKED_RUNS = 2048;
  * replaces its earlier copy, a settled run ignores late turns, and a run whose
  * initial attempt started before this process reports `lifecycleObserved: false`.
  */
-class RequestUsageLedger {
+export class RequestUsageLedger {
   private readonly open = new Map<RunId, RequestEntry>();
   private readonly settled = new Set<RunId>();
 

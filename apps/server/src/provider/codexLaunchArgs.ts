@@ -1,3 +1,4 @@
+import { parseAutoCompactWindow } from "@t3tools/contracts";
 import { tokenizeCliArgs } from "@t3tools/shared/cliArgs";
 import { compareSemverVersions, parseSemver } from "@t3tools/shared/semver";
 
@@ -25,6 +26,14 @@ export const codexAppServerArgs = (launchArgs?: string, strictConfigVersion?: st
       parseSemver(strictConfigVersion) !== null &&
       compareSemverVersions(strictConfigVersion, "0.154.0") >= 0);
   return ["app-server", ...(setUnloadDelay ? ["-c", "thread_unload_delay_secs=0"] : []), ...args];
+};
+
+export const withCodexAutoCompactWindowArgs = (
+  args: ReadonlyArray<string>,
+  autoCompactWindow?: string | null,
+): ReadonlyArray<string> => {
+  const limit = parseAutoCompactWindow(autoCompactWindow);
+  return limit === null ? args : [...args, "-c", `model_auto_compact_token_limit=${limit}`];
 };
 
 interface LaunchArgFilter {

@@ -1,13 +1,98 @@
-import type { ContextMenuItem, KeybindingCommand, ThreadGroup } from "@t3tools/contracts";
+import type {
+  ContextMenuItem,
+  EnvironmentId,
+  KeybindingCommand,
+  ProjectId,
+  ThreadGroup,
+  ThreadId,
+} from "@t3tools/contracts";
 import type { SnoozePreset } from "@t3tools/client-runtime/state/thread-settled";
 import { mSource, msg } from "gt-react";
 
 import type { MessageResolver } from "../i18n/messages";
 
+import {
+  attachedDescendants,
+  attachedThreadKey,
+  buildAttachedThreadIndex,
+  MAX_ATTACHED_PARENT_DEPTH,
+} from "@t3tools/client-runtime/state/attached-threads";
+export {
+  buildAttachedThreadDepthByKey,
+  collectAttachedDescendantKeys,
+  getAttachedThreadDepth,
+  MAX_ATTACHED_PARENT_DEPTH,
+} from "@t3tools/client-runtime/state/attached-threads";
+
+export interface AttachableParentCandidate {
+  readonly id: ThreadId;
+  readonly title: string;
+}
+
+/**
+ * Lists eligible parent threads in the same project for "Attach to session…",
+ * excluding the thread itself, any of its descendants (preventing cycles), and
+ * any candidate whose depth plus `1 + subtreeHeight(thread)` would exceed the
+ * server-enforced maximum nesting depth (`MAX_ATTACHED_PARENT_DEPTH = 3`).
+ */
+export function listAttachableParentCandidates<
+  TThread extends {
+    readonly environmentId: EnvironmentId;
+    readonly id: ThreadId;
+    readonly projectId: ProjectId;
+    readonly title: string;
+    readonly archivedAt: string | null;
+    readonly attachedParentThreadId?: ThreadId | null | undefined;
+    readonly updatedAt: string;
+  },
+>(input: {
+  readonly thread: {
+    readonly environmentId: EnvironmentId;
+    readonly id: ThreadId;
+    readonly projectId: ProjectId;
+  };
+  readonly candidates: readonly TThread[];
+  readonly limit?: number;
+}): Array<AttachableParentCandidate> {
+  const { thread, candidates, limit = 20 } = input;
+  const sameProjectAll = candidates.filter(
+    (candidate) =>
+      candidate.environmentId === thread.environmentId && candidate.projectId === thread.projectId,
+  );
+  const sameProject = sameProjectAll.filter((candidate) => candidate.archivedAt === null);
+
+  const index = buildAttachedThreadIndex(sameProjectAll);
+  const key = attachedThreadKey(thread);
+  const excluded = new Set([key, ...attachedDescendants(index, key)]);
+  const depth = index.depthByKey.get(key) ?? 0;
+  let subtreeHeight = 0;
+  for (const descendant of excluded) {
+    subtreeHeight = Math.max(subtreeHeight, (index.depthByKey.get(descendant) ?? depth) - depth);
+  }
+  return sameProject
+    .filter((candidate) => {
+      const candidateKey = attachedThreadKey(candidate);
+      if (excluded.has(candidateKey)) return false;
+      const candidateDepth = index.depthByKey.get(candidateKey) ?? 0;
+      return candidateDepth + 1 + subtreeHeight <= MAX_ATTACHED_PARENT_DEPTH;
+    })
+    .toSorted((left, right) => right.updatedAt.localeCompare(left.updatedAt))
+    .slice(0, limit)
+    .map((candidate) => ({
+      id: candidate.id,
+      title: candidate.title,
+    }));
+}
+
 export type ThreadActionMenuId =
   | "find"
   | "popout"
   | "new-thread-on-branch"
+  | "new-attached-session"
+  | "attach-parent"
+  | `attach-parent:${string}`
+  | "detach-parent"
+  | "toggle-attached-children"
   | "turn-into-project"
   | "project-settings"
   | "pin"
@@ -140,6 +225,18 @@ export interface ThreadActionMenuState {
   readonly canMoveWorkspace?: boolean;
   /** A No project thread with its own folder, on a server that can promote it. */
   readonly canTurnIntoProject?: boolean;
+  /** Enables attached child session actions (New attached session, Attach to session…). */
+  readonly canAttachSession?: boolean;
+  /** Enables creating a new nested child under this thread (hidden at depth >= 3). Defaults to `canAttachSession`. */
+  readonly canCreateAttachedChild?: boolean;
+  /** Current attached parent thread ID, if this thread is nested under a parent session. */
+  readonly attachedParentThreadId?: ThreadId | null;
+  /** Eligible parent sessions in the same project for "Attach to session…". */
+  readonly attachableParents?: ReadonlyArray<AttachableParentCandidate>;
+  /** Number of attached child sessions under this thread. */
+  readonly attachedChildCount?: number;
+  /** Whether attached child sessions under this thread are currently hidden/collapsed. */
+  readonly attachedChildrenCollapsed?: boolean;
   /** Only for the open thread's menu: elsewhere these shortcuts would act on another thread. */
   readonly shortcutLabel?: (command: KeybindingCommand) => string | null;
 }
@@ -168,6 +265,8 @@ export function threadActionRequiresOperate(action: ThreadActionMenuId): boolean
     "hand-off",
     "popout",
     "new-thread-on-branch",
+    "new-attached-session",
+    "toggle-attached-children",
     "project-settings",
     "mark-unread",
     "share-guest",
@@ -364,6 +463,60 @@ function lockForReadOnly(
   });
 }
 
+function buildAttachedSessionMenuItems(
+  state: Pick<
+    ThreadActionMenuState,
+    | "canAttachSession"
+    | "canCreateAttachedChild"
+    | "attachedParentThreadId"
+    | "attachableParents"
+    | "attachedChildCount"
+    | "attachedChildrenCollapsed"
+  >,
+  resolve: MessageResolver,
+  withIcons: boolean,
+): ReadonlyArray<ContextMenuItem<ThreadActionMenuId>> {
+  const items: ContextMenuItem<ThreadActionMenuId>[] = [];
+  const canCreateChild = state.canCreateAttachedChild ?? state.canAttachSession;
+  if (canCreateChild) {
+    items.push({
+      id: "new-attached-session",
+      label: resolve(msg("New attached session")),
+      ...(withIcons ? { icon: "message-square-plus" } : {}),
+    });
+  }
+  if ((state.attachedChildCount ?? 0) > 0) {
+    items.push({
+      id: "toggle-attached-children",
+      label: state.attachedChildrenCollapsed
+        ? resolve(msg("Show nested sessions"))
+        : resolve(msg("Hide nested sessions")),
+      ...(withIcons ? { icon: "list-tree" } : {}),
+    });
+  }
+  const parents = state.attachableParents ?? [];
+  if (state.canAttachSession && parents.length > 0) {
+    items.push({
+      id: "attach-parent",
+      label: resolve(msg("Attach to session…")),
+      ...(withIcons ? { icon: "list-tree" } : {}),
+      children: parents.map((parent) => ({
+        id: `attach-parent:${parent.id}` as const,
+        label: parent.title,
+        ...(parent.id === state.attachedParentThreadId ? { checked: true } : {}),
+      })),
+    });
+  }
+  if (state.attachedParentThreadId != null) {
+    items.push({
+      id: "detach-parent",
+      label: resolve(msg("Move to top level")),
+      ...(withIcons ? { icon: "ungroup" } : {}),
+    });
+  }
+  return items;
+}
+
 /**
  * The sidebar row menu: text only, in four groups (status, edit and organize, transfer and copy,
  * remove). Header-only actions such as New thread on branch and Auto-settle stay in the thread
@@ -462,8 +615,10 @@ export function buildSidebarThreadMenuItems(
       ? [{ id: "share-guest" as const, label: resolve(msg("Share with guest…")) }]
       : []),
   ];
+  const attachedSessionItems = buildAttachedSessionMenuItems(state, resolve, false);
   const groupedItems = joinMenuGroups([
     status,
+    attachedSessionItems,
     [
       {
         id: "rename",
@@ -569,6 +724,7 @@ export function buildThreadActionMenuItems(
           },
         ]
       : []),
+    ...buildAttachedSessionMenuItems(state, resolve, true),
     ...(state.supports.pinning
       ? [
           state.isPinned

@@ -312,6 +312,7 @@ import {
   OrchestrationV2GetNativeChildWorkError,
   OrchestrationV2StopWorkflowError,
   OrchestrationV2ForceStopThreadError,
+  ReconnectThreadSessionError,
   OrchestrationV2DispatchCommandError,
   OrchestrationV2GetShellSnapshotError,
   OrchestrationV2CommandOutputError,
@@ -863,6 +864,10 @@ export const WsServerRefreshProvidersRpc = Rpc.make(WS_METHODS.serverRefreshProv
      * that read limits at most once per interval, such as Antigravity, read again now.
      */
     limitsOnly: Schema.optional(Schema.Boolean),
+    /** One foreground recovery of a single instance's failed Host snapshot. */
+    recoverFromFailedAt: Schema.optional(IsoDateTime),
+    /** Optional provider instances to skip during a `limitsOnly` refresh (e.g. already being refreshed by focus coordinator) while still running standalone usage limit sources. */
+    excludeInstanceIds: Schema.optional(Schema.Array(ProviderInstanceId)),
     /** Read secret references again; unlocking a vault can prompt on the host, so only explicit user refreshes ask. */
     reloadSecrets: Schema.optional(Schema.Boolean),
     /**
@@ -2462,6 +2467,12 @@ const WsOrchestrationV2StopWorkflowRpc = Rpc.make(ORCHESTRATION_V2_WS_METHODS.st
   error: Schema.Union([OrchestrationV2StopWorkflowError, EnvironmentAuthorizationError]),
 });
 
+const WsReconnectThreadSessionRpc = Rpc.make(ORCHESTRATION_V2_WS_METHODS.reconnectThreadSession, {
+  payload: OrchestrationV2RpcSchemas.reconnectThreadSession.input,
+  success: OrchestrationV2RpcSchemas.reconnectThreadSession.output,
+  error: Schema.Union([ReconnectThreadSessionError, EnvironmentAuthorizationError]),
+});
+
 const WsOrchestrationV2ForceStopThreadRpc = Rpc.make(ORCHESTRATION_V2_WS_METHODS.forceStopThread, {
   payload: OrchestrationV2RpcSchemas.forceStopThread.input,
   success: OrchestrationV2RpcSchemas.forceStopThread.output,
@@ -3040,6 +3051,7 @@ export const WsRpcGroup = RpcGroup.make(
   WsOrchestrationV2GetNativeChildWorkRpc,
   WsOrchestrationV2StopWorkflowRpc,
   WsOrchestrationV2ForceStopThreadRpc,
+  WsReconnectThreadSessionRpc,
   WsOrchestrationV2GetTurnItemRpc,
   WsOrchestrationV2GetTurnDiffRpc,
   WsOrchestrationV2GetFullThreadDiffRpc,

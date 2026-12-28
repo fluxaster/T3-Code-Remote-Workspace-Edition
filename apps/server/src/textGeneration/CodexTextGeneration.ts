@@ -1,3 +1,5 @@
+import { remoteWorkspaceFor } from "../serverSettings.ts";
+import { isRemoteExecution } from "../remote/remoteExecutionPolicy.ts";
 import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
@@ -26,10 +28,7 @@ import {
   resolveCodexLaunchArgs,
 } from "../provider/codexLaunchArgs.ts";
 import { codexAppServerEnvironment, probeCodexCliVersion } from "../provider/CodexProvider.ts";
-import {
-  isRemoteCodexSettings,
-  withRemoteCodexAppServerClient,
-} from "../orchestration-v2/Adapters/RemoteCodexAppServerClient.ts";
+import { withRemoteCodexAppServerClient } from "../remote/codexRemoteTransport.ts";
 import * as TextGenerationOperations from "@t3tools/provider-core/server/textGenerationOperations";
 import {
   normalizeCliError,
@@ -113,6 +112,7 @@ export const makeCodexTextGeneration = Effect.fn("makeCodexTextGeneration")(func
   const path = yield* Path.Path;
   const commandSpawner = yield* ChildProcessSpawner.ChildProcessSpawner;
   const serverConfig = yield* Effect.service(ServerConfig.ServerConfig);
+  const remoteWorkspace = yield* remoteWorkspaceFor(serverConfig.stateDir);
   const resolvedEnvironment = environment ?? process.env;
 
   const readStreamAsString = <E>(
@@ -282,7 +282,7 @@ export const makeCodexTextGeneration = Effect.fn("makeCodexTextGeneration")(func
 
     // Remote Workspace Host path: run structured text generation over the remote Codex App-Server
     // without requiring a local `codex` CLI binary on Client B! (Fixes P1-03!)
-    if (isRemoteCodexSettings(codexConfig)) {
+    if (isRemoteExecution(codexConfig)) {
       const decodeOutput = Schema.decodeEffect(Schema.fromJsonString(outputSchemaJson));
       const rawJson = yield* Effect.gen(function* () {
         const snapshot = yield* getSnapshot;
@@ -312,20 +312,19 @@ export const makeCodexTextGeneration = Effect.fn("makeCodexTextGeneration")(func
 
         const isolatedDir = investigate
           ? cwd
-          : yield* fileSystem
-              .makeTempDirectoryScoped({ prefix: "t3code-remote-textgen-" })
-              .pipe(
-                Effect.mapError(
-                  (cause) =>
-                    new TextGenerationError({
-                      operation,
-                      detail: "Failed to prepare isolated directory for remote text generation.",
-                      cause,
-                    }),
-                ),
-              );
+          : yield* fileSystem.makeTempDirectoryScoped({ prefix: "t3code-remote-textgen-" }).pipe(
+              Effect.mapError(
+                (cause) =>
+                  new TextGenerationError({
+                    operation,
+                    detail: "Failed to prepare isolated directory for remote text generation.",
+                    cause,
+                  }),
+              ),
+            );
 
         const { client } = yield* withRemoteCodexAppServerClient(codexConfig, isolatedDir, {
+          remoteWorkspace,
           allowedAttachmentDirs: [serverConfig.attachmentsDir],
           purpose: "text-generation",
           allowWorkspaceTools: Boolean(investigate),
@@ -366,10 +365,7 @@ export const makeCodexTextGeneration = Effect.fn("makeCodexTextGeneration")(func
               const msg =
                 payload.turn.error?.message ??
                 `Remote Codex text generation ended with status "${payload.turn.status}".`;
-              yield* Deferred.fail(
-                turnDone,
-                new TextGenerationError({ operation, detail: msg }),
-              );
+              yield* Deferred.fail(turnDone, new TextGenerationError({ operation, detail: msg }));
               return;
             }
             const candidate = (finalText || deltaText).trim();

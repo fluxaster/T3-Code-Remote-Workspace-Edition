@@ -2,6 +2,11 @@ import * as Effect from "effect/Effect";
 import * as Schema from "effect/Schema";
 import * as SchemaTransformation from "effect/SchemaTransformation";
 
+import {
+  MessageDeliveryReceipt,
+  ReconnectThreadSessionResult,
+  ThreadRecoveryAction,
+} from "./threadRecovery.ts";
 import { AuthMcpClientAccess } from "./auth.ts";
 import {
   ContextTransferId,
@@ -425,6 +430,7 @@ export const OrchestratorMcpThreadListInput = Schema.Struct({
   snoozed: Schema.optional(Schema.Boolean),
   includeSubagents: Schema.optional(Schema.Boolean),
   archived: Schema.optional(Schema.Boolean),
+  attachedParentThreadId: Schema.optional(ThreadId),
   cursor: Schema.optional(NonNegativeInt),
   limit: Schema.optional(clampedPositiveInt(100)),
 });
@@ -487,6 +493,7 @@ export const OrchestratorMcpThreadListItem = Schema.Struct({
   waitingForInput: Schema.optional(Schema.Boolean),
   parentThreadId: Schema.NullOr(ThreadId),
   relationshipToParent: Schema.NullOr(Schema.Literals(["fork", "subagent"])),
+  attachedParentThreadId: Schema.optional(Schema.NullOr(ThreadId)),
   readOnly: OrchestratorMcpThreadReadOnly,
   /** The linked environment's thread that delegated this one; absent otherwise. */
   delegatedFrom: Schema.optional(OrchestrationV2DelegatedFrom),
@@ -551,6 +558,18 @@ export const OrchestratorMcpThreadDetail = Schema.Struct({
   worktreePath: Schema.NullOr(Schema.String),
   parentThreadId: Schema.NullOr(ThreadId),
   relationshipToParent: Schema.NullOr(Schema.Literals(["fork", "subagent"])),
+  attachedParentThreadId: Schema.optional(Schema.NullOr(ThreadId)),
+  attachedChildren: Schema.optional(
+    Schema.Array(
+      Schema.Struct({
+        threadId: ThreadId,
+        title: Schema.String,
+        status: Schema.String,
+        providerInstanceId: Schema.optional(Schema.String),
+        model: Schema.optional(Schema.String),
+      }),
+    ),
+  ),
   readOnly: OrchestratorMcpThreadReadOnly,
   /** The linked environment's thread that delegated this one; absent otherwise. */
   delegatedFrom: Schema.optional(OrchestrationV2DelegatedFrom),
@@ -658,9 +677,7 @@ export const OrchestratorMcpThreadSendResult = Schema.Struct({
   runId: RunId,
   taskId: Schema.optional(NodeId),
   status: OrchestrationV2RunStatus,
-  delivery: Schema.Literals(["started", "queued", "steered", "restarted"]),
-  /** With `steered`: whether the provider has read the message yet. */
-  read: Schema.optional(Schema.Boolean),
+  ...MessageDeliveryReceipt.fields,
 });
 export type OrchestratorMcpThreadSendResult = typeof OrchestratorMcpThreadSendResult.Type;
 
@@ -699,6 +716,26 @@ export const OrchestratorMcpThreadWaitResult = Schema.Struct({
   output: Schema.optional(Schema.Json),
 });
 export type OrchestratorMcpThreadWaitResult = typeof OrchestratorMcpThreadWaitResult.Type;
+
+export const OrchestratorMcpThreadRecoverInput = Schema.Struct({
+  environmentId: OrchestratorMcpEnvironmentTarget,
+  threadId: ThreadId,
+  runId: RunId,
+  action: ThreadRecoveryAction,
+  clientRequestId: Schema.optional(OrchestratorMcpClientRequestId),
+});
+export type OrchestratorMcpThreadRecoverInput = typeof OrchestratorMcpThreadRecoverInput.Type;
+
+export const OrchestratorMcpThreadRecoverResult = Schema.Struct({
+  threadId: ThreadId,
+  sourceRunId: RunId,
+  runId: Schema.optionalKey(RunId),
+  status: Schema.Union([
+    ReconnectThreadSessionResult.fields.status,
+    Schema.Literals(["started", "unconfirmed"]),
+  ]),
+});
+export type OrchestratorMcpThreadRecoverResult = typeof OrchestratorMcpThreadRecoverResult.Type;
 
 export const OrchestratorMcpThreadInterruptInput = Schema.Struct({
   environmentId: OrchestratorMcpEnvironmentTarget,

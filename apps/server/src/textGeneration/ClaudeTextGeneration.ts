@@ -1,3 +1,5 @@
+import { remoteWorkspaceFor } from "../serverSettings.ts";
+import { isRemoteExecution } from "../remote/remoteExecutionPolicy.ts";
 import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
 import * as Option from "effect/Option";
@@ -39,10 +41,7 @@ import {
 } from "../provider/Drivers/ClaudeHome.ts";
 import { readClaudeUserSettings } from "../provider/Drivers/ClaudeSkills.ts";
 import { readClaudeLaunchArgSettings } from "../orchestration-v2/Adapters/ClaudeAdapterSupport.ts";
-import {
-  isRemoteClaudeSettings,
-  runRemoteClaudeTextGeneration,
-} from "../orchestration-v2/Adapters/RemoteClaudeProcess.ts";
+import { runRemoteClaudeTextGeneration } from "../orchestration-v2/Adapters/RemoteClaudeProcess.ts";
 import { resolveAttachmentPath } from "../attachmentStore.ts";
 import * as ServerConfig from "../config.ts";
 
@@ -142,6 +141,7 @@ export const makeClaudeTextGeneration = Effect.fn("makeClaudeTextGeneration")(fu
   const fileSystem = yield* FileSystem.FileSystem;
   const path = yield* Path.Path;
   const serverConfig = yield* ServerConfig.ServerConfig;
+  const remoteWorkspace = yield* remoteWorkspaceFor(serverConfig.stateDir);
   const claudeEnvironment = yield* makeClaudeEnvironment(claudeSettings, environment);
   const scopedModelCatalog = modelCatalog.pipe(
     Effect.map((catalog) => scopeClaudeModelCatalog(catalog, claudeSettings.customModels)),
@@ -223,7 +223,7 @@ export const makeClaudeTextGeneration = Effect.fn("makeClaudeTextGeneration")(fu
     TextGenerationError,
     S["DecodingServices"] | Scope.Scope
   > {
-    const isRemoteClaude = isRemoteClaudeSettings(claudeSettings);
+    const isRemoteClaude = isRemoteExecution(claudeSettings);
     // One fixed folder: Claude Code keeps a ~/.claude/projects entry for every cwd it runs in.
     const titleDirectory = path.join(serverConfig.providerStatusCacheDir, "claude-title");
     const workingDirectory =
@@ -354,16 +354,16 @@ export const makeClaudeTextGeneration = Effect.fn("makeClaudeTextGeneration")(fu
           "--permission-mode",
           "dontAsk",
         ];
-        const ac = new AbortController();
         const remoteResult = yield* Effect.tryPromise({
-          try: () =>
+          try: (signal) =>
             runRemoteClaudeTextGeneration({
+              remoteWorkspace,
               settings: claudeSettings,
               cwd: workingDirectory,
               args: remoteArgs,
               stdin,
               allowWorkspaceTools: Boolean(investigate),
-              signal: ac.signal,
+              signal,
             }),
           catch: (cause) =>
             normalizeCliError(
@@ -372,13 +372,7 @@ export const makeClaudeTextGeneration = Effect.fn("makeClaudeTextGeneration")(fu
               cause,
               "Failed to run remote Claude text generation",
             ),
-        }).pipe(
-          Effect.onInterrupt(() =>
-            Effect.sync(() => {
-              ac.abort();
-            }),
-          ),
-        );
+        });
         return {
           stdout: streamJson
             ? (remoteResult.stdout.trim().split("\n").at(-1) ?? "")

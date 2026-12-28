@@ -1,3 +1,4 @@
+import { isUserInteractiveTurnForUsageRefresh } from "../remote/remoteExecutionPolicy.ts";
 import {
   NodeId,
   CommandId,
@@ -300,6 +301,7 @@ export const layer: Layer.Layer<
     const usageLimitResets = yield* UsageLimitResetFallback;
     const scope = yield* Effect.scope;
     const completedTurnAnalytics = new Set<string>();
+    const completedTurnUsageRefreshes = new Set<string>();
     // Events built here pass the domain schema; events assembled elsewhere (rewind retirements) do not.
     const decodedEvents = new WeakSet<OrchestrationV2DomainEvent>();
 
@@ -1006,9 +1008,14 @@ export const layer: Layer.Layer<
             effect.pipe(
               Effect.tap((storedEvents) =>
                 Effect.gen(function* () {
-                  if (storedEvents.length === 0) return;
-                  // Native children report their final failure without a root terminal.
                   const { event } = input;
+                  if (
+                    storedEvents.length === 0 &&
+                    !(event.type === "turn.terminal" && event.status === "failed")
+                  ) {
+                    return;
+                  }
+                  // Native children report their final failure without a root terminal.
                   const terminal =
                     event.type === "turn_item.updated" &&
                     event.retryModel &&
@@ -1017,16 +1024,64 @@ export const layer: Layer.Layer<
                       : event.type === "turn.terminal"
                         ? event
                         : undefined;
-                  if (terminal?.status !== "failed" || terminal.failure.class !== "usage_limit")
+                  const isUsageLimitFailure =
+                    terminal?.status === "failed" && terminal.failure.class === "usage_limit";
+                  // A failed update can precede its terminal, which alone knows the failure class.
+                  if (
+                    !isUsageLimitFailure &&
+                    !storedEvents.some(
+                      ({ event: stored }) =>
+                        stored.type === "provider-turn.updated" &&
+                        stored.payload.status === "completed" &&
+                        !stored.payload.promptDropped,
+                    )
+                  )
                     return;
                   const instance = yield* instances.getInstance(input.providerInstanceId);
-                  if (!instance?.snapshot.refreshUsage) return;
-                  yield* instance.snapshot
-                    .refreshUsage()
-                    .pipe(
-                      Effect.ignoreCause({ log: true }),
-                      Effect.forkIn(scope, { startImmediately: true }),
-                    );
+                  if (!instance) return;
+                  if (!instance.isRemote) {
+                    if (isUsageLimitFailure && instance.snapshot.refreshUsage) {
+                      yield* instance.snapshot
+                        .refreshUsage()
+                        .pipe(
+                          Effect.ignoreCause({ log: true }),
+                          Effect.forkIn(scope, { startImmediately: true }),
+                        );
+                    }
+                    return;
+                  }
+                  // A retry item's failure belongs to a native child, not the user's root turn.
+                  if (event.type !== "provider_turn.updated" && event.type !== "turn.terminal")
+                    return;
+                  if (!isUserInteractiveTurnForUsageRefresh(input.analyticsContext)) return;
+                  if (
+                    input.analyticsContext?.segment === "continuation" ||
+                    input.analyticsContext?.segment === "native_child"
+                  )
+                    return;
+                  const turnId =
+                    event.type === "turn.terminal" ? event.providerTurnId : event.providerTurn.id;
+                  const dedupeKey = `${input.providerInstanceId}:${input.threadId}:${turnId}`;
+                  if (completedTurnUsageRefreshes.has(dedupeKey)) return;
+                  completedTurnUsageRefreshes.add(dedupeKey);
+                  if (completedTurnUsageRefreshes.size > 4096) {
+                    const oldest = completedTurnUsageRefreshes.values().next().value;
+                    if (oldest !== undefined) completedTurnUsageRefreshes.delete(oldest);
+                  }
+                  const refresh =
+                    instance.onTurnCompleted?.(
+                      isUsageLimitFailure
+                        ? { status: "failed", isUsageLimit: true }
+                        : { status: "completed" },
+                    ) ??
+                    (isUsageLimitFailure
+                      ? instance.snapshot.refreshUsage?.({ fresh: true })
+                      : undefined);
+                  if (!refresh) return;
+                  yield* refresh.pipe(
+                    Effect.ignoreCause({ log: true }),
+                    Effect.forkIn(scope, { startImmediately: true }),
+                  );
                 }),
               ),
               Effect.flatMap((storedEvents) =>

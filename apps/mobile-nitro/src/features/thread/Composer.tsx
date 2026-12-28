@@ -1818,7 +1818,11 @@ export const Composer = memo(function Composer(props: {
         onExpandSkill={menuExpandSkill}
         onAddSecret={canAddSecret ? addSecret : null}
       />
-      {recording || transcribing ? <DictationLevelPill levels={dictation.levels} /> : null}
+      {dictation.state.preview ? (
+        <ComposerNotice icon="mic" text={dictation.state.preview} />
+      ) : recording || transcribing ? (
+        <DictationLevelPill levels={dictation.levels} />
+      ) : null}
       {props.accessory}
       {props.run?.userInput ? (
         <PendingUserInputCard

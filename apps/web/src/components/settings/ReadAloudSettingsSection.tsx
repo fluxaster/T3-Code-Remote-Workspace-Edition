@@ -12,10 +12,13 @@ import {
   linkSpeechSynthesisModels,
   removeSpeechSynthesisModel,
   speechModelDownloadErrorDetail,
+  selectDoubaoSpeech,
 } from "@t3tools/client-runtime/voice-input";
 import type { PreparedConnection } from "@t3tools/client-runtime/connection";
 import {
   CloudSpeechSynthesisProvider,
+  DOUBAO_LEGACY_VOICE,
+  DOUBAO_TTS_MODEL,
   AuthFilesystemReadScope,
   AuthSettingsWriteScope,
   CLOUD_SPEECH_PROVIDER_NAMES,
@@ -76,6 +79,8 @@ import { ModelCatalogToolbar } from "./ModelCatalogToolbar";
 import { orderSpeechLanguages, useSpeechModelSizeFormatter } from "./SpeechModelComparison";
 import { preferredSpeechLanguages } from "../../speech/preferredSpeechLanguages";
 import { ReadAloudKeyDialog } from "./ReadAloudKeyDialog";
+import { DoubaoCredentialsDialog } from "./DoubaoCredentialsDialog";
+import { DoubaoNarrationSettings } from "./DoubaoNarrationSettings";
 import { SpeechProviderIcon } from "./SpeechProviderIcon";
 import { SharedTooltipTrigger } from "../ui/shared-tooltip";
 
@@ -620,7 +625,7 @@ export function ReadAloudSettingsSection() {
   const remote = settings.provider !== "off" && settings.provider !== "system";
   const change = (patch: Partial<ReadAloudSettings>) => {
     readAloudController.stop();
-    void updateClientSettings({ readAloud: { ...settings, ...patch } });
+    void updateClientSettings({ readAloud: { ...getClientSettings().readAloud, ...patch } });
   };
   // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- The browser loads its installed voices asynchronously.
   useEffect(() => {
@@ -677,7 +682,15 @@ export function ReadAloudSettingsSection() {
     cloudProvider !== null &&
     AsyncResult.isSuccess(keys) &&
     !keys.waiting &&
-    keys.value?.[cloudProvider] === false;
+    keys.value?.[cloudProvider] === false &&
+    !(cloudProvider === "doubao" && model !== DOUBAO_TTS_MODEL && keys.value.doubaoLegacy);
+  const doubaoName = gt`Doubao Speech`;
+  const company =
+    cloudProvider === "doubao"
+      ? doubaoName
+      : cloudProvider
+        ? CLOUD_SPEECH_PROVIDER_NAMES[cloudProvider]
+        : "";
   const pendingEnvironment = environments.find(
     (entry) => entry.environmentId === pendingCloud?.environmentId,
   );
@@ -693,8 +706,8 @@ export function ReadAloudSettingsSection() {
             keyMissing && cloudProvider ? (
               <span className="text-destructive">
                 {selectedEnvironment
-                  ? gt`${{ environment: selectedEnvironment.label }} has no ${{ company: CLOUD_SPEECH_PROVIDER_NAMES[cloudProvider] }} API key. Add one with the key button.`
-                  : gt`This environment has no ${{ company: CLOUD_SPEECH_PROVIDER_NAMES[cloudProvider] }} API key. Add one with the key button.`}
+                  ? gt`${{ environment: selectedEnvironment.label }} has no ${{ company }} API key. Add one with the key button.`
+                  : gt`This environment has no ${{ company }} API key. Add one with the key button.`}
               </span>
             ) : remote && error ? (
               <span className="text-destructive">{error}</span>
@@ -750,7 +763,11 @@ export function ReadAloudSettingsSection() {
                           ) : remote ? (
                             // The environment is muted, as in the transcription picker.
                             <T>
-                              <Var>{READ_ALOUD_LABELS[settings.provider]}</Var>{" "}
+                              <Var>
+                                {settings.provider === "doubao"
+                                  ? doubaoName
+                                  : READ_ALOUD_LABELS[settings.provider]}
+                              </Var>{" "}
                               <span className="text-muted-foreground">
                                 via{" "}
                                 <Var>
@@ -814,11 +831,11 @@ export function ReadAloudSettingsSection() {
                           <SelectItem
                             key={provider}
                             value={`${provider}:${environment.environmentId}`}
-                            aria-label={gt`${{ provider: READ_ALOUD_LABELS[provider] }} via ${{ environment: environment.label }}`}
+                            aria-label={gt`${{ provider: provider === "doubao" ? doubaoName : READ_ALOUD_LABELS[provider] }} via ${{ environment: environment.label }}`}
                           >
                             <span className="flex items-center gap-2">
                               <SpeechProviderIcon provider={provider} />
-                              {READ_ALOUD_LABELS[provider]}
+                              {provider === "doubao" ? doubaoName : READ_ALOUD_LABELS[provider]}
                             </span>
                           </SelectItem>
                         ))}
@@ -859,7 +876,34 @@ export function ReadAloudSettingsSection() {
           }
         />
       </SettingsSearchTarget>
-      {pendingCloud && pendingEnvironment && (
+      {pendingCloud?.provider === "doubao" && pendingEnvironment && (
+        <DoubaoCredentialsDialog
+          key={pendingCloud.environmentId}
+          environment={pendingEnvironment}
+          active={
+            settings.provider === "doubao" && settings.environmentId === pendingCloud.environmentId
+          }
+          onReadAloud={(bindingId, legacyOnly) => {
+            const current = getClientSettings().readAloud;
+            const selected = selectDoubaoSpeech(current, bindingId);
+            const active =
+              current.provider === "doubao" && current.environmentId === pendingCloud.environmentId;
+            change({
+              ...(active ? { doubao: selected.doubao } : selected),
+              environmentId: pendingCloud.environmentId,
+              ...(legacyOnly && (!active || current.model === DOUBAO_TTS_MODEL || !current.model)
+                ? { model: "seed-tts-2.0", voice: DOUBAO_LEGACY_VOICE }
+                : {}),
+            });
+          }}
+          close={() => {
+            setPendingCloud(null);
+            refreshCatalog();
+            refreshKeys();
+          }}
+        />
+      )}
+      {pendingCloud && pendingCloud.provider !== "doubao" && pendingEnvironment && (
         <ReadAloudKeyDialog
           key={`${pendingCloud.environmentId}:${pendingCloud.provider}`}
           environment={pendingEnvironment}
@@ -899,7 +943,7 @@ export function ReadAloudSettingsSection() {
             <SettingsRow
               title={gt({ context: "text-to-speech model setting" })`Model`}
               devicePreference
-              description={gt`The ${{ company: CLOUD_SPEECH_PROVIDER_NAMES[cloudProvider] }} model that reads replies aloud.`}
+              description={gt`The ${{ company }} model that reads replies aloud.`}
               control={
                 <div className="w-64 max-w-full">
                   <CatalogCombobox
@@ -916,41 +960,52 @@ export function ReadAloudSettingsSection() {
               }
             />
           )}
-          {(settings.provider === "system" ||
-            (catalog.supportsVoiceSelection && catalog.models.length > 0)) && (
-            <SettingsRow
-              title={gt({ context: "the speaker voice used to read text aloud" })`Voice`}
-              devicePreference
-              description={gt`An empty value uses the provider’s default voice.`}
-              control={
-                <div className="w-64 max-w-full">
-                  {voices.length ? (
-                    <CatalogCombobox
-                      items={[
-                        { id: "", name: gt({ context: "default voice" })`Default` },
-                        ...voices,
-                      ]}
-                      value={settings.voice}
-                      onChange={(voice) => {
-                        if (voice !== settings.voice) change({ voice });
-                      }}
-                      label={gt`Read-aloud voice`}
-                      placeholder={gt`Search voices`}
-                      empty={<T>No voice matches.</T>}
-                      showIds={false}
-                    />
-                  ) : (
-                    <Input
-                      aria-label={gt`Read-aloud voice`}
-                      placeholder={gt`Default voice`}
-                      value={settings.voice}
-                      onChange={(event) => change({ voice: event.target.value })}
-                    />
-                  )}
-                </div>
-              }
+          {cloudProvider === "doubao" && (
+            <DoubaoNarrationSettings
+              key={catalogKey + model}
+              settings={settings}
+              voices={voices}
+              change={change}
+              previewing={state.id === "read-aloud-preview" && state.status !== "error"}
+              previewError={state.id === "read-aloud-preview" ? state.error : undefined}
             />
           )}
+          {cloudProvider !== "doubao" &&
+            (settings.provider === "system" ||
+              (catalog.supportsVoiceSelection && catalog.models.length > 0)) && (
+              <SettingsRow
+                title={gt({ context: "the speaker voice used to read text aloud" })`Voice`}
+                devicePreference
+                description={gt`An empty value uses the provider’s default voice.`}
+                control={
+                  <div className="w-64 max-w-full">
+                    {voices.length ? (
+                      <CatalogCombobox
+                        items={[
+                          { id: "", name: gt({ context: "default voice" })`Default` },
+                          ...voices,
+                        ]}
+                        value={settings.voice}
+                        onChange={(voice) => {
+                          if (voice !== settings.voice) change({ voice });
+                        }}
+                        label={gt`Read-aloud voice`}
+                        placeholder={gt`Search voices`}
+                        empty={<T>No voice matches.</T>}
+                        showIds={false}
+                      />
+                    ) : (
+                      <Input
+                        aria-label={gt`Read-aloud voice`}
+                        placeholder={gt`Default voice`}
+                        value={settings.voice}
+                        onChange={(event) => change({ voice: event.target.value })}
+                      />
+                    )}
+                  </div>
+                }
+              />
+            )}
           <SettingsRow
             title={gt`Speed`}
             devicePreference
@@ -995,33 +1050,35 @@ export function ReadAloudSettingsSection() {
               />
             }
           />
-          <SettingsRow
-            title={gt({ context: "noun, a sample of the voice" })`Preview`}
-            description={
-              state.id === "read-aloud-preview" && state.error
-                ? state.error
-                : gt`Play a short sample using the selected speech provider.`
-            }
-            control={
-              <Button
-                size="sm"
-                variant="outline"
-                onClick={() =>
-                  state.id === "read-aloud-preview" && state.status !== "error"
-                    ? readAloudController.stop()
-                    : void readAloudController.start(
-                        "read-aloud-preview",
-                        gt`This is T3 Code. Your agent’s response is ready to read aloud.`,
-                        settings,
-                      )
-                }
-              >
-                {state.id === "read-aloud-preview" && state.status !== "error"
-                  ? gt`Stop preview`
-                  : gt`Play preview`}
-              </Button>
-            }
-          />
+          {cloudProvider !== "doubao" && (
+            <SettingsRow
+              title={gt({ context: "noun, a sample of the voice" })`Preview`}
+              description={
+                state.id === "read-aloud-preview" && state.error
+                  ? state.error
+                  : gt`Play a short sample using the selected speech provider.`
+              }
+              control={
+                <Button
+                  size="sm"
+                  variant="outline"
+                  onClick={() =>
+                    state.id === "read-aloud-preview" && state.status !== "error"
+                      ? readAloudController.stop()
+                      : void readAloudController.start(
+                          "read-aloud-preview",
+                          gt`This is T3 Code. Your agent’s response is ready to read aloud.`,
+                          settings,
+                        )
+                  }
+                >
+                  {state.id === "read-aloud-preview" && state.status !== "error"
+                    ? gt`Stop preview`
+                    : gt`Play preview`}
+                </Button>
+              }
+            />
+          )}
         </>
       )}
     </SettingsSection>

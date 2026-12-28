@@ -1,3 +1,5 @@
+import { buildAttachedThreadIndex } from "./attachedThreads.ts";
+import { previewAttachedFolder } from "./sidebarRows.ts";
 // oxlint-disable effecttsgo/global-date -- list rows read the wall clock for labels and snooze menus.
 import {
   threadGroupRows,
@@ -463,7 +465,7 @@ export function getThreadListOrderedSection(input: {
 export type ThreadListVariant = "card" | "slim" | "folder";
 export type ProjectFolderDot = "attention" | "failed" | "unread" | "working";
 
-export const PROJECT_FOLDER_PREVIEW_COUNT = 6;
+export { PROJECT_FOLDER_PREVIEW_COUNT } from "./sidebarRows.ts";
 
 export interface ThreadListProjectFolders {
   readonly groups: ReadonlyArray<{
@@ -526,6 +528,7 @@ export function buildProjectFolderSections(input: {
       groupIndexByProject.set(`${ref.environmentId}:${ref.projectId}`, index);
     }
   });
+  const attached = buildAttachedThreadIndex(input.activeThreads);
   const buckets = groups.map((): EnvironmentThreadShell[] => []);
   for (const thread of input.activeThreads) {
     const idx = groupIndexByProject.get(`${thread.environmentId}:${thread.projectId}`);
@@ -539,16 +542,13 @@ export function buildProjectFolderSections(input: {
     if (threads.length === 0 && !group.keepEmpty) continue;
     const collapsed = collapsedKeys.has(group.key);
     const showAll = !collapsed && showAllKeys.has(group.key);
-    const previewCount = collapsed ? 0 : PROJECT_FOLDER_PREVIEW_COUNT;
-    const tail = threads.slice(previewCount);
-    const isSelected = (thread: EnvironmentThreadShell) =>
-      `${thread.environmentId}:${thread.id}` === input.selectedThreadKey;
-    const hidden = tail.filter((thread) => !isSelected(thread));
-    const listsAll = showAll || hidden.length === 0;
-    const shown = listsAll
-      ? threads
-      : [...threads.slice(0, previewCount), ...tail.filter(isSelected)];
-    const hiddenThreads = listsAll ? [] : hidden;
+    const { shown, hiddenThreads, canShowLess } = previewAttachedFolder(
+      attached,
+      threads,
+      input.selectedThreadKey,
+      collapsed,
+      showAll,
+    );
     folders.push({
       key: group.key,
       collapsed,
@@ -556,9 +556,9 @@ export function buildProjectFolderSections(input: {
       rowCount: shown.length,
       hiddenCount: hiddenThreads.length,
       dot: resolveProjectFolderDot(hiddenThreads),
-      canShowLess: showAll && hidden.length > 0,
+      canShowLess,
     });
-    visibleThreads.push(...shown);
+    for (const node of shown) visibleThreads.push(node.thread);
   }
   return { folders, visibleThreads };
 }

@@ -361,19 +361,25 @@ function wordAtPoint(id: string, event: MouseEvent) {
   // A popped-out thread renders in another window's document, which owns its own coordinates.
   const caret = root && caretAt(root.ownerDocument, event.clientX, event.clientY);
   if (!caret || !isText(caret.node) || !root?.contains(caret.node)) return null;
-  const { start, end } = spokenWordAt(caret.node.data, caret.offset);
-  if (start === end) return null;
-  const word = document.createRange();
-  word.setStart(caret.node, start);
-  word.setEnd(caret.node, end);
-  // A caret lands on the nearest word even past the end of a line; only the word itself counts.
-  const box = word.getBoundingClientRect();
-  return event.clientX >= box.left &&
-    event.clientX <= box.right &&
-    event.clientY >= box.top &&
-    event.clientY <= box.bottom
-    ? word
-    : null;
+  // The right half of an unspaced character puts the caret just past that character.
+  for (const offset of [caret.offset, caret.offset - 1]) {
+    if (offset < 0 || offset >= caret.node.length) continue;
+    const { start, end } = spokenWordAt(caret.node.data, offset);
+    if (start === end) continue;
+    const word = root.ownerDocument.createRange();
+    word.setStart(caret.node, start);
+    word.setEnd(caret.node, end);
+    for (const box of word.getClientRects()) {
+      if (
+        event.clientX >= box.left &&
+        event.clientX <= box.right &&
+        event.clientY >= box.top &&
+        event.clientY <= box.bottom
+      )
+        return word;
+    }
+  }
+  return null;
 }
 
 function caretAt(document: Document, x: number, y: number) {

@@ -10,7 +10,7 @@ import {
   type ProviderInstanceMutation,
   type ProviderInstanceId,
   ServerSettings,
-  type ServerSettingsPatch,
+  ServerSettingsPatch,
 } from "@t3tools/contracts";
 import {
   type ClientSettingsPatch,
@@ -255,9 +255,13 @@ export async function persistClientSettingsUpdate(
   });
 }
 
-const SERVER_SETTINGS_KEYS = new Set<string>(Struct.keys(ServerSettings.fields));
+// Include patch-only server fields (such as projectProviderInstanceOverrides) so splitPatch never routes them to client settings (R25-P1-01).
+const SERVER_SETTINGS_KEYS = new Set<string>([
+  ...Struct.keys(ServerSettings.fields),
+  ...Struct.keys(ServerSettingsPatch.fields),
+]);
 
-function splitPatch(patch: UnifiedSettingsPatch): {
+export function splitPatch(patch: UnifiedSettingsPatch): {
   serverPatch: ServerSettingsPatch;
   clientPatch: ClientSettingsPatch;
 } {

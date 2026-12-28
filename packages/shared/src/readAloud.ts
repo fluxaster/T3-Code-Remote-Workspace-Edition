@@ -32,9 +32,10 @@ const mathParser = parser().use(remarkMath, { singleDollarTextMath: true }).free
 // Already ends a sentence, allowing closing quotes or brackets after the punctuation.
 const SENTENCE_END = /[.!?؟۔।॥…:;。！？：；]["'”’)\]）」』]*$/u;
 const SPACE = /\s/;
-// Words split at spaces and after a Chinese, Japanese or Arabic sentence end, which no space may follow.
+// Han characters can each have a separate timestamp, even in a sentence without spaces.
 // One closing mark of any kind, then only directional ones: a second straight quote may open the next sentence.
-const WORD = /[^\s。！？؟]*[。！？؟]+["'”’)\]）」』]?[”’)\]）」』]*|[^\s。！？؟]+/gu;
+const WORD =
+  /\p{Script=Han}\p{M}*|[^\s。！？؟\p{Script=Han}]*[。！？؟]+["'”’)\]）」』]?[”’)\]）」』]*|[^\s。！？؟\p{Script=Han}]+/gu;
 const PAUSE = /[,.;:!?…]/;
 // A raw `<br>` (or `</br>`) renders as a line break, matching markdown hard breaks.
 const HTML_BREAK = /^<\/?br[\s/>]/i;
@@ -623,6 +624,14 @@ export function splitReadAloudSpans(text: string, limit = 3500) {
       .at(-1);
     let at = sentence ? sentence.index + sentence[0].length : part.lastIndexOf(" ");
     if (at <= 0) at = limit;
+    const opening = rest.lastIndexOf("[", at - 1);
+    if (
+      opening > 0 &&
+      at - opening <= 101 &&
+      /^\[[^[\]\r\n]{1,100}\]/u.test(rest.slice(opening)) &&
+      rest.indexOf("]", opening) >= at
+    )
+      at = opening;
     if (/[\uD800-\uDBFF]/.test(rest[at - 1] ?? "")) at--;
     spans.push({ start: offset, text: rest.slice(0, at).trim() });
     const next = rest.slice(at);

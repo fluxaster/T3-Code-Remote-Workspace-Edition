@@ -1,13 +1,27 @@
+import { optionalFields } from "../optionalFields.ts";
+import { buildRemoteWorkspacePrompt, mergeClaudePrompt } from "./claudeWorkspacePrompt.ts";
 import * as crypto from "node:crypto";
 import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
-import * as readline from "node:readline";
+import { ClaudeDiagnostics } from "./claudeDiagnostics.ts";
+import { guardChildPipes } from "./childPipes.ts";
 import { spawn, type ChildProcess } from "node:child_process";
 import type { AgentRunner, RunnerStartOptions } from "./codexRunner.ts";
 import {
+  ClaudeUsageTracking,
+  ClaudeCalls,
+  claudeTermination,
+  isClaudeReset,
+} from "./claudeUsageTracking.ts";
+import { claudeAgentId } from "./turnPerformance.ts";
+import type { RunnerUsage } from "./turnState.ts";
+import {
   commitUpdatedAuthSnapshot,
+  getAccountAuthEpoch,
   prepareAuthSnapshotSync,
+  readClaudeSetupToken,
+  redactSecrets,
   type AuthSyncSnapshot,
 } from "./accountAuthSync.ts";
 
@@ -54,7 +68,7 @@ export class ClaudeCodeRunner implements AgentRunner {
   private readonly opts: ClaudeRunnerOptions;
   private readonly sandboxBaseDir: string;
   private readonly emptyCwd: string;
-  private readonly shadowClaudeHome: string;
+  private shadowClaudeHome: string;
   private readonly mcpConfigPath: string;
   private authSnapshot: AuthSyncSnapshot | null = null;
   private currentProc: ChildProcess | null = null;
@@ -64,19 +78,19 @@ export class ClaudeCodeRunner implements AgentRunner {
   private activeTurnStarting = false;
   private activeTurnId = "";
   private hasStartedNativeSession = false;
-  private currentTurnUsage?: {
-    inputTokens: number;
-    outputTokens: number;
-    cachedInputTokens: number;
-    cacheWriteTokens?: number;
-  };
+  private readonly usageTracking = new ClaudeUsageTracking();
+  private interruptedProc?: ChildProcess;
+  private currentTurnUsage?: RunnerUsage;
+  private liveCalls?: ClaudeCalls;
   private closed = false;
 
   constructor(opts: ClaudeRunnerOptions) {
     this.opts = opts;
     // Official Claude CLI `--session-id` requires a pure RFC 4122 UUID
     this.providerThreadId = crypto.randomUUID();
-    const safeHost = (opts.hostId ?? `pid_${process.pid}`).replace(/[^a-zA-Z0-9_-]/g, "_").slice(0, 32);
+    const safeHost = (opts.hostId ?? `pid_${process.pid}`)
+      .replace(/[^a-zA-Z0-9_-]/g, "_")
+      .slice(0, 32);
     const safeDevice = opts.deviceId.replace(/[^a-zA-Z0-9_-]/g, "_").slice(0, 32);
     const safeLease = opts.leaseId.replace(/[^a-zA-Z0-9_-]/g, "_").slice(0, 48);
     this.sandboxBaseDir = path.join(os.tmpdir(), "t3-sessions", safeHost, safeDevice, safeLease);
@@ -95,23 +109,11 @@ export class ClaudeCodeRunner implements AgentRunner {
       await this.opts.egressGuard.assertVerified();
       return this.opts.egressGuard.getAgentProxyEnv();
     }
-    if (this.opts.requiredProxyUrl && this.opts.proxyVerified) {
-      return {
-        HTTP_PROXY: this.opts.requiredProxyUrl,
-        HTTPS_PROXY: this.opts.requiredProxyUrl,
-        ALL_PROXY: this.opts.requiredProxyUrl,
-        http_proxy: this.opts.requiredProxyUrl,
-        https_proxy: this.opts.requiredProxyUrl,
-        all_proxy: this.opts.requiredProxyUrl,
-        NO_PROXY: "127.0.0.1,localhost,::1",
-        no_proxy: "127.0.0.1,localhost,::1",
-      };
-    }
     if (this.opts.allowDirectEgress) {
       return { NO_PROXY: "127.0.0.1,localhost,::1", no_proxy: "127.0.0.1,localhost,::1" };
     }
     throw new Error(
-      "CLAUDE_PROXY_UNVERIFIED: Refusing to start Claude runner until verified egress proxy is configured (or start host with --allow-direct-egress).",
+      "CLAUDE_PROXY_UNVERIFIED: Refusing to start Claude runner without a strict verified EgressGuard (or explicit --allow-direct-egress).",
     );
   }
 
@@ -128,10 +130,14 @@ export class ClaudeCodeRunner implements AgentRunner {
         accountId: this.opts.accountId ?? "default",
         sourceDir: this.opts.claudeConfigDir,
         shadowDir: this.shadowClaudeHome,
+        strictIdentityFiles: true,
       });
     }
-    const claudeMd =
-      `主任务和所有子Agent对项目的读写、搜索、Git、终端、测试和后台操作一律只使用本会话绑定的 workspace MCP 工具（客户端OS: ${this.opts.clientCaps.platform}, 默认Shell: ${this.opts.clientCaps.defaultShell}）；断线或权限不足时立即停止并说明，绝不改用服务器原生工具。\n`;
+    const claudeMd = mergeClaudePrompt(
+      buildRemoteWorkspacePrompt(this.opts),
+      this.opts.projectInstructions,
+      [],
+    );
     await fs.promises.writeFile(path.join(this.emptyCwd, "CLAUDE.md"), claudeMd, "utf8");
 
     const mcpConfig = {
@@ -152,42 +158,42 @@ export class ClaudeCodeRunner implements AgentRunner {
     await fs.promises.writeFile(this.mcpConfigPath, JSON.stringify(mcpConfig, null, 2), "utf8");
   }
 
-  getCurrentTurnUsage():
-    | { inputTokens: number; outputTokens: number; cachedInputTokens: number; cacheWriteTokens?: number }
-    | undefined {
-    return this.currentTurnUsage ? { ...this.currentTurnUsage } : undefined;
+  getCurrentTurnUsage(): RunnerUsage | undefined {
+    if (this.currentTurnUsage) return { ...this.currentTurnUsage };
+    return this.liveCalls ? this.observedUsage(this.liveCalls) : undefined;
+  }
+
+  private observedUsage(calls: ClaudeCalls): RunnerUsage | undefined {
+    const totals = calls.totals();
+    if (!totals.totalTokens) return;
+    return {
+      ...optionalFields({ model: calls.model || this.opts.model }),
+      inputTokens: totals.inputTokens,
+      outputTokens: totals.outputTokens,
+      cachedInputTokens: totals.cachedTokens,
+      ...(totals.cacheWriteTokens ? { cacheWriteTokens: totals.cacheWriteTokens } : {}),
+      ...(totals.cacheWrite1hTokens ? { cacheWrite1hTokens: totals.cacheWrite1hTokens } : {}),
+      stepSamples: calls.steps.samples(),
+      modelUsageBreakdown: calls.parts(),
+      usageScope: "observed",
+    };
   }
 
   isExited(): boolean {
-    const proc = this.currentProc;
-    return !proc || this.currentProcSettled || proc.exitCode !== null || proc.signalCode !== null;
+    // exitCode and signalCode can be set before stdout/stderr have drained.
+    // Keep ownership until the close handler releases this turn's process.
+    return this.currentProc === null;
   }
 
   async startTurn(input: { turnId: string; text: string; model?: string }): Promise<void> {
     if (this.closed) {
       throw new Error("CLAUDE_RUNNER_CLOSED: Runner has been closed");
     }
-    if (this.activeTurnStarting || this.currentProc) {
+    if (this.activeTurnStarting || !this.isExited()) {
       throw new Error("CLAUDE_TURN_ALREADY_ACTIVE: Another Claude turn is already in progress");
     }
     this.activeTurnStarting = true;
-    let proxyEnv: Record<string, string>;
-    try {
-      proxyEnv = await this.assertAndGetProxyEnv();
-      // P0-R2-03: Re-check closed state AFTER async egress verification so close() during startTurn NEVER spawns!
-      if (this.closed) {
-        throw new Error("CLAUDE_RUNNER_CLOSED: Runner was closed during proxy verification");
-      }
-    } catch (err) {
-      this.activeTurnStarting = false;
-      throw err;
-    }
-
     const myTurnId = input.turnId;
-    this.activeTurnId = myTurnId;
-    this.currentTurnUsage = undefined;
-    this.opts.onEvent({ kind: "turn.started", turnId: myTurnId });
-
     const exe = this.opts.claudeExecutable ?? "claude";
     const isJsScript = /\.(m?js|cjs)$/i.test(exe);
     const spawnCmd = isJsScript ? process.execPath : exe;
@@ -201,6 +207,7 @@ export class ClaudeCodeRunner implements AgentRunner {
       "--output-format",
       "stream-json",
       "--verbose",
+      "--include-partial-messages",
       ...sessionArgs,
       "--mcp-config",
       this.mcpConfigPath,
@@ -210,187 +217,333 @@ export class ClaudeCodeRunner implements AgentRunner {
     ];
     if (input.model) args.push("--model", input.model);
 
-    // Minimal isolated environment matching ClaudeProxySession (never leak host secrets from process.env)
-    const keepEnvKeys = [
-      "PATH",
-      "Path",
-      "SYSTEMROOT",
-      "SystemRoot",
-      "COMSPEC",
-      "ComSpec",
-      "WINDIR",
-      "TMP",
-      "TEMP",
-      "TMPDIR",
-      "LANG",
-      "LC_ALL",
-      "NODE_EXTRA_CA_CERTS",
-      "SSL_CERT_FILE",
-    ];
-    const env: NodeJS.ProcessEnv = {};
-    for (const k of keepEnvKeys) {
-      if (process.env[k] !== undefined) env[k] = process.env[k];
-    }
-    env.HOME = this.sandboxBaseDir;
-    env.USERPROFILE = this.sandboxBaseDir;
-    Object.assign(env, proxyEnv);
-    env.CLAUDE_CODE_ENTRYPOINT = "t3-code";
-    env.DISABLE_AUTOUPDATER = "1";
-    env.CLAUDE_CONFIG_DIR = this.shadowClaudeHome;
-
+    // P0-R4-03 + P1-R4-02: Unified try/catch across ALL async prep (egress verify, shadow dir rotation,
+    // strict credential copy, post-async closed/egress/epoch re-verification, and spawn) so activeTurnStarting
+    // can NEVER get stuck AND egress/close races during mkdir NEVER launch a child process!
+    const diagnostics = new ClaudeDiagnostics([this.emptyCwd, this.sandboxBaseDir]);
+    let pipeError: string | undefined;
+    let readLines: ReturnType<typeof guardChildPipes>;
     let proc: ChildProcess;
+    let resolveExited!: () => void;
+    let exitedResolved = false;
+    const markProcExited = () => {
+      if (exitedResolved) return;
+      exitedResolved = true;
+      resolveExited();
+    };
+    let stagedNextShadowHome: string | null = null;
     try {
+      let proxyEnv = await this.assertAndGetProxyEnv();
+      if (this.closed) {
+        throw new Error("CLAUDE_RUNNER_CLOSED: Runner was closed during proxy verification");
+      }
+
+      const keepEnvKeys = [
+        "PATH",
+        "Path",
+        "SYSTEMROOT",
+        "SystemRoot",
+        "COMSPEC",
+        "ComSpec",
+        "WINDIR",
+        "TMP",
+        "TEMP",
+        "TMPDIR",
+        "LANG",
+        "LC_ALL",
+        "NODE_EXTRA_CA_CERTS",
+        "SSL_CERT_FILE",
+      ];
+      const env: NodeJS.ProcessEnv = {};
+      for (const k of keepEnvKeys) {
+        if (process.env[k] !== undefined) env[k] = process.env[k];
+      }
+      env.HOME = this.sandboxBaseDir;
+      env.USERPROFILE = this.sandboxBaseDir;
+      env.CLAUDE_CODE_ENTRYPOINT = "t3-code";
+      env.DISABLE_AUTOUPDATER = "1";
+
+      const acctId = this.opts.accountId ?? "default";
+      const curAuthEpoch = getAccountAuthEpoch("claude", acctId);
+      let effectiveShadowHome = this.shadowClaudeHome;
+      let nextSnapshot = this.authSnapshot;
+      let prevShadowHomeToClean: string | null = null;
+
+      if (
+        this.opts.claudeConfigDir &&
+        (!this.authSnapshot || curAuthEpoch !== this.authSnapshot.authEpoch)
+      ) {
+        const candidateDir = path.join(
+          this.sandboxBaseDir,
+          `claude-home-e${curAuthEpoch}-${crypto.randomBytes(4).toString("hex")}`,
+        );
+        stagedNextShadowHome = candidateDir;
+        await fs.promises.mkdir(candidateDir, { recursive: true, mode: 0o700 });
+        nextSnapshot = fs.existsSync(this.opts.claudeConfigDir)
+          ? prepareAuthSnapshotSync({
+              engine: "claude",
+              accountId: acctId,
+              sourceDir: this.opts.claudeConfigDir,
+              shadowDir: candidateDir,
+              strictIdentityFiles: true,
+            })
+          : null;
+        prevShadowHomeToClean = this.shadowClaudeHome;
+        effectiveShadowHome = candidateDir;
+      }
+
+      // P0-R4-03: Re-verify closed state, strict egress status + proxy env, and authEpoch AFTER ALL async prep!
+      if (this.closed) {
+        throw new Error("CLAUDE_RUNNER_CLOSED: Runner was closed before spawn");
+      }
+      if (this.opts.egressGuard) {
+        if (!this.opts.egressGuard.isStrict || !this.opts.egressGuard.getStatus().verified) {
+          throw new Error("CLAUDE_PROXY_UNVERIFIED: Egress verification invalidated before spawn");
+        }
+        proxyEnv = this.opts.egressGuard.getAgentProxyEnv();
+        if (!proxyEnv.HTTPS_PROXY && !proxyEnv.HTTP_PROXY) {
+          throw new Error("CLAUDE_PROXY_UNVERIFIED: EgressGuard proxy unavailable before spawn");
+        }
+      }
+      if (this.opts.claudeConfigDir && getAccountAuthEpoch("claude", acctId) !== curAuthEpoch) {
+        throw new Error(
+          "CLAUDE_AUTH_CHANGED: Account credentials changed during turn startup; retry turn",
+        );
+      }
+
+      Object.assign(env, proxyEnv);
+      env.CLAUDE_CONFIG_DIR = effectiveShadowHome;
+      env.CLAUDE_CODE_STARTUP_FAILURE_RESULTS = "1";
+      const setupTokenRec = readClaudeSetupToken(this.opts.claudeConfigDir, { strict: true });
+      if (setupTokenRec) {
+        env.CLAUDE_CODE_OAUTH_TOKEN = setupTokenRec.token;
+      }
+
       proc = spawn(spawnCmd, args, {
         cwd: this.emptyCwd,
         env,
         stdio: ["ignore", "pipe", "pipe"],
         windowsHide: true,
       });
+
+      // P1-R6-01: Register pending process & exit promise IMMEDIATELY so `close()` always tracks and kills it!
+      this.currentProc = proc;
+      diagnostics.stage = "spawn_confirmation";
+      readLines = guardChildPipes(proc, (stream, error) => {
+        if (this.currentProc !== proc || this.closed) return;
+        pipeError = `Claude ${stream} pipe error: ${error.message}`;
+        proc.kill("SIGKILL");
+      });
+      proc.stderr!.setEncoding("utf8");
+      proc.stderr!.on("data", (chunk: string) => diagnostics.stderr(chunk));
+      this.currentProcSpawned = false;
+      this.currentProcSettled = false;
+      this.currentProcExited = new Promise<void>((resolve) => {
+        resolveExited = resolve;
+      });
+      proc.once("close", () => {
+        if (this.currentProc === proc) {
+          this.currentProcSettled = true;
+          this.currentProc = null;
+          delete this.liveCalls;
+          delete this.currentTurnUsage;
+        }
+        markProcExited();
+      });
+
+      const killAndAwaitPendingProc = async (neverSpawned = false) => {
+        if (neverSpawned && proc.pid === undefined) {
+          if (this.currentProc === proc) {
+            this.currentProc = null;
+            this.currentProcSettled = true;
+          }
+          markProcExited();
+          return;
+        }
+        const isAlive = () =>
+          !this.currentProcSettled && proc.exitCode === null && proc.signalCode === null;
+        if (isAlive()) {
+          try {
+            proc.kill("SIGTERM");
+          } catch {
+            // ignore
+          }
+          await Promise.race([
+            this.currentProcExited,
+            new Promise<void>((r) => setTimeout(r, 800)),
+          ]);
+          if (isAlive()) {
+            try {
+              proc.kill("SIGKILL");
+            } catch {
+              // ignore
+            }
+            await Promise.race([
+              this.currentProcExited,
+              new Promise<void>((r) => setTimeout(r, 1000)),
+            ]);
+          }
+        }
+        // P1-R7-01: If the process is STILL alive after SIGKILL timeout, NEVER clear `currentProc`,
+        // NEVER mark `currentProcSettled = true`, NEVER resolve `currentProcExited`, and defer temp dir
+        // cleanup until real exit!
+        if (isAlive()) {
+          if (stagedNextShadowHome) {
+            const deferredDir = stagedNextShadowHome;
+            stagedNextShadowHome = null;
+            void this.currentProcExited.then(() =>
+              fs.promises.rm(deferredDir, { recursive: true, force: true }).catch(() => {}),
+            );
+          }
+          throw new Error(
+            `CLAUDE_CLOSE_TIMEOUT: pending Claude process (pid=${proc.pid ?? "unknown"}) did not exit after SIGKILL`,
+          );
+        }
+        if (this.currentProc === proc) {
+          this.currentProc = null;
+          this.currentProcSettled = true;
+        }
+        markProcExited();
+      };
+
+      // P2-R5-01: Wait for real OS `spawn` confirmation (or immediate pre-spawn `error` like ENOENT)
+      // BEFORE publishing rotated shadowClaudeHome or emitting `turn.started`!
+      try {
+        await new Promise<void>((resolve, reject) => {
+          const onSpawn = () => {
+            proc.off("error", onErr);
+            this.currentProcSpawned = true;
+            diagnostics.stage = "protocol_init";
+            resolve();
+          };
+          const onErr = (err: Error) => {
+            proc.off("spawn", onSpawn);
+            reject(err);
+          };
+          proc.once("spawn", onSpawn);
+          proc.once("error", onErr);
+        });
+      } catch (spawnErr) {
+        await killAndAwaitPendingProc(true);
+        throw spawnErr;
+      }
+
+      // P1-R6-01: Re-check closed, strict egress & authEpoch AFTER `spawn` resolves; terminate child if invalidated!
+      if (this.closed) {
+        await killAndAwaitPendingProc();
+        throw new Error("CLAUDE_RUNNER_CLOSED: Runner was closed during spawn confirmation");
+      }
+      if (
+        this.opts.egressGuard &&
+        (!this.opts.egressGuard.isStrict || !this.opts.egressGuard.getStatus().verified)
+      ) {
+        await killAndAwaitPendingProc();
+        throw new Error(
+          "CLAUDE_PROXY_UNVERIFIED: Egress verification invalidated during spawn confirmation",
+        );
+      }
+      if (this.opts.claudeConfigDir && getAccountAuthEpoch("claude", acctId) !== curAuthEpoch) {
+        await killAndAwaitPendingProc();
+        throw new Error(
+          "CLAUDE_AUTH_CHANGED: Account credentials changed during spawn confirmation; retry turn",
+        );
+      }
+
+      // Commit rotated shadow dir & emit turn.started only after OS spawn AND post-spawn checks succeed!
+      stagedNextShadowHome = null;
+      this.shadowClaudeHome = effectiveShadowHome;
+      this.authSnapshot = nextSnapshot;
+      if (prevShadowHomeToClean && prevShadowHomeToClean !== effectiveShadowHome) {
+        void fs.promises
+          .rm(prevShadowHomeToClean, { recursive: true, force: true })
+          .catch(() => {});
+      }
+      this.activeTurnId = myTurnId;
+      delete this.liveCalls;
+      delete this.currentTurnUsage;
+      this.opts.onEvent({ kind: "turn.started", turnId: myTurnId });
     } catch (err) {
       this.activeTurnStarting = false;
-      throw err;
+      if (stagedNextShadowHome) {
+        void fs.promises.rm(stagedNextShadowHome, { recursive: true, force: true }).catch(() => {});
+      }
+      throw diagnostics.failure(err);
     }
-    this.currentProc = proc;
-    this.currentProcSpawned = false;
-    this.currentProcSettled = false;
     this.activeTurnStarting = false;
-    proc.once("spawn", () => {
-      if (this.currentProc === proc) {
-        this.currentProcSpawned = true;
-      }
-    });
 
-    let resolveExited!: () => void;
-    this.currentProcExited = new Promise<void>((resolve) => {
-      resolveExited = resolve;
-    });
-
-    const assistantUsageByMsgId = new Map<
-      string,
-      { inputTokens: number; outputTokens: number; cachedInputTokens: number; cacheWriteTokens: number }
-    >();
-    let anonymousMsgSeq = 0;
-    let capturedUsage:
-      | { inputTokens: number; outputTokens: number; cachedInputTokens: number; cacheWriteTokens?: number }
-      | undefined;
-
-    const recomputeAssistantUsage = () => {
-      let inputTokens = 0;
-      let outputTokens = 0;
-      let cachedInputTokens = 0;
-      let cacheWriteTokens = 0;
-      for (const u of assistantUsageByMsgId.values()) {
-        inputTokens += u.inputTokens;
-        outputTokens += u.outputTokens;
-        cachedInputTokens += u.cachedInputTokens;
-        cacheWriteTokens += u.cacheWriteTokens;
-      }
-      if (inputTokens > 0 || outputTokens > 0 || cachedInputTokens > 0 || cacheWriteTokens > 0) {
-        capturedUsage = {
-          inputTokens,
-          outputTokens,
-          cachedInputTokens,
-          ...(cacheWriteTokens > 0 ? { cacheWriteTokens } : {}),
-        };
-        if (this.currentProc === proc) {
-          this.currentTurnUsage = { ...capturedUsage };
-        }
-      }
-    };
-
-    const rl = readline.createInterface({ input: proc.stdout!, crlfDelay: Infinity });
+    const calls = (this.liveCalls = new ClaudeCalls());
+    const tracking = this.usageTracking;
+    tracking.enqueue(
+      {
+        model: input.model ?? "",
+        prompt: "",
+        arrivedAtMs: Date.now(),
+        reset: isClaudeReset(input.text),
+      },
+      false,
+      "running",
+    );
+    let terminal: ReturnType<typeof claudeTermination> | undefined;
+    let capturedUsage: ClaudeCodeRunner["currentTurnUsage"];
+    const rl = readLines("stdout");
     rl.on("line", (line) => {
-      const trimmed = line.trim();
-      if (!trimmed) return;
+      if (terminal || !line.trimStart().startsWith("{")) return;
+      let obj: Record<string, unknown>;
       try {
-        const obj = JSON.parse(trimmed) as Record<string, unknown>;
-        if (obj.type === "assistant") {
-          const message = obj.message as
-            | {
-                id?: string;
-                content?: Array<{ type?: string; text?: string }>;
-                usage?: Record<string, unknown>;
-              }
-            | undefined;
-          if (message?.usage && typeof message.usage === "object") {
-            const u = message.usage;
-            const inBase = Number(u.input_tokens ?? u.inputTokens ?? 0) || 0;
-            const cacheRead = Number(u.cache_read_input_tokens ?? u.cached_tokens ?? 0) || 0;
-            const cacheCreate = Number(u.cache_creation_input_tokens ?? 0) || 0;
-            const outTok = Number(u.output_tokens ?? u.outputTokens ?? 0) || 0;
-            const totalIn = inBase + cacheRead + cacheCreate;
-            // Only cacheRead counts as a cache hit (cacheCreate is cache write, not hit)
-            const totalCached = cacheRead;
-            if (totalIn > 0 || outTok > 0 || totalCached > 0) {
-              // P1-R2-03: Deduplicate repeated snapshots of the same message.id, accumulate across distinct tool-use steps!
-              const msgKey =
-                typeof message.id === "string" && message.id
-                  ? message.id
-                  : typeof obj.uuid === "string" && obj.uuid
-                    ? obj.uuid
-                    : `anon_${++anonymousMsgSeq}`;
-              const prev = assistantUsageByMsgId.get(msgKey);
-              assistantUsageByMsgId.set(msgKey, {
-                inputTokens: Math.max(prev?.inputTokens ?? 0, totalIn),
-                outputTokens: Math.max(prev?.outputTokens ?? 0, outTok),
-                cachedInputTokens: Math.max(prev?.cachedInputTokens ?? 0, totalCached),
-                cacheWriteTokens: Math.max(prev?.cacheWriteTokens ?? 0, cacheCreate),
-              });
-              recomputeAssistantUsage();
-            }
-          }
-          const texts = message?.content?.filter((c) => c.type === "text").map((c) => c.text ?? "") ?? [];
-          if (texts.length > 0 && !this.closed) {
-            this.opts.onEvent({
-              kind: "message.completed",
-              turnId: myTurnId,
-              itemId: String(obj.uuid ?? "msg"),
-              text: texts.join("\n"),
-              phase: "final_answer",
-            });
-          }
-        } else if (obj.type === "result") {
-          const usage = (obj.usage && typeof obj.usage === "object" ? obj.usage : null) as Record<
-            string,
-            unknown
-          > | null;
-          const modelUsage =
-            obj.modelUsage && typeof obj.modelUsage === "object"
-              ? (obj.modelUsage as Record<string, Record<string, unknown>>)
-              : null;
-          let inBase = Number(usage?.input_tokens ?? usage?.inputTokens ?? 0) || 0;
-          let outTok = Number(usage?.output_tokens ?? usage?.outputTokens ?? 0) || 0;
-          let cacheRead = Number(usage?.cache_read_input_tokens ?? usage?.cached_tokens ?? 0) || 0;
-          let cacheCreate = Number(usage?.cache_creation_input_tokens ?? 0) || 0;
-          if (modelUsage && inBase === 0 && outTok === 0 && cacheRead === 0 && cacheCreate === 0) {
-            for (const m of Object.values(modelUsage)) {
-              inBase += Number(m?.inputTokens ?? m?.input_tokens ?? 0) || 0;
-              outTok += Number(m?.outputTokens ?? m?.output_tokens ?? 0) || 0;
-              cacheRead += Number(m?.cacheReadInputTokens ?? m?.cache_read_input_tokens ?? 0) || 0;
-              cacheCreate +=
-                Number(m?.cacheCreationInputTokens ?? m?.cache_creation_input_tokens ?? 0) || 0;
-            }
-          }
-          const totalIn = inBase + cacheRead + cacheCreate;
-          // Only cacheRead counts as a cache hit (cacheCreate is cache write, not hit)
-          const totalCached = cacheRead;
-          // P1-R2-03: Never overwrite valid assistant usage with zeros if result omits usage!
-          if (totalIn > 0 || outTok > 0 || totalCached > 0 || cacheCreate > 0) {
-            const effWrite = cacheCreate > 0 ? cacheCreate : (capturedUsage?.cacheWriteTokens ?? 0);
-            capturedUsage = {
-              inputTokens: totalIn > 0 ? totalIn : (capturedUsage?.inputTokens ?? 0),
-              outputTokens: outTok > 0 ? outTok : (capturedUsage?.outputTokens ?? 0),
-              cachedInputTokens: totalCached > 0 ? totalCached : (capturedUsage?.cachedInputTokens ?? 0),
-              ...(effWrite > 0 ? { cacheWriteTokens: effWrite } : {}),
-            };
-            if (this.currentProc === proc) {
-              this.currentTurnUsage = { ...capturedUsage };
-            }
-          }
-        }
+        obj = JSON.parse(line);
       } catch {
-        // ignore non-json line
+        return;
       }
+      if (tracking.isSettledFrame(obj)) return;
+      diagnostics.observe(obj);
+      if (!claudeAgentId(obj) && typeof obj.session_id === "string")
+        tracking.setSession(obj.session_id);
+      if (obj.type === "result" && !claudeAgentId(obj)) {
+        // The CLI starts a fresh result index for each one-shot invocation.
+        const match = tracking.matchResult({ ...obj, result_index: undefined });
+        if (!match) return;
+        const result = tracking.settle(obj, calls, input.model ?? "", match);
+        terminal = claudeTermination(obj);
+        capturedUsage = {
+          ...(result.model ? { model: result.model } : {}),
+          inputTokens: result.inputTokens,
+          outputTokens: result.outputTokens,
+          cachedInputTokens: result.cachedTokens,
+          ...(result.cacheWriteTokens ? { cacheWriteTokens: result.cacheWriteTokens } : {}),
+          ...(result.cacheWrite1hTokens ? { cacheWrite1hTokens: result.cacheWrite1hTokens } : {}),
+          ...(result.modelUsageBreakdown
+            ? { modelUsageBreakdown: result.modelUsageBreakdown }
+            : {}),
+          ...(result.usageScope !== "observed" ? { usageScope: result.usageScope } : {}),
+          ...(result.mainUsage ? { mainUsage: result.mainUsage } : {}),
+          ...(result.stepSamples.length ? { stepSamples: result.stepSamples } : {}),
+        };
+      } else if (
+        obj.type === "assistant" ||
+        obj.type === "stream_event" ||
+        ["message_start", "message_stop", "message_delta", "content_block_delta"].includes(
+          String(obj.type),
+        )
+      ) {
+        calls.observe(obj, Date.now());
+        if (obj.type !== "assistant") return;
+        const message = obj.message as
+          | { content?: Array<{ type?: string; text?: string }> }
+          | undefined;
+        const texts = Array.isArray(message?.content)
+          ? message.content.filter((part) => part?.type === "text").map((part) => part.text ?? "")
+          : [];
+        if (texts.length > 0 && !this.closed && !claudeAgentId(obj)) {
+          this.opts.onEvent({
+            kind: "message.completed",
+            turnId: myTurnId,
+            itemId: String(obj.uuid ?? "msg"),
+            text: redactSecrets(texts.join("\n")),
+            phase: "final_answer",
+          });
+        }
+      }
+      if (this.currentProc === proc && capturedUsage) this.currentTurnUsage = capturedUsage;
     });
 
     let settled = false;
@@ -402,25 +555,43 @@ export class ClaudeCodeRunner implements AgentRunner {
       if (this.currentProc === proc) {
         this.currentProcSettled = true;
         this.currentProc = null;
-        this.currentTurnUsage = undefined;
+        delete this.liveCalls;
+        delete this.currentTurnUsage;
       }
-      resolveExited();
+      markProcExited();
+      if (!terminal) {
+        capturedUsage = this.observedUsage(calls);
+        const match = tracking.matchResult({});
+        if (match) tracking.settle({ is_error: true }, calls, input.model ?? "", match);
+      }
+      const interrupted =
+        terminal?.status === "interrupted" || (this.interruptedProc === proc && !terminal);
+      const failed = Boolean(errMsg || code !== 0 || terminal?.status === "error");
+      if (this.interruptedProc === proc) delete this.interruptedProc;
       if (!this.closed) {
         this.opts.onEvent({
           kind: "turn.completed",
           turnId: myTurnId,
-          status: code === 0 && !errMsg ? "completed" : "failed",
-          ...(errMsg
-            ? { errorMessage: errMsg }
-            : code !== 0
-              ? { errorMessage: `Claude exited with code ${code}` }
-              : {}),
+          status: interrupted ? "interrupted" : failed ? "failed" : "completed",
+          endReason: interrupted
+            ? (terminal?.endReason ?? "user_interrupt")
+            : terminal?.status === "error"
+              ? terminal.endReason
+              : failed || !terminal
+                ? "process_exit"
+                : "completed",
+          ...(failed && !interrupted
+            ? {
+                errorMessage: diagnostics.describe(errMsg ?? `Claude exited with code ${code}`),
+                diagnostics: diagnostics.snapshot(),
+              }
+            : {}),
           ...(capturedUsage ? { usage: capturedUsage } : {}),
         });
       }
     };
 
-    proc.once("error", (err) => {
+    proc.on("error", (err) => {
       // P0-R4-02: Only treat `error` as terminal exit when the process NEVER spawned (no PID).
       // Signal delivery errors on an already-spawned child do NOT mean the child has exited!
       if (!this.currentProcSpawned && proc.pid === undefined) {
@@ -428,7 +599,7 @@ export class ClaudeCodeRunner implements AgentRunner {
       }
     });
     proc.once("close", (code) => {
-      finishProc(code);
+      finishProc(code, pipeError);
     });
   }
 
@@ -438,13 +609,15 @@ export class ClaudeCodeRunner implements AgentRunner {
   }
 
   async steerTurn(): Promise<void> {
-    throw new Error("Mid-turn steer requires SDK interactive stream mode; interrupt and send follow-up.");
+    throw new Error(
+      "Mid-turn steer requires SDK interactive stream mode; interrupt and send follow-up.",
+    );
   }
 
   async interruptTurn(): Promise<void> {
     if (this.currentProc && !this.currentProcSettled && this.currentProc.exitCode === null) {
       try {
-        this.currentProc.kill("SIGINT");
+        if (this.currentProc.kill("SIGINT")) this.interruptedProc = this.currentProc;
       } catch {
         // ignore if already exited
       }
@@ -459,10 +632,13 @@ export class ClaudeCodeRunner implements AgentRunner {
     this.closed = true;
     const proc = this.currentProc;
     const exitedPromise = this.currentProcExited;
-    this.currentTurnUsage = undefined;
+    delete this.liveCalls;
+    delete this.currentTurnUsage;
     // P0-R3-02: NEVER check `!proc.killed` (which becomes true after SIGINT even if child ignored it!)
     const isStillRunning = () =>
-      Boolean(proc && !this.currentProcSettled && proc.exitCode === null && proc.signalCode === null);
+      Boolean(
+        proc && !this.currentProcSettled && proc.exitCode === null && proc.signalCode === null,
+      );
 
     if (isStillRunning()) {
       try {
@@ -481,7 +657,9 @@ export class ClaudeCodeRunner implements AgentRunner {
       }
       if (isStillRunning()) {
         // Retain proc reference and refuse to pretend process/sandbox were cleaned up
-        throw new Error(`CLAUDE_CLOSE_TIMEOUT: Claude child process (pid=${proc?.pid ?? "unknown"}) did not exit after SIGKILL`);
+        throw new Error(
+          `CLAUDE_CLOSE_TIMEOUT: Claude child process (pid=${proc?.pid ?? "unknown"}) did not exit after SIGKILL`,
+        );
       }
     }
     if (this.currentProc === proc) {

@@ -120,7 +120,7 @@ export const readAloudController = createReadAloudController(
         audio.load();
         done();
       },
-      finished,
+      finished: speech.monitor(finished),
       words: (listener) => timedWords().subscribe(listener),
       seek: (at) => {
         const seconds = timed?.secondsAt(at);

@@ -45,6 +45,16 @@ function readArchivedSnapshot(environmentId: EnvironmentId) {
   );
 }
 
+/** A relationship banner must never start a full archive request. */
+export function readCachedArchivedTitle(target: ScopedThreadRef): string | null {
+  const atom = archivedSnapshotAtom(target.environmentId);
+  if (!appAtomRegistry.getNodes().has(atom)) return null;
+  const thread = readArchivedSnapshot(target.environmentId)?.threads.find(
+    (entry) => entry.id === target.threadId,
+  );
+  return thread?.archivedAt != null && thread.deletedAt === null ? thread.title : null;
+}
+
 export function readArchivedThreadShell(target: ScopedThreadRef): EnvironmentThreadShell | null {
   const snapshot = readArchivedSnapshot(target.environmentId);
   const thread = snapshot?.threads.find((entry) => entry.id === target.threadId);

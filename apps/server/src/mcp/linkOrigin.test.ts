@@ -440,6 +440,7 @@ it.layer(makeTestLayer())("work a link starts", (it) => {
       // Naming this environment's own id is still this environment's thread.
       for (const [name, args] of [
         ["t3_thread_send", { message: "From the laptop." }],
+        ["t3_thread_recover", { action: "retry", runId: "failed" }],
         ["t3_thread_interrupt", {}],
       ] as const) {
         const result = yield* call(laptop, name, {

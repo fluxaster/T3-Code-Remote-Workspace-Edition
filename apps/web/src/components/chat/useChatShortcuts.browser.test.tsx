@@ -389,6 +389,7 @@ function ChatWithSideChatPane(props: { ran: string[] }) {
       ctrlAlt("b", "rightPanel.toggle"),
       ctrlAlt("k", "rightPanel.close"),
       ctrlAlt("e", "rightPanel.toggleMaximized"),
+      ctrl(";", "chat.toggleSideChat"),
       ctrl("j", "terminal.toggle"),
       ctrl("x", "thread.stop", true),
     ],
@@ -409,6 +410,7 @@ function ChatWithSideChatPane(props: { ran: string[] }) {
       "rightPanel.toggle": () => void props.ran.push("toggle"),
       "rightPanel.close": () => void props.ran.push("close"),
       "rightPanel.toggleMaximized": () => void props.ran.push("maximize"),
+      "chat.toggleSideChat": () => void props.ran.push("side"),
       "terminal.toggle": () => void props.ran.push("terminal"),
       "thread.stop": () => void props.ran.push("stop"),
     },
@@ -435,7 +437,20 @@ it("runs right panel commands from inside a side chat pane, but not thread comma
   await userEvent.keyboard("{Control>}{Alt>}B{/Alt}{/Control}");
   await userEvent.keyboard("q");
 
-  expect(ran).toEqual(["toggle", "close", "toggle"]);
+  const target = screen.getByLabelText("Message Side chat").element();
+  for (const props of [{ isComposing: true }, { repeat: true }, {}]) {
+    target.dispatchEvent(
+      new KeyboardEvent("keydown", {
+        key: ";",
+        code: "Semicolon",
+        ctrlKey: true,
+        bubbles: true,
+        cancelable: true,
+        ...props,
+      }),
+    );
+  }
+  expect(ran).toEqual(["toggle", "close", "toggle", "side"]);
 });
 
 it("runs thread.copyReference for the side chat when focus is inside the side chat pane", async () => {

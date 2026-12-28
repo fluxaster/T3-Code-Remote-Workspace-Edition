@@ -1,6 +1,6 @@
 import { useAtomValue } from "@effect/atom-react";
 import { scopedThreadKey, scopeThreadRef } from "@t3tools/client-runtime/environment";
-import { sideThreadKindOf } from "@t3tools/client-runtime/side-thread";
+import { sideChatDisplayTitle, sideThreadKindOf } from "@t3tools/client-runtime/side-thread";
 import { formatSubagentDisplayTitle } from "@t3tools/client-runtime/state/subagent-display";
 import { selectLatestSubagentsByChildThread } from "@t3tools/client-runtime/state/thread-relationships";
 import {
@@ -192,8 +192,8 @@ export default function SideThreadPane(props: {
       ? scopeThreadRef(parentRef.environmentId, ownerParentId)
       : parentRef;
   const ownerParentProjection = useQuietThreadProjection(ownerParentRef)?.projection;
-  // A tab opens for side chats and subagents only, so an unloaded one is still one of them.
-  const kind = sideThreadKindOf(threadMeta) ?? "subagent";
+  const kind = sideThreadKindOf(threadMeta);
+  const isSubagent = kind === "subagent" || kind === "provider-subagent";
   const isSideChat = kind === "side-chat";
   const canOperate = useEnvironmentScope(parentRef.environmentId, AuthOrchestrationOperateScope);
   const canOperateWorkflow = useAtomValue(
@@ -226,7 +226,7 @@ export default function SideThreadPane(props: {
       const confirmed = await settlePromise(() =>
         api.dialogs.confirm(
           [
-            gt`Delete side chat "${{ title: shell.title }}"?`,
+            gt`Delete side chat "${{ title: sideChatDisplayTitle(shell.title, m) }}"?`,
             gt`This permanently clears its conversation history.`,
           ].join("\n"),
           { variant: "destructive" },
@@ -255,7 +255,7 @@ export default function SideThreadPane(props: {
     }
   };
 
-  const matchedSubagent = isSideChat
+  const matchedSubagent = !isSubagent
     ? undefined
     : selectLatestSubagentsByChildThread(ownerParentProjection?.subagents ?? []).get(threadId);
   const timingSource = shell?.source ?? projectionToTimingSource(projection);
@@ -263,7 +263,7 @@ export default function SideThreadPane(props: {
     matchedSubagent === undefined
       ? null
       : reconcileProjectedSubagentWithShell(matchedSubagent, timingSource);
-  const subagentStatus = isSideChat
+  const subagentStatus = !isSubagent
     ? null
     : reconciledSubagent !== null
       ? normalizeSubagentStatus(reconciledSubagent.status)
@@ -280,7 +280,7 @@ export default function SideThreadPane(props: {
     (entry) => entry.instanceId === subagentProviderInstanceId,
   );
   const subagentDriver = subagentProvider?.driver ?? matchedSubagent?.driver;
-  const stopTarget = isSideChat
+  const stopTarget = !isSubagent
     ? null
     : resolvePanelSubagentStopTarget({
         subagent: matchedSubagent,
@@ -333,12 +333,10 @@ export default function SideThreadPane(props: {
 
   const title =
     thread === null
-      ? isSideChat
-        ? gt`Side chat`
-        : gt`Subagent`
-      : isSideChat
-        ? thread.title
-        : formatSubagentDisplayTitle(thread.title);
+      ? gt`Session`
+      : isSubagent
+        ? formatSubagentDisplayTitle(thread.title)
+        : sideChatDisplayTitle(thread.title, m);
 
   return (
     <div
@@ -387,6 +385,12 @@ export default function SideThreadPane(props: {
             <XIcon />
           </Button>
         </div>
+      ) : !isSubagent ? (
+        <SubagentPaneHeader
+          title={title}
+          onClose={props.onClose}
+          onOpenInMainView={thread !== null ? props.onOpenInMainView : undefined}
+        />
       ) : (
         <SubagentPaneHeader
           title={title}

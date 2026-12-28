@@ -1,6 +1,13 @@
 import { EnvironmentId } from "@t3tools/contracts";
 import { afterEach, describe, expect, it, vi } from "vite-plus/test";
-import { deadlineStore, recordServerClock, secondTick, toServerClock } from "./clock.ts";
+import {
+  deadlineStore,
+  minuteTick,
+  recordServerClock,
+  secondTick,
+  toServerClock,
+  usageLimitsClock,
+} from "./clock.ts";
 
 describe("deadlineStore", () => {
   afterEach(() => {
@@ -27,6 +34,31 @@ describe("deadlineStore", () => {
     unsubscribeFirst();
     unsubscribeSecond();
   });
+});
+
+it("shares one timer and publishes the same intra-minute time to both usage views", () => {
+  vi.useFakeTimers({ now: 0 });
+  const details = vi.fn();
+  const overview = vi.fn();
+  const stopDetails = usageLimitsClock.subscribe(details);
+  const stopOverview = usageLimitsClock.subscribe(overview);
+  const stopMinute = minuteTick.subscribe(vi.fn());
+  try {
+    expect(vi.getTimerCount()).toBe(1);
+    vi.advanceTimersByTime(46_000);
+    usageLimitsClock.refresh();
+    expect(usageLimitsClock.getSnapshot()).toBe(46_000);
+    expect(details).toHaveBeenCalledOnce();
+    expect(overview).toHaveBeenCalledOnce();
+    vi.advanceTimersByTime(14_000);
+    expect(usageLimitsClock.getSnapshot()).toBe(60_000);
+    expect(minuteTick.getSnapshot()).toBe("1970-01-01T00:01");
+  } finally {
+    stopMinute();
+    stopDetails();
+    stopOverview();
+    vi.useRealTimers();
+  }
 });
 
 describe("secondTick", () => {

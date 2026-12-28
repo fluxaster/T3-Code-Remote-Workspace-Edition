@@ -24,6 +24,7 @@ export const MuseProviderCapabilities = {
   },
   threads: {
     canCreateEmptyThread: true,
+    confirmsConnectionOnResume: true,
     canReadThreadSnapshot: true,
     canRollbackThread: false,
     canForkThread: false,

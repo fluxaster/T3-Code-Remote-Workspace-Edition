@@ -281,6 +281,150 @@ it.effect("retries a partial project deletion without repeating child events or 
 );
 
 it.effect(
+  "promotes surviving attached children and cancels every kind of work before a project disappears",
+  () =>
+    Effect.gen(function* () {
+      const sql = yield* SqlClient.SqlClient;
+      const removed = ProjectId.make("project:removed");
+      const kept = ProjectId.make("project:kept");
+      yield* seedProject(removed);
+      yield* seedProject(kept);
+      const ancestor = nativeThreadCreated(kept, ThreadId.make("ancestor"));
+      const parent = nativeThreadCreated(removed, ThreadId.make("parent"));
+      const child = nativeThreadCreated(kept, ThreadId.make("child"));
+      const work = [
+        "provider-runtime.continue",
+        "thread-title.generate",
+        "provider-turn.start",
+        "provider-turn.restart",
+        "provider-thread.rollback",
+      ];
+      yield* Effect.gen(function* () {
+        const sink = yield* EventSink.EventSinkV2;
+        const projections = yield* ProjectionStore.ProjectionStoreV2;
+        const projects = yield* ProjectService.make;
+        yield* sink.write({
+          events: [
+            ancestor,
+            {
+              ...parent,
+              payload: { ...parent.payload, attachedParentThreadId: ancestor.threadId },
+            },
+            { ...child, payload: { ...child.payload, attachedParentThreadId: parent.threadId } },
+          ],
+        });
+        for (const type of work) {
+          yield* sql`INSERT INTO orchestration_v2_effect_outbox (
+          effect_id, command_id, thread_id, effect_type, payload_json, status,
+          available_at, created_at, updated_at
+        ) VALUES (${type}, 'work', ${parent.threadId}, ${type}, '{}', 'pending',
+          '2026-01-01', '2026-01-01', '2026-01-01')`;
+        }
+        yield* projects.delete({
+          commandId: CommandId.make("remove:parent"),
+          projectId: removed,
+          force: true,
+        });
+        const surviving = yield* projections.getThread(child.threadId);
+        assert.isNull(surviving.deletedAt);
+        assert.equal(surviving.attachedParentThreadId, ancestor.threadId);
+        const cancelled = yield* sql`SELECT 1 FROM orchestration_v2_effect_outbox
+        WHERE command_id = 'work' AND status = 'cancelled'`;
+        assert.lengthOf(cancelled, work.length);
+        const attempted = yield* sink
+          .write({
+            events: [nativeThreadCreated(removed, ThreadId.make("late"))],
+          })
+          .pipe(Effect.result);
+        assert.equal(attempted._tag, "Failure");
+      }).pipe(Effect.provide(layerServices));
+    }).pipe(Effect.provide(layerDatabase)),
+);
+
+it.effect("checks live membership in the project delete transaction", () =>
+  Effect.gen(function* () {
+    const projectId = ProjectId.make("project:late-membership");
+    yield* seedProject(projectId);
+    yield* Effect.gen(function* () {
+      const sink = yield* EventSink.EventSinkV2;
+      const service = yield* ProjectService.make.pipe(
+        Effect.provideService(EventSink.EventSinkV2, {
+          ...sink,
+          commitProjectCommand: (input) =>
+            sink
+              .write({
+                events: [nativeThreadCreated(projectId, ThreadId.make("late-import"))],
+              })
+              .pipe(Effect.andThen(sink.commitProjectCommand(input))),
+        }),
+      );
+      const attempt = yield* service
+        .delete({
+          commandId: CommandId.make("delete:late-membership"),
+          projectId,
+          force: true,
+        })
+        .pipe(Effect.result);
+      assert.equal(attempt._tag, "Failure");
+      assert.isTrue(Option.isSome(yield* service.getById(projectId)));
+    }).pipe(Effect.provide(layerServices));
+  }).pipe(Effect.provide(layerDatabase)),
+);
+
+it.effect.each(["thread.project.adopt-folder", "thread.workspace.move"] as const)(
+  "%s rolls back the thread, its receipt and its task together on a failed binding",
+  (commandType) =>
+    Effect.gen(function* () {
+      const from = ProjectId.make("project:scratch");
+      const to = ProjectId.make("project:destination");
+      const sql = yield* SqlClient.SqlClient;
+      yield* seedProject(from);
+      yield* seedProject(to);
+      const created = nativeThreadCreated(from, ThreadId.make("moving"));
+      const { threadId } = created;
+      yield* Effect.gen(function* () {
+        const sink = yield* EventSink.EventSinkV2;
+        const projections = yield* ProjectionStore.ProjectionStoreV2;
+        yield* sink.write({ events: [created] });
+        yield* sql`INSERT INTO scheduled_tasks (
+        task_id, title, prompt, enabled, schedule_json, project_id, thread_id, workspace_strategy_json,
+        model_selection_json, runtime_mode, interaction_mode, created_by, creation_source, created_at,
+        updated_at, last_run_status, run_count
+      ) VALUES ('bound', 'Bound', 'Check', 0, '{}', ${from}, ${threadId}, '{}', '{}',
+        'full-access', 'default', 'user', 'web', '2026-01-01', '2026-01-01', 'idle', 0)`;
+        yield* sql`CREATE TEMP TRIGGER refuse_binding BEFORE UPDATE OF project_id ON scheduled_tasks
+        BEGIN SELECT RAISE(ABORT, 'test failure'); END`;
+        const move = sink.commitCommand({
+          commandId: CommandId.make("adopt"),
+          commandType,
+          threadId,
+          effects: [],
+          acceptedAt: created.occurredAt,
+          events: [
+            {
+              ...created,
+              type: "thread.metadata-updated",
+              id: EventId.make("adopt"),
+              payload: { ...created.payload, projectId: to },
+            },
+          ],
+        });
+        const binding = sql<{
+          project_id: string;
+        }>`SELECT project_id FROM scheduled_tasks WHERE task_id = 'bound'`;
+        assert.equal((yield* move.pipe(Effect.result))._tag, "Failure");
+        assert.equal((yield* projections.getThread(threadId)).projectId, from);
+        assert.equal((yield* binding)[0]?.project_id, from);
+        yield* sql`DROP TRIGGER refuse_binding`;
+        assert.isTrue((yield* move).committed);
+        assert.equal((yield* projections.getThread(threadId)).projectId, to);
+        assert.equal((yield* binding)[0]?.project_id, to);
+        assert.isFalse((yield* move).committed);
+      }).pipe(Effect.provide(layerServices));
+    }).pipe(Effect.provide(layerDatabase)),
+);
+
+it.effect(
   "hydrates a migrated transcript before deleting its project and cleaning attachments",
   () =>
     Effect.gen(function* () {

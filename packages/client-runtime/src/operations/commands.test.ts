@@ -11,6 +11,7 @@ import {
   ProviderInstanceId,
   ProviderDriverKind,
   ProviderSessionId,
+  ProviderThreadId,
   RunId,
   ThreadId,
   TurnItemId,
@@ -43,7 +44,11 @@ import {
   type SupervisorConnectionState,
 } from "../connection/model.ts";
 import * as EnvironmentSupervisor from "../connection/supervisor.ts";
-import { isLostTransportCause } from "../rpc/client.ts";
+import {
+  EnvironmentRpcUnavailableError,
+  isLostTransportCause,
+  RpcPermissionGuard,
+} from "../rpc/client.ts";
 import * as RpcSession from "../rpc/session.ts";
 import type { WsRpcProtocolClient } from "../rpc/protocol.ts";
 import { v2Now, v2Projection, v2ThreadId } from "../state/orchestrationV2TestFixtures.ts";
@@ -53,6 +58,8 @@ import {
   forkSideChat,
   interruptThreadTurn,
   promoteQueuedRun,
+  reconnectThreadSession,
+  resendAfterSocketLoss,
   revertThreadCheckpoint,
   resumeThreadQueue,
   startThreadTurn,
@@ -87,8 +94,15 @@ const makeSupervisor = Effect.fn("TestEnvironmentCommands.makeSupervisor")(funct
   readonly projectionRequests?: ThreadId[];
   readonly projectionInputs?: OrchestrationV2GetThreadProjectionInput[];
   readonly advertiseThreadStop?: boolean;
+  readonly advertiseRecovery?: boolean;
+  readonly reconnects?: ThreadId[];
 }) {
   const client = {
+    [ORCHESTRATION_V2_WS_METHODS.reconnectThreadSession]: ({ threadId }: { threadId: ThreadId }) =>
+      Effect.sync(() => {
+        input.reconnects?.push(threadId);
+        return { status: "connected" };
+      }),
     [ORCHESTRATION_V2_WS_METHODS.dispatchCommand]: (command: OrchestrationV2Command) =>
       Effect.sync(() => {
         input.commands.push(command);
@@ -135,6 +149,7 @@ const makeSupervisor = Effect.fn("TestEnvironmentCommands.makeSupervisor")(funct
       environment: {
         capabilities: {
           repositoryIdentity: true,
+          ...(input.advertiseRecovery ? { threadRecovery: true, requireIdle: true } : {}),
           ...(input.advertiseThreadStop === true ? { threadStop: true } : {}),
         },
       },
@@ -158,6 +173,98 @@ const makeSupervisor = Effect.fn("TestEnvironmentCommands.makeSupervisor")(funct
 });
 
 describe("V2 environment commands", () => {
+  it.effect.each([false, true])(
+    "gates recovery and idle compaction on the sending session (%s)",
+    (supported) =>
+      Effect.gen(function* () {
+        const commands: OrchestrationV2Command[] = [];
+        const reconnects: ThreadId[] = [];
+        const supervisor = yield* makeSupervisor({
+          commands,
+          projects: [],
+          reconnects,
+          advertiseRecovery: supported,
+        });
+        const threadId = v2ThreadId;
+        const providerThreadId = ProviderThreadId.make("recover-target");
+        const input = {
+          threadId,
+          commandId: CommandId.make("recovery"),
+          manualContinuationOfRunId: RunId.make("failed"),
+          expectedProviderThreadId: providerThreadId,
+          message: {
+            messageId: MessageId.make("recovery"),
+            role: "user",
+            text: "",
+            attachments: [],
+          },
+          turnRecovery: {
+            action: "continue",
+            providerSessionId: null,
+            failureItemId: TurnItemId.make("failed"),
+          },
+          requireIdle: true,
+          dispatchMode: "start",
+          runtimeMode: "full-access",
+          interactionMode: "default",
+        } as const;
+        const result = yield* Effect.gen(function* () {
+          const turn = yield* Effect.result(startThreadTurn(input));
+          const compact = yield* Effect.result(
+            startThreadTurn({
+              threadId,
+              commandId: CommandId.make("compact"),
+              expectedProviderThreadId: providerThreadId,
+              message: { ...input.message, messageId: MessageId.make("compact"), text: "/compact" },
+              requireIdle: true,
+              dispatchMode: "start",
+              runtimeMode: "full-access",
+              interactionMode: "default",
+            }),
+          );
+          const reconnect = reconnectThreadSession({
+            threadId,
+            commandId: CommandId.make("reconnect"),
+            providerThreadId,
+            expectedProviderSessionId: null,
+            expectedRunId: input.manualContinuationOfRunId,
+          });
+          const denied = yield* Effect.result(reconnect);
+          const session = yield* Effect.result(
+            reconnect.pipe(
+              Effect.provideService(RpcPermissionGuard, { authorize: () => Effect.void }),
+            ),
+          );
+          return { turn, compact, session, denied };
+        }).pipe(Effect.provideService(EnvironmentSupervisor.EnvironmentSupervisor, supervisor));
+        expect(result.denied).toMatchObject({
+          _tag: "Failure",
+          failure: {
+            _tag: supported ? "EnvironmentAuthorizationError" : "EnvironmentRpcUnavailableError",
+          },
+        });
+        expect(reconnects).toEqual(supported ? [threadId] : []);
+        expect(result.session._tag).toBe(supported ? "Success" : "Failure");
+        expect(result.compact._tag).toBe(supported ? "Success" : "Failure");
+        expect(commands).toHaveLength(supported ? 2 : 0);
+        // A sequence number alone leaves a recovery send unanswered.
+        expect(result.turn).toMatchObject({
+          _tag: "Failure",
+          failure: {
+            _tag: "EnvironmentRpcUnavailableError",
+            ...(supported ? { outcomeUnknown: true } : {}),
+          },
+        });
+        if (supported)
+          expect(commands[0]).toMatchObject({
+            text: "",
+            attachments: [],
+            turnRecovery: input.turnRecovery,
+            requireIdle: true,
+          });
+      }).pipe(Effect.provide(layerTestRandom)),
+  );
+
   it.effect("distinguishes sending a selected queued message from resuming queue order", () =>
     Effect.gen(function* () {
       const commands: OrchestrationV2Command[] = [];
@@ -302,6 +409,132 @@ describe("V2 environment commands", () => {
         },
       });
     }).pipe(Effect.provide(layerTestRandom)),
+  );
+
+  it.effect(
+    "forwards attachedParentThreadId when launching a draft attached to a parent thread",
+    () =>
+      Effect.gen(function* () {
+        const launches: OrchestrationV2ThreadLaunchInput[] = [];
+        const supervisor = yield* makeSupervisor({ commands: [], projects: [], launches });
+        const parentThreadId = ThreadId.make("thread-parent-1");
+
+        yield* startThreadTurn({
+          commandId: CommandId.make("launch-attached-child"),
+          threadId: v2ThreadId,
+          message: {
+            messageId: MessageId.make("message-attached-child"),
+            role: "user",
+            text: "Follow up on child task",
+            attachments: [],
+          },
+          runtimeMode: "full-access",
+          interactionMode: "default",
+          titleSeed: "Follow up on child task",
+          bootstrap: {
+            createThread: {
+              projectId: ProjectId.make("project-1"),
+              title: "Child thread",
+              modelSelection: v2Projection.thread.modelSelection,
+              runtimeMode: "full-access",
+              interactionMode: "default",
+              branch: null,
+              worktreePath: null,
+              createdAt: "2026-06-20T00:00:00.000Z",
+              attachedParentThreadId: parentThreadId,
+            },
+          },
+        }).pipe(Effect.provideService(EnvironmentSupervisor.EnvironmentSupervisor, supervisor));
+
+        expect(launches).toHaveLength(1);
+        expect(launches[0]).toMatchObject({
+          threadId: v2ThreadId,
+          title: "Follow up on child task",
+          attachedParentThreadId: parentThreadId,
+        });
+      }).pipe(Effect.provide(layerTestRandom)),
+  );
+
+  it.effect(
+    "forwards senderThreadId across launchThread, start, and default message.dispatch",
+    () =>
+      Effect.gen(function* () {
+        const commands: OrchestrationV2Command[] = [];
+        const launches: OrchestrationV2ThreadLaunchInput[] = [];
+        const supervisor = yield* makeSupervisor({ commands, projects: [], launches });
+        const senderThreadId = ThreadId.make("thread-sender-1");
+
+        // 1. launchThread path (bootstrap.createThread)
+        yield* startThreadTurn({
+          commandId: CommandId.make("launch-with-sender"),
+          threadId: v2ThreadId,
+          senderThreadId,
+          message: {
+            messageId: MessageId.make("message-launch-sender"),
+            role: "user",
+            text: "Forward summary to child",
+            attachments: [],
+          },
+          runtimeMode: "full-access",
+          interactionMode: "default",
+          bootstrap: {
+            createThread: {
+              projectId: ProjectId.make("project-1"),
+              title: "Child thread",
+              modelSelection: v2Projection.thread.modelSelection,
+              runtimeMode: "full-access",
+              interactionMode: "default",
+              branch: null,
+              worktreePath: null,
+              createdAt: "2026-06-20T00:00:00.000Z",
+            },
+          },
+        }).pipe(Effect.provideService(EnvironmentSupervisor.EnvironmentSupervisor, supervisor));
+
+        expect(launches).toHaveLength(1);
+        expect(launches[0]?.initialMessage?.senderThreadId).toBe(senderThreadId);
+
+        // 2. dispatchMode: "start" path
+        yield* startThreadTurn({
+          commandId: CommandId.make("start-with-sender"),
+          threadId: v2ThreadId,
+          senderThreadId,
+          dispatchMode: "start",
+          message: {
+            messageId: MessageId.make("message-start-sender"),
+            role: "user",
+            text: "Direct start from sender",
+            attachments: [],
+          },
+          runtimeMode: "full-access",
+          interactionMode: "default",
+        }).pipe(Effect.provideService(EnvironmentSupervisor.EnvironmentSupervisor, supervisor));
+
+        // 3. default dispatchMode path ("auto")
+        yield* startThreadTurn({
+          commandId: CommandId.make("auto-with-sender"),
+          threadId: v2ThreadId,
+          senderThreadId,
+          message: {
+            messageId: MessageId.make("message-auto-sender"),
+            role: "user",
+            text: "Auto dispatch from sender",
+            attachments: [],
+          },
+          runtimeMode: "full-access",
+          interactionMode: "default",
+        }).pipe(Effect.provideService(EnvironmentSupervisor.EnvironmentSupervisor, supervisor));
+
+        expect(commands).toHaveLength(2);
+        expect(commands[0]).toMatchObject({
+          type: "message.dispatch",
+          senderThreadId,
+        });
+        expect(commands[1]).toMatchObject({
+          type: "message.dispatch",
+          senderThreadId,
+        });
+      }).pipe(Effect.provide(layerTestRandom)),
   );
 
   it.effect("sends title seed and delivery intent without fetching the full projection", () =>
@@ -482,6 +715,31 @@ describe("V2 environment commands", () => {
       ]);
       expect(Exit.isSuccess(exit)).toBe(true);
     }).pipe(Effect.provide(layerTestRandom)),
+  );
+
+  it.effect("preserves the first uncertain send when the replacement session goes offline", () =>
+    Effect.gen(function* () {
+      const supervisor = yield* makeSupervisor({ commands: [], projects: [] });
+      const session = Option.getOrThrow(yield* SubscriptionRef.get(supervisor.session));
+      let attempts = 0;
+      const send = Effect.gen(function* () {
+        attempts++;
+        if (attempts === 1) {
+          yield* SubscriptionRef.set(supervisor.session, Option.some({ ...session }));
+          return yield* Effect.failCause(Cause.interrupt());
+        }
+        return yield* new EnvironmentRpcUnavailableError({
+          environmentId: supervisor.target.environmentId,
+          message: "disconnected before retry",
+        });
+      });
+      const result = yield* resendAfterSocketLoss(send).pipe(
+        Effect.provideService(EnvironmentSupervisor.EnvironmentSupervisor, supervisor),
+        Effect.exit,
+      );
+      expect(attempts).toBe(2);
+      expect(Exit.isFailure(result) && isLostTransportCause(result.cause)).toBe(true);
+    }),
   );
 
   it.effect("stops resending a message whose dispatch keeps losing the socket", () =>

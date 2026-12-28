@@ -1,3 +1,6 @@
+// oxlint-disable-next-line t3code/no-em-dash-copy -- One glyph for an unknown measurement in numeric columns.
+export const MISSING_USAGE_VALUE = "—";
+
 const formats = new Map<string, Intl.NumberFormat>();
 
 function formatNumber(value: number, locale: string | undefined): string {

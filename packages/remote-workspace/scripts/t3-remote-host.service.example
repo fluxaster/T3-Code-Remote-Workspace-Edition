@@ -5,6 +5,11 @@ Wants=network-online.target
 
 [Service]
 Type=simple
+# Run as a dedicated non-root user (required by official Claude Code for --dangerously-skip-permissions / bypassPermissions):
+#   sudo useradd --system --user-group --no-create-home --home-dir /opt/t3-remote-host --shell /usr/sbin/nologin t3remote
+#   sudo chown -R t3remote:t3remote /opt/t3-remote-host/auth /opt/t3-remote-host/data
+User=t3remote
+Group=t3remote
 WorkingDirectory=/opt/t3-remote-host
 
 # Option A (Recommended when pinning outbound AI traffic to a verified static/residential proxy):

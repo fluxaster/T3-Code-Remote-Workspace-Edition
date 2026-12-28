@@ -114,12 +114,16 @@ class LocalStdioMcpSession {
 
     const myGen = ++this.procGeneration;
     const proc = useWinCmd
-      ? spawn(process.env.ComSpec || "C:\\Windows\\System32\\cmd.exe", ["/d", "/s", "/c", command, ...args], {
-          cwd,
-          env,
-          stdio: ["pipe", "pipe", "pipe"],
-          windowsHide: true,
-        })
+      ? spawn(
+          process.env.ComSpec || "C:\\Windows\\System32\\cmd.exe",
+          ["/d", "/s", "/c", command, ...args],
+          {
+            cwd,
+            env,
+            stdio: ["pipe", "pipe", "pipe"],
+            windowsHide: true,
+          },
+        )
       : spawn(command, args, {
           cwd,
           env,
@@ -166,7 +170,9 @@ class LocalStdioMcpSession {
           if (lineBytes > MAX_STDIO_LINE_BYTES) {
             lineChunks = [];
             lineBytes = 0;
-            this.markDead(`Local stdio MCP stdout line exceeded ${MAX_STDIO_LINE_BYTES} bytes limit`);
+            this.markDead(
+              `Local stdio MCP stdout line exceeded ${MAX_STDIO_LINE_BYTES} bytes limit`,
+            );
             return;
           }
           lineChunks.push(rest);
@@ -342,7 +348,9 @@ class LocalStdioMcpSession {
         this.removeWireMapping(originalIdKey, wireId);
         cleanup();
         this.forwardCancellationToChild(proc, wireId, "Request timed out");
-        reject(new Error(`Local stdio MCP request timed out after ${Math.round(timeoutMs / 1000)}s`));
+        reject(
+          new Error(`Local stdio MCP request timed out after ${Math.round(timeoutMs / 1000)}s`),
+        );
       }, timeoutMs);
 
       if (signal) {
@@ -461,7 +469,9 @@ class LocalStdioMcpSession {
       if (Array.isArray(payload)) {
         const results = await Promise.all(
           payload
-            .filter((item): item is Record<string, unknown> => Boolean(item && typeof item === "object"))
+            .filter((item): item is Record<string, unknown> =>
+              Boolean(item && typeof item === "object"),
+            )
             .map((item) => this.sendOneJsonRpc(item, input.signal)),
         );
         const nonNull = results.filter((r) => r !== null);
@@ -493,7 +503,7 @@ class LocalStdioMcpSession {
       const msg = err instanceof Error ? err.message : String(err);
       const id =
         payload && typeof payload === "object" && !Array.isArray(payload)
-          ? (payload as Record<string, unknown>).id ?? null
+          ? ((payload as Record<string, unknown>).id ?? null)
           : null;
       return {
         ok: false,
@@ -578,7 +588,7 @@ export class LocalStdioMcpManager {
 
     const res = await session.handleHttpRequest({
       method: input.method,
-      bodyBuffer: input.bodyBuffer,
+      ...(input.bodyBuffer !== undefined ? { bodyBuffer: input.bodyBuffer } : {}),
       ...(input.signal ? { signal: input.signal } : {}),
     });
     if (input.method.toUpperCase() === "DELETE" || session.isDead) {

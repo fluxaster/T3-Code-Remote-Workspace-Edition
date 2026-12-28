@@ -18,7 +18,7 @@ import {
   PullRequestMergeMethod,
   SidebarProjectGroupingMode,
 } from "@t3tools/contracts";
-import { ToolCallVisibility } from "@t3tools/contracts/settings";
+import { DEFAULT_CLIENT_SETTINGS, ToolCallVisibility } from "@t3tools/contracts/settings";
 import * as Option from "effect/Option";
 import * as Schema from "effect/Schema";
 import { MOBILE_THEME_IDS, type MobileThemeId } from "@t3tools/shared/mobileTheme";
@@ -316,7 +316,7 @@ export type Preferences = typeof Preferences.Type;
 
 /** The RN app's defaults, so both clients start out alike. */
 export const DEFAULT_PREFERENCES: Preferences = {
-  language: "en",
+  language: DEFAULT_CLIENT_SETTINGS.language,
   theme: "auto",
   lightThemeId: "t3-code",
   darkThemeId: "t3-code",

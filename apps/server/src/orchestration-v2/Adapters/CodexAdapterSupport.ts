@@ -1,6 +1,6 @@
 import {
   defaultInstanceIdForDriver,
-  ProviderDriverKind,
+  CODEX_DRIVER_KIND,
   type CodexSettings,
   type OrchestrationV2ProviderCapabilities,
   type OrchestrationV2ProviderSession,
@@ -26,7 +26,7 @@ import type * as ServerSettings from "../../serverSettings.ts";
 import type { ServerConfig } from "../../config.ts";
 import * as PortScanner from "../../preview/PortScanner.ts";
 
-export const CODEX_DRIVER_KIND = ProviderDriverKind.make("codex");
+export { CODEX_DRIVER_KIND };
 export const CODEX_DEFAULT_INSTANCE_ID = defaultInstanceIdForDriver(CODEX_DRIVER_KIND);
 
 export const codexViewedIdlePolicy = (invalidated: Effect.Effect<void> = Effect.never) => ({
@@ -44,6 +44,7 @@ export const CodexProviderCapabilities = {
   },
   threads: {
     canCreateEmptyThread: true,
+    confirmsConnectionOnResume: true,
     canReadThreadSnapshot: true,
     canRollbackThread: true,
     canForkThread: true,
@@ -147,6 +148,10 @@ export const RemoteCodexProviderCapabilities = {
 } satisfies OrchestrationV2ProviderCapabilities;
 
 export interface CodexAppServerClientOpenInput {
+  readonly remoteWorkspace?:
+    | import("../../remote/remoteWorkspaceRuntime.ts").RemoteWorkspaceRuntime
+    | undefined;
+  readonly attachmentsDir?: string;
   readonly instanceId: ProviderInstanceId;
   readonly threadId: ThreadId;
   readonly providerSessionId: OrchestrationV2ProviderSession["id"];

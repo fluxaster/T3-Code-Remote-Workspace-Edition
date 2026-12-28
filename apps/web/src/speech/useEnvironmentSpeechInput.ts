@@ -8,6 +8,7 @@ import {
   prewarmEnvironmentSpeech,
   selectEnvironmentSpeechModel,
   speechModelDownloadErrorDetail,
+  speechProviderLabel,
   VoiceTranscriptionError,
   voiceInputBlocksSubmission,
 } from "@t3tools/client-runtime/voice-input";
@@ -15,7 +16,7 @@ import type {
   EnvironmentPresentation as BaseEnvironmentPresentation,
   PreparedConnection,
 } from "@t3tools/client-runtime/connection";
-import { AuthOrchestrationOperateScope, CLOUD_SPEECH_LABELS } from "@t3tools/contracts";
+import { AuthOrchestrationOperateScope } from "@t3tools/contracts";
 import type {
   EnvironmentId,
   EnvironmentSpeechModel,
@@ -158,6 +159,7 @@ type HookInput = {
  */
 export function useVoiceTranscriptionDestination() {
   const gt = useGT();
+  const messages = useMessages();
   const hydrated = useClientSettingsHydrated();
   const choice = useAudioChoice();
   const grant = choice === "off" ? null : choice;
@@ -208,11 +210,12 @@ export function useVoiceTranscriptionDestination() {
     ...(device ? { device: true, onDevice: appleSpeechAvailable } : {}),
     ...(provider ? { cloudProvider: provider } : {}),
     ...(model ? { cloudModel: model } : {}),
+    ...(cloud?.provider === "doubao" ? { doubao: cloud } : {}),
     grantId: grant?.id ?? null,
     label: device
       ? APPLE_SPEECH_LABEL
       : provider && environmentLabel !== null
-        ? gt`${{ provider: CLOUD_SPEECH_LABELS[provider] }} via ${{ environment: environmentLabel }}`
+        ? gt`${{ provider: speechProviderLabel(provider, messages) }} via ${{ environment: environmentLabel }}`
         : environmentLabel,
     prepared: supported && canDictate ? connection : null,
   };
@@ -266,6 +269,7 @@ export function useEnvironmentSpeechInput(input: HookInput) {
     onDevice,
     cloudProvider,
     cloudModel,
+    doubao: destination.doubao,
   });
   const snapshot = useVoiceInputSessionSnapshot(session);
   const owns = snapshot.target?.ownerKey === input.ownerKey;

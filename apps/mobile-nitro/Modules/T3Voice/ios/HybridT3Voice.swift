@@ -5,6 +5,7 @@ internal import NitroModules
 internal import UIKit
 
 final class HybridT3Voice: HybridT3VoiceSpec {
+  private var pcmEngine: AVAudioEngine?
   private var recorder: AVAudioRecorder?
   private var sessionConfigured = false
 
@@ -84,6 +85,51 @@ final class HybridT3Voice: HybridT3VoiceSpec {
       self.recorder = recorder
       return url.path
     }
+  }
+
+  func startPcmCapture(
+    onBuffer: any Callback<(ArrayBuffer, Double), Void>,
+    onError: any Callback<(), Void>
+  ) throws -> any Promise<Void> {
+    guard self.pcmEngine == nil, self.recorder == nil else {
+      throw RuntimeError("The microphone is already in use")
+    }
+    let engine = AVAudioEngine()
+    let source = engine.inputNode
+    let format = source.outputFormat(forBus: 0)
+    guard format.sampleRate > 0, format.channelCount > 0, format.commonFormat == .pcmFormatFloat32 else {
+      throw RuntimeError("No usable microphone format")
+    }
+    source.installTap(onBus: 0, bufferSize: 1024, format: format) { buffer, _ in
+      guard let samples = buffer.floatChannelData?[0] else {
+        onError.callAndForget(())
+        return
+      }
+      do {
+        let bytes = Data(bytes: samples, count: Int(buffer.frameLength) * MemoryLayout<Float>.size)
+        onBuffer.callAndForget((try ArrayBuffer.copy(data: bytes), buffer.format.sampleRate))
+      } catch {
+        onError.callAndForget(())
+      }
+    }
+    do {
+      engine.prepare()
+      try engine.start()
+      self.pcmEngine = engine
+    } catch {
+      source.removeTap(onBus: 0)
+      engine.stop()
+      throw error
+    }
+    return .async {}
+  }
+
+  func stopPcmCapture() throws -> any Promise<Void> {
+    let engine = self.pcmEngine
+    self.pcmEngine = nil
+    engine?.inputNode.removeTap(onBus: 0)
+    engine?.stop()
+    return .async {}
   }
 
   func startRecording() throws {

@@ -338,7 +338,7 @@ export class VoiceInputSession {
 
   private sampleRecording(): void {
     if (this.controller.currentState.phase !== "recording") return;
-    const sample = this.dependencies.sampleRecording();
+    const sample = this.controller.sampleStreamingAudio() ?? this.dependencies.sampleRecording();
     if (!sample) return;
 
     const level = normalizeVoiceInputDecibels(sample.metering);

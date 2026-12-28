@@ -115,6 +115,7 @@ import { createDeferredStorage, createMemoryStorage } from "./lib/storage";
 import { getDefaultServerModel } from "./providerModels";
 import {
   replaceComposerContextReferences,
+  threadContextRecord,
   toComposerContextId,
   toKindScopedComposerContextId,
 } from "@t3tools/shared/composerContextReferences";
@@ -495,6 +496,8 @@ const PersistedDraftThreadState = Schema.Struct({
   ),
   worktreeRepositories: Schema.optionalKey(Schema.Array(Schema.String)),
   group: Schema.optionalKey(ThreadGroup),
+  attachedParentThreadId: Schema.optionalKey(Schema.NullOr(ThreadId)),
+  autoAttachedParentContextThreadId: Schema.optionalKey(Schema.NullOr(ThreadId)),
   promotedTo: Schema.optionalKey(
     Schema.NullOr(
       Schema.Struct({
@@ -614,6 +617,17 @@ export interface DraftSessionState {
    * own draft for the project: it is never the one an ordinary New thread opens.
    */
   group?: ThreadGroup;
+  /**
+   * The parent thread this draft attaches under as a nested child session (non-subagent).
+   * Passed to `createThread` when promoted.
+   */
+  attachedParentThreadId?: ThreadId | null;
+  /**
+   * Parent thread ID whose thread-context chip was auto-injected when opening this attached
+   * draft. Automatically stripped via `setThreadContexts` if the draft is unnested or moved to
+   * another project/environment, while preserving user text and manually added chips.
+   */
+  autoAttachedParentContextThreadId?: ThreadId | null;
   promotedTo?: ScopedThreadRef | null;
 }
 
@@ -662,10 +676,11 @@ interface ComposerDraftStoreState {
   >;
   stickyActiveProvider: ProviderInstanceId | null;
   getComposerDraft: (target: ComposerThreadTarget) => ComposerThreadDraftState | null;
-  /** The project's ordinary draft, or its draft for the group `groupId`. */
+  /** The project's ordinary draft, or its draft for the group `groupId` / attached parent. */
   getDraftSessionByLogicalProjectKey: (
     logicalProjectKey: string,
     groupId?: string,
+    attachedParentThreadId?: ThreadId | null,
   ) => ProjectDraftSession | null;
   getDraftThreadByProjectRef: (projectRef: ScopedProjectRef) => ProjectDraftSession | null;
   getDraftSessionByProjectRef: (projectRef: ScopedProjectRef) => ProjectDraftSession | null;
@@ -693,8 +708,14 @@ interface ComposerDraftStoreState {
       environmentSelection?: "auto" | "manual";
       loadBalancedEnvironmentId?: EnvironmentId | null;
       checkoutPullRequest?: DraftCheckoutPullRequest | null;
+      /** A recovered draft should not replace another checkout's active composer. */
+      preserveExistingMapping?: boolean;
       /** Omitted keeps the draft's group. */
       group?: ThreadGroup | null;
+      /** Omitted keeps the draft's attached parent; null clears it. */
+      attachedParentThreadId?: ThreadId | null;
+      /** Omitted keeps the auto-attached parent context marker unless detached/moved; null clears it. */
+      autoAttachedParentContextThreadId?: ThreadId | null;
     },
   ) => void;
   setProjectDraftThreadId: (
@@ -713,6 +734,8 @@ interface ComposerDraftStoreState {
       environmentSelection?: "auto" | "manual";
       loadBalancedEnvironmentId?: EnvironmentId | null;
       checkoutPullRequest?: DraftCheckoutPullRequest | null;
+      attachedParentThreadId?: ThreadId | null;
+      autoAttachedParentContextThreadId?: ThreadId | null;
     },
   ) => void;
   setDraftThreadContext: (
@@ -731,9 +754,10 @@ interface ComposerDraftStoreState {
       loadBalancedEnvironmentId?: EnvironmentId | null;
       checkoutPullRequest?: DraftCheckoutPullRequest | null;
       worktreeRepositories?: ReadonlyArray<string> | null;
+      attachedParentThreadId?: ThreadId | null;
+      autoAttachedParentContextThreadId?: ThreadId | null;
     },
   ) => void;
-  clearProjectDraftThreadId: (projectRef: ScopedProjectRef) => void;
   clearProjectDraftThreadById: (
     projectRef: ScopedProjectRef,
     threadRef: ComposerThreadTarget,
@@ -1648,15 +1672,25 @@ function logicalProjectDraftKey(logicalProjectKey: string): string {
 }
 
 const GROUP_DRAFT_KEY_SEPARATOR = "\ngroup:";
+const ATTACHED_PARENT_DRAFT_KEY_SEPARATOR = "\nattachedParent:";
 
 /**
- * The key a project's draft is mapped under. A group draft has its own key, so a logical project
- * keeps one ordinary draft and one draft for each group.
+ * The key a project's draft is mapped under. Group and attached-child drafts each have their own
+ * key, so a logical project keeps one ordinary draft plus independent drafts per group/parent.
  */
-function draftMappingKey(logicalProjectKey: string, groupId: string | undefined): string {
-  return groupId === undefined
-    ? logicalProjectKey
-    : `${logicalProjectKey}${GROUP_DRAFT_KEY_SEPARATOR}${groupId}`;
+function draftMappingKey(
+  logicalProjectKey: string,
+  groupId: string | undefined,
+  attachedParentThreadId?: ThreadId | null,
+): string {
+  let key =
+    groupId === undefined
+      ? logicalProjectKey
+      : `${logicalProjectKey}${GROUP_DRAFT_KEY_SEPARATOR}${groupId}`;
+  if (attachedParentThreadId) {
+    key = `${key}${ATTACHED_PARENT_DRAFT_KEY_SEPARATOR}${attachedParentThreadId}`;
+  }
+  return key;
 }
 
 export function composerTargetKey(target: ScopedThreadRef | DraftId): string {
@@ -1805,7 +1839,7 @@ export function readComposerDraftPrompt(target: ComposerThreadTarget): string | 
   return state.draftsByThreadKey[threadKey]?.prompt ?? "";
 }
 
-function draftThreadHasOpenPreview(draftThread: DraftThreadState | undefined): boolean {
+export function draftThreadHasOpenPreview(draftThread: DraftThreadState | undefined): boolean {
   if (draftThread === undefined) return false;
   const ref = scopeThreadRef(draftThread.environmentId, draftThread.threadId);
   return Object.keys(readThreadPreviewState(ref).sessions).length > 0;
@@ -1844,6 +1878,8 @@ function createDraftThreadState(
     loadBalancedEnvironmentId?: EnvironmentId | null;
     checkoutPullRequest?: DraftCheckoutPullRequest | null;
     group?: ThreadGroup | null;
+    attachedParentThreadId?: ThreadId | null;
+    autoAttachedParentContextThreadId?: ThreadId | null;
   },
 ): DraftThreadState {
   const projectChanged =
@@ -1874,6 +1910,23 @@ function createDraftThreadState(
     projectChanged,
   );
   const group = options?.group === undefined ? existingThread?.group : options.group;
+  const attachedParentThreadId =
+    options?.attachedParentThreadId === undefined
+      ? projectChanged
+        ? null
+        : (existingThread?.attachedParentThreadId ?? null)
+      : (options.attachedParentThreadId ?? null);
+  const existingAutoAttachedParentContextThreadId =
+    existingThread?.autoAttachedParentContextThreadId ?? null;
+  const autoAttachedParentContextThreadId =
+    options?.autoAttachedParentContextThreadId !== undefined
+      ? (options.autoAttachedParentContextThreadId ?? null)
+      : projectChanged ||
+          attachedParentThreadId === null ||
+          (existingAutoAttachedParentContextThreadId !== null &&
+            attachedParentThreadId !== existingAutoAttachedParentContextThreadId)
+        ? null
+        : existingAutoAttachedParentContextThreadId;
   return {
     threadId,
     environmentId: projectRef.environmentId,
@@ -1906,6 +1959,8 @@ function createDraftThreadState(
       ? { worktreeRepositories: existingThread.worktreeRepositories }
       : {}),
     ...(group ? { group } : {}),
+    ...(attachedParentThreadId !== null ? { attachedParentThreadId } : {}),
+    ...(autoAttachedParentContextThreadId !== null ? { autoAttachedParentContextThreadId } : {}),
     promotedTo: null,
   };
 }
@@ -1970,6 +2025,9 @@ function draftThreadsEqual(left: DraftThreadState | undefined, right: DraftThrea
     checkoutPullRequestsEqual(left.checkoutPullRequest, right.checkoutPullRequest) &&
     worktreeRepositoriesEqual(left.worktreeRepositories, right.worktreeRepositories) &&
     sameThreadGroup(left.group, right.group) &&
+    (left.attachedParentThreadId ?? null) === (right.attachedParentThreadId ?? null) &&
+    (left.autoAttachedParentContextThreadId ?? null) ===
+      (right.autoAttachedParentContextThreadId ?? null) &&
     scopedThreadRefsEqual(left.promotedTo, right.promotedTo)
   );
 }
@@ -2165,6 +2223,18 @@ function normalizePersistedDraftThreads(
             }
           : {}),
         ...(isThreadGroup(candidateDraftThread.group) ? { group: candidateDraftThread.group } : {}),
+        ...(typeof candidateDraftThread.attachedParentThreadId === "string" &&
+        candidateDraftThread.attachedParentThreadId.length > 0
+          ? { attachedParentThreadId: ThreadId.make(candidateDraftThread.attachedParentThreadId) }
+          : {}),
+        ...(typeof candidateDraftThread.autoAttachedParentContextThreadId === "string" &&
+        candidateDraftThread.autoAttachedParentContextThreadId.length > 0
+          ? {
+              autoAttachedParentContextThreadId: ThreadId.make(
+                candidateDraftThread.autoAttachedParentContextThreadId,
+              ),
+            }
+          : {}),
         promotedTo,
       };
     }
@@ -2185,8 +2255,12 @@ function normalizePersistedDraftThreads(
       const parsedThreadRef = parseScopedThreadKey(threadKeyOrId);
       const threadKey = normalizeLegacyComposerStorageKey(threadKeyOrId);
       logicalProjectDraftThreadKeyByLogicalProjectKey[logicalProjectKey] = threadKey;
-      // A group draft's key is not its logical project key, so it repairs no draft.
-      if (logicalProjectKey.includes(GROUP_DRAFT_KEY_SEPARATOR)) continue;
+      // A group or attached-child draft's key is not its logical project key, so it repairs no draft.
+      if (
+        logicalProjectKey.includes(GROUP_DRAFT_KEY_SEPARATOR) ||
+        logicalProjectKey.includes(ATTACHED_PARENT_DRAFT_KEY_SEPARATOR)
+      )
+        continue;
       const existingDraftThread = draftThreadsByThreadKey[threadKey];
       if (parsedThreadRef) {
         environmentIdByThreadId.set(parsedThreadRef.threadId, parsedThreadRef.environmentId);
@@ -3023,6 +3097,14 @@ function toHydratedDraftThreadState(
       ? { worktreeRepositories: persistedDraftThread.worktreeRepositories }
       : {}),
     ...(persistedDraftThread.group ? { group: persistedDraftThread.group } : {}),
+    ...(persistedDraftThread.attachedParentThreadId
+      ? { attachedParentThreadId: persistedDraftThread.attachedParentThreadId }
+      : {}),
+    ...(persistedDraftThread.autoAttachedParentContextThreadId
+      ? {
+          autoAttachedParentContextThreadId: persistedDraftThread.autoAttachedParentContextThreadId,
+        }
+      : {}),
     promotedTo: persistedDraftThread.promotedTo
       ? scopeThreadRef(
           persistedDraftThread.promotedTo.environmentId as EnvironmentId,
@@ -3049,14 +3131,18 @@ const composerDraftStore = create<ComposerDraftStoreState>()(
         stickyOptionsByModelByProvider: {},
         stickyActiveProvider: null,
         getComposerDraft: (target) => getComposerDraftState(get(), target),
-        getDraftSessionByLogicalProjectKey: (logicalProjectKey, groupId) => {
+        getDraftSessionByLogicalProjectKey: (
+          logicalProjectKey,
+          groupId,
+          attachedParentThreadId,
+        ) => {
           const normalizedLogicalProjectKey = logicalProjectDraftKey(logicalProjectKey);
           if (normalizedLogicalProjectKey.length === 0) {
             return null;
           }
           const draftId =
             get().logicalProjectDraftThreadKeyByLogicalProjectKey[
-              draftMappingKey(normalizedLogicalProjectKey, groupId)
+              draftMappingKey(normalizedLogicalProjectKey, groupId, attachedParentThreadId)
             ];
           if (!draftId) {
             return null;
@@ -3141,6 +3227,10 @@ const composerDraftStore = create<ComposerDraftStoreState>()(
           if (normalizedLogicalProjectKey.length === 0 || draftId.length === 0) {
             return;
           }
+          let autoParentContextToRemove: {
+            readonly environmentId: EnvironmentId;
+            readonly threadId: ThreadId;
+          } | null = null;
           set((state) => {
             const existingThread = state.draftThreadsByThreadKey[draftId];
             const nextDraftThread = createDraftThreadState(
@@ -3150,9 +3240,22 @@ const composerDraftStore = create<ComposerDraftStoreState>()(
               existingThread,
               options,
             );
+            const previousAutoParentId = existingThread?.autoAttachedParentContextThreadId ?? null;
+            const nextAutoParentId = nextDraftThread.autoAttachedParentContextThreadId ?? null;
+            if (
+              existingThread &&
+              previousAutoParentId !== null &&
+              nextAutoParentId !== previousAutoParentId
+            ) {
+              autoParentContextToRemove = {
+                environmentId: existingThread.environmentId,
+                threadId: previousAutoParentId,
+              };
+            }
             const mappingKey = draftMappingKey(
               normalizedLogicalProjectKey,
               nextDraftThread.group?.id,
+              nextDraftThread.attachedParentThreadId,
             );
             const previousThreadKeyForLogicalProject =
               state.logicalProjectDraftThreadKeyByLogicalProjectKey[mappingKey];
@@ -3177,7 +3280,9 @@ const composerDraftStore = create<ComposerDraftStoreState>()(
                     mappedDraftId !== draftId || logicalKey === mappingKey,
                 ),
               );
-            nextLogicalProjectDraftThreadKeyByLogicalProjectKey[mappingKey] = draftId;
+            if (!options?.preserveExistingMapping || !previousThreadKeyForLogicalProject) {
+              nextLogicalProjectDraftThreadKeyByLogicalProjectKey[mappingKey] = draftId;
+            }
             const nextDraftThreadsByThreadKey: Record<string, DraftThreadState> = {
               ...state.draftThreadsByThreadKey,
               [draftId]: nextDraftThread,
@@ -3232,6 +3337,30 @@ const composerDraftStore = create<ComposerDraftStoreState>()(
                 nextLogicalProjectDraftThreadKeyByLogicalProjectKey,
             };
           });
+          if (autoParentContextToRemove !== null) {
+            const removedParent = autoParentContextToRemove as {
+              readonly environmentId: EnvironmentId;
+              readonly threadId: ThreadId;
+            };
+            const currentDraft = get().getComposerDraft(draftId);
+            if (currentDraft) {
+              const targetContextId = threadContextRecord(
+                scopeThreadRef(removedParent.environmentId, removedParent.threadId),
+                "",
+              ).contextId;
+              const filtered = currentDraft.threadContexts.filter(
+                (record) =>
+                  record.contextId !== targetContextId &&
+                  !(
+                    record.environmentId === removedParent.environmentId &&
+                    record.threadId === removedParent.threadId
+                  ),
+              );
+              if (filtered.length !== currentDraft.threadContexts.length) {
+                get().setThreadContexts(draftId, filtered);
+              }
+            }
+          }
         },
         setProjectDraftThreadId: (projectRef, draftId, options) => {
           get().setLogicalProjectDraftThreadId(
@@ -3246,6 +3375,10 @@ const composerDraftStore = create<ComposerDraftStoreState>()(
           if (threadKey.length === 0) {
             return;
           }
+          let autoParentContextToRemove: {
+            readonly environmentId: EnvironmentId;
+            readonly threadId: ThreadId;
+          } | null = null;
           set((state) => {
             const existing = state.draftThreadsByThreadKey[threadKey];
             if (!existing) {
@@ -3296,6 +3429,23 @@ const composerDraftStore = create<ComposerDraftStoreState>()(
                   ? undefined
                   : existing.worktreeRepositories
                 : (options.worktreeRepositories ?? undefined);
+            const attachedParentThreadId =
+              options.attachedParentThreadId === undefined
+                ? projectChanged
+                  ? null
+                  : (existing.attachedParentThreadId ?? null)
+                : (options.attachedParentThreadId ?? null);
+            const existingAutoAttachedParentContextThreadId =
+              existing.autoAttachedParentContextThreadId ?? null;
+            const autoAttachedParentContextThreadId =
+              options.autoAttachedParentContextThreadId !== undefined
+                ? (options.autoAttachedParentContextThreadId ?? null)
+                : projectChanged ||
+                    attachedParentThreadId === null ||
+                    (existingAutoAttachedParentContextThreadId !== null &&
+                      attachedParentThreadId !== existingAutoAttachedParentContextThreadId)
+                  ? null
+                  : existingAutoAttachedParentContextThreadId;
             const nextDraftThread: DraftThreadState = {
               threadId: existing.threadId,
               environmentId: nextProjectRef.environmentId,
@@ -3325,6 +3475,10 @@ const composerDraftStore = create<ComposerDraftStoreState>()(
               ...(checkoutPullRequest ? { checkoutPullRequest } : {}),
               ...(worktreeRepositories ? { worktreeRepositories } : {}),
               ...(existing.group ? { group: existing.group } : {}),
+              ...(attachedParentThreadId !== null ? { attachedParentThreadId } : {}),
+              ...(autoAttachedParentContextThreadId !== null
+                ? { autoAttachedParentContextThreadId }
+                : {}),
               promotedTo: existing.promotedTo ?? null,
             };
             const isUnchanged =
@@ -3349,20 +3503,64 @@ const composerDraftStore = create<ComposerDraftStoreState>()(
                 nextDraftThread.worktreeRepositories,
                 existing.worktreeRepositories,
               ) &&
+              (nextDraftThread.attachedParentThreadId ?? null) ===
+                (existing.attachedParentThreadId ?? null) &&
+              (nextDraftThread.autoAttachedParentContextThreadId ?? null) ===
+                (existing.autoAttachedParentContextThreadId ?? null) &&
               scopedThreadRefsEqual(nextDraftThread.promotedTo, existing.promotedTo);
             if (isUnchanged) {
               return state;
+            }
+            if (
+              existingAutoAttachedParentContextThreadId !== null &&
+              autoAttachedParentContextThreadId !== existingAutoAttachedParentContextThreadId
+            ) {
+              autoParentContextToRemove = {
+                environmentId: existing.environmentId,
+                threadId: existingAutoAttachedParentContextThreadId,
+              };
             }
             const existingDraft = state.draftsByThreadKey[threadKey];
             const nextDraft =
               existing.environmentId !== nextProjectRef.environmentId && existingDraft !== undefined
                 ? clearStaleFileUploadMetadata(existingDraft, nextProjectRef.environmentId)
                 : undefined;
+            const attachedParentChanged =
+              (nextDraftThread.attachedParentThreadId ?? null) !==
+              (existing.attachedParentThreadId ?? null);
+            let nextLogicalMappings: Record<string, string> | undefined;
+            if (attachedParentChanged) {
+              const prevMappingKey = draftMappingKey(
+                existing.logicalProjectKey,
+                existing.group?.id,
+                existing.attachedParentThreadId,
+              );
+              if (
+                state.logicalProjectDraftThreadKeyByLogicalProjectKey[prevMappingKey] === threadKey
+              ) {
+                nextLogicalMappings = { ...state.logicalProjectDraftThreadKeyByLogicalProjectKey };
+                delete nextLogicalMappings[prevMappingKey];
+                const nextMappingKey = draftMappingKey(
+                  nextDraftThread.logicalProjectKey,
+                  nextDraftThread.group?.id,
+                  nextDraftThread.attachedParentThreadId,
+                );
+                if (
+                  nextDraftThread.attachedParentThreadId ||
+                  nextLogicalMappings[nextMappingKey] === undefined
+                ) {
+                  nextLogicalMappings[nextMappingKey] = threadKey;
+                }
+              }
+            }
             return {
               draftThreadsByThreadKey: {
                 ...state.draftThreadsByThreadKey,
                 [threadKey]: nextDraftThread,
               },
+              ...(nextLogicalMappings !== undefined
+                ? { logicalProjectDraftThreadKeyByLogicalProjectKey: nextLogicalMappings }
+                : {}),
               ...(nextDraft !== undefined && nextDraft !== existingDraft
                 ? {
                     draftsByThreadKey: {
@@ -3373,31 +3571,30 @@ const composerDraftStore = create<ComposerDraftStoreState>()(
                 : {}),
             };
           });
-        },
-        clearProjectDraftThreadId: (projectRef) => {
-          set((state) => {
-            const matchingThreadKeys = Object.entries(state.draftThreadsByThreadKey)
-              .filter(
-                ([, draftThread]) =>
-                  draftThread.projectId === projectRef.projectId &&
-                  draftThread.environmentId === projectRef.environmentId,
-              )
-              .map(([threadKey]) => threadKey);
-            if (matchingThreadKeys.length === 0) {
-              return state;
-            }
-            clearPendingKeysWhere((draft) => matchingThreadKeys.includes(draft));
-            let nextState = {
-              draftsByThreadKey: state.draftsByThreadKey,
-              draftThreadsByThreadKey: state.draftThreadsByThreadKey,
-              logicalProjectDraftThreadKeyByLogicalProjectKey:
-                state.logicalProjectDraftThreadKeyByLogicalProjectKey,
+          if (autoParentContextToRemove !== null) {
+            const removedParent = autoParentContextToRemove as {
+              readonly environmentId: EnvironmentId;
+              readonly threadId: ThreadId;
             };
-            for (const threadKey of matchingThreadKeys) {
-              nextState = removeDraftThreadReferences(nextState, threadKey);
+            const currentDraft = get().getComposerDraft(threadRef);
+            if (currentDraft) {
+              const targetContextId = threadContextRecord(
+                scopeThreadRef(removedParent.environmentId, removedParent.threadId),
+                "",
+              ).contextId;
+              const filtered = currentDraft.threadContexts.filter(
+                (record) =>
+                  record.contextId !== targetContextId &&
+                  !(
+                    record.environmentId === removedParent.environmentId &&
+                    record.threadId === removedParent.threadId
+                  ),
+              );
+              if (filtered.length !== currentDraft.threadContexts.length) {
+                get().setThreadContexts(threadRef, filtered);
+              }
             }
-            return nextState;
-          });
+          }
         },
         clearProjectDraftThreadById: (projectRef, threadRef) => {
           const threadKey = resolveComposerDraftKey(get(), threadRef) ?? "";
@@ -4611,6 +4808,32 @@ const composerDraftStore = create<ComposerDraftStoreState>()(
             const nextDraftsByThreadKey = { ...state.draftsByThreadKey };
             if (shouldRemoveDraft(nextDraft)) delete nextDraftsByThreadKey[threadKey];
             else nextDraftsByThreadKey[threadKey] = nextDraft;
+            // P2-R3-02: Once the user removes the auto-injected parent reference chip, drop its
+            // provenance marker so manually re-adding that same parent later is treated as user
+            // content and never stripped on unnest or project switch.
+            const draftThread = state.draftThreadsByThreadKey[threadKey];
+            const autoParentId = draftThread?.autoAttachedParentContextThreadId ?? null;
+            const autoParentStillPresent =
+              draftThread !== undefined &&
+              autoParentId !== null &&
+              threadContexts.some(
+                (record) =>
+                  record.environmentId === draftThread.environmentId &&
+                  record.threadId === autoParentId,
+              );
+            if (draftThread && autoParentId !== null && !autoParentStillPresent) {
+              const {
+                autoAttachedParentContextThreadId: _cleared,
+                ...nextDraftThreadWithoutAutoParent
+              } = draftThread;
+              return {
+                draftsByThreadKey: nextDraftsByThreadKey,
+                draftThreadsByThreadKey: {
+                  ...state.draftThreadsByThreadKey,
+                  [threadKey]: nextDraftThreadWithoutAutoParent,
+                },
+              };
+            }
             return { draftsByThreadKey: nextDraftsByThreadKey };
           });
         },

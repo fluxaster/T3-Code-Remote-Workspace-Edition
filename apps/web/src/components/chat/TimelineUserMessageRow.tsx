@@ -20,7 +20,11 @@ import {
   splitUserMessageFileQuotes,
 } from "@t3tools/client-runtime/user-message";
 import { Link } from "@tanstack/react-router";
-import { useQuietThreadShellSelector } from "../../state/entities";
+import { useQuietThreadShell, useQuietThreadShellSelector } from "../../state/entities";
+import {
+  classifyCrossThreadSender,
+  type CrossThreadSenderRelation,
+} from "~/lib/crossThreadCommunication";
 import { useEnvironmentLabel, useEnvironmentMachine } from "../../state/environments";
 import { EnvironmentMachineIcon } from "../EnvironmentMachineIcon";
 import { useEnvironmentQuery } from "../../state/query";
@@ -48,6 +52,7 @@ import {
   type LucideIcon,
   MessagesSquareIcon,
   MonitorUpIcon,
+  PanelRightIcon,
   Redo2Icon,
   PencilIcon,
   LinkIcon,
@@ -165,8 +170,9 @@ function LoneMessageImage({
 // A scroller's own border-radius does not clip its classic scrollbar; an ancestor's clip does.
 const FOLDED_BODY_CLIP_CLASS_NAME = "overflow-hidden rounded-b-2xl";
 
-const selectShellTitle = (shell: { readonly title: string } | null) =>
-  shell === null ? null : shell.title.trim();
+const selectShellAttachedParentId = (
+  shell: { readonly attachedParentThreadId?: ThreadId | null } | null,
+) => shell?.attachedParentThreadId ?? null;
 
 const BUBBLE_CHIP_CLASS_NAME =
   "[&_[data-slot=context-chip]]:[--context-chip-message-ink:var(--context-chip-message)]";
@@ -587,37 +593,43 @@ export function FoldedMessageHeader(props: {
   summary: string;
   expanded: boolean;
   onToggle: () => void;
+  trailingActions?: ReactNode;
 }) {
   const Icon = props.icon;
   return (
-    <button
-      type="button"
-      aria-expanded={props.expanded}
-      data-scroll-anchor-ignore
-      onClick={props.onToggle}
-      className="flex w-full min-w-0 items-center gap-1.5 rounded-2xl px-3 py-2 text-left text-sm focus-visible:outline-2 focus-visible:outline-ring"
-    >
-      <Icon className="size-4 shrink-0 stroke-2 text-muted-foreground" />
-      <span
-        className={cn(
-          "shrink-0 text-muted-foreground",
-          props.fitLabel !== true && "max-w-1/2 truncate",
-        )}
-        dir={props.fitLabel === true ? undefined : textDirection(props.label)}
+    <div className="flex w-full min-w-0 items-center">
+      <button
+        type="button"
+        aria-expanded={props.expanded}
+        data-scroll-anchor-ignore
+        onClick={props.onToggle}
+        className="flex min-w-0 flex-1 items-center gap-1.5 rounded-2xl px-3 py-2 text-left text-sm focus-visible:outline-2 focus-visible:outline-ring"
       >
-        {props.label}
-      </span>
-      {/* Mentioned macOS paths can be NFD; compose them like the chips in the body. */}
-      <span className="min-w-0 flex-1 truncate" dir={textDirection(props.summary)}>
-        {props.summary.normalize("NFC")}
-      </span>
-      <ChevronDownIcon
-        className={cn(
-          "size-3.5 shrink-0 text-muted-foreground transition-transform",
-          props.expanded && "rotate-180",
-        )}
-      />
-    </button>
+        <Icon className="size-4 shrink-0 stroke-2 text-muted-foreground" />
+        <span
+          className={cn(
+            "shrink-0 text-muted-foreground",
+            props.fitLabel !== true && "max-w-1/2 truncate",
+          )}
+          dir={props.fitLabel === true ? undefined : textDirection(props.label)}
+        >
+          {props.label}
+        </span>
+        {/* Mentioned macOS paths can be NFD; compose them like the chips in the body. */}
+        <span className="min-w-0 flex-1 truncate" dir={textDirection(props.summary)}>
+          {props.summary.normalize("NFC")}
+        </span>
+        <ChevronDownIcon
+          className={cn(
+            "size-3.5 shrink-0 text-muted-foreground transition-transform",
+            props.expanded && "rotate-180",
+          )}
+        />
+      </button>
+      {props.trailingActions ? (
+        <div className="flex shrink-0 items-center gap-0.5 pe-2">{props.trailingActions}</div>
+      ) : null}
+    </div>
   );
 }
 
@@ -691,8 +703,13 @@ function UserTimelineRow({
   const folded = userMessage.attribution === "agent";
   const [expanded, setExpanded] = useState(false);
   const revealFoldRef = findRevealRef(() => setExpanded(true));
-  const senderShellTitle = useQuietThreadShellSelector(folded ? senderRef : null, selectShellTitle);
-  const senderTitle = senderShellTitle || row.message.linkedSender?.title.trim();
+  // Resolve sender metadata for BOTH agent-folded and human-initiated cross-thread messages.
+  const senderShell = useQuietThreadShell(senderRef);
+  const currentAttachedParentThreadId = useQuietThreadShellSelector(
+    ctx.threadRef,
+    selectShellAttachedParentId,
+  );
+  const senderTitle = senderShell?.title.trim() || row.message.linkedSender?.title.trim() || "";
   const senderLabel =
     senderTitle || gt({ context: "sender of a message from another agent" })`Agent`;
   // Only an environment this client is connected to can open the sender's thread there.
@@ -700,6 +717,33 @@ function UserTimelineRow({
   const hasLinkedSenderEnvironment = useEnvironmentLabel(linkedSenderEnvironmentId) !== null;
   const canOpenSender =
     senderRef !== null && (linkedSenderEnvironmentId === null || hasLinkedSenderEnvironment);
+  const canSplitSender =
+    canOpenSender &&
+    senderRef !== null &&
+    senderRef.environmentId === ctx.activeThreadEnvironmentId;
+  const senderRelation: CrossThreadSenderRelation | null = classifyCrossThreadSender({
+    currentThreadId: ctx.threadRef?.threadId ?? null,
+    currentAttachedParentThreadId,
+    senderThreadId: senderRef?.threadId ?? null,
+    senderAttachedParentThreadId: senderShell?.attachedParentThreadId ?? null,
+    isLinkedEnvironment:
+      linkedSenderEnvironmentId !== null &&
+      linkedSenderEnvironmentId !== ctx.activeThreadEnvironmentId,
+  });
+  const relationPrefix =
+    senderRelation === "parent"
+      ? gt`↳ From parent session`
+      : senderRelation === "child"
+        ? gt`↗ From nested session`
+        : senderRelation === "peer"
+          ? gt`⇄ From session`
+          : null;
+  const foldedSenderHeaderLabel =
+    relationPrefix !== null
+      ? senderTitle
+        ? `${relationPrefix} · ${senderTitle}`
+        : relationPrefix
+      : senderLabel;
   const resolvedContext = resolveUserMessageContext({ ...row.message, text: userMessage.text });
   const body = splitUserMessageFileQuotes(resolvedContext.text, resolvedContext.records);
   const annotationImages = new Map(
@@ -1149,6 +1193,53 @@ function UserTimelineRow({
           <T>Sent by T3 Code</T>
         </p>
       ) : null}
+      {!folded && senderRef !== null && relationPrefix !== null ? (
+        <div
+          data-cross-thread-source={senderRelation ?? undefined}
+          className="me-1 flex max-w-[80%] items-center justify-end gap-1 text-2xs leading-tight text-muted-foreground/80"
+        >
+          <span className="shrink-0">{relationPrefix}</span>
+          {senderTitle ? (
+            <>
+              <span aria-hidden="true" className="shrink-0">
+                ·
+              </span>
+              {canOpenSender ? (
+                <button
+                  type="button"
+                  data-cross-thread-source-open=""
+                  onClick={() => ctx.onOpenThread(senderRef.threadId, senderRef.environmentId)}
+                  className="min-w-0 truncate font-medium text-foreground/75 transition-colors hover:text-foreground hover:underline underline-offset-2 focus-visible:outline-hidden focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring rounded-xs cursor-pointer"
+                >
+                  <bdi dir={textDirection(senderTitle)}>{senderTitle}</bdi>
+                </button>
+              ) : (
+                <bdi className="min-w-0 truncate" dir={textDirection(senderTitle)}>
+                  {senderTitle}
+                </bdi>
+              )}
+            </>
+          ) : null}
+          {canSplitSender ? (
+            <SharedTooltipTrigger
+              render={
+                <button
+                  type="button"
+                  data-cross-thread-source-split=""
+                  aria-label={gt`Open source session in split view`}
+                  onClick={() =>
+                    ctx.onOpenThread(senderRef.threadId, senderRef.environmentId, "panel")
+                  }
+                  className="inline-flex size-4 shrink-0 cursor-pointer items-center justify-center rounded-xs text-muted-foreground/75 transition-colors hover:bg-accent hover:text-foreground focus-visible:outline-hidden focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring"
+                />
+              }
+              label={gt`Open source session in split view`}
+            >
+              <PanelRightIcon aria-hidden="true" className="size-3" />
+            </SharedTooltipTrigger>
+          ) : null}
+        </div>
+      ) : null}
       {/* The row's heading already names the guest for screen readers. */}
       {userMessage.guestName !== undefined ? (
         <div aria-hidden>
@@ -1210,11 +1301,51 @@ function UserTimelineRow({
         {folded ? (
           <FoldedMessageHeader
             icon={MessagesSquareIcon}
-            label={senderLabel}
-            fitLabel={!senderTitle}
+            label={foldedSenderHeaderLabel}
+            fitLabel={!senderTitle && relationPrefix === null}
             summary={foldSummary}
             expanded={expanded}
             onToggle={() => setExpanded((value) => !value)}
+            trailingActions={
+              canOpenSender && senderRef ? (
+                <>
+                  <SharedTooltipTrigger
+                    render={
+                      <button
+                        type="button"
+                        data-folded-sender-open=""
+                        aria-label={gt`Open source session`}
+                        onClick={() =>
+                          ctx.onOpenThread(senderRef.threadId, senderRef.environmentId)
+                        }
+                        className="inline-flex size-6 cursor-pointer items-center justify-center rounded-md text-muted-foreground transition-colors hover:bg-background/70 hover:text-foreground focus-visible:outline-hidden focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring"
+                      />
+                    }
+                    label={gt`Open source session`}
+                  >
+                    <ArrowRightIcon aria-hidden="true" className="size-3.5" />
+                  </SharedTooltipTrigger>
+                  {canSplitSender ? (
+                    <SharedTooltipTrigger
+                      render={
+                        <button
+                          type="button"
+                          data-folded-sender-split=""
+                          aria-label={gt`Open source session in split view`}
+                          onClick={() =>
+                            ctx.onOpenThread(senderRef.threadId, senderRef.environmentId, "panel")
+                          }
+                          className="inline-flex size-6 cursor-pointer items-center justify-center rounded-md text-muted-foreground transition-colors hover:bg-background/70 hover:text-foreground focus-visible:outline-hidden focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring"
+                        />
+                      }
+                      label={gt`Open source session in split view`}
+                    >
+                      <PanelRightIcon aria-hidden="true" className="size-3.5" />
+                    </SharedTooltipTrigger>
+                  ) : null}
+                </>
+              ) : undefined
+            }
           />
         ) : null}
         {/* Find reads the DOM, so a folded message stays mounted but hidden while find is open. */}

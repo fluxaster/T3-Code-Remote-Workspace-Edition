@@ -25,6 +25,7 @@ import {
   serverProviderCheckStamps,
   serverProviderDeltas,
   ServerProviders,
+  ServerProviderUpdatedPayload,
   usageLimitSourceCheckStamps,
 } from "./server.ts";
 import {
@@ -95,6 +96,33 @@ describe("provider status deltas", () => {
     expect(applyServerProviderDeltas(previous, received)).toEqual(next);
     // Without the provider the delta builds on, its lists are unknown.
     expect(applyServerProviderDeltas([], received)).toEqual([claude]);
+  });
+
+  it("keeps remote configuration changes, pending resets and failed reads on the wire", () => {
+    const original = decodeServerProvider({
+      ...baseProviderSnapshot,
+      remoteConfigurationId: "first",
+    });
+    const next = decodeServerProvider({
+      ...baseProviderSnapshot,
+      remoteConfigurationId: "second",
+      usageLimits: {
+        checkedAt: baseProviderSnapshot.checkedAt,
+        windows: [],
+        unavailable: { reason: "resetPending" },
+      },
+    });
+    const codec = Schema.toCodecJson(ServerConfigProviderStatusDeltasPayload);
+    const wire = Schema.encodeSync(codec)({ providers: serverProviderDeltas([original], [next]) });
+    const read = Schema.decodeUnknownSync(codec)(JSON.parse(JSON.stringify(wire)));
+    const [restored] = applyServerProviderDeltas([original], read.providers);
+    expect(restored?.remoteConfigurationId).toBe("second");
+    expect(restored?.usageLimits?.unavailable?.reason).toBe("resetPending");
+
+    const reply = Schema.toCodecJson(ServerProviderUpdatedPayload);
+    const failed = { providers: [], failedUsageInstanceIds: [original.instanceId] };
+    expect(Schema.decodeSync(reply)(Schema.encodeSync(reply)(failed))).toEqual(failed);
+    expect(Schema.decodeSync(reply)({ providers: [] })).toEqual({ providers: [] });
   });
 
   it("extracts, round-trips, and reapplies provider and usage-limit check stamps", () => {
@@ -876,7 +904,10 @@ describe("sparse ServerSettings wire encoding", () => {
       sparseSettings: { defaultAutoPull: true },
     });
     expect(compact.settings.defaultAutoPull).toBe(true);
-    expect(compact.settings.enableProviderUpdateChecks).toBe(true);
+    expect(compact.settings.enableProviderUpdateChecks).toBe(
+      DEFAULT_SERVER_SETTINGS.enableProviderUpdateChecks,
+    );
+    expect(compact.settings.autoUpdateProviders).toBe(DEFAULT_SERVER_SETTINGS.autoUpdateProviders);
     expect(compact).not.toHaveProperty("sparseSettings");
   });
 

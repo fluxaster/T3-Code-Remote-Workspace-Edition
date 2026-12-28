@@ -20,11 +20,13 @@ import {
   type OrchestrationV2Run,
   type OrchestrationV2RunAttempt,
   type OrchestrationV2ThreadProjection,
+  type OrchestrationV2ThreadShell,
   type OrchestrationV2TurnItem,
   idleCompactionOf,
   isCompactionCommandMessage,
   isDelegatedAppThread,
   isDeliveredProviderTurn,
+  isListedThreadLineage,
   parseGoalCommand,
   RunId,
   RunAttemptId,
@@ -151,6 +153,86 @@ const NON_COMPLETING_TERMINAL_RUN_STATUSES: ReadonlySet<OrchestrationV2Run["stat
   "cancelled",
   "rolled_back",
 ]);
+
+const ATTACHED_SESSION_MAX_CHILDREN = 8;
+const ATTACHED_SESSION_TITLE_MAX_CHARS = 80;
+
+const compactAttachedTitle = (title: string): string => {
+  const normalized = title.replace(/\s+/gu, " ").trim();
+  if (normalized.length <= ATTACHED_SESSION_TITLE_MAX_CHARS) return normalized;
+  return `${normalized.slice(0, ATTACHED_SESSION_TITLE_MAX_CHARS - 1)}…`;
+};
+
+/**
+ * Compact attached-session awareness injected into turn context ONLY when the thread has a live
+ * attached parent or at least one live unarchived attached child. Standalone threads get `""`.
+ */
+export function formatAttachedSessionContext(input: {
+  readonly parent: Pick<OrchestrationV2ThreadShell, "id" | "title" | "modelSelection"> | null;
+  readonly children: ReadonlyArray<
+    Pick<OrchestrationV2ThreadShell, "id" | "title" | "modelSelection" | "status">
+  >;
+}): string {
+  const lines: Array<string> = [];
+  if (input.parent !== null) {
+    const parentIdJson = JSON.stringify(input.parent.id);
+    lines.push(
+      `role="attached_child" parentThreadId=${parentIdJson} parentTitle=${JSON.stringify(compactAttachedTitle(input.parent.title))} parentModel=${JSON.stringify(input.parent.modelSelection.model)}`,
+    );
+    lines.push(
+      `For parent context call t3_thread_read({ threadId: ${parentIdJson} }); when asked to report back to the parent call t3_thread_send({ threadId: ${parentIdJson}, message }).`,
+    );
+  }
+  if (input.children.length > 0) {
+    const listed = input.children.slice(0, ATTACHED_SESSION_MAX_CHILDREN);
+    lines.push("Attached child sessions (collaborate via t3_thread_read / t3_thread_send):");
+    for (const child of listed) {
+      lines.push(
+        `- threadId=${JSON.stringify(child.id)} title=${JSON.stringify(compactAttachedTitle(child.title))} model=${JSON.stringify(child.modelSelection.model)} status=${JSON.stringify(child.status)}`,
+      );
+    }
+  }
+  if (lines.length === 0) return "";
+  return `<attached_session_context>\n${lines.join("\n")}\n</attached_session_context>`;
+}
+
+const readAttachedSessionContext = Effect.fn("ProviderTurnStartService.readAttachedSessionContext")(
+  function* (
+    projectionStore: ProjectionStore.ProjectionStoreV2Shape,
+    thread: OrchestrationV2ThreadProjection["thread"],
+  ) {
+    if (!isListedThreadLineage(thread.lineage)) return "";
+    const parentId = thread.attachedParentThreadId;
+    const [parentShell, childIds] = yield* Effect.all(
+      [
+        parentId == null ? Effect.succeed(null) : projectionStore.getThreadShell(parentId),
+        projectionStore.listLiveAttachedChildThreadIds(thread.id),
+      ],
+      { concurrency: "unbounded" },
+    );
+    const liveParent = parentShell !== null && parentShell.deletedAt === null ? parentShell : null;
+    const childShells =
+      childIds.length === 0
+        ? []
+        : (yield* projectionStore.getShellSnapshot({
+            location: "active",
+            threadIds: childIds,
+          })).threads
+            .filter(
+              (shell) =>
+                shell.deletedAt === null &&
+                shell.archivedAt === null &&
+                isListedThreadLineage(shell.lineage),
+            )
+            .toSorted(
+              (left, right) =>
+                DateTime.toEpochMillis(right.updatedAt) - DateTime.toEpochMillis(left.updatedAt) ||
+                left.id.localeCompare(right.id),
+            )
+            .slice(0, ATTACHED_SESSION_MAX_CHILDREN);
+    return formatAttachedSessionContext({ parent: liveParent, children: childShells });
+  },
+);
 
 function abandonedProviderTurns(
   projection: Pick<OrchestrationV2ThreadProjection, "runs" | "attempts" | "providerTurns">,
@@ -1181,9 +1263,11 @@ export const layer: Layer.Layer<
       }
       const manualResume =
         run.manualContinuationOfRunId !== undefined && attempt.reason !== "steering_restart";
-      const resumeSource = manualResume
-        ? unsentManualContinuationSource(run, projection)
-        : undefined;
+      const nativeRecovery = manualResume && run.recoveryAction === "continue";
+      const resumeSource =
+        manualResume && !nativeRecovery
+          ? unsentManualContinuationSource(run, projection)
+          : undefined;
       const unsentResumeMessage =
         resumeSource !== undefined
           ? projection.messages.find((source) => source.id === resumeSource.userMessageId)
@@ -1220,6 +1304,17 @@ export const layer: Layer.Layer<
           });
         },
       );
+      if (
+        (manualResume && run.recoveryAction === "retry" && !unsentResumeMessage) ||
+        (nativeRecovery && (!providerThread.nativeThreadRef?.nativeId || nativeForkTransfer))
+      ) {
+        yield* settleStartFailure({
+          signal: "recovery-target-changed",
+          title: "Session changed",
+          error: new Error("The original recovery target is no longer available."),
+        });
+        return;
+      }
       if (
         expandAssistantCitationsForProvider(providerMessage.text).length >
         PROVIDER_SEND_TURN_MAX_INPUT_CHARS
@@ -1642,6 +1737,7 @@ export const layer: Layer.Layer<
           signal: "provider-session-open-failure",
           title: "Provider session failed to open",
           error: failure,
+          ...(requiresSignIn ? { code: "provider_sign_in_required" } : {}),
           ...(workspaceMissing
             ? { code: WORKSPACE_MISSING_ERROR_CODE, message: failure.message }
             : {}),
@@ -2004,22 +2100,29 @@ export const layer: Layer.Layer<
             pullRequests: projection.thread.pullRequests,
             compactionMessageIds: compactionMessageIds(),
           });
-      const turnContext = [
-        !compactionMessageIds().has(run.userMessageId) &&
-        previousTurnInterruptedOnFailure({ run, runs: projection.runs, providerTurns })
-          ? SERVER_FAILURE_INTERRUPT_NOTE
-          : "",
-        restartCancelledWork.length === 0
+      const attachedSessionContext =
+        nativeRecovery || compactionMessageIds().has(run.userMessageId)
           ? ""
-          : restartCancelledBackgroundWorkNote(restartCancelledWork),
-        stoppedTasks.length === 0 ? "" : stoppedDelegatedTasksNote(stoppedTasks),
-        stoppedPullRequestWatches.length === 0
-          ? ""
-          : stoppedPullRequestWatchesNote(stoppedPullRequestWatches),
-        scheduledContext,
-      ]
-        .filter((part) => part !== "")
-        .join("\n\n");
+          : yield* readAttachedSessionContext(projectionStore, projection.thread);
+      const turnContext = nativeRecovery
+        ? ""
+        : [
+            !compactionMessageIds().has(run.userMessageId) &&
+            previousTurnInterruptedOnFailure({ run, runs: projection.runs, providerTurns })
+              ? SERVER_FAILURE_INTERRUPT_NOTE
+              : "",
+            restartCancelledWork.length === 0
+              ? ""
+              : restartCancelledBackgroundWorkNote(restartCancelledWork),
+            stoppedTasks.length === 0 ? "" : stoppedDelegatedTasksNote(stoppedTasks),
+            stoppedPullRequestWatches.length === 0
+              ? ""
+              : stoppedPullRequestWatchesNote(stoppedPullRequestWatches),
+            scheduledContext,
+            attachedSessionContext,
+          ]
+            .filter((part) => part !== "")
+            .join("\n\n");
       const tokenCap = yield* handoffTokenCapConfig.pipe(
         Effect.orElseSucceed(() => DEFAULT_HANDOFF_TOKEN_CAP),
       );
@@ -2776,6 +2879,12 @@ export const layer: Layer.Layer<
                   : { restartContinuationRunId: run.id }),
               }),
         );
+        // A failed native continuation cannot fall back to replaying history or attachments.
+        if (nativeRecovery) {
+          if (resumed._tag === "Failure")
+            return yield* loadFromProvider(Effect.fail(resumed.failure));
+          return resumed.success;
+        }
         if (resumed._tag === "Success" && nativeSessionLacksKeptTurns) {
           const {
             handoff,
@@ -3041,8 +3150,11 @@ export const layer: Layer.Layer<
       if (
         manualResume &&
         unsentResumeMessage === undefined &&
-        session.resumeTurn === undefined &&
-        !carriesPendingContext
+        ((session.resumeTurn === undefined && !carriesPendingContext) ||
+          (nativeRecovery &&
+            (carriesPendingContext ||
+              loadedProviderThread.nativeThreadRef?.nativeId !==
+                providerThread.nativeThreadRef?.nativeId)))
       ) {
         yield* settleStartFailure({
           signal: "resume-unsupported",
@@ -3461,6 +3573,7 @@ export const layer: Layer.Layer<
           error: ProviderAdapter.ProviderAdapterError,
         ) {
           if (
+            nativeRecovery ||
             resumeFellBack ||
             !nativeSessionLoadFailed(error) ||
             outcomeUnknown(error) ||

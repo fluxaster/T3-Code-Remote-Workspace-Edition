@@ -5,7 +5,7 @@ import {
   pickableProjectGroups,
   type ProjectGroup,
 } from "@t3tools/client-runtime/state/project-grouping";
-import { planProjectRemoval } from "@t3tools/client-runtime/state/projects";
+import { planProjectRemoval, removalDraftSummary } from "@t3tools/client-runtime/state/projects";
 import {
   runAtomCommand,
   squashAtomCommandFailure,
@@ -16,13 +16,15 @@ import {
   shellSnapshotSequence,
 } from "@t3tools/client-runtime/state/shell";
 import { msg, plural, part } from "gt-i18n";
-import { useRef, useState } from "react";
+import { useState } from "react";
 import { useNavigation, useRoute } from "nitro-ui-navigation";
 import type { StackNavigationProp } from "nitro-ui-navigation";
 
 import { m as mNow, type MessageResolver, useMessages } from "../../i18n/messages.ts";
 import type { AddProjectRoutes, SettingsRoutes } from "../../routes.ts";
 import { environmentPresentations, environmentShell } from "../../state/environments.ts";
+import { useComposerDraftsReady } from "../../state/composerDrafts.ts";
+import { snapshotNitroProjectDrafts } from "../../state/projectDraftRemoval.ts";
 import { projectEnvironment, projectGroupsAtom } from "../../state/projects.ts";
 import { appAtomRegistry } from "../../state/registry.ts";
 import { environmentThreadShells, readUnloadedThreadCount } from "../../state/threads.ts";
@@ -183,22 +185,61 @@ function ProjectOverview(props: { readonly group: ProjectGroup<EnvironmentProjec
       },
       m,
     );
-  // The plan each row was armed with: later renders may hold threads its prompt never counted.
-  const armedRemovals = useRef(new Map<string, ReturnType<typeof plan>>());
-  const removalRow = (key: string, targets: ReadonlyArray<EnvironmentProject>) => {
+  const draftsReady = useComposerDraftsReady();
+  const prepareRemoval = (key: string, targets: readonly EnvironmentProject[]) => {
     const removal = plan(targets);
+    const removals = targets.map((member) => {
+      const drafts = snapshotNitroProjectDrafts(member, removal.projectThreads);
+      const environment = presentations.get(member.environmentId);
+      const migrate =
+        !member.isScratch &&
+        drafts.movable > 0 &&
+        !!environment?.serverConfig?.scratchWorkspaceRoot;
+      return { member, drafts, migrate };
+    });
+    const title = removals.reduce(
+      (message, { drafts, migrate }) =>
+        removalDraftSummary(
+          message,
+          m(msg("Draft")),
+          drafts,
+          migrate ? m(msg("No project")) : undefined,
+        ),
+      removal.confirmationMessage,
+    );
+    return { key, removal, removals, title };
+  };
+  const [armed, setArmed] = useState<ReadonlyMap<string, ReturnType<typeof prepareRemoval>>>(
+    new Map(),
+  );
+  const removalRow = (key: string, targets: ReadonlyArray<EnvironmentProject>) => {
+    const saved = armed.get(key);
     return {
-      confirmTitle: removal.confirmationMessage,
-      onArm: () => armedRemovals.current.set(key, removal),
+      confirmTitle: saved?.title ?? plan(targets).confirmationMessage,
+      onArm: () => {
+        const snapshot = prepareRemoval(key, targets);
+        setArmed((current) => new Map(current).set(key, snapshot));
+      },
       onConfirm: () => {
-        const armed = armedRemovals.current.get(key) ?? removal;
-        void runAll(targets, (member) =>
-          runAtomCommand(appAtomRegistry, projectEnvironment.delete, {
+        if (!saved) return;
+        const confirmed = saved.removals.map(({ member }) => member);
+        void runAll(confirmed, async (member) => {
+          const { drafts, migrate } = saved.removals.find((entry) => entry.member === member)!;
+          const destination = migrate
+            ? await runAtomCommand(appAtomRegistry, projectEnvironment.openScratch, {
+                environmentId: member.environmentId,
+                input: {},
+              })
+            : null;
+          if (destination?._tag === "Failure") return destination;
+          const result = await runAtomCommand(appAtomRegistry, projectEnvironment.delete, {
             environmentId: member.environmentId,
-            input: { projectId: member.id, force: true, ...armed.confirmedThreads(member) },
-          }),
-        ).then((removed) => {
-          if (removed && targets.length === members.length) navigation.goBack();
+            input: { projectId: member.id, force: true, ...saved.removal.confirmedThreads(member) },
+          });
+          if (result._tag === "Success") drafts.finish(destination?.value.id);
+          return result;
+        }).then((removed) => {
+          if (removed && saved.removal.isWholeGroup) navigation.goBack();
         });
       },
     };
@@ -256,7 +297,7 @@ function ProjectOverview(props: { readonly group: ProjectGroup<EnvironmentProjec
                   icon="minus.circle"
                   title={m(msg("Remove checkout"))}
                   destructive
-                  disabled={pending || !connected(member)}
+                  disabled={!draftsReady || pending || !connected(member)}
                   {...removalRow(`${member.environmentId}:${member.id}`, [member])}
                 />,
               ]
@@ -279,7 +320,7 @@ function ProjectOverview(props: { readonly group: ProjectGroup<EnvironmentProjec
           icon="trash"
           title={m(msg("Remove project"))}
           destructive
-          disabled={pending || !members.every(connected)}
+          disabled={!draftsReady || pending || !members.every(connected)}
           {...removalRow("project", members)}
         />
       </GroupedSection>

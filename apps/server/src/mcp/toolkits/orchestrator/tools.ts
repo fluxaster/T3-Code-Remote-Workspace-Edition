@@ -34,6 +34,8 @@ import {
   OrchestratorMcpThreadListResult,
   OrchestratorMcpThreadReadInput,
   OrchestratorMcpThreadReadResult,
+  OrchestratorMcpThreadRecoverInput,
+  OrchestratorMcpThreadRecoverResult,
   OrchestratorMcpThreadSendInput,
   OrchestratorMcpThreadSendResult,
   OrchestratorMcpThreadWaitInput,
@@ -301,6 +303,19 @@ const ThreadSendTool = Tool.make("t3_thread_send", {
   .annotate(Tool.Destructive, true)
   .annotate(Tool.OpenWorld, true);
 
+const ThreadRecoverTool = Tool.make("t3_thread_recover", {
+  description:
+    "Recover a failed run when requested. Use its runId. Retry an undelivered request, continue a delivered turn natively, or reconnect without sending. Reuse clientRequestId if the result is uncertain. Only connected confirms a live connection.",
+  parameters: OrchestratorMcpThreadRecoverInput,
+  success: OrchestratorMcpThreadRecoverResult,
+  failure: OrchestratorMcpFailure,
+  failureMode: "return",
+  dependencies,
+})
+  .annotate(Tool.Title, "Recover a T3 thread")
+  .annotate(Tool.Destructive, true)
+  .annotate(Tool.OpenWorld, true);
+
 const ThreadWaitTool = Tool.make("t3_thread_wait", {
   description:
     "Wait for a thread's run. No `runId`: latest. Idle: at once. On timeout, with `next` end your turn; without, call again.",
@@ -412,6 +427,7 @@ export const OrchestratorToolkit = Toolkit.make(
   ThreadReadTool,
   ThreadUpdateTool,
   ThreadSendTool,
+  ThreadRecoverTool,
   ThreadWaitTool,
   ThreadInterruptTool,
   ThreadForceStopTool,

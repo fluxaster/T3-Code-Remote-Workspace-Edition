@@ -1,3 +1,5 @@
+import { createUsageLimitsVisit } from "@t3tools/client-runtime/state/usage-limits-refresh-policy";
+import { useUsageLimitsRefreshPolicy } from "../../state/usageLimitsRefreshPolicy";
 import { ChatGptUsageButton } from "../settings/ChatGptUsageButton";
 import { usesChatGptSharing } from "@t3tools/shared/usageLimits";
 import { RefreshIcon } from "~/components/ui/refresh-icon";
@@ -13,10 +15,6 @@ import {
 import { CircleAlertIcon, ChevronDownIcon, InfoIcon, SlidersHorizontalIcon } from "lucide-react";
 import { T, useGT, useLocale, useMessages, Var, plural, part } from "gt-react";
 import { Fragment, useEffect, useEffectEvent, useRef, useState } from "react";
-import { settlePromise } from "@t3tools/client-runtime/state/runtime";
-import * as AsyncResult from "effect/reactivity/AsyncResult";
-import * as Cause from "effect/Cause";
-import { environmentIdsKey, refreshUsageLimits } from "@t3tools/client-runtime/state/usage";
 import {
   updatingProvidersLabel,
   usageEnvironmentProgress,
@@ -41,14 +39,12 @@ import { useOrderWhileOpen } from "../../hooks/useOrderWhileOpen";
 import { usePrimarySettings } from "../../hooks/useSettings";
 import { resolveHour12 } from "../../timestampFormat";
 import { appAtomRegistry } from "~/rpc/atomRegistry";
-import { environmentPresentations } from "../../state/presentation";
-import { primaryServerKeybindingsAtom, serverEnvironment } from "../../state/server";
+import { primaryServerKeybindingsAtom } from "../../state/server";
 import { isCommandPaletteOpen } from "../../commandPaletteBus";
 import { isModelPickerOpen } from "../../modelPickerVisibility";
 import { shortcutLabelForCommand } from "../../keybindings";
 import type { EnvironmentUsageStatus } from "@t3tools/client-runtime/state/usage-selection";
 import { useUsage } from "../../state/usage";
-import { useAtomCommand } from "../../state/use-atom-command";
 import {
   enumerateDays,
   enumerateHourStarts,
@@ -188,8 +184,11 @@ function UsageModelDialogHost({
   );
 }
 
-export function UsagePage() {
-  const [preferences, setPreferences] = useState(readUsagePagePreferences);
+export function UsagePage({ initialMetric }: { initialMetric?: "limits" | undefined } = {}) {
+  const [preferences, setPreferences] = useState(() => {
+    const saved = readUsagePagePreferences();
+    return initialMetric ? { ...saved, metric: initialMetric } : saved;
+  });
   const keybindings = useAtomValue(primaryServerKeybindingsAtom);
   const hour12 = usePrimarySettings((settings) => resolveHour12(settings.timestampFormat));
   const gt = useGT();
@@ -236,13 +235,13 @@ export function UsagePage() {
   const shownHourly = shownWindow.resolution === "hour";
   const refreshingUsage = isRefreshing && !showingLimits;
   const showingKept = shown !== null && shown.window !== window;
-  const presentations = useAtomValue(environmentPresentations.presentationsAtom);
-  const presentationsWithProviders = useAtomValue(
-    environmentPresentations.presentationsWithProvidersAtom,
-  );
-  const refreshProviders = useAtomCommand(serverEnvironment.refreshProviders, {
-    reportFailure: false,
-  });
+  const {
+    policy,
+    dispatch,
+    environments: limitsEnvironments,
+    presentations: presentationsWithProviders,
+  } = useUsageLimitsRefreshPolicy();
+  const visit = useRef(createUsageLimitsVisit());
 
   const accessPrompts: UsageAccessPrompt[] = selectedEnvironments.flatMap((environment) =>
     environment.accessRequests.map((request) => ({
@@ -271,32 +270,32 @@ export function UsagePage() {
     });
   };
   const selectMetric = (nextMetric: UsageMetric) => {
-    if (nextMetric === "limits") setLimitsNow(Date.now());
+    if (nextMetric === "limits") {
+      setLimitsNow(Date.now());
+      // Only arm a fresh Limits visit when switching INTO Limits from another metric (R19-P2-01).
+      if (metric !== "limits") {
+        visit.current = createUsageLimitsVisit();
+      }
+    }
     updatePreferences({ metric: nextMetric });
   };
-  const refreshLimits = (automatic = false) =>
-    // Settled so the timestamp still advances when a refresh throws.
-    settlePromise(() =>
-      Promise.all(
-        Array.from(presentations, ([environmentId, presentation]) => {
-          if (selectedEnvironmentIds !== null && !selectedEnvironmentIds.has(environmentId)) return;
-          if (presentation.connection.phase === "connected" && presentation.serverConfig !== null) {
-            return refreshUsageLimits(
-              environmentId,
-              () =>
-                refreshProviders({
-                  environmentId,
-                  input: { limitsOnly: true, fresh: !automatic },
-                }),
-              automatic,
-            );
-          }
-        }),
-      ),
-    ).then((result) => {
+  const refreshLimits = async (automatic: boolean, retryFailed = false) => {
+    const currentVisit = visit.current;
+    const requests: Promise<void>[] = [];
+    for (const environment of limitsEnvironments) {
+      if (
+        !environment.connected ||
+        (selectedEnvironmentIds && !selectedEnvironmentIds.has(environment.environmentId))
+      )
+        continue;
+      const request = currentVisit(policy, dispatch, environment, automatic, retryFailed);
+      if (request) requests.push(request);
+    }
+    await Promise.all(requests);
+    if ((requests.length > 0 || retryFailed) && visit.current === currentVisit) {
       setLimitsNow(Date.now());
-      if (!AsyncResult.isSuccess(result)) throw Cause.squash(result.cause);
-    });
+    }
+  };
   const onUsageKeyDown = useEffectEvent((event: KeyboardEvent) => {
     if (
       event.defaultPrevented ||
@@ -336,7 +335,7 @@ export function UsagePage() {
     if (showingLimits) {
       refreshingRef.current = true;
       setIsRefreshing(true);
-      void refreshLimits().finally(() => {
+      void refreshLimits(false).finally(() => {
         refreshingRef.current = false;
         setIsRefreshing(false);
       });
@@ -358,23 +357,34 @@ export function UsagePage() {
       setIsRefreshing(false);
     });
   };
-  const connectedLimitsEnvironments = environmentIdsKey(
-    [...presentations]
-      .filter(
-        ([environmentId, presentation]) =>
-          presentation.connection.phase === "connected" &&
-          presentation.serverConfig !== null &&
-          (selectedEnvironmentIds === null || selectedEnvironmentIds.has(environmentId)),
-      )
-      .map(([environmentId]) => environmentId),
-  );
-  const autoRefreshLimits = useEffectEvent(() => {
-    void refreshLimits(true);
+  const consumePendingLimitsRefresh = useEffectEvent((retryFailed: boolean) => {
+    if (!showingLimits || document.visibilityState !== "visible" || !document.hasFocus()) return;
+    void refreshLimits(true, retryFailed);
   });
-  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- refreshes provider limits from the server when the connected environment set changes
+  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- An open Limits page consumes each environment once, including a delayed first connection.
   useEffect(() => {
-    if (showingLimits && connectedLimitsEnvironments) autoRefreshLimits();
-  }, [showingLimits, connectedLimitsEnvironments]);
+    const selected = limitsEnvironments.some(
+      (environment) =>
+        environment.connected &&
+        (selectedEnvironmentIds === null || selectedEnvironmentIds.has(environment.environmentId)),
+    );
+    if (showingLimits && selected) consumePendingLimitsRefresh(false);
+  }, [showingLimits, limitsEnvironments, selectedEnvironmentIds]);
+  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- Let foreground events reserve fresh reads before completing a background tab visit.
+  useEffect(() => {
+    let mounted = true;
+    const onFocus = () =>
+      queueMicrotask(() => {
+        if (mounted) consumePendingLimitsRefresh(true);
+      });
+    globalThis.window.addEventListener("focus", onFocus);
+    document.addEventListener("visibilitychange", onFocus);
+    return () => {
+      mounted = false;
+      globalThis.window.removeEventListener("focus", onFocus);
+      document.removeEventListener("visibilitychange", onFocus);
+    };
+  }, []);
 
   const days = enumerateDays(shownWindow.sinceDay, shownWindow.untilDay);
   const hours =

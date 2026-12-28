@@ -32,6 +32,7 @@ import { toolOutputIndicatesFailure } from "@t3tools/shared/toolOutput";
 
 import {
   summarizeT3ToolCalls,
+  threadRecoveryToolLabel,
   t3ToolOutcomeLabel,
   t3ToolResultIndicatesFailure,
   type T3ToolSummaryCall,
@@ -106,11 +107,14 @@ export function providerErrorPresentation(
   locale?: string,
 ): { readonly label: string; readonly detail: string } {
   if (item.retry === undefined) {
+    const title = item.title?.trim();
     return {
       label:
         item.failure.class === "usage_limit"
           ? resolve(msg("Usage limit reached"))
-          : item.title?.trim() || resolve(msg("Provider error")),
+          : !title || title === "Provider error"
+            ? resolve(msg("Provider error"))
+            : title,
       detail: item.failure.message,
     };
   }
@@ -283,6 +287,16 @@ function resolveT3McpToolPresentation(
   const payload = asRecord(data);
   const input =
     asRecord(payload?.arguments) ?? asRecord(payload?.input) ?? asRecord(payload?.rawInput);
+  if (definition.summaryAction === "thread-recover") {
+    return {
+      displayName: threadRecoveryToolLabel(
+        input?.action,
+        asRecord(payload?.output)?.status,
+        resolve,
+      ),
+      icon: definition.icon,
+    };
+  }
   const urlTarget =
     typeof input?.url === "string" ? sourceControlClients.parseChangeRequestUrl(input.url) : null;
   const number = urlTarget?.link.number ?? input?.number;
@@ -927,6 +941,7 @@ function summaryActionPriority(action: ToolGroupAction | T3McpToolSummaryAction)
     case "task-cancel":
     case "thread-create":
     case "thread-send":
+    case "thread-recover":
     case "thread-interrupt":
     case "workflow-stop":
     case "background-wait":

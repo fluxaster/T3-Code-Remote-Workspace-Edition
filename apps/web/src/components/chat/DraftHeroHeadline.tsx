@@ -15,12 +15,15 @@ import { FolderPlusIcon, ListTreeIcon } from "lucide-react";
 import { useAtomValue } from "@effect/atom-react";
 import { useRef, useState } from "react";
 
-import { openCommandPalette } from "~/commandPaletteBus";
 import { shortcutLabelForCommand } from "~/keybindings";
 import { primaryServerKeybindingsAtom } from "~/state/server";
 import { useNewThreadHandler } from "~/hooks/useHandleNewThread";
+import { usePickAndAddProject } from "~/hooks/usePickAndAddProject";
 import { useOrderWhileOpen } from "~/hooks/useOrderWhileOpen";
-import { moveDraftToProject } from "~/lib/moveDraftToProject";
+import {
+  detachEmptyAttachedDraftOnProjectSwitch,
+  moveDraftToProject,
+} from "~/lib/moveDraftToProject";
 import { useProjectPin } from "~/hooks/useProjectGroupUpdate";
 import { useScratchProject } from "~/hooks/useScratchProject";
 import { textDirection } from "~/textDirection";
@@ -97,7 +100,13 @@ export function DraftHeroHeadline({
   const sendsToGroup =
     environments.find((entry) => entry.environmentId === activeProjectRef?.environmentId)
       ?.serverConfig?.settings.threadGroupsEnabled === true;
-  const openAddProject = () => openCommandPalette({ open: "add-project", draftId });
+  const pickAndAddProject = usePickAndAddProject();
+  const openAddProject = () => {
+    void pickAndAddProject({
+      draftId,
+      environmentId: activeProjectRef?.environmentId ?? null,
+    });
+  };
   const { scratchEnvironmentId, scratchWorkspaceRootFor, openScratchProject } = useScratchProject();
   const openProjectDraft = useNewThreadHandler();
   const keybindings = useAtomValue(primaryServerKeybindingsAtom);
@@ -167,7 +176,10 @@ export function DraftHeroHeadline({
     if (!moveDraftToProject(draftId, project)) {
       const projectRef = scopeProjectRef(project.environmentId, project.id);
       const group = useComposerDraftStore.getState().getDraftSession(draftId)?.group;
-      return group ? openProjectDraft(projectRef, { group }) : openProjectDraft(projectRef);
+      detachEmptyAttachedDraftOnProjectSwitch(draftId, project);
+      return group
+        ? openProjectDraft(projectRef, { group, attachedParentThreadId: null })
+        : openProjectDraft(projectRef, { attachedParentThreadId: null });
     }
   };
   const startScratch = async (): Promise<boolean> => {
@@ -249,13 +261,13 @@ export function DraftHeroHeadline({
   }
 
   return (
-    <div className="mx-auto flex w-full max-w-5xl flex-col items-center">
+    <div className="mx-auto flex w-full max-w-3xl flex-col items-center px-2">
       {hasResolvedProject && !isScratchDraft ? (
         <DraftHeroProjectHeading projectName={resolvedProjectTitle ?? gt`Choose a project`}>
           {projectSelector}
         </DraftHeroProjectHeading>
       ) : (
-        <h1 className="w-full text-center font-normal text-2xl text-foreground tracking-tight sm:text-3xl">
+        <h1 className="w-full text-center font-normal text-2xl text-foreground tracking-tight sm:text-3xl sm:leading-snug">
           {isScratchDraft ? (
             <T>What should we work on?</T>
           ) : canChooseProject ? (
@@ -268,13 +280,13 @@ export function DraftHeroHeadline({
         </h1>
       )}
       {scratchWorkspaceRoot === null ? null : (
-        <p className="mt-2 flex h-6 w-full items-center justify-center text-sm">
+        <p className="mt-1.5 flex h-5 w-full items-center justify-center text-xs text-muted-foreground/75">
           {isScratchDraft ? projectSelector : orStartWithoutProject}
         </p>
       )}
       {groupName === null || !sendsToGroup ? null : (
-        <p className="mt-2 flex max-w-full items-center justify-center gap-1.5 text-muted-foreground text-sm">
-          <ListTreeIcon aria-hidden className="size-4 shrink-0" />
+        <p className="mt-1.5 flex max-w-full items-center justify-center gap-1.5 text-muted-foreground text-xs">
+          <ListTreeIcon aria-hidden className="size-3.5 shrink-0" />
           <span className="min-w-0 truncate">{gt`In group ${{ name: groupName }}`}</span>
         </p>
       )}

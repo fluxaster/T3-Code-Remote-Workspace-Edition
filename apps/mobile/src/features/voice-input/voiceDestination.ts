@@ -11,6 +11,10 @@ import {
 } from "@t3tools/contracts";
 import {
   getEnvironmentSpeechModels,
+  cloudVoiceDestination,
+  createLiveDoubaoTranscriber,
+  getEnvironmentSpeechStreamUrl,
+  type DoubaoConsent,
   getCloudSpeechKeys,
   getCloudSpeechModels,
   requireCloudSpeechKey,
@@ -35,6 +39,7 @@ import { environmentPresentations } from "../../state/presentation";
 import { environmentSession, sessionHasScope } from "../../state/session";
 import { connectionAtomRuntime } from "../../connection/runtime";
 import { uuidv4 } from "../../lib/uuid";
+import { startDoubaoPcm } from "../../native/doubaoPcm";
 import { createEnvironmentTranscriber } from "./environmentTranscriber";
 import { readVoiceGrant, writeVoiceGrant, type VoiceGrant } from "./voiceGrantStorage";
 
@@ -49,21 +54,12 @@ export const voiceGrantAtom = Atom.make((get) => {
 let choiceRevision = 0;
 
 type CloudDestination = Extract<VoiceTranscriptionDestination, { kind: "cloud" }>;
-/** OpenRouter has no default model, so a cloud choice without one is no choice at all. */
-function cloudVoiceDestination(
-  environmentId: EnvironmentId,
-  provider: CloudSpeechProvider,
-  model?: CloudSpeechModelId,
-): CloudDestination | null {
-  if (provider === "openrouter")
-    return model ? { kind: "cloud", environmentId, provider, model } : null;
-  return { kind: "cloud", environmentId, provider };
-}
 
 export function chooseVoiceDestination(
   environmentId: EnvironmentId | null,
   provider?: CloudSpeechProvider,
   model?: CloudSpeechModelId,
+  doubao?: DoubaoConsent,
 ) {
   choiceRevision++;
   // A failed change must not leave the old destination armed in this session.
@@ -72,7 +68,7 @@ export function chooseVoiceDestination(
     environmentId === null
       ? null
       : provider
-        ? cloudVoiceDestination(environmentId, provider, model)
+        ? cloudVoiceDestination(environmentId, provider, model, doubao)
         : { kind: "environment", environmentId };
   const grant: VoiceGrant | null = destination && { id: uuidv4(), destination };
   writeVoiceGrant(grant);
@@ -83,10 +79,11 @@ export function pendingCloudVoiceChoice(
   id: EnvironmentId,
   provider: CloudSpeechProvider,
   model?: CloudSpeechModelId,
+  doubao?: DoubaoConsent,
 ) {
   const revision = ++choiceRevision;
   return () => {
-    if (revision === choiceRevision) chooseVoiceDestination(id, provider, model);
+    if (revision === choiceRevision) chooseVoiceDestination(id, provider, model, doubao);
   };
 }
 
@@ -173,9 +170,18 @@ function environmentTranscriber(
   cloud?: CloudDestination,
 ) {
   const provider = cloud?.provider;
+  if (cloud?.provider === "doubao" && cloud.mode === "realtime")
+    return createLiveDoubaoTranscriber({
+      destination: cloud,
+      canSend,
+      source: startDoubaoPcm,
+      url: (signal) => runSpeech(getEnvironmentSpeechStreamUrl(prepared), signal, canSend),
+    });
   const model = cloud?.provider === "openrouter" ? cloud.model : undefined;
   const mode = voiceM4aMode(prepared.descriptor?.capabilities);
-  const useM4a = mode === "decode" || (mode === "passthrough" && provider !== undefined);
+  const useM4a =
+    provider !== "doubao" &&
+    (mode === "decode" || (mode === "passthrough" && provider !== undefined));
   return createEnvironmentTranscriber({
     canSend,
     prepare: async (signal) => {
@@ -215,7 +221,9 @@ function environmentTranscriber(
                 prepared,
                 provider,
                 pcm,
-                DEFAULT_SPEECH_TRANSCRIPTION_OPTIONS,
+                cloud?.provider === "doubao" && cloud.bindingId
+                  ? { ...DEFAULT_SPEECH_TRANSCRIPTION_OPTIONS, doubaoBindingId: cloud.bindingId }
+                  : DEFAULT_SPEECH_TRANSCRIPTION_OPTIONS,
                 canSend,
                 model,
               )

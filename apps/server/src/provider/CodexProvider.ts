@@ -1,3 +1,5 @@
+import type { RemoteWorkspaceRuntime } from "../remote/remoteWorkspaceRuntime.ts";
+import { isRemoteExecution } from "../remote/remoteExecutionPolicy.ts";
 import { resolveProviderProbeTimeoutMs } from "@t3tools/provider-core/server/snapshotProbe";
 import { pipe } from "effect/Function";
 import * as DateTime from "effect/DateTime";
@@ -63,10 +65,7 @@ import {
 } from "./codexUsageLimits.ts";
 import * as HostProcess from "@t3tools/shared/HostProcess";
 import packageJson from "../../package.json" with { type: "json" };
-import {
-  isRemoteCodexSettings,
-  withRemoteCodexAppServerClient,
-} from "../orchestration-v2/Adapters/RemoteCodexAppServerClient.ts";
+import { withRemoteCodexAppServerClient } from "../remote/codexRemoteTransport.ts";
 const isCodexAppServerSpawnError = Schema.is(CodexErrors.CodexAppServerSpawnError);
 
 type CodexRateLimitsProbe =
@@ -774,6 +773,7 @@ const probeCodexAppServerProvider = Effect.fn("probeCodexAppServerProvider")(fun
   readonly environment?: NodeJS.ProcessEnv;
   readonly skipNativeUsage?: boolean;
   readonly remoteSettings?: CodexSettings;
+  readonly remoteWorkspace?: RemoteWorkspaceRuntime;
   readonly startupWorkScope: Scope.Scope;
 }) {
   const spawnedAtMs = DateTime.toEpochMillis(yield* DateTime.now);
@@ -792,11 +792,13 @@ const probeCodexAppServerProvider = Effect.fn("probeCodexAppServerProvider")(fun
           Effect.asVoid,
         ),
   );
-  const isRemote = isRemoteCodexSettings(input.remoteSettings);
+  const isRemote = isRemoteExecution(input.remoteSettings);
   const opened = isRemote
-    ? yield* withRemoteCodexAppServerClient(input.remoteSettings!, input.cwd).pipe(
-        Scope.provide(processScope),
-      )
+    ? yield* withRemoteCodexAppServerClient(
+        input.remoteSettings!,
+        input.cwd,
+        input.remoteWorkspace ? { remoteWorkspace: input.remoteWorkspace } : {},
+      ).pipe(Scope.provide(processScope))
     : yield* withCodexAppServerClient(input).pipe(Scope.provide(processScope));
   if ("pid" in opened && typeof opened.pid === "number") {
     pid = opened.pid;
@@ -821,7 +823,7 @@ const probeCodexAppServerProvider = Effect.fn("probeCodexAppServerProvider")(fun
   const discovery = yield* Effect.all(
     [
       isRemote
-        ? Effect.succeed(undefined)
+        ? Effect.undefined
         : withCodexDiscoveryDeadline(
             client.request("skills/list", { cwds: [input.cwd] }),
             deadlineMs,
@@ -844,6 +846,7 @@ const probeCodexAppServerProvider = Effect.fn("probeCodexAppServerProvider")(fun
         Effect.flatMap((config) => {
           // Only a confirmed native route may probe or publish the login's quota.
           const nativeUsage =
+            !isRemote &&
             !input.skipNativeUsage &&
             config !== undefined &&
             codexRoutesSpendNativeQuota(accountResponse, config.config);
@@ -1248,6 +1251,7 @@ export const checkCodexProviderStatus = Effect.fn("checkCodexProviderStatus")(fu
     readonly environment?: NodeJS.ProcessEnv;
     readonly skipNativeUsage?: boolean;
     readonly remoteSettings?: CodexSettings;
+    readonly remoteWorkspace?: RemoteWorkspaceRuntime;
     readonly startupWorkScope: Scope.Scope;
   }) => Effect.Effect<
     CodexAppServerProviderSnapshot,
@@ -1256,6 +1260,7 @@ export const checkCodexProviderStatus = Effect.fn("checkCodexProviderStatus")(fu
   > = probeCodexAppServerProvider,
   environment?: NodeJS.ProcessEnv,
   managedAuth?: ServerProvider["auth"],
+  remoteWorkspace?: RemoteWorkspaceRuntime,
 ): Effect.fn.Return<
   ServerProviderDraft,
   ServerSettingsError,
@@ -1294,7 +1299,9 @@ export const checkCodexProviderStatus = Effect.fn("checkCodexProviderStatus")(fu
     launchArgs: resolveCodexLaunchArgs(codexSettings.launchArgs, resolvedEnvironment),
     cwd: process.cwd(),
     environment: resolvedEnvironment,
-    ...(isRemoteCodexSettings(codexSettings) ? { remoteSettings: codexSettings } : {}),
+    ...(isRemoteExecution(codexSettings)
+      ? { remoteSettings: codexSettings, ...(remoteWorkspace ? { remoteWorkspace } : {}) }
+      : {}),
     ...(managedAuth ? { skipNativeUsage: true } : {}),
     // The provider's scope, not the probe's: it outlives this check and closes on shutdown.
     startupWorkScope: yield* Scope.Scope,
@@ -1307,7 +1314,7 @@ export const checkCodexProviderStatus = Effect.fn("checkCodexProviderStatus")(fu
 
   if (Result.isFailure(probeResult)) {
     const error = probeResult.failure;
-    const isRemote = isRemoteCodexSettings(codexSettings);
+    const isRemote = isRemoteExecution(codexSettings);
     const installed = isRemote ? true : !isCodexAppServerSpawnError(error);
     const version =
       !isRemote && installed
@@ -1413,7 +1420,7 @@ export const checkCodexProviderStatus = Effect.fn("checkCodexProviderStatus")(fu
         : snapshot.models === undefined
           ? { message: "Codex did not return its model catalog in time." }
           : {}),
-      ...(managedAuth ? {} : { usageLimits }),
+      ...(managedAuth || isRemoteExecution(codexSettings) ? {} : { usageLimits }),
     },
   });
 });

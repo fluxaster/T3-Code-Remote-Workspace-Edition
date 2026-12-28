@@ -1,5 +1,4 @@
 import {
-  latestExecutedRun,
   latestRootProviderFailure,
   latestRootProviderFailureItem,
   latestUnheldRun,
@@ -26,7 +25,6 @@ import {
   type OrchestrationV2LimitRecovery,
   type OrchestrationV2ThreadProjection,
   orchestrationV2RunWorkStartedAt,
-  WORKSPACE_MISSING_ERROR_CODE,
   type RunId,
   type ThreadId,
 } from "@t3tools/contracts";
@@ -43,7 +41,7 @@ import {
   resolveSelectableModel,
   withLegacyUltracodeEffort,
 } from "@t3tools/shared/model";
-import { unsentManualContinuationSource } from "@t3tools/shared/orchestrationV2ManualContinuation";
+import { manualResumeRunId } from "@t3tools/shared/threadRecovery";
 import { formatDuration } from "@t3tools/shared/orchestrationTimingCopy";
 import * as DateTime from "effect/DateTime";
 
@@ -464,37 +462,7 @@ export function deriveResumableRunId(
   >,
   runtime: Pick<ThreadStructureRuntime, "lastErrorClass"> | null,
 ): RunId | null {
-  const run = latestExecutedRun(projection.runs);
-  const failure = latestRootProviderFailure(run, projection.turnItems);
-  const resumable =
-    run?.status === "interrupted" ||
-    (run?.status === "failed" &&
-      ((runtime?.lastErrorClass === "usage_limit" && failure?.class === "usage_limit") ||
-        // The provider never saw the message; once the folder is restored or moved, resend it.
-        failure?.code === WORKSPACE_MISSING_ERROR_CODE));
-  if (!resumable) return null;
-  // Without native resume the server can only resend a message the provider never received.
-  if (
-    runProviderSession(projection, run)?.capabilities.turns.supportsNativeResume === false &&
-    unsentManualContinuationSource({ manualContinuationOfRunId: run.id }, projection) === undefined
-  ) {
-    return null;
-  }
-  return run.id;
-}
-
-function runProviderSession(
-  projection: Pick<ThreadStructure, "providerThreads" | "providerSessions">,
-  run: ThreadStructure["runs"][number],
-) {
-  const sessionId = projection.providerThreads.find(
-    (thread) => thread.id === run.providerThreadId,
-  )?.providerSessionId;
-  return sessionId == null
-    ? projection.providerSessions.findLast(
-        (session) => session.providerInstanceId === run.providerInstanceId,
-      )
-    : projection.providerSessions.find((session) => session.id === sessionId);
+  return manualResumeRunId(projection, runtime);
 }
 
 /**
@@ -976,6 +944,27 @@ export function deriveThreadPendingBackgroundTasks(
     runs: projection.runs,
     pullRequests: projection.thread.pullRequests,
   });
+}
+
+export function summarizeSidebarBackgroundTasks(
+  tasks: ReadonlyArray<OrchestrationV2PendingBackgroundTask>,
+  runningSubagents: number,
+) {
+  const unique = new Map<string, OrchestrationV2PendingBackgroundTask>();
+  for (const task of tasks) {
+    if (!unique.get(task.taskId)?.needsUserAction || task.needsUserAction)
+      unique.set(task.taskId, task);
+  }
+  const items = [...unique.values()];
+  const roots = items.filter((task) => !task.parentTaskId || !unique.has(task.parentTaskId));
+  return {
+    items,
+    count: roots.length || items.length,
+    extraSubagents: Math.max(
+      0,
+      runningSubagents - items.filter((task) => task.kind === "subagent").length,
+    ),
+  };
 }
 
 export function presentPendingBackgroundWork(

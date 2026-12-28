@@ -320,11 +320,7 @@ export class ScheduledTaskService extends Context.Service<
     ) => Effect.Effect<ScheduledTaskDeleteResult, ScheduledTaskError>;
     /** Deletes only tasks that still target this thread, including their webhook deliveries. */
     readonly deleteForThread: (threadId: ThreadId) => Effect.Effect<void, ScheduledTaskError>;
-    /** Points tasks bound to these threads at the project the threads moved to. */
-    readonly moveThreadTasks: (input: {
-      readonly threadIds: ReadonlyArray<ThreadId>;
-      readonly projectId: ProjectId;
-    }) => Effect.Effect<void, ScheduledTaskError>;
+    readonly invalidateThreadBindings: Effect.Effect<void>;
     /** The dispatched thread, or null if dispatch failed; leaves the task's binding unchanged. */
     readonly runNow: (
       input: ScheduledTaskRunNowInput,
@@ -1090,8 +1086,10 @@ export const layer = Layer.effect(
     const bindThread = Effect.fn("ScheduledTaskService.bindThread")(
       function* (task: ScheduledTask, threadId: ThreadId) {
         yield* sql`
-          UPDATE scheduled_tasks SET thread_id = ${threadId}
+          UPDATE scheduled_tasks SET thread_id = ${threadId},
+              project_id = (SELECT project_id FROM orchestration_v2_projection_threads WHERE thread_id = ${threadId})
           WHERE task_id = ${task.id} AND created_at = ${task.createdAt}
+            AND EXISTS (SELECT 1 FROM orchestration_v2_projection_threads WHERE thread_id = ${threadId})
             AND project_id = ${task.projectId}
             AND thread_id IS NULL AND thread_mode != 'new_thread'
         `;
@@ -2181,7 +2179,17 @@ export const layer = Layer.effect(
         existingTask !== null &&
         existingTask.projectId !== input.projectId &&
         keptThreadId === existingTask.threadId;
+      if (movedOffThread && initial?.projectId === input.projectId && !input.unbindThread) {
+        return yield* taskError("The destination thread moved while saving.", { taskId: id });
+      }
       const threadId = threadMode === "new_thread" || movedOffThread ? null : keptThreadId;
+      if (input.threadId != null && threadId !== null) {
+        const destination = yield* sql`
+          SELECT 1 FROM orchestration_v2_projection_threads
+          WHERE thread_id = ${threadId} AND project_id = ${input.projectId} AND deleted_at IS NULL`;
+        if (destination.length === 0)
+          return yield* taskError("That thread belongs to a different project.", { taskId: id });
+      }
       // Refused on save rather than at run time; a disabled task can still be saved, so one
       // stored above the ceiling can be turned off before its mode is lowered. A task bound to a
       // thread runs in that thread's mode, which the orchestrator checks instead. Checked before
@@ -2443,22 +2451,6 @@ export const layer = Layer.effect(
         discard: true,
       });
       if (removed.length > 0) yield* notifyChanged;
-    });
-
-    const moveThreadTasks: ScheduledTaskService["Service"]["moveThreadTasks"] = Effect.fn(
-      "ScheduledTaskService.moveThreadTasks",
-    )(function* (input) {
-      if (input.threadIds.length === 0) return;
-      const moved = yield* sql<{ task_id: ScheduledTaskId }>`
-        UPDATE scheduled_tasks SET project_id = ${input.projectId}
-        WHERE project_id != ${input.projectId} AND thread_id IN ${sql.in(input.threadIds)}
-        RETURNING task_id
-      `.pipe(
-        Effect.mapError((cause) =>
-          taskError("Could not move the thread's schedule tasks.", { cause }),
-        ),
-      );
-      if (moved.length > 0) yield* notifyChanged;
     });
 
     const runNow: ScheduledTaskService["Service"]["runNow"] = Effect.fn(
@@ -3444,7 +3436,7 @@ export const layer = Layer.effect(
       setEnabled,
       delete: deleteTask,
       deleteForThread,
-      moveThreadTasks,
+      invalidateThreadBindings: notifyChanged,
       runNow,
       rotateWebhookToken,
       listWebhookDeliveries,

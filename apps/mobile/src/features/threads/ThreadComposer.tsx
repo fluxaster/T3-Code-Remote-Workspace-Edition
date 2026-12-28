@@ -1045,7 +1045,15 @@ export const ThreadComposer = function ThreadComposer(props: ThreadComposerProps
                   }}
                 />
               ) : null}
-              {showDictationLevel ? (
+              {voiceInput.state.preview ? (
+                <Text
+                  className="rounded-xl bg-card px-3 py-2 text-sm text-foreground"
+                  numberOfLines={2}
+                  ellipsizeMode="head"
+                >
+                  {voiceInput.state.preview}
+                </Text>
+              ) : showDictationLevel ? (
                 <ComposerDictationLevelPill audioLevels={voiceInput.audioLevels} />
               ) : null}
             </Animated.View>

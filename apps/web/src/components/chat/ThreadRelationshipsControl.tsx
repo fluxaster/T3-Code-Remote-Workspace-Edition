@@ -13,6 +13,7 @@ import {
 } from "@t3tools/client-runtime/state/subagentRuntime";
 import { formatSubagentDisplayTitle } from "@t3tools/client-runtime/state/subagent-display";
 import { deriveProviderSubagentStatus } from "@t3tools/client-runtime/state/thread-execution";
+import { sideChatDisplayTitle } from "@t3tools/client-runtime/side-thread";
 import {
   deriveThreadRelationshipGraph,
   immediateThreadRelationships,
@@ -975,7 +976,7 @@ export const ThreadRelationshipsPanel = memo(function ThreadRelationshipsPanel(p
           ["pending", "running", "waiting"].includes(agent.nativeStatus))) &&
       agent.startedAt &&
       ["pending", "running", "waiting"].includes(agent.status);
-    const threadTitle = relationshipThreadTitle({
+    const relatedTitle = relationshipThreadTitle({
       title:
         workflowGroup?.workflow.workflowName ??
         // Fresher than an archived snapshot's copy.
@@ -1002,6 +1003,7 @@ export const ThreadRelationshipsPanel = memo(function ThreadRelationshipsPanel(p
       : "";
     const project = projects.find((project) => project.id === childThread?.projectId);
     const isSideChat = node?.thread?.lineage.sideChat === true && !isParent;
+    const threadTitle = isSideChat ? sideChatDisplayTitle(relatedTitle, m) : relatedTitle;
     const hint = relationshipHint(edge, props.threadId, isSideChat, m);
     const openProps =
       isSideChat || (isSubagent && !isParent)

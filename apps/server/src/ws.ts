@@ -169,6 +169,7 @@ import * as McpSignIn from "./mcpApps/McpSignIn.ts";
 import * as ProviderSessionManager from "./orchestration-v2/ProviderSessionManager.ts";
 import * as ThreadLaunchService from "./orchestration-v2/ThreadLaunchService.ts";
 import * as ThreadMessageIntake from "./orchestration-v2/ThreadMessageIntake.ts";
+import { clientDispatchResult } from "./orchestration-v2/MessageDelivery.ts";
 import * as DocumentText from "./provider/DocumentText.ts";
 import * as ScheduledTasks from "./scheduledTasks/ScheduledTaskService.ts";
 import * as Workflows from "./workflows/Workflows.ts";
@@ -355,6 +356,7 @@ import {
 import * as AgentSessionScanner from "./project/AgentSessionScanner.ts";
 import * as AgentSessionImporter from "./project/AgentSessionImporter.ts";
 import * as UsageLimitSources from "./usage/UsageLimitSources.ts";
+import { refreshUsageLimits } from "./usage/refreshUsageLimits.ts";
 import { requestUrl } from "./requestUrl.ts";
 
 const CONFIG_DISCOVERY_TIMEOUT = Duration.seconds(5);
@@ -2499,16 +2501,7 @@ export const layerServerConfigWsRpc = (options: {
               return { providers: [] };
             }
             if (input.limitsOnly === true) {
-              yield* Effect.all(
-                [
-                  input.instanceId === undefined ? usageLimitSources.refresh : Effect.void,
-                  providerRegistry.refreshUsageLimits(input.instanceId, {
-                    fresh: input.fresh === true,
-                  }),
-                ],
-                { concurrency: "unbounded", discard: true },
-              );
-              return { providers: [] };
+              return yield* refreshUsageLimits(input, providerRegistry, usageLimitSources);
             }
             if (input.refreshModels) {
               yield* providerRegistry.invalidateModelCaches({
@@ -3170,7 +3163,6 @@ export const layerOrchestrationDispatchWsRpc = (options: {
         | ServerSettings.ServerSettingsService
         | DocumentText.DocumentText
       >();
-      const threadLaunch = yield* ThreadLaunchService.ThreadLaunchService;
       const startup = yield* ServerRuntimeStartup.ServerRuntimeStartup;
       const analytics = yield* AnalyticsService.AnalyticsService;
       const recordClientCommandAnalytics = (command: OrchestrationV2Command) => {
@@ -3212,20 +3204,9 @@ export const layerOrchestrationDispatchWsRpc = (options: {
             Effect.andThen(
               startup
                 .enqueueCommand(
-                  (command.type === "prepared-run.retry"
-                    ? threadLaunch.retryPreparation(command)
-                    : ThreadMessageIntake.dispatchCommand(
-                        ThreadManagementService.withCreationProvenance(command, {
-                          createdBy: "user",
-                          creationSource:
-                            ("creationSource" in command ? command.creationSource : undefined) ??
-                            "web",
-                        }),
-                        {
-                          managesProviders:
-                            currentSession.scopes.includes(AuthProvidersManageScope),
-                        },
-                      )
+                  ThreadMessageIntake.dispatchClientCommand(
+                    command,
+                    currentSession.scopes.includes(AuthProvidersManageScope),
                   ).pipe(
                     Effect.provide(intakeContext),
                     Effect.provideService(
@@ -3238,7 +3219,7 @@ export const layerOrchestrationDispatchWsRpc = (options: {
                   Effect.tap((result) =>
                     result.replayed ? Effect.void : recordClientCommandAnalytics(command),
                   ),
-                  Effect.map((result) => ({ sequence: result.sequence })),
+                  Effect.map(clientDispatchResult),
                   Effect.mapError((cause) => {
                     if (cause._tag === "EnvironmentAuthorizationError") return cause;
                     const detail = userFacingDispatchErrorMessage(cause);
@@ -3647,6 +3628,8 @@ const layerWsRpc = (
           [WS_METHODS.issueTrackersBindProject]: (input) => issueTrackers.bindProject(input),
           [ORCHESTRATION_V2_WS_METHODS.stopWorkflow]: (input) =>
             threadManagement.stopWorkflow(input),
+          [ORCHESTRATION_V2_WS_METHODS.reconnectThreadSession]: (input) =>
+            threadManagement.reconnectThreadSession(input),
           [ORCHESTRATION_V2_WS_METHODS.forceStopThread]: (input) =>
             threadManagement.forceStopThread(input),
           [ORCHESTRATION_V2_WS_METHODS.getWorkflowScript]: (input) =>
@@ -3716,7 +3699,7 @@ const layerWsRpc = (
           [ORCHESTRATION_V2_WS_METHODS.getArchivedShellSnapshot]: (input) =>
             getOrchestrationV2ArchivedShellSnapshot(input),
           [ORCHESTRATION_V2_WS_METHODS.getThreadLinkMetadata]: (input) =>
-            threadManagement.getThreadLinkMetadata(input.threadIds).pipe(
+            threadManagement.getThreadLinkMetadata(input.threadIds, input.includeArchivedAt).pipe(
               Effect.mapError(
                 (cause) =>
                   new OrchestrationV2GetShellSnapshotError({
@@ -3805,6 +3788,9 @@ const layerWsRpc = (
                         interactionMode: input.interactionMode,
                         workspaceStrategy,
                         ...(input.group === undefined ? {} : { group: input.group }),
+                        ...(input.attachedParentThreadId === undefined
+                          ? {}
+                          : { attachedParentThreadId: input.attachedParentThreadId }),
                         ...(input.initialMessage === undefined
                           ? {}
                           : {
@@ -3812,6 +3798,9 @@ const layerWsRpc = (
                                 ...(input.initialMessage.messageId === undefined
                                   ? {}
                                   : { messageId: input.initialMessage.messageId }),
+                                ...(input.initialMessage.senderThreadId === undefined
+                                  ? {}
+                                  : { senderThreadId: input.initialMessage.senderThreadId }),
                                 text: input.initialMessage.text,
                                 attachments: input.initialMessage.attachments,
                                 ...(input.initialMessage.context === undefined

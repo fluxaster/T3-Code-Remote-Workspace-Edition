@@ -63,7 +63,7 @@ function scheduledTaskLookupLayer(tasks: ReadonlyMap<ScheduledTaskId, ScheduledT
       setEnabled: unsupported,
       delete: unsupported,
       deleteForThread: unsupported,
-      moveThreadTasks: unsupported,
+      invalidateThreadBindings: Effect.void,
       runNow: unsupported,
       rotateWebhookToken: unsupported,
       listWebhookDeliveries: unsupported,
@@ -169,7 +169,7 @@ function records(
         startedAt: at(-MINUTE_MS),
         completedAt: at(),
         tokenUsage: {
-          usedTokens: usage.usedTokens ?? 250_000,
+          usedTokens: usage.usedTokens ?? 650_000,
           ...(usage.cacheExpiresInMs === undefined
             ? {}
             : { promptCacheExpiresAt: DateTime.formatIso(at(usage.cacheExpiresInMs)) }),
@@ -289,7 +289,11 @@ function makeIdleCompactionRuntime(input: {
 describe("idleCompactionWindow", () => {
   it("skips small contexts, unknown expiry, other providers, switched threads or models, compactions, and side chats", () => {
     const cache = { cacheExpiresInMs: 60 * MINUTE_MS };
-    expect(idleCompactionWindow(records({ ...cache, usedTokens: 199_999 }), NOW_MS)).toBeNull();
+    expect(idleCompactionWindow(records({ ...cache, usedTokens: 599_999 }), NOW_MS)).toBeNull();
+    expect(idleCompactionWindow(records({ ...cache, usedTokens: 250_000 }), NOW_MS)).toBeNull();
+    expect(
+      idleCompactionWindow(records({ ...cache, usedTokens: 250_000 }), NOW_MS, 200_000),
+    ).not.toBeNull();
     expect(idleCompactionWindow(records(), NOW_MS)).toBeNull();
     const codex = records(cache);
     codex.providerThreads = [
@@ -812,5 +816,234 @@ describe("IdleCompactionService", () => {
         else expect(after.thread.settledOverride).toBe("settled");
       }).pipe(Effect.provide(runtimeLayer));
     }),
+  );
+
+  it.effect(
+    "drops a stale idle compaction when mode turns off or a newer run has completed (P1-08)",
+    () =>
+      Effect.gen(function* () {
+        yield* TestClock.setTime(NOW_MS);
+        const adapter = {
+          instanceId,
+          driver: ProviderDriverKind.make("claudeAgent"),
+          getCapabilities: () => Effect.succeed(CodexProviderCapabilities),
+          planSelectionTransition: () => Effect.succeed({ type: "apply_on_next_turn" as const }),
+          openSession: () => Effect.die("no provider session expected"),
+        } as unknown as Parameters<typeof ProviderAdapterRegistry.layerFromAdapters>[0][number];
+
+        const settingsOff = { idleCompaction: "off" } as const;
+        const runtimeOff = Layer.mergeAll(
+          ProviderReplayHarness.layerWithRegistry(
+            { name: "idle-compaction-off" },
+            ProviderAdapterRegistry.layerFromAdapters([adapter]),
+            {
+              databaseLayer: SqlitePersistence.layerMemory,
+              runEffectWorker: false,
+              settings: settingsOff,
+            },
+          ),
+          ServerSettings.layerTest(settingsOff),
+        );
+        yield* Effect.gen(function* () {
+          const sink = yield* EventSink.EventSinkV2;
+          const orchestrator = yield* Orchestrator.OrchestratorV2;
+          const projections = yield* ProjectionStore.ProjectionStoreV2;
+          yield* sink.write({
+            events: seedEventsFromRecords(records({ cacheExpiresInMs: 2 * MINUTE_MS }), "off-case"),
+          });
+          yield* orchestrator.dispatch({
+            type: "message.dispatch",
+            commandId: CommandId.make(`server:idle-compact:${threadId}:${runId}`),
+            messageId: MessageId.make(`idle-compact:${threadId}:${runId}`),
+            threadId,
+            text: IDLE_COMPACTION_TEXT,
+            attachments: [],
+            createdBy: "agent",
+            creationSource: "server",
+            idleCompaction: "beforeCacheExpires",
+            dispatchMode: { type: "start_immediately" },
+          });
+          const after = yield* projections.getThreadProjection(threadId);
+          expect(after.runs.map((run) => run.id)).toEqual([runId]);
+        }).pipe(Effect.provide(runtimeOff));
+
+        const settingsOnReturn = { idleCompaction: "onReturn" } as const;
+        const runtimeOnReturn = Layer.mergeAll(
+          ProviderReplayHarness.layerWithRegistry(
+            { name: "idle-compaction-on-return" },
+            ProviderAdapterRegistry.layerFromAdapters([adapter]),
+            {
+              databaseLayer: SqlitePersistence.layerMemory,
+              runEffectWorker: false,
+              settings: settingsOnReturn,
+            },
+          ),
+          ServerSettings.layerTest(settingsOnReturn),
+        );
+        yield* Effect.gen(function* () {
+          const sink = yield* EventSink.EventSinkV2;
+          const orchestrator = yield* Orchestrator.OrchestratorV2;
+          const projections = yield* ProjectionStore.ProjectionStoreV2;
+          yield* sink.write({
+            events: seedEventsFromRecords(
+              records({ cacheExpiresInMs: 2 * MINUTE_MS }),
+              "on-return",
+            ),
+          });
+          yield* orchestrator.dispatch({
+            type: "message.dispatch",
+            commandId: CommandId.make(`server:idle-compact:${threadId}:${runId}`),
+            messageId: MessageId.make(`idle-compact:${threadId}:${runId}`),
+            threadId,
+            text: IDLE_COMPACTION_TEXT,
+            attachments: [],
+            createdBy: "agent",
+            creationSource: "server",
+            idleCompaction: "beforeCacheExpires",
+            dispatchMode: { type: "start_immediately" },
+          });
+          const after = yield* projections.getThreadProjection(threadId);
+          expect(after.runs.map((run) => run.id)).toEqual([runId]);
+        }).pipe(Effect.provide(runtimeOnReturn));
+
+        const settingsOn = { idleCompaction: "beforeCacheExpires" } as const;
+        const runtimeStaleRun = Layer.mergeAll(
+          ProviderReplayHarness.layerWithRegistry(
+            { name: "idle-compaction-stale-run" },
+            ProviderAdapterRegistry.layerFromAdapters([adapter]),
+            {
+              databaseLayer: SqlitePersistence.layerMemory,
+              runEffectWorker: false,
+              settings: settingsOn,
+            },
+          ),
+          ServerSettings.layerTest(settingsOn),
+        );
+        yield* Effect.gen(function* () {
+          const sink = yield* EventSink.EventSinkV2;
+          const orchestrator = yield* Orchestrator.OrchestratorV2;
+          const projections = yield* ProjectionStore.ProjectionStoreV2;
+          yield* sink.write({
+            events: seedEventsFromRecords(
+              records({ cacheExpiresInMs: 2 * MINUTE_MS }),
+              "stale-run",
+            ),
+          });
+          yield* orchestrator.dispatch({
+            type: "message.dispatch",
+            commandId: CommandId.make(`server:idle-compact:${threadId}:run-0`),
+            messageId: MessageId.make(`idle-compact:${threadId}:run-0`),
+            threadId,
+            text: IDLE_COMPACTION_TEXT,
+            attachments: [],
+            createdBy: "agent",
+            creationSource: "server",
+            idleCompaction: "beforeCacheExpires",
+            dispatchMode: { type: "start_immediately" },
+          });
+          const after = yield* projections.getThreadProjection(threadId);
+          expect(after.runs.map((run) => run.id)).toEqual([runId]);
+        }).pipe(Effect.provide(runtimeStaleRun));
+      }),
+  );
+
+  it.effect(
+    "respects global idleCompactionMinTokens in Orchestrator dispatch gate (and per-instance override)",
+    () =>
+      Effect.gen(function* () {
+        yield* TestClock.setTime(NOW_MS);
+        const adapter = {
+          instanceId,
+          driver: ProviderDriverKind.make("claudeAgent"),
+          getCapabilities: () => Effect.succeed(CodexProviderCapabilities),
+          planSelectionTransition: () => Effect.succeed({ type: "apply_on_next_turn" as const }),
+          openSession: () => Effect.die("no provider session expected"),
+        } as unknown as Parameters<typeof ProviderAdapterRegistry.layerFromAdapters>[0][number];
+        // 350K thread is below global 400K threshold -> idle compaction message rejected.
+        const settingsHighGlobal = {
+          idleCompaction: "beforeCacheExpires",
+          idleCompactionMinTokens: "400000",
+        } as const;
+        const runtimeHighGlobal = Layer.mergeAll(
+          ProviderReplayHarness.layerWithRegistry(
+            { name: "idle-compaction-global-high" },
+            ProviderAdapterRegistry.layerFromAdapters([adapter]),
+            {
+              databaseLayer: SqlitePersistence.layerMemory,
+              runEffectWorker: false,
+              settings: settingsHighGlobal,
+            },
+          ),
+          ServerSettings.layerTest(settingsHighGlobal),
+        );
+        yield* Effect.gen(function* () {
+          const sink = yield* EventSink.EventSinkV2;
+          const orchestrator = yield* Orchestrator.OrchestratorV2;
+          const projections = yield* ProjectionStore.ProjectionStoreV2;
+          yield* sink.write({
+            events: seedEventsFromRecords(
+              records({ usedTokens: 350_000, cacheExpiresInMs: 2 * MINUTE_MS }),
+              "global-high",
+            ),
+          });
+          yield* orchestrator.dispatch({
+            type: "message.dispatch",
+            commandId: CommandId.make(`server:idle-compact:${threadId}:${runId}`),
+            messageId: MessageId.make(`idle-compact:${threadId}:${runId}`),
+            threadId,
+            text: IDLE_COMPACTION_TEXT,
+            attachments: [],
+            createdBy: "agent",
+            creationSource: "server",
+            idleCompaction: "beforeCacheExpires",
+            dispatchMode: { type: "start_immediately" },
+          });
+          const after = yield* projections.getThreadProjection(threadId);
+          expect(after.runs.map((run) => run.id)).toEqual([runId]);
+        }).pipe(Effect.provide(runtimeHighGlobal));
+
+        // Same 350K thread passes when global idleCompactionMinTokens is lowered to 300K.
+        const settingsLowGlobal = {
+          idleCompaction: "beforeCacheExpires",
+          idleCompactionMinTokens: "300000",
+        } as const;
+        const runtimeLowGlobal = Layer.mergeAll(
+          ProviderReplayHarness.layerWithRegistry(
+            { name: "idle-compaction-global-low" },
+            ProviderAdapterRegistry.layerFromAdapters([adapter]),
+            {
+              databaseLayer: SqlitePersistence.layerMemory,
+              runEffectWorker: false,
+              settings: settingsLowGlobal,
+            },
+          ),
+          ServerSettings.layerTest(settingsLowGlobal),
+        );
+        yield* Effect.gen(function* () {
+          const sink = yield* EventSink.EventSinkV2;
+          const orchestrator = yield* Orchestrator.OrchestratorV2;
+          const projections = yield* ProjectionStore.ProjectionStoreV2;
+          yield* sink.write({
+            events: seedEventsFromRecords(
+              records({ usedTokens: 350_000, cacheExpiresInMs: 2 * MINUTE_MS }),
+              "global-low",
+            ),
+          });
+          yield* orchestrator.dispatch({
+            type: "message.dispatch",
+            commandId: CommandId.make(`server:idle-compact:${threadId}:${runId}`),
+            messageId: MessageId.make(`idle-compact:${threadId}:${runId}`),
+            threadId,
+            text: IDLE_COMPACTION_TEXT,
+            attachments: [],
+            createdBy: "agent",
+            creationSource: "server",
+            idleCompaction: "beforeCacheExpires",
+            dispatchMode: { type: "start_immediately" },
+          });
+          const after = yield* projections.getThreadProjection(threadId);
+          expect(after.runs.length).toBeGreaterThan(1);
+        }).pipe(Effect.provide(runtimeLowGlobal));
+      }),
   );
 });

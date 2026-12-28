@@ -1,3 +1,4 @@
+// oxlint-disable effecttsgo/node-builtin-import -- These integration fixtures create executable CLI scripts and inspect their files synchronously.
 import * as NodeFS from "node:fs";
 import * as NodeOS from "node:os";
 import * as NodePath from "node:path";
@@ -8,10 +9,7 @@ import {
   mapSharedSkillsToProviderSkills,
   mergeLocalAndSharedSkills,
 } from "./RemoteSkillsCatalog.ts";
-import {
-  getActiveLocalMcpTargetsForDriver,
-  setActiveRemoteLocalMcpServers,
-} from "../orchestration-v2/Adapters/RemoteCodexAppServerClient.ts";
+import { makeRemoteWorkspaceRuntime } from "../remote/remoteWorkspaceRuntime.ts";
 
 const tempDirs: string[] = [];
 function makeTmp(prefix: string): string {
@@ -21,7 +19,6 @@ function makeTmp(prefix: string): string {
 }
 
 afterEach(() => {
-  setActiveRemoteLocalMcpServers([]);
   while (tempDirs.length > 0) {
     const dir = tempDirs.pop()!;
     NodeFS.rmSync(dir, { recursive: true, force: true });
@@ -63,7 +60,7 @@ describe("RemoteSkillsCatalog & Local MCP Target Resolution", () => {
         name: "Team Deploy Check",
         description: "Team override",
         engines: ["codex"],
-        updatedAt: new Date().toISOString(),
+        updatedAt: "2026-01-01T00:00:00.000Z",
       },
       {
         id: "sk_2",
@@ -71,7 +68,7 @@ describe("RemoteSkillsCatalog & Local MCP Target Resolution", () => {
         name: "Team Security",
         description: "Org security rules",
         engines: ["codex", "claude"],
-        updatedAt: new Date().toISOString(),
+        updatedAt: "2026-01-01T00:00:00.000Z",
       },
     ]);
 
@@ -87,7 +84,8 @@ describe("RemoteSkillsCatalog & Local MCP Target Resolution", () => {
   });
 
   it("maps enabled per-engine local HTTP & Stdio MCP servers to sanitized local-* route IDs", () => {
-    setActiveRemoteLocalMcpServers([
+    const runtime = makeRemoteWorkspaceRuntime(undefined);
+    runtime.setActiveRemoteLocalMcpServers([
       {
         id: "m1",
         slug: "My Postgres!",
@@ -120,7 +118,7 @@ describe("RemoteSkillsCatalog & Local MCP Target Resolution", () => {
       },
     ]);
 
-    const codexTargets = getActiveLocalMcpTargetsForDriver("codex");
+    const codexTargets = runtime.getActiveLocalMcpTargetsForDriver("codex");
     expect(Object.keys(codexTargets)).toEqual(["local-my-postgres"]);
     expect(codexTargets["local-my-postgres"]).toMatchObject({
       transport: "stdio",
@@ -128,7 +126,7 @@ describe("RemoteSkillsCatalog & Local MCP Target Resolution", () => {
       env: { PGPASSWORD: "local-only-secret" },
     });
 
-    const agyTargets = getActiveLocalMcpTargetsForDriver("antigravity");
+    const agyTargets = runtime.getActiveLocalMcpTargetsForDriver("antigravity");
     expect(Object.keys(agyTargets)).toEqual(["local-docs-http"]);
     expect(agyTargets["local-docs-http"]).toMatchObject({
       transport: "http",

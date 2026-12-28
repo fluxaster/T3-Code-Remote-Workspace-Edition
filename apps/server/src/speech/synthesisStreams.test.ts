@@ -16,7 +16,7 @@ import * as Queue from "effect/Queue";
 import * as Stream from "effect/Stream";
 import * as TestClock from "effect/testing/TestClock";
 import * as CloudSpeech from "./CloudSpeech.ts";
-import * as LocalSpeechSynthesis from "./LocalSpeechSynthesis.ts";
+import { makeLocalSpeechSynthesis } from "./speechTestLayers.ts";
 import * as SpeechAligner from "./SpeechAligner.ts";
 import * as SpeechSynthesisStreams from "./synthesisStreams.ts";
 
@@ -32,20 +32,6 @@ const withSource = (
   source: Stream.Stream<CloudSpeech.SpeechSynthesisPart, SpeechSynthesisError>,
   aligner?: SpeechAligner.SpeechAligner["Service"],
 ) => {
-  const localLayer = Layer.succeed(
-    LocalSpeechSynthesis.LocalSpeechSynthesis,
-    LocalSpeechSynthesis.LocalSpeechSynthesis.of({
-      catalog: Effect.succeed(EMPTY_SPEECH_SYNTHESIS_CATALOG),
-      download: () => Effect.succeed(EMPTY_SPEECH_SYNTHESIS_CATALOG),
-      cancel: () => Effect.succeed(EMPTY_SPEECH_SYNTHESIS_CATALOG),
-      prepare: () => Effect.void,
-      link: () => Effect.succeed(EMPTY_SPEECH_SYNTHESIS_CATALOG),
-      remove: () => Effect.succeed(EMPTY_SPEECH_SYNTHESIS_CATALOG),
-      stream: () => Stream.empty,
-      wordTiming: Effect.undefined,
-      align: () => Effect.succeed([]),
-    }),
-  );
   return SpeechSynthesisStreams.layer.pipe(
     Layer.provide(
       Layer.succeed(
@@ -63,6 +49,8 @@ const withSource = (
           models: Effect.succeed([]),
           setKey: () => Effect.void,
           transcribe: () => Effect.succeed(""),
+          startRealtime: () => Effect.die("Unexpected real-time speech"),
+          configureDoubao: () => Effect.void,
         }),
       ),
     ),
@@ -71,7 +59,7 @@ const withSource = (
         ? Layer.succeed(SpeechAligner.SpeechAligner, SpeechAligner.SpeechAligner.of(aligner))
         : SpeechAligner.layer,
     ),
-    Layer.provide(localLayer),
+    Layer.provide(makeLocalSpeechSynthesis()),
     Layer.provide(NodeCrypto.layerSecureRandom),
   );
 };

@@ -19,12 +19,14 @@ import {
 import type {
   CloudSpeechModelId,
   CloudSpeechProvider,
+  DoubaoConfigurationChange,
   EnvironmentSpeechModelDownload,
   SettingsSecretValue,
   SpeechAcceleration,
   SpeechModelUnloadTimeout,
   SpeechTranscriptionOptions,
   SpeechPostProcessingOptions,
+  SpeechSynthesisPlayback,
 } from "@t3tools/contracts";
 
 import * as RemoteEnvironmentAuthorization from "../authorization/service.ts";
@@ -36,6 +38,8 @@ import {
 } from "../rpc/http.ts";
 import { executeAuthenticatedEnvironmentHttpRequest } from "../state/environmentHttpAuth.ts";
 import { VoiceTranscriptionError } from "./transcription.ts";
+import { doubaoErrorCopy } from "./doubao.ts";
+import { withI18nMessage } from "../errors/translatable.ts";
 
 const INFERENCE_OR_DOWNLOAD_TIMEOUT_MS = 30 * 60_000;
 const isEnvironmentInternalError = Schema.is(EnvironmentInternalError);
@@ -127,6 +131,15 @@ export const requireCloudSpeechKey = (
           ),
     ),
   );
+
+export const configureDoubao = (prepared: PreparedConnection, payload: DoubaoConfigurationChange) =>
+  request({
+    group: "voice",
+    prepared,
+    method: "POST",
+    path: (urls) => urls.configureDoubao(),
+    run: ({ client, headers }) => client.configureDoubao({ headers, payload }),
+  });
 
 export const setCloudSpeechKey = (
   prepared: PreparedConnection,
@@ -227,14 +240,16 @@ export const transcribeCloudPcm = (
         payload: encodeSpeechPcmRequest(uploadableAudio(prepared, pcm), options),
       }),
   }).pipe(
-    Effect.mapError((error) =>
-      error._tag === "RemoteEnvironmentAuthFetchError" && isCloudSpeechError(error.cause)
-        ? new VoiceTranscriptionError({
-            code: "transcription-failed",
-            message: error.cause.message,
-          })
-        : error,
-    ),
+    Effect.mapError((error) => {
+      if (error._tag !== "RemoteEnvironmentAuthFetchError" || !isCloudSpeechError(error.cause))
+        return error;
+      const copy = provider === "doubao" && doubaoErrorCopy(error.cause.reason);
+      return new VoiceTranscriptionError({
+        code: "transcription-failed",
+        message: error.cause.message,
+        ...(copy ? { i18nMessage: [copy] } : {}),
+      });
+    }),
   );
 };
 
@@ -506,11 +521,12 @@ export const startSpeechSynthesis = (
     },
     run: ({ client, headers }) => client.startSynthesis({ headers, params: { provider }, payload }),
   }).pipe(
-    Effect.mapError((error) =>
-      error._tag === "RemoteEnvironmentAuthFetchError" && isSpeechSynthesisError(error.cause)
-        ? error.cause
-        : error,
-    ),
+    Effect.mapError((error) => {
+      if (error._tag !== "RemoteEnvironmentAuthFetchError" || !isSpeechSynthesisError(error.cause))
+        return error;
+      const copy = provider === "doubao" && doubaoErrorCopy(error.cause.reason);
+      return copy ? withI18nMessage(error.cause, copy) : error.cause;
+    }),
     Effect.map(({ token }) => {
       const url = new URL(SPEECH_SYNTHESIS_AUDIO_PATH, endpoint);
       url.searchParams.set("token", token);
@@ -518,6 +534,18 @@ export const startSpeechSynthesis = (
     }),
   );
 };
+
+export const updateSpeechPlayback = (
+  prepared: PreparedConnection,
+  payload: SpeechSynthesisPlayback,
+) =>
+  request({
+    group: "voice",
+    prepared,
+    method: "POST",
+    path: (urls) => urls.synthesisPlayback(),
+    run: ({ client, headers }) => client.synthesisPlayback({ headers, payload }),
+  });
 
 /**
  * Word timings of a started synthesis after the first `after`, and its loudness after the first

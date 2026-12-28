@@ -2,6 +2,10 @@ import type { PreparedConnection } from "@t3tools/client-runtime/connection";
 import { createRuntimeCommand } from "@t3tools/client-runtime/state/runtime";
 import {
   cancelEnvironmentSpeechModelDownload,
+  cloudVoiceDestination,
+  createLiveDoubaoTranscriber,
+  getEnvironmentSpeechStreamUrl,
+  type DoubaoConsent,
   getCloudSpeechKeys,
   getCloudSpeechModels,
   getEnvironmentSpeechModels,
@@ -35,6 +39,7 @@ import { AsyncResult, Atom, AtomRegistry } from "effect/reactivity";
 import { msg } from "gt-i18n";
 
 import { connectionAtomRuntime } from "../connection/runtime.ts";
+import { openSocket } from "../platform/webSocket.ts";
 import { createEnvironmentTranscriber } from "../features/voice/environmentTranscriber.ts";
 import {
   readVoiceGrant,
@@ -72,21 +77,11 @@ let choiceRevision = 0;
 
 export type CloudVoiceDestination = Extract<VoiceTranscriptionDestination, { kind: "cloud" }>;
 
-function cloudVoiceDestination(
-  environmentId: EnvironmentId,
-  provider: CloudSpeechProvider,
-  model?: CloudSpeechModelId,
-): CloudVoiceDestination | null {
-  if (provider === "openrouter") {
-    return model ? { kind: "cloud", environmentId, provider, model } : null;
-  }
-  return { kind: "cloud", environmentId, provider };
-}
-
 export async function chooseVoiceDestination(
   environmentId: EnvironmentId | null,
   provider?: CloudSpeechProvider,
   model?: CloudSpeechModelId,
+  doubao?: DoubaoConsent,
 ): Promise<void> {
   choiceRevision++;
   // A failed change must not leave the old destination armed in this session.
@@ -95,7 +90,7 @@ export async function chooseVoiceDestination(
     environmentId === null
       ? null
       : provider
-        ? cloudVoiceDestination(environmentId, provider, model)
+        ? cloudVoiceDestination(environmentId, provider, model, doubao)
         : { kind: "environment", environmentId };
   const grant: VoiceGrant | null = destination && { id: randomUUID(), destination };
   await writeVoiceGrant(grant);
@@ -106,10 +101,11 @@ export function pendingCloudVoiceChoice(
   id: EnvironmentId,
   provider: CloudSpeechProvider,
   model?: CloudSpeechModelId,
+  doubao?: DoubaoConsent,
 ): () => Promise<void> {
   const revision = ++choiceRevision;
   return async () => {
-    if (revision === choiceRevision) await chooseVoiceDestination(id, provider, model);
+    if (revision === choiceRevision) await chooseVoiceDestination(id, provider, model, doubao);
   };
 }
 
@@ -212,9 +208,32 @@ function makeEnvironmentTranscriber(
   cloud?: CloudVoiceDestination,
 ) {
   const provider = cloud?.provider;
+  if (cloud?.provider === "doubao" && cloud.mode === "realtime")
+    return createLiveDoubaoTranscriber({
+      destination: cloud,
+      canSend,
+      url: (signal) => runSpeech(getEnvironmentSpeechStreamUrl(prepared), signal, canSend),
+      createSocket: openSocket,
+      source: async (consume, fail) => {
+        const voice = getNativeVoice();
+        await voice.startPcmCapture(
+          (data, rate) => consume(new Float32Array(data), rate),
+          () =>
+            fail(
+              new VoiceTranscriptionError({
+                code: "transcription-failed",
+                ...translatableMessage(msg("Voice recording was interrupted.")),
+              }),
+            ),
+        );
+        return () => voice.stopPcmCapture();
+      },
+    });
   const model = cloud?.provider === "openrouter" ? cloud.model : undefined;
   const mode = voiceM4aMode(prepared.descriptor?.capabilities);
-  const useM4a = mode === "decode" || (mode === "passthrough" && provider !== undefined);
+  const useM4a =
+    provider !== "doubao" &&
+    (mode === "decode" || (mode === "passthrough" && provider !== undefined));
   return createEnvironmentTranscriber({
     canSend,
     prepare: async (signal) => {
@@ -258,7 +277,9 @@ function makeEnvironmentTranscriber(
                 prepared,
                 provider,
                 pcm,
-                DEFAULT_SPEECH_TRANSCRIPTION_OPTIONS,
+                cloud?.provider === "doubao" && cloud.bindingId
+                  ? { ...DEFAULT_SPEECH_TRANSCRIPTION_OPTIONS, doubaoBindingId: cloud.bindingId }
+                  : DEFAULT_SPEECH_TRANSCRIPTION_OPTIONS,
                 canSend,
                 model,
               )

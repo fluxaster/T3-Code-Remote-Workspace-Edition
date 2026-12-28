@@ -12,6 +12,7 @@ export const OpenCodeProviderCapabilities = {
   },
   threads: {
     canCreateEmptyThread: true,
+    confirmsConnectionOnResume: true,
     canReadThreadSnapshot: true,
     canRollbackThread: true,
     canForkThread: true,
@@ -107,6 +108,7 @@ export const OpenCode2ProviderCapabilities = {
   },
   threads: {
     canCreateEmptyThread: true,
+    confirmsConnectionOnResume: true,
     canReadThreadSnapshot: true,
     canRollbackThread: true,
     canForkThread: true,

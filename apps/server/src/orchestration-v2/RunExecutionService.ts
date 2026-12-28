@@ -22,6 +22,8 @@ import {
   type ProviderSessionId,
   type ProviderThreadId,
   type ProviderTurnId,
+  type ProviderTurnOrigin,
+  providerTurnSource,
   type RunAttemptId,
   type ThreadId,
   type TurnItemId,
@@ -116,7 +118,7 @@ function isSettledSubagentStatus(status: OrchestrationV2Subagent["status"]): boo
 }
 
 /** A provider-native subagent's turns arrive on its parent's run, but the parent agent started them. */
-const NATIVE_SUBAGENT_TURN_ORIGIN: ProviderUsageAnalytics.ProviderTurnOrigin = {
+const NATIVE_SUBAGENT_TURN_ORIGIN: ProviderTurnOrigin = {
   createdBy: "agent",
   creationSource: "provider",
   scheduled: false,
@@ -1243,12 +1245,6 @@ export const layer: Layer.Layer<
           Effect.map(Fiber.join),
         ),
       startRootRun: Effect.fn("RunExecutionService.startRootRun")(function* (input) {
-        const rootTurnOrigin: ProviderUsageAnalytics.ProviderTurnOrigin = {
-          createdBy: input.message.createdBy,
-          creationSource: input.message.creationSource,
-          scheduled: input.message.scheduledTaskId !== undefined,
-          subagent: input.appThread.lineage.relationshipToParent === "subagent",
-        };
         // Startup failure and stream shutdown can report the same attempt.
         const refreshAfterTurn = yield* Effect.cached(
           finalizationObserver.refreshAfterTurn(input.appThread.projectId).pipe(
@@ -1354,10 +1350,7 @@ export const layer: Layer.Layer<
           modelSelection: input.modelSelection,
           runtimeMode: input.runtimePolicy.runtimeMode,
           interactionMode: input.runtimePolicy.interactionMode,
-          origin: rootTurnOrigin,
-          ...(input.run.restartContinuationOfRunId === undefined
-            ? {}
-            : { restartContinuation: true }),
+          ...providerTurnSource(input.message, input.appThread, input.run),
         } satisfies ProviderUsageAnalytics.ProviderTurnAnalyticsContext;
         if (input.attempt.reason === "initial") {
           yield* turnAnalytics.runStarted({
@@ -2541,6 +2534,7 @@ export const layer: Layer.Layer<
                         ...makeFailedTerminalEvent(
                           makeProviderFailure({
                             cause: squashed,
+                            ...(runtimeLost ? { code: "provider_event_stream_closed" } : {}),
                             message:
                               knownProviderFailureMessage(squashed) ??
                               userFacingDatabaseErrorMessage(squashed),

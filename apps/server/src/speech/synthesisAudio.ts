@@ -219,9 +219,9 @@ export function isEncodableFormat(rate: number, channels: number) {
  * Encodes little-endian 16-bit PCM to MP3 as it arrives, so audio plays before the provider
  * finishes. Network chunks can split a sample or frame; the remainder waits for the next one.
  */
-export async function streamingMp3Encoder(rate: number, channels: number) {
+export async function streamingMp3Encoder(rate: number, channels: number, kbps = mp3Kbps(rate)) {
   const { Mp3Encoder } = await loadLamejs();
-  const encoder = new Mp3Encoder(1, rate, mp3Kbps(rate));
+  const encoder = new Mp3Encoder(1, rate, kbps);
   const frame = channels * 2;
   let pending = new Uint8Array(0);
   return {

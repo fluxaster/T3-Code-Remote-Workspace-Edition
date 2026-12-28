@@ -39,6 +39,12 @@ export declare class T3Voice extends HybridObject {
   prepareRecording(): Promise<string>;
   /** Starts capturing into the prepared file until `stopRecording`. */
   startRecording(): void;
+  /** Live mono Float32 buffers for dictation, without creating a recording file. */
+  startPcmCapture(
+    onBuffer: (data: ArrayBuffer, sampleRate: number) => void,
+    onError: () => void,
+  ): Promise<void>;
+  stopPcmCapture(): Promise<void>;
   stopRecording(): Promise<void>;
   /** The live recording's length and level, or `undefined` when not capturing. */
   sampleRecording(): VoiceRecordingSample | undefined;

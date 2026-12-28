@@ -7,6 +7,7 @@ import { it as effectIt } from "@effect/vitest";
 import { expect, vi } from "vite-plus/test";
 import {
   AuthSessionId,
+  DEFAULT_DOUBAO_BINDING,
   AuthOrchestrationOperateScope,
   AuthProvidersManageScope,
   AuthSettingsWriteScope,
@@ -44,7 +45,8 @@ import * as SpeechCleanupTagger from "./cleanup/CleanupTagger.ts";
 import * as SpeechModelStore from "./SpeechModelStore.ts";
 import * as SpeechService from "./SpeechService.ts";
 import * as CloudSpeech from "./CloudSpeech.ts";
-import * as LocalSpeechSynthesis from "./LocalSpeechSynthesis.ts";
+import type * as LocalSpeechSynthesis from "./LocalSpeechSynthesis.ts";
+import { makeLocalSpeechSynthesis } from "./speechTestLayers.ts";
 import * as SpeechSynthesisStreams from "./synthesisStreams.ts";
 import * as ServerSettings from "../serverSettings.ts";
 import * as TextGeneration from "../textGeneration/TextGeneration.ts";
@@ -91,25 +93,8 @@ const makeCloudSpeech = (overrides: Partial<CloudSpeech.CloudSpeech["Service"]> 
       models: Effect.succeed([]),
       setKey: () => Effect.void,
       transcribe: () => Effect.succeed(""),
-      ...overrides,
-    }),
-  );
-
-const makeLocalSpeechSynthesis = (
-  overrides: Partial<LocalSpeechSynthesis.LocalSpeechSynthesis["Service"]> = {},
-) =>
-  Layer.succeed(
-    LocalSpeechSynthesis.LocalSpeechSynthesis,
-    LocalSpeechSynthesis.LocalSpeechSynthesis.of({
-      catalog: Effect.succeed(EMPTY_SPEECH_SYNTHESIS_CATALOG),
-      download: () => Effect.succeed(EMPTY_SPEECH_SYNTHESIS_CATALOG),
-      cancel: () => Effect.succeed(EMPTY_SPEECH_SYNTHESIS_CATALOG),
-      prepare: () => Effect.void,
-      link: () => Effect.succeed(EMPTY_SPEECH_SYNTHESIS_CATALOG),
-      remove: () => Effect.succeed(EMPTY_SPEECH_SYNTHESIS_CATALOG),
-      stream: () => Stream.empty,
-      wordTiming: Effect.undefined,
-      align: () => Effect.succeed([]),
+      startRealtime: () => Effect.die("Unexpected real-time speech"),
+      configureDoubao: () => Effect.void,
       ...overrides,
     }),
   );
@@ -123,6 +108,7 @@ const makeSpeechSynthesisStreams = (
       start: () => Effect.succeed("stream-token"),
       read: () => Effect.undefined,
       timings: () => Effect.succeed({ words: [], done: true }),
+      playback: () => Effect.void,
       ...overrides,
     }),
   );
@@ -281,8 +267,8 @@ effectIt.effect.each([false, true])(
       expect(start).toHaveBeenCalledTimes(allowed ? 2 : 0);
       if (allowed) {
         expect(yield* Effect.promise(() => response.json())).toEqual({ token: "stream-token" });
-        expect(start).toHaveBeenCalledWith("xai", payload);
-        expect(start).toHaveBeenCalledWith("local", payload);
+        expect(start).toHaveBeenCalledWith("xai", payload, "voice-test");
+        expect(start).toHaveBeenCalledWith("local", payload, "voice-test");
         expect((yield* call("a".repeat(SPEECH_SYNTHESIS_MAX_TEXT + 1))).status).toBe(400);
         expect(start).toHaveBeenCalledTimes(2);
         start.mockReturnValueOnce(
@@ -376,6 +362,7 @@ effectIt.effect(
       ]);
       const configured = vi.fn();
       const save = vi.fn();
+      const configureDoubao = vi.fn(() => Effect.void);
       const transcribe = vi.fn();
       const linkSynthesis = vi.fn();
       const linkedModel: EnvironmentSpeechModel = {
@@ -398,6 +385,7 @@ effectIt.effect(
         makeVoiceRoutes({
           auth: principalWith(scopes),
           cloud: {
+            configureDoubao,
             configured: (warm) =>
               Effect.sync(() => {
                 configured(warm);
@@ -457,6 +445,23 @@ effectIt.effect(
         Effect.promise(() =>
           handler(new Request(`http://localhost/api/voice/cloud/${path}`, init), context),
         );
+      const configureVoice = (fields: Record<string, unknown>) =>
+        call("doubao/configuration", {
+          method: "POST",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify({ bindingId: DEFAULT_DOUBAO_BINDING, ...fields }),
+        });
+      const secret = "mock-redaction-marker";
+      const literal = yield* configureVoice({ apiKey: secret, appId: secret, accessToken: secret });
+      expect(literal.status).toBe(204);
+      expect(yield* Effect.promise(() => literal.text())).toBe("");
+      expect(configureDoubao).toHaveBeenCalledOnce();
+      expect(JSON.stringify(configureDoubao.mock.calls)).not.toContain(secret);
+      expect((yield* configureVoice({ apiKey: reference })).status).toBe(403);
+      expect((yield* configureVoice({ ttsBaseUrl: "https://speech.example.test" })).status).toBe(
+        403,
+      );
+      expect(configureDoubao).toHaveBeenCalledOnce();
       const saved = yield* call("openai/key", {
         method: "POST",
         headers: { "content-type": "application/json" },
@@ -487,6 +492,19 @@ effectIt.effect(
       });
       expect(save).toHaveBeenCalledTimes(1);
       scopes.add(AuthProvidersManageScope);
+      expect(
+        (yield* configureVoice({ apiKey: reference, asrBaseUrl: "https://speech.example.test" }))
+          .status,
+      ).toBe(204);
+      expect(configureDoubao).toHaveBeenCalledWith({
+        apiKey: reference,
+        asrBaseUrl: "https://speech.example.test",
+        bindingId: DEFAULT_DOUBAO_BINDING,
+      });
+      expect(
+        (yield* configureVoice({ apiKey: secret, ttsBaseUrl: "http://invalid.example.test" }))
+          .status,
+      ).toBe(400);
       expect((yield* setReference(reference)).status).toBe(204);
       expect(save).toHaveBeenLastCalledWith("xai", reference);
       expect((yield* setReference(reference.reference)).status).toBe(400);

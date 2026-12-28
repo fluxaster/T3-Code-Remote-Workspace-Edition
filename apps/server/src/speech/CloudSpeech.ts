@@ -7,21 +7,21 @@ import {
   type SpeechSynthesisWord,
 } from "@t3tools/contracts";
 import {
-  CloudSpeechApiKey,
+  doubaoBindingId,
   CloudSpeechError,
   CloudSpeechModel,
   CloudSpeechModelId,
   SettingsSecretValue,
-  isSecretReference,
   type SecretReference,
   type ServerSettingsError,
   type CloudSpeechKeys,
+  type DoubaoConfigurationChange,
   type CloudSpeechProvider,
   EnvironmentSpeechTranscriptionResult,
   type SpeechAudioEncoding,
   type SpeechTranscriptionOptions,
 } from "@t3tools/contracts";
-import * as SecretResolver from "@t3tools/secret-provider-core/server/SecretResolver";
+import type * as Scope from "effect/Scope";
 import { splitReadAloudSpans } from "@t3tools/shared/read-aloud";
 import {
   cloudSpeechLanguages,
@@ -40,7 +40,9 @@ import { FetchHttpClient, HttpClient, HttpClientRequest, HttpClientResponse } fr
 import * as HttpIncomingMessage from "effect/http/HttpIncomingMessage";
 import { isEncodableFormat, MAX_SYNTHESIS_BYTES, streamingMp3Encoder } from "./synthesisAudio.ts";
 import * as ServerSettings from "../serverSettings.ts";
-import { requireSettingsSecret } from "../secrets/settingsSecretValue.ts";
+import { makeSpeechKeyResolver } from "./cloudSpeechKey.ts";
+import * as DoubaoSpeech from "./DoubaoSpeech.ts";
+import type { DoubaoRecognition } from "./doubaoAsr.ts";
 import { applySpeechAliases, speechRecognitionWords } from "./customWords.ts";
 import { removeSpeechFillerWords } from "./fillerWords.ts";
 import { decodeSpeechPcm, SpeechInvalidAudioError } from "./SpeechService.ts";
@@ -154,7 +156,6 @@ const authorize = (provider: CloudSpeechProvider, key: string) =>
     : HttpClientRequest.bearerToken(Redacted.make(key));
 const OPENROUTER_CATALOG_URL =
   "https://openrouter.ai/api/v1/models?output_modalities=transcription&zdr=true";
-const isApiKey = Schema.is(CloudSpeechApiKey);
 const isModelId = Schema.is(CloudSpeechModelId);
 const sameCredential = Schema.toEquivalence(SettingsSecretValue);
 const OpenRouterCatalog = Schema.Struct({
@@ -207,6 +208,7 @@ export type SpeechSynthesisPart =
   | { readonly words: ReadonlyArray<SpeechSynthesisWord> }
   | {
       readonly pcm: Int16Array;
+      readonly alignmentMode?: "provider";
       readonly rate: number;
       readonly startSeconds: number;
       /** The request text this audio speaks, which word timing aligns it to. */
@@ -277,6 +279,18 @@ function openRouterBody(model: string, audio: Uint8Array, language: string, form
   });
 }
 
+function cleanTranscript(text: string, options: SpeechTranscriptionOptions) {
+  const language = effectiveSpeechLanguage(cloudSpeechLanguages, options.speechLanguage);
+  const corrected = applySpeechAliases(text, options.speechCustomWords);
+  return (
+    options.speechRemoveFillerWords
+      ? removeSpeechFillerWords(corrected, language, options.speechCorrectionWord)
+      : corrected
+  ).trim();
+}
+
+type StandardSynthesisProvider = Exclude<CloudSpeechSynthesisProvider, "doubao">;
+
 export class CloudSpeech extends Context.Service<
   CloudSpeech,
   {
@@ -287,7 +301,14 @@ export class CloudSpeech extends Context.Service<
     readonly stream: (
       provider: CloudSpeechSynthesisProvider,
       request: SpeechSynthesisRequest,
+      beforeSegment?: (index: number) => Effect.Effect<void>,
     ) => Stream.Stream<SpeechSynthesisPart, SpeechSynthesisError | ServerSettingsError>;
+    readonly startRealtime: (
+      options: SpeechTranscriptionOptions,
+    ) => Effect.Effect<DoubaoRecognition, CloudSpeechError | ServerSettingsError, Scope.Scope>;
+    readonly configureDoubao: (
+      change: DoubaoConfigurationChange,
+    ) => Effect.Effect<void, CloudSpeechError | ServerSettingsError>;
     readonly configured: (
       warm?: CloudSpeechProvider,
     ) => Effect.Effect<CloudSpeechKeys, ServerSettingsError>;
@@ -311,24 +332,13 @@ export const layer = Layer.effect(
   CloudSpeech,
   Effect.gen(function* () {
     const settings = yield* ServerSettings.ServerSettingsService;
-    const resolver = yield* SecretResolver.SecretResolver;
+    const doubao = yield* DoubaoSpeech.make;
     const http = yield* HttpClient.HttpClient;
     const scope = yield* Effect.scope;
     const credentials = settings.getSettings.pipe(
       Effect.map((value) => value.cloudSpeechCredentials),
     );
-    const resolveKey = Effect.fn("CloudSpeech.resolveKey")(function* <E>(
-      source: SettingsSecretValue | undefined,
-      failure: (reason: "missing-key" | "unreadable-key", cause?: unknown) => E,
-    ) {
-      if (!source) return yield* Effect.fail(failure("missing-key"));
-      if (isSecretReference(source)) yield* resolver.invalidate([source]);
-      const key = yield* requireSettingsSecret(resolver, source).pipe(
-        Effect.mapError((cause) => failure("unreadable-key", cause)),
-      );
-      if (!isApiKey(key)) return yield* Effect.fail(failure("unreadable-key"));
-      return key;
-    });
+    const resolveKey = yield* makeSpeechKeyResolver;
     const execute = (request: HttpClientRequest.HttpClientRequest) =>
       http
         .execute(request)
@@ -362,12 +372,17 @@ export const layer = Layer.effect(
       (exit) => (Exit.isSuccess(exit) ? "10 minutes" : 0),
     );
     const configured = Effect.fn("CloudSpeech.configured")(function* (warm?: CloudSpeechProvider) {
-      const { openai, xai, openrouter, elevenlabs } = yield* credentials;
+      const snapshot = yield* settings.getSettings;
+      const { openai, xai, openrouter, elevenlabs, doubao, doubaoAppId, doubaoAccessToken } =
+        snapshot.cloudSpeechCredentials;
       const keys: CloudSpeechKeys = {
         openai: Boolean(openai),
         xai: Boolean(xai),
         openrouter: Boolean(openrouter),
         elevenlabs: Boolean(elevenlabs),
+        doubao: Boolean(doubao),
+        doubaoLegacy: Boolean(doubaoAppId && doubaoAccessToken),
+        doubaoBindingId: doubaoBindingId(snapshot.doubaoSpeech),
       };
       // Warm the public ZDR catalog while the user records so stopping does not wait on a cold fetch.
       if (warm === "openrouter" && keys.openrouter) {
@@ -376,7 +391,7 @@ export const layer = Layer.effect(
       return keys;
     });
     const loadSynthesisModels = Effect.fn("CloudSpeech.synthesisModels")(
-      function* (provider: CloudSpeechSynthesisProvider) {
+      function* (provider: StandardSynthesisProvider) {
         if (provider === "xai" || provider === "elevenlabs") {
           const source = (yield* credentials)[provider];
           const key = yield* resolveKey(
@@ -589,10 +604,11 @@ export const layer = Layer.effect(
             })),
           ),
       },
-    } satisfies Record<CloudSpeechSynthesisProvider, SynthesisBackend>;
+    } satisfies Record<StandardSynthesisProvider, SynthesisBackend>;
     const synthesisModels = Effect.fn("CloudSpeech.synthesisCatalog")(function* (
       provider: CloudSpeechSynthesisProvider,
     ) {
+      if (provider === "doubao") return DoubaoSpeech.catalog;
       const backend = synthesisBackends[provider];
       return yield* backend.models.pipe(
         Effect.map(({ models }) => ({
@@ -611,7 +627,7 @@ export const layer = Layer.effect(
       );
     });
     const synthesizePiece = Effect.fn("CloudSpeech.synthesizePiece")(
-      function* (provider: CloudSpeechSynthesisProvider, input: SpeechSynthesisRequest) {
+      function* (provider: StandardSynthesisProvider, input: SpeechSynthesisRequest) {
         const unavailable = (cause?: unknown) =>
           isSynthesisError(cause)
             ? cause
@@ -727,8 +743,9 @@ export const layer = Layer.effect(
     );
     // Pieces play back to back as one stream; each is requested once the last one ends. A piece's
     // words move to its place in the request text and to where its audio starts.
-    const stream = (provider: CloudSpeechSynthesisProvider, request: SpeechSynthesisRequest) =>
+    const stream: CloudSpeech["Service"]["stream"] = (provider, request, beforeSegment) =>
       Stream.suspend(() => {
+        if (provider === "doubao") return doubao.stream(request, beforeSegment);
         let elapsed = 0;
         return Stream.fromIterable(
           splitReadAloudSpans(request.text, CLOUD_SYNTHESIS_TEXT_LIMIT),
@@ -822,6 +839,11 @@ export const layer = Layer.effect(
                     message: "Invalid PCM audio.",
                   }),
               });
+        if (provider === "doubao") {
+          if (encoding === "m4a")
+            return yield* new CloudSpeechError({ provider, reason: "unsupported-format" });
+          return cleanTranscript(yield* doubao.flash(audio, options), options);
+        }
         const language = effectiveSpeechLanguage(cloudSpeechLanguages, options.speechLanguage);
         if (provider === "openrouter" && !(yield* models).some((entry) => entry.id === model))
           return yield* new CloudSpeechError({ provider, reason: "model-unavailable" });
@@ -874,12 +896,7 @@ export const layer = Layer.effect(
         const { text } = yield* HttpClientResponse.schemaBodyJson(
           EnvironmentSpeechTranscriptionResult,
         )(response).pipe(Effect.mapError(unavailable));
-        const corrected = applySpeechAliases(text, options.speechCustomWords);
-        return (
-          options.speechRemoveFillerWords
-            ? removeSpeechFillerWords(corrected, language, options.speechCorrectionWord)
-            : corrected
-        ).trim();
+        return cleanTranscript(text, options);
       },
       (effect, provider) =>
         effect.pipe(
@@ -906,6 +923,24 @@ export const layer = Layer.effect(
           ),
         ),
     );
-    return CloudSpeech.of({ configured, models, setKey, transcribe, synthesisModels, stream });
+    const startRealtime = Effect.fn("CloudSpeech.startRealtime")(function* (
+      options: SpeechTranscriptionOptions,
+    ) {
+      const session = yield* doubao.realtime(options);
+      return {
+        ...session,
+        finish: session.finish.pipe(Effect.map((text) => cleanTranscript(text, options))),
+      };
+    });
+    return CloudSpeech.of({
+      configured,
+      models,
+      setKey,
+      transcribe,
+      synthesisModels,
+      stream,
+      startRealtime,
+      configureDoubao: doubao.configure,
+    });
   }),
 );

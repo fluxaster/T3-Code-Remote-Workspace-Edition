@@ -21,6 +21,7 @@ export {
   getCloudSpeechModels,
   requireCloudSpeechKey,
   setCloudSpeechKey,
+  configureDoubao,
   startOpenRouterSignIn,
   finishOpenRouterSignIn,
   getOpenRouterSignInStatus,
@@ -50,6 +51,22 @@ export {
 } from "./destination.ts";
 export { openSpeechStream } from "./stream.ts";
 export {
+  cloudVoiceDestination,
+  createLiveDoubaoTranscriber,
+  type DoubaoConsent,
+  type NativePcmSource,
+} from "./liveDoubao.ts";
+export {
+  type DoubaoDestination,
+  type DoubaoCredentialDraft,
+  doubaoConfiguration,
+  doubaoRecognitionModes,
+  doubaoSpeakingStyles,
+  parseDoubaoDictionary,
+  selectDoubaoSpeech,
+  speechProviderLabel,
+} from "./doubao.ts";
+export {
   VoiceTranscriptionError,
   throwIfVoiceTranscriptionAborted,
   type PreparedVoiceTranscription,
@@ -71,4 +88,5 @@ export {
   prepareSpeechSynthesis,
   removeSpeechSynthesisModel,
   startSpeechSynthesis,
+  updateSpeechPlayback,
 } from "./environment.ts";

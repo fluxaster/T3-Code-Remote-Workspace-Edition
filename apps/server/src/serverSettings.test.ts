@@ -36,6 +36,7 @@ import * as ServerConfig from "./config.ts";
 import * as SqlitePersistence from "./persistence/Sqlite.ts";
 import { writeFileStringAtomically } from "@t3tools/shared/atomicWrite";
 import { redactConfiguredUrl } from "@t3tools/shared/httpObservability";
+import { symlinksSupported } from "@t3tools/shared/testing/symlinks";
 import * as ServerSettingsModule from "./serverSettings.ts";
 import { SECRET_REDACTED } from "./settingsSecrets.ts";
 import * as ManagedPolicy from "./policy/ManagedPolicy.ts";
@@ -288,26 +289,28 @@ it.layer(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer))("server settings"
     }).pipe(Effect.provide(layerServerSettings())),
   );
 
-  it.effect("saves through a symlinked settings file without replacing the link", () =>
-    Effect.gen(function* () {
-      const config = yield* ServerConfig.ServerConfig;
-      const fs = yield* FileSystem.FileSystem;
-      const path = yield* Path.Path;
-      const service = yield* ServerSettingsModule.ServerSettingsService;
-      const dotfiles = yield* fs.makeTempDirectoryScoped({ prefix: "t3-settings-dotfiles-" });
-      const linkedSettingsPath = path.join(dotfiles, "settings.json");
-      yield* fs.writeFileString(linkedSettingsPath, `{ "responseStreamingMode": "turn" }`);
-      yield* fs.remove(config.settingsPath, { force: true });
-      yield* fs.symlink(linkedSettingsPath, config.settingsPath);
+  it.effect.skipIf(!symlinksSupported)(
+    "saves through a symlinked settings file without replacing the link",
+    () =>
+      Effect.gen(function* () {
+        const config = yield* ServerConfig.ServerConfig;
+        const fs = yield* FileSystem.FileSystem;
+        const path = yield* Path.Path;
+        const service = yield* ServerSettingsModule.ServerSettingsService;
+        const dotfiles = yield* fs.makeTempDirectoryScoped({ prefix: "t3-settings-dotfiles-" });
+        const linkedSettingsPath = path.join(dotfiles, "settings.json");
+        yield* fs.writeFileString(linkedSettingsPath, `{ "responseStreamingMode": "turn" }`);
+        yield* fs.remove(config.settingsPath, { force: true });
+        yield* fs.symlink(linkedSettingsPath, config.settingsPath);
 
-      yield* service.updateSettings({ responseStreamingMode: "paragraph" });
+        yield* service.updateSettings({ responseStreamingMode: "paragraph" });
 
-      assert.equal(yield* fs.readLink(config.settingsPath), linkedSettingsPath);
-      const persisted = yield* decodeServerSettingsJson(
-        yield* fs.readFileString(linkedSettingsPath),
-      );
-      assert.equal(persisted.responseStreamingMode, "paragraph");
-    }).pipe(Effect.provide(layerServerSettings())),
+        assert.equal(yield* fs.readLink(config.settingsPath), linkedSettingsPath);
+        const persisted = yield* decodeServerSettingsJson(
+          yield* fs.readFileString(linkedSettingsPath),
+        );
+        assert.equal(persisted.responseStreamingMode, "paragraph");
+      }).pipe(Effect.provide(layerServerSettings())),
   );
 
   it.effect("deep merges nested settings updates without dropping siblings", () =>
@@ -1390,6 +1393,56 @@ it.layer(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer))("server settings"
     }).pipe(Effect.provide(layerServerSettingsWithSecrets())),
   );
 
+  it.effect(
+    "stores Doubao credentials separately and clears kept credentials when a speech endpoint moves",
+    () =>
+      Effect.gen(function* () {
+        const service = yield* ServerSettingsModule.ServerSettingsService;
+        const config = yield* ServerConfig.ServerConfig;
+        const fs = yield* FileSystem.FileSystem;
+        const literal = "mock-voice-credential";
+        const saved = yield* service.updateSettings({
+          cloudSpeechCredentials: {
+            doubao: literal,
+            doubaoAppId: "sample-application",
+            doubaoAccessToken: "sample-access",
+          },
+        });
+        const redacted = ServerSettingsModule.redactServerSettingsForClient(saved, {
+          secretReferences: true,
+        });
+        const raw = yield* fs.readFileString(config.settingsPath);
+        for (const value of [literal, "sample-application", "sample-access"]) {
+          assert.notInclude(raw, value);
+          assert.notInclude(JSON.stringify(redacted), value);
+        }
+        for (const key of ["doubao", "doubaoAppId", "doubaoAccessToken"] as const)
+          assert.equal(redacted.cloudSpeechCredentials[key], SECRET_REDACTED);
+        assert.equal((yield* service.getSettings).cloudSpeechCredentials.doubao, literal);
+        const reference = {
+          provider: SecretProviderId.make("work"),
+          reference: "op://Work/Voice/account",
+        };
+        const withRef = yield* service.updateSettings({
+          cloudSpeechCredentials: { doubao: reference },
+        });
+        const client = (secretReferences: boolean) =>
+          ServerSettingsModule.redactServerSettingsForClient(withRef, { secretReferences })
+            .cloudSpeechCredentials;
+        assert.deepEqual(client(true).doubao, reference);
+        assert.equal(client(false).doubao, SECRET_REDACTED);
+        const changed = yield* service.updateSettings({
+          doubaoSpeech: { ttsBaseUrl: "https://voice.example.test/api/" },
+          cloudSpeechCredentials: { doubao: SECRET_REDACTED },
+        });
+        assert.equal(changed.doubaoSpeech.ttsBaseUrl, "https://voice.example.test/api");
+        assert.equal(changed.doubaoSpeech.asrBaseUrl, saved.doubaoSpeech.asrBaseUrl);
+        assert.equal(changed.cloudSpeechCredentials.doubao, "");
+        assert.equal(changed.cloudSpeechCredentials.doubaoAccessToken, "");
+        assert.equal(changed.cloudSpeechCredentials.doubaoAppId, "");
+      }).pipe(Effect.provide(layerServerSettingsWithSecrets())),
+  );
+
   it.effect("knows every strictly decoded field that can hold a secret reference", () =>
     Effect.sync(() => {
       // Shipped clients decode these as strings. Each must be covered by the older-client case above.
@@ -1398,6 +1451,9 @@ it.layer(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer))("server settings"
         "cloudSpeechCredentials.xai",
         "cloudSpeechCredentials.openrouter",
         "cloudSpeechCredentials.elevenlabs",
+        "cloudSpeechCredentials.doubao",
+        "cloudSpeechCredentials.doubaoAppId",
+        "cloudSpeechCredentials.doubaoAccessToken",
         "easDeviceHosts.[].accessToken",
         "simlockDeviceHosts.[].agentToken",
         "usageLimitSources.*.managementKey",
@@ -2544,81 +2600,112 @@ it.layer(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer))(
   },
 );
 
-it.effect("publishes edits made before the restored settings watch is registered", () =>
-  Effect.gen(function* () {
-    const fs = yield* FileSystem.FileSystem;
-    const path = yield* Path.Path;
-    const dotfiles = yield* fs.makeTempDirectoryScoped({ prefix: "t3-settings-dotfiles-" });
-    const active = path.join(dotfiles, "active");
-    const restored = path.join(dotfiles, "restored");
-    const target = path.join(active, "settings.json");
-    yield* fs.makeDirectory(active);
-    yield* fs.makeDirectory(restored);
-    yield* fs.writeFileString(target, `{ "responseStreamingMode": "turn" }`);
-    yield* fs.writeFileString(
-      path.join(restored, "settings.json"),
-      `{ "responseStreamingMode": "turn" }`,
-    );
-
-    const replaced = yield* Deferred.make<void>();
-    const registering = yield* Deferred.make<void>();
-    const allowRegistration = yield* Deferred.make<void>();
-    const settingsLayer = layerServerSettings().pipe(
-      Layer.provide(
-        Layer.succeed(
-          FileSystem.FileSystem,
-          FileSystem.FileSystem.of({
-            ...fs,
-            watch: (directory, options) =>
-              Stream.unwrap(
-                Effect.gen(function* () {
-                  if (directory === dotfiles) {
-                    options?.onReady?.();
-                    return Stream.fromEffect(Deferred.await(replaced)).pipe(
-                      Stream.as({ _tag: "Create", path: "active" } as const),
-                      Stream.concat(Stream.never),
-                    );
-                  }
-                  if (directory !== active) return fs.watch(directory, options);
-                  if (yield* Deferred.isDone(replaced)) {
-                    yield* Deferred.succeed(registering, undefined);
-                    yield* Deferred.await(allowRegistration);
-                  }
-                  options?.onReady?.();
-                  return Stream.never;
-                }),
-              ),
-          }),
-        ),
-      ),
-    );
-
-    yield* Effect.gen(function* () {
-      const config = yield* ServerConfig.ServerConfig;
+it.effect(
+  "keeps provider update checks and auto-updates disabled even from legacy true config (P2-19)",
+  () =>
+    Effect.gen(function* () {
       const service = yield* ServerSettingsModule.ServerSettingsService;
-      yield* fs.symlink(target, config.settingsPath);
-      yield* service.start;
-      const changes = yield* service.subscribeChanges;
+      const initial = yield* service.getSettings;
+      assert.equal(initial.enableProviderUpdateChecks, false);
+      assert.equal(initial.autoUpdateProviders, false);
 
-      yield* fs.rename(active, path.join(dotfiles, "previous"));
-      yield* fs.rename(restored, active);
-      // Deliver the event on the test clock so it drains the watcher and any eager debounce.
-      yield* Deferred.succeed(replaced, undefined).pipe(
-        Effect.delay(1),
-        Effect.forkScoped({ startImmediately: true }),
-      );
-      yield* TestClock.adjust("1 second");
-      yield* Deferred.await(registering);
-      yield* service.withSettingsSnapshot(() => Effect.void);
-      yield* fs.writeFileString(target, `{ "responseStreamingMode": "paragraph" }`);
-      yield* Deferred.succeed(allowRegistration, undefined).pipe(
-        Effect.delay(1),
-        Effect.forkScoped({ startImmediately: true }),
-      );
-      yield* TestClock.adjust("1 second");
+      const updated = yield* service.updateSettings({
+        enableProviderUpdateChecks: true,
+        autoUpdateProviders: true,
+      });
+      assert.equal(updated.enableProviderUpdateChecks, false);
+      assert.equal(updated.autoUpdateProviders, false);
 
-      const published = yield* changes.pipe(Stream.runHead);
-      assert.equal(Option.getOrThrow(published).responseStreamingMode, "paragraph");
-    }).pipe(Effect.provide(settingsLayer));
-  }).pipe(Effect.provide(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer))),
+      const reloaded = yield* service.getSettings;
+      assert.equal(reloaded.enableProviderUpdateChecks, false);
+      assert.equal(reloaded.autoUpdateProviders, false);
+    }).pipe(
+      Effect.provide(
+        ServerSettingsModule.layerTest({
+          enableProviderUpdateChecks: true,
+          autoUpdateProviders: true,
+        }),
+      ),
+    ),
+);
+
+it.effect.skipIf(!symlinksSupported)(
+  "publishes edits made before the restored settings watch is registered",
+  () =>
+    Effect.gen(function* () {
+      const fs = yield* FileSystem.FileSystem;
+      const path = yield* Path.Path;
+      const dotfiles = yield* fs.makeTempDirectoryScoped({ prefix: "t3-settings-dotfiles-" });
+      const active = path.join(dotfiles, "active");
+      const restored = path.join(dotfiles, "restored");
+      const target = path.join(active, "settings.json");
+      yield* fs.makeDirectory(active);
+      yield* fs.makeDirectory(restored);
+      yield* fs.writeFileString(target, `{ "responseStreamingMode": "turn" }`);
+      yield* fs.writeFileString(
+        path.join(restored, "settings.json"),
+        `{ "responseStreamingMode": "turn" }`,
+      );
+
+      const replaced = yield* Deferred.make<void>();
+      const registering = yield* Deferred.make<void>();
+      const allowRegistration = yield* Deferred.make<void>();
+      const settingsLayer = layerServerSettings().pipe(
+        Layer.provide(
+          Layer.succeed(
+            FileSystem.FileSystem,
+            FileSystem.FileSystem.of({
+              ...fs,
+              watch: (directory, options) =>
+                Stream.unwrap(
+                  Effect.gen(function* () {
+                    if (directory === dotfiles) {
+                      options?.onReady?.();
+                      return Stream.fromEffect(Deferred.await(replaced)).pipe(
+                        Stream.as({ _tag: "Create", path: "active" } as const),
+                        Stream.concat(Stream.never),
+                      );
+                    }
+                    if (directory !== active) return fs.watch(directory, options);
+                    if (yield* Deferred.isDone(replaced)) {
+                      yield* Deferred.succeed(registering, undefined);
+                      yield* Deferred.await(allowRegistration);
+                    }
+                    options?.onReady?.();
+                    return Stream.never;
+                  }),
+                ),
+            }),
+          ),
+        ),
+      );
+
+      yield* Effect.gen(function* () {
+        const config = yield* ServerConfig.ServerConfig;
+        const service = yield* ServerSettingsModule.ServerSettingsService;
+        yield* fs.symlink(target, config.settingsPath);
+        yield* service.start;
+        const changes = yield* service.subscribeChanges;
+
+        yield* fs.rename(active, path.join(dotfiles, "previous"));
+        yield* fs.rename(restored, active);
+        // Deliver the event on the test clock so it drains the watcher and any eager debounce.
+        yield* Deferred.succeed(replaced, undefined).pipe(
+          Effect.delay(1),
+          Effect.forkScoped({ startImmediately: true }),
+        );
+        yield* TestClock.adjust("1 second");
+        yield* Deferred.await(registering);
+        yield* service.withSettingsSnapshot(() => Effect.void);
+        yield* fs.writeFileString(target, `{ "responseStreamingMode": "paragraph" }`);
+        yield* Deferred.succeed(allowRegistration, undefined).pipe(
+          Effect.delay(1),
+          Effect.forkScoped({ startImmediately: true }),
+        );
+        yield* TestClock.adjust("1 second");
+
+        const published = yield* changes.pipe(Stream.runHead);
+        assert.equal(Option.getOrThrow(published).responseStreamingMode, "paragraph");
+      }).pipe(Effect.provide(settingsLayer));
+    }).pipe(Effect.provide(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer))),
 );

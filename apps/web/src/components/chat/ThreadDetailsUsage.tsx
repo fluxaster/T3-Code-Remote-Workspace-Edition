@@ -1,13 +1,15 @@
-import { useAtomValue } from "@effect/atom-react";
 import {
   AuthProvidersManageScope,
-  resolveProviderRemoteExecutionMode,
+  isProviderCheckPlaceholder,
+  resolveProviderInstanceEnabled,
   type EnvironmentId,
+  type ProjectId,
   type ProviderInstanceId,
   type ServerProvider,
   type ServerProviderUsageWindow,
   type UsageLimitSourceSnapshots,
 } from "@t3tools/contracts";
+import { useAtomValue } from "@effect/atom-react";
 import {
   type LimitPace,
   type LimitPoolMember,
@@ -17,26 +19,53 @@ import {
   remainingPercent,
   usageLimitDisplayPercent,
 } from "@t3tools/shared/usageLimits";
-import { formatDuration, limitsNotice } from "@t3tools/shared/usageLimitsCopy";
+import { formatDuration, limitsNotice, usageLimitsStatus } from "@t3tools/shared/usageLimitsCopy";
+import { formatDuration as formatWorkDuration } from "@t3tools/shared/orchestrationTimingCopy";
 import { Link } from "@tanstack/react-router";
 import { groupBy } from "effect/Array";
 import * as Schema from "effect/Schema";
 import { msg, part, plural, useGT, useMessages } from "gt-react";
-import { ChevronDownIcon, TrendingUpIcon } from "lucide-react";
-import { useEffect, useRef, useState, type ReactNode, type RefObject } from "react";
+import { ChevronDownIcon, RefreshCwIcon, TrendingUpIcon } from "lucide-react";
+import {
+  useEffect,
+  useRef,
+  useState,
+  useSyncExternalStore,
+  type ReactNode,
+  type RefObject,
+} from "react";
 
-import { readDesktopPrimaryBearerToken } from "../../environments/primary/desktopAuth";
-import { resolvePrimaryEnvironmentHttpUrl } from "../../environments/primary/target";
-
+import { hostQuotaStoreAtom } from "@t3tools/client-runtime/state/remote-quota";
+import {
+  enabledInProject,
+  isRemoteUsageProvider,
+  refreshThreadLimits,
+  focusRefreshCooldownKey,
+  threadSubscriptionProviders,
+  visibleRemoteUsageIds,
+} from "@t3tools/client-runtime/state/usage-limits-refresh-policy";
+import {
+  remoteHostEndpoint,
+  remoteInstanceHost,
+  remoteUsageIdentity,
+} from "@t3tools/shared/remoteWorkspace";
+import { useUsageLimitsRefreshPolicy } from "../../state/usageLimitsRefreshPolicy";
+import { callEnvironmentRemoteSyncApi } from "../../state/remoteSyncHttp";
 import { useLocalStorage } from "../../hooks/useLocalStorage";
 import { useClientSettings, usePrimarySettings } from "../../hooks/useSettings";
-import { useNowMinute } from "../../hooks/useNowMinute";
-import { EMPTY_SERVER_PROVIDERS, serverEnvironment } from "../../state/server";
+import { useUsageLimitsNow } from "../../hooks/useNowMinute";
+import { useEnvironmentHttpBaseUrl, usePrimaryEnvironmentId } from "../../state/environments";
+import { EMPTY_SERVER_PROVIDERS } from "../../state/server";
 import { useEnvironmentScope } from "../../state/session";
-import type { ContextWindowSnapshot } from "@t3tools/client-runtime/state/context-window";
+import {
+  resolvePromptCacheHitPercent,
+  type ContextWindowSnapshot,
+} from "@t3tools/client-runtime/state/context-window";
+import type { ThreadThroughputTelemetry } from "@t3tools/client-runtime/state/conversation-usage";
+import { useTokenThroughput } from "./useTokenThroughput";
 import { resolveProvidersForCwd } from "@t3tools/client-runtime/providerSkills";
 import { useFormattingLocale } from "../../i18n/I18nProvider";
-import { formatContextWindowTokens } from "../../lib/contextWindow";
+import { formatContextWindowTokens, MISSING_USAGE_VALUE } from "../../lib/contextWindow";
 import { cn } from "../../lib/utils";
 import { formatUpcomingTimestamp } from "../../timestampFormat";
 import { providerClients } from "../settings/providerDriverMeta";
@@ -44,19 +73,24 @@ import { Button } from "../ui/button";
 import { Collapsible, CollapsiblePanel, CollapsibleTrigger } from "../ui/collapsible";
 import { Tooltip, TooltipPopup, TooltipTrigger } from "../ui/tooltip";
 import { UsageAccessDialog } from "../usage/UsageAccessDialog";
+import { LimitResetTime } from "../usage/LimitResetTime";
 import { AccountChip, accountInitials } from "../usage/UsageLimitsPooled";
-import { readUsagePagePreferences, saveUsagePagePreferences } from "../usage/usagePagePreferences";
+import { selectUsageLimitsMetric } from "../usage/usagePagePreferences";
 import { formatContextWindowCompactionMessage } from "./compaction.logic";
 import { ProviderInstanceIcon } from "./ProviderInstanceIcon";
+import { RemoteLimitStatusRow } from "./RemoteLimitStatusRow";
 import { ThreadDetailsControl } from "./ThreadDetailsControl";
 import { THREAD_DETAILS_PANEL_CHEVRON_CLASS } from "./threadDetailsPanelStyles";
 import { ThreadDetailsSection } from "./ThreadDetailsSection";
 import {
   nextPoolReset,
   poolSources,
-  resolveThreadDetailsLimits,
-  resolveThreadHttpQuotas,
-} from "./ThreadDetailsUsage.logic";
+  resolveAllThreadDetailsProviderLimits,
+  shouldFetchRemoteHostQuota,
+  usageReadLabel,
+  usageReadStatus,
+  usageWindowLabel,
+} from "@t3tools/client-runtime/state/provider-limit-summary";
 
 const LegacyCollapsedLimitGroups = Schema.Array(Schema.String);
 const isLegacyCollapsed = Schema.is(LegacyCollapsedLimitGroups);
@@ -71,69 +105,13 @@ const PACE_LABEL: Record<LimitPace, string> = {
   under: msg("Under pace"),
 };
 
-export interface ThreadDetailsTelemetry {
-  readonly isWorking: boolean;
-  readonly workStartedAtMs: number | null;
-  readonly latestTurnId?: string | null | undefined;
-  readonly latestTurnOutputTokens: number | null;
-  readonly latestTurnDurationMs: number | null;
-}
-
 export interface ThreadDetailsUsageInput {
   readonly providerInstanceId: ProviderInstanceId | null;
   readonly model: string | null;
   readonly sources: UsageLimitSourceSnapshots;
   readonly contextWindow: ContextWindowSnapshot | null;
-  readonly telemetry?: ThreadDetailsTelemetry | null | undefined;
-}
-
-/** Matches Host `adminStore.getKeyQuotaTelemetry()` / `RemoteQuotaTelemetry` contract exactly (Fixes P0-07!) */
-interface RemoteHostQuotaSnapshot {
-  readonly keyId: string;
-  readonly keyName: string;
-  readonly enforceQuotas: boolean;
-  readonly todayTokens: number;
-  readonly todayRequests: number;
-  readonly monthTokens: number;
-  readonly monthRequests: number;
-  readonly dailyTokenLimit: number;
-  readonly monthlyTokenLimit: number;
-  readonly maxConcurrentSessions: number;
-  readonly activeSessions: number;
-  readonly globalTodayTokens: number;
-  readonly globalMonthTokens: number;
-  readonly globalDailyTokenLimit: number;
-  readonly globalMonthlyTokenLimit: number;
-  readonly avgTokensPerSec: number;
-  readonly lastTurnTps: number;
-  /** Already in 0..100 percentage units from Host! */
-  readonly cacheHitRate: number;
-  readonly lastTurnCacheHitRate: number;
-}
-
-interface RemoteQuotaApiResponse {
-  readonly ok: boolean;
-  readonly configured?: boolean;
-  readonly quota?: RemoteHostQuotaSnapshot | null;
-}
-
-async function fetchLocalRemoteQuota(
-  instanceId: ProviderInstanceId | null,
-): Promise<RemoteHostQuotaSnapshot | null> {
-  const qs = instanceId ? `?instanceId=${encodeURIComponent(String(instanceId))}` : "";
-  const url = resolvePrimaryEnvironmentHttpUrl(`/api/remote-sync/quota${qs}`);
-  const bearer = await readDesktopPrimaryBearerToken().catch(() => null);
-  const headers: Record<string, string> = {};
-  if (bearer) headers.Authorization = `Bearer ${bearer}`;
-  const resp = await fetch(url, {
-    method: "GET",
-    headers,
-    credentials: bearer ? "omit" : "include",
-  });
-  if (!resp.ok) return null;
-  const data = (await resp.json().catch(() => null)) as RemoteQuotaApiResponse | null;
-  if (!data?.ok || !data.configured || !data.quota) return null;
-  return data.quota;
+  readonly isWorking: boolean;
+  readonly telemetry?: ThreadThroughputTelemetry | null | undefined;
 }
 
 export type UsageTone = "error" | "warning" | null;
@@ -144,132 +122,172 @@ function limitTone(left: number, ahead: boolean): UsageTone {
   return null;
 }
 
-function openUsageLimits() {
-  saveUsagePagePreferences({ ...readUsagePagePreferences(), metric: "limits" });
-}
-
 export function ThreadDetailsUsage({
   environmentId,
+  projectId,
   providerInstanceId,
   model,
   sources,
-  telemetry,
+  isWorking,
   cwd,
-}: Omit<ThreadDetailsUsageInput, "contextWindow"> & {
+}: Omit<ThreadDetailsUsageInput, "contextWindow" | "telemetry"> & {
   readonly environmentId: EnvironmentId;
+  readonly projectId: ProjectId;
   readonly cwd: string | null;
 }) {
   const gt = useGT();
   const m = useMessages();
   const locale = useFormattingLocale();
+  const { policy, dispatch, environments } = useUsageLimitsRefreshPolicy();
+  const current = environments.find((entry) => entry.environmentId === environmentId);
+  const environment = current && { ...current, projectId };
   const providers = resolveProvidersForCwd(
-    useAtomValue(serverEnvironment.providersValueAtom(environmentId)) ?? EMPTY_SERVER_PROVIDERS,
+    environment?.providers ?? EMPTY_SERVER_PROVIDERS,
     cwd,
-  );
-  const providerInstances = usePrimarySettings((settings) => settings.providerInstances);
+  ).filter((provider) => !environment || enabledInProject(environment, provider.instanceId));
+  const subscriptions = environment ? threadSubscriptionProviders(environment) : [];
+  const remoteIds = environment && visibleRemoteUsageIds(environment);
+  const providerInstances = environment?.settings?.providerInstances;
+  const primaryEnvironmentId = usePrimaryEnvironmentId();
+  const environmentHttpBaseUrl = useEnvironmentHttpBaseUrl(environmentId);
   const showUsed = useClientSettings((settings) => settings.usageLimitsShowUsed);
   const limitsRef = useRef<HTMLDivElement>(null);
-  const nowMinute = useNowMinute();
-  const now = Date.parse(`${nowMinute}:00Z`);
-  const resolved = resolveThreadDetailsLimits(providerInstanceId, model, providers, sources, now);
-  const quotas = resolveThreadHttpQuotas(providerInstanceId, sources);
-
+  const now = useUsageLimitsNow();
+  const providerEntries = resolveAllThreadDetailsProviderLimits(
+    providerInstanceId,
+    model,
+    providers,
+    sources,
+    now,
+    remoteIds,
+  );
   const provider = providers.find((entry) => entry.instanceId === providerInstanceId);
-  const activeInstanceConfig =
-    providerInstanceId && providerInstances
-      ? (providerInstances[providerInstanceId]?.config as
-          | { remoteExecutionMode?: string; remoteWorkspaceUrl?: string }
-          | undefined)
-      : undefined;
-  const isRemoteProvider =
-    resolveProviderRemoteExecutionMode(activeInstanceConfig) === "remote" ||
-    provider?.version === "remote" ||
-    (provider?.auth?.label?.toLowerCase().includes("remote") ?? false);
-  const [remoteQuotaState, setRemoteQuotaState] = useState<{
-    readonly instanceId: ProviderInstanceId | null;
-    readonly quota: RemoteHostQuotaSnapshot;
-    readonly updatedAtMs: number;
-    readonly stale: boolean;
-  } | null>(null);
-  const isWorking = telemetry?.isWorking ?? false;
-
-  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- Fetches live Remote Workspace Host API-key quota telemetry scoped to the active provider instance.
-  useEffect(() => {
-    if (!isRemoteProvider) return;
-    const refreshBucket = `${isWorking ? "live" : "idle"}:${nowMinute}`;
-    let cancelled = false;
-    void fetchLocalRemoteQuota(providerInstanceId)
-      .then((q) => {
-        if (cancelled || !refreshBucket) return;
-        if (q) {
-          setRemoteQuotaState({
-            instanceId: providerInstanceId,
-            quota: q,
-            updatedAtMs: Date.now(),
-            stale: false,
-          });
-        } else {
-          // P2-02: Mark previously cached quota snapshot as stale when a refresh returns empty/failed
-          setRemoteQuotaState((prev) =>
-            prev && prev.instanceId === providerInstanceId ? { ...prev, stale: true } : prev,
-          );
-        }
-      })
-      .catch(() => {
-        if (!cancelled) {
-          setRemoteQuotaState((prev) =>
-            prev && prev.instanceId === providerInstanceId ? { ...prev, stale: true } : prev,
-          );
-        }
-      });
-    return () => {
-      cancelled = true;
-    };
-  }, [isRemoteProvider, providerInstanceId, isWorking, nowMinute]);
-
-  const remoteQuotaEntry =
-    isRemoteProvider && remoteQuotaState?.instanceId === providerInstanceId
-      ? remoteQuotaState
+  const isRemoteProvider = shouldFetchRemoteHostQuota({
+    providerInstanceId,
+    environmentProviderInstances: providerInstances,
+    provider,
+  });
+  const instance = providerInstanceId ? providerInstances?.[providerInstanceId] : undefined;
+  const host =
+    isRemoteProvider && instance && resolveProviderInstanceEnabled(instance)
+      ? remoteHostEndpoint(remoteInstanceHost(instance))
       : null;
+  // A limits response can add the plan's email. It does not change the Host key's quota.
+  const key =
+    host && provider
+      ? remoteUsageIdentity(environmentId, { ...provider, auth: { status: "unknown" } }, instance)
+      : null;
+  const activation = useSyncExternalStore(policy.subscribe, policy.foreground);
+  const activity = useSyncExternalStore(policy.subscribe, policy.activity);
+  const usageKey = (entry: ServerProvider) =>
+    focusRefreshCooldownKey(environmentId, entry, environment?.settings);
+  const connected = environment?.connected === true;
+  const reader = useAtomValue(hostQuotaStoreAtom(key));
+  const quotaState = useSyncExternalStore(reader.subscribe, reader.snapshot);
+
+  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- Synchronize host telemetry on connection changes and completed turns.
+  useEffect(() => {
+    void reader.observe(
+      key && host && providerInstanceId
+        ? {
+            key,
+            host,
+            read: (signal) =>
+              callEnvironmentRemoteSyncApi(
+                { environmentId, primaryEnvironmentId, httpBaseUrl: environmentHttpBaseUrl },
+                "/api/remote-sync/quota",
+                { signal, query: { instanceId: providerInstanceId } },
+              ),
+          }
+        : null,
+      isWorking,
+      connected ? activation : 0,
+    );
+  }, [
+    activation,
+    connected,
+    reader,
+    key,
+    host,
+    providerInstanceId,
+    environmentId,
+    primaryEnvironmentId,
+    environmentHttpBaseUrl,
+    isWorking,
+  ]);
+
+  const currentQuota = quotaState?.key === key ? quotaState : null;
+  const busy =
+    subscriptions.some((entry) => activity.refreshing.has(usageKey(entry))) ||
+    currentQuota?.status === "loading";
+  const canRefresh = !!key || subscriptions.length > 0;
+  const refreshLimits = () => {
+    if (environment) {
+      void refreshThreadLimits(policy, dispatch, environment, key ? reader.refresh : undefined);
+    }
+  };
+  const remoteQuotaEntry = currentQuota?.reading;
   const remoteQuota = remoteQuotaEntry?.quota ?? null;
-  const remoteQuotaStale = remoteQuotaEntry?.stale === true;
+  const remoteQuotaStale = currentQuota?.status === "failed";
   const remoteQuotaUpdatedLabel = remoteQuotaEntry
     ? new Date(remoteQuotaEntry.updatedAtMs).toLocaleTimeString(locale, {
         hour: "2-digit",
         minute: "2-digit",
       })
     : null;
-  const limits = resolved?.kind === "instance" ? resolved.limits : undefined;
-  const notice = limits && limitsNotice(limits, m);
-  const windows =
-    resolved?.kind === "pool" ? resolved.windows : notice ? [] : (limits?.windows ?? []);
-  const rows = [
-    ...windows.map((window) => ({
-      key: `${window.kind}:${window.id}`,
-      window,
-      accountLabel: undefined,
-      driver: "members" in window ? window.members[0]?.account.driver : provider?.driver,
-    })),
-    ...quotas.map((quota) => ({ ...quota, driver: provider?.driver })),
-  ];
-  const groups = Object.entries(
-    groupBy(rows, ({ driver, accountLabel }) => JSON.stringify([driver, accountLabel])),
-  ).map(([key, group]) => {
-    const limits = group.map(({ key, window }) => ({
-      key,
-      reading: limitReading(window, now, showUsed),
-    }));
-    // Only native Claude windows use seven_day to distinguish the general allowance.
-    const { driver, accountLabel } = group[0];
-    const weeklyLimits = limits.filter(
-      ({ reading }) =>
-        reading.window.kind === "weekly" &&
-        (accountLabel !== undefined ||
-          driver !== "claudeAgent" ||
-          reading.window.id === "seven_day"),
-    );
-    return { key, group, limits, weeklyLimits };
+  const providerSections = providerEntries.map((entry) => {
+    const entryLimits = entry.resolved?.kind === "instance" ? entry.resolved.limits : undefined;
+    const entryNotice = entryLimits && limitsNotice(entryLimits, m);
+    const entryWindows =
+      entry.resolved?.kind === "pool"
+        ? entry.resolved.windows
+        : entryNotice
+          ? []
+          : (entryLimits?.windows ?? []);
+    const entryRows = [
+      ...entryWindows.map((window) => ({
+        key: `${window.kind}:${window.id}`,
+        window,
+        accountLabel: undefined,
+        driver: "members" in window ? window.members[0]?.account.driver : entry.provider.driver,
+        provider: entry.provider,
+      })),
+      ...entry.quotas.map((quota) => ({
+        ...quota,
+        driver: entry.provider.driver,
+        provider: entry.provider,
+      })),
+    ];
+    const sectionGroups = Object.entries(
+      groupBy(entryRows, ({ provider: entryProvider, driver, accountLabel }) =>
+        JSON.stringify([entryProvider.instanceId, driver, accountLabel]),
+      ),
+    ).map(([key, group]) => {
+      const groupLimits = group.map(({ key: rowKey, window }) => ({
+        key: rowKey,
+        reading: limitReading(window, now, showUsed),
+      }));
+      // Only native Claude windows use seven_day to distinguish the general allowance.
+      const { driver, accountLabel, provider: groupProvider } = group[0];
+      const weeklyLimits = groupLimits.filter(
+        ({ reading }) =>
+          reading.window.kind === "weekly" &&
+          (accountLabel !== undefined ||
+            driver !== "claudeAgent" ||
+            reading.window.id === "seven_day"),
+      );
+      return { key, group, groupProvider, limits: groupLimits, weeklyLimits };
+    });
+    return {
+      entry,
+      limits: entryLimits,
+      notice: entryLimits && usageLimitsStatus(entryLimits, m),
+      rows: entryRows,
+      groups: sectionGroups,
+    };
   });
+  const rows = providerSections.flatMap((section) => section.rows);
+  const groups = providerSections.flatMap((section) => section.groups);
   const [saved, setCollapsed] = useLocalStorage(
     `t3code:thread-details:collapsed-limits:${JSON.stringify([environmentId, providerInstanceId])}`,
     {},
@@ -284,7 +302,9 @@ export function ThreadDetailsUsage({
     ]);
   }
   const collapsed = collapsedGroups(saved);
-  if (!resolved && quotas.length === 0 && !remoteQuota) return null;
+  if (providerSections.length === 0 && !canRefresh) return null;
+  const hasCompactNoticeOnly =
+    rows.length === 0 || providerSections.some((section) => section.limits?.needsUsageAccess);
 
   const todayTokens = Number(remoteQuota?.todayTokens ?? 0) || 0;
   const monthTokens = Number(remoteQuota?.monthTokens ?? 0) || 0;
@@ -319,136 +339,252 @@ export function ThreadDetailsUsage({
       headingId="thread-details-usage-heading"
       title={gt`Usage limits`}
       showHeading={false}
-      data-thread-details-compact-rows={
-        limits?.needsUsageAccess || rows.length === 0 ? true : undefined
-      }
+      data-thread-details-compact-rows={hasCompactNoticeOnly ? true : undefined}
     >
       <div
         ref={limitsRef}
-        className="grid grid-cols-[auto_minmax(3rem,1fr)_auto] gap-x-3 gap-y-1 text-xs"
+        className="@container/usage grid grid-cols-[auto_minmax(3rem,1fr)_auto] gap-x-3 gap-y-1 text-xs"
       >
-        {limits?.needsUsageAccess && providerInstanceId !== null ? (
-          <UsageAccessRow
-            environmentId={environmentId}
-            instanceId={providerInstanceId}
-            providers={providers}
-          />
-        ) : notice && quotas.length === 0 ? (
-          <UsageRow
-            label={gt({ context: "usage limits row label" })`Limits`}
-            fill={null}
-            tone={null}
-            value={gt`Unavailable`}
-            description={[notice]}
-            tooltip={<span className="text-foreground">{notice}</span>}
-            opensUsage
-          />
-        ) : null}
-        {groups.map(({ key, group, limits, weeklyLimits }) => {
-          const { driver, accountLabel, window: first } = group[0];
-          const pool = "members" in first ? first : null;
-          const label =
-            (driver === provider?.driver && !pool && provider?.displayName?.trim()) ||
-            (driver ? (providerClients.get(driver)?.label ?? driver) : gt`Usage limits`);
-          const count = pool?.columns.length ?? 1;
-          const [weekly] = weeklyLimits;
-          const summary = weekly ? [weekly] : limits.length > 3 ? limits.slice(0, 2) : limits;
-          const overflow = (weekly ? weeklyLimits : limits).length - summary.length;
-          return (
-            <Collapsible
-              key={key}
-              open={!(collapsed[key] ?? Boolean(weekly))}
-              onOpenChange={(open) =>
-                setCollapsed((current) => ({ ...collapsedGroups(current), [key]: !open }))
-              }
-              className="col-span-3 min-w-0"
-            >
-              <CollapsibleTrigger render={<ThreadDetailsControl />} className="group/limits">
-                {driver ? (
-                  <ProviderInstanceIcon
-                    driverKind={driver}
-                    displayName={label}
-                    iconClassName="size-4"
-                  />
-                ) : null}
-                <span className="flex min-w-0 items-baseline gap-1.5">
-                  <span className="truncate">{label}</span>
-                  {weekly ? (
-                    <span className="truncate text-xs font-normal text-muted-foreground group-aria-expanded/limits:hidden">
-                      {weekly.reading.window.label}
-                    </span>
-                  ) : null}
-                  {accountLabel ? (
-                    <span className="truncate text-xs font-normal text-muted-foreground">
-                      {accountLabel}
-                    </span>
-                  ) : count > 1 ? (
-                    <span className="hidden truncate text-xs font-normal text-muted-foreground group-aria-expanded/limits:inline">
-                      {m(
-                        msg`${plural(
-                          { count },
-                          {
-                            one: part`${{ count }} account`,
-                            other: part`${{ count }} accounts`,
-                          },
-                        )}`,
-                      )}
-                    </span>
-                  ) : null}
-                </span>
-                <span className="ms-auto flex shrink-0 items-center gap-2">
-                  <span
-                    className={cn(
-                      "flex items-center text-xs tabular-nums group-aria-expanded/limits:hidden",
-                      weekly ? "gap-1.5" : "gap-3",
-                    )}
+        {providerSections.flatMap(
+          ({ entry, limits: entryLimits, notice: entryNotice, groups: sectionGroups }) => {
+            const providerLabel =
+              entry.provider.displayName?.trim() ||
+              providerClients.get(entry.provider.driver)?.label ||
+              entry.provider.driver;
+            const sectionNodes: ReactNode[] = [];
+            const entryKey = usageKey(entry.provider);
+            const readStatus = usageReadStatus(entryLimits, activity, entryKey);
+            const readLabel = usageReadLabel(readStatus, m);
+            const refreshing = readStatus === "refreshing" || readStatus === "retrying";
+            if (entryLimits?.needsUsageAccess) {
+              sectionNodes.push(
+                <UsageAccessRow
+                  key={`access:${entry.provider.instanceId}`}
+                  environmentId={environmentId}
+                  instanceId={entry.provider.instanceId}
+                  providers={providers}
+                />,
+              );
+            } else if (
+              isRemoteUsageProvider(entry.provider, environment?.settings) &&
+              sectionGroups.length === 0
+            ) {
+              const groupKey = JSON.stringify([
+                entry.provider.instanceId,
+                entry.provider.driver,
+                undefined,
+              ]);
+              const expanded = !(collapsed[groupKey] ?? !entry.isActive);
+              const status =
+                readLabel ??
+                (entryLimits?.unavailable?.remoteSignInRequired
+                  ? entryNotice
+                  : !entryLimits
+                    ? isProviderCheckPlaceholder(entry.provider)
+                      ? gt`Pending`
+                      : MISSING_USAGE_VALUE
+                    : entryLimits.unavailable?.reason === "resetPending"
+                      ? gt`Pending`
+                      : gt`Unavailable`);
+              sectionNodes.push(
+                <RemoteLimitStatusRow
+                  key={groupKey}
+                  expanded={expanded}
+                  limits={entryLimits}
+                  label={providerLabel}
+                  status={status}
+                  refreshing={readStatus === "refreshing"}
+                  driver={entry.provider.driver}
+                />,
+              );
+            } else if (entryNotice && sectionGroups.length === 0 && !refreshing) {
+              sectionNodes.push(
+                <UsageRow
+                  key={`notice:${entry.provider.instanceId}`}
+                  label={
+                    entry.isActive
+                      ? gt({ context: "usage limits row label" })`Limits`
+                      : providerLabel
+                  }
+                  fill={null}
+                  tone={null}
+                  value={
+                    entryLimits?.unavailable?.reason === "resetPending"
+                      ? gt`Pending`
+                      : gt`Unavailable`
+                  }
+                  description={[entryNotice]}
+                  tooltip={<span className="text-foreground">{entryNotice}</span>}
+                  opensUsage
+                />,
+              );
+            }
+            for (const {
+              key,
+              group,
+              groupProvider,
+              limits: groupLimits,
+              weeklyLimits,
+            } of sectionGroups) {
+              const { driver, accountLabel, window: first } = group[0];
+              const pool = "members" in first ? first : null;
+              const label =
+                (driver === groupProvider.driver && !pool && groupProvider.displayName?.trim()) ||
+                (driver ? (providerClients.get(driver)?.label ?? driver) : gt`Usage limits`);
+              const count = pool?.columns.length ?? 1;
+              const [weekly] = weeklyLimits;
+              const summary = weekly
+                ? [weekly]
+                : groupLimits.length > 3
+                  ? groupLimits.slice(0, 2)
+                  : groupLimits;
+              const overflow = (weekly ? weeklyLimits : groupLimits).length - summary.length;
+              const expanded = !(
+                collapsed[key] ?? Boolean(weekly && !(entry.isActive && isRemoteProvider))
+              );
+              const summaryReset = summary[0]?.reading.resetsAt;
+              sectionNodes.push(
+                <Collapsible
+                  key={key}
+                  open={expanded}
+                  onOpenChange={(open) =>
+                    setCollapsed((current) => ({ ...collapsedGroups(current), [key]: !open }))
+                  }
+                  className="col-span-3 min-w-0"
+                >
+                  <CollapsibleTrigger
+                    render={<ThreadDetailsControl multiline />}
+                    className="group/limits"
                   >
-                    {summary.map(({ key, reading: { window, displayed, tone } }) => (
-                      <span key={key} className={limitValueColor(tone)}>
-                        {!weekly && <span className="sr-only">{window.label} </span>}
-                        {displayed}%
+                    {refreshing && !accountLabel ? (
+                      <span
+                        role="status"
+                        className="inline-flex size-4 shrink-0 items-center justify-center"
+                      >
+                        <RefreshCwIcon aria-hidden className="size-3.5 motion-safe:animate-spin" />
+                        <span className="sr-only">{readLabel}</span>
                       </span>
-                    ))}
-                    {overflow > 0 ? (
-                      <span className="text-muted-foreground">+{overflow}</span>
-                    ) : null}
-                  </span>
-                  <span className="sr-only group-aria-expanded/limits:hidden">
-                    {showUsed
-                      ? gt({ context: "consumed usage" })`Used`
-                      : gt({ context: "remaining usage" })`Left`}
-                  </span>
-                  <ChevronDownIcon
-                    aria-hidden
-                    className={cn(
-                      THREAD_DETAILS_PANEL_CHEVRON_CLASS,
-                      "-rotate-90 transition-transform group-aria-expanded/limits:rotate-0 motion-reduce:transition-none rtl:group-aria-[expanded=false]/limits:rotate-90",
-                    )}
-                  />
-                </span>
-              </CollapsibleTrigger>
-              <CollapsiblePanel>
-                <div className="mx-px flex flex-wrap gap-x-3 gap-y-1 px-2.5 pt-0.5">
-                  {limits.flatMap(({ key, reading }) => {
-                    const { weeklyMembers } = reading;
-                    const props = { anchor: limitsRef, now, showUsed, accountLabel };
-                    if (!weeklyMembers) {
-                      return <LimitRow key={key} {...props} reading={reading} />;
-                    }
-                    return weeklyMembers.map((member) => (
-                      <LimitRow
-                        key={JSON.stringify([key, member.account.key])}
-                        {...props}
-                        member={member}
-                        reading={limitReading(member.window, now, showUsed)}
+                    ) : driver ? (
+                      <ProviderInstanceIcon
+                        driverKind={driver}
+                        displayName={label}
+                        iconClassName="size-4"
                       />
-                    ));
-                  })}
-                </div>
-              </CollapsiblePanel>
-            </Collapsible>
-          );
-        })}
+                    ) : null}
+                    <span className="flex min-w-0 flex-1 flex-col items-start">
+                      <span className="flex w-full flex-wrap items-baseline gap-x-1.5">
+                        <span className="whitespace-normal wrap-anywhere">{label}</span>
+                        {weekly ? (
+                          <span className="text-xs font-normal whitespace-normal text-muted-foreground wrap-anywhere group-aria-expanded/limits:hidden">
+                            {usageWindowLabel("weekly", weekly.reading.window, m)}
+                          </span>
+                        ) : null}
+                        {accountLabel ? (
+                          <span className="truncate text-xs font-normal text-muted-foreground">
+                            {accountLabel}
+                          </span>
+                        ) : count > 1 ? (
+                          <span className="hidden truncate text-xs font-normal text-muted-foreground group-aria-expanded/limits:inline">
+                            {m(
+                              msg`${plural(
+                                { count },
+                                {
+                                  one: part`${{ count }} account`,
+                                  other: part`${{ count }} accounts`,
+                                },
+                              )}`,
+                            )}
+                          </span>
+                        ) : null}
+                      </span>
+                      {!expanded && summaryReset ? (
+                        <LimitResetTime resetsAt={summaryReset} now={now} />
+                      ) : null}
+                      {!accountLabel && readStatus === "stale" ? (
+                        <span
+                          role="status"
+                          className="text-2xs font-normal whitespace-normal text-warning-foreground wrap-anywhere"
+                        >
+                          {readLabel}
+                        </span>
+                      ) : null}
+                    </span>
+                    <span className="ms-auto flex shrink-0 items-center gap-2">
+                      <span
+                        className={cn(
+                          "flex items-center text-xs tabular-nums group-aria-expanded/limits:hidden",
+                          weekly ? "gap-1.5" : "gap-3",
+                        )}
+                      >
+                        {summary.map(({ key: itemKey, reading: { window, displayed, tone } }) => (
+                          <span key={itemKey} className={limitValueColor(tone)}>
+                            {!weekly && (
+                              <span className="sr-only">
+                                {usageWindowLabel(window.kind, window, m)}{" "}
+                              </span>
+                            )}
+                            {displayed}%
+                          </span>
+                        ))}
+                        {overflow > 0 ? (
+                          <span className="text-muted-foreground">+{overflow}</span>
+                        ) : null}
+                      </span>
+                      <span className="sr-only group-aria-expanded/limits:hidden">
+                        {showUsed
+                          ? gt({ context: "consumed usage" })`Used`
+                          : gt({ context: "remaining usage" })`Left`}
+                      </span>
+                      <ChevronDownIcon
+                        aria-hidden
+                        className={cn(
+                          THREAD_DETAILS_PANEL_CHEVRON_CLASS,
+                          "-rotate-90 transition-transform group-aria-expanded/limits:rotate-0 motion-reduce:transition-none rtl:group-aria-[expanded=false]/limits:rotate-90",
+                        )}
+                      />
+                    </span>
+                  </CollapsibleTrigger>
+                  <CollapsiblePanel>
+                    <div className="mx-px flex flex-wrap gap-x-3 gap-y-1 px-2.5 pt-0.5">
+                      {groupLimits.flatMap(({ key: rowKey, reading }) => {
+                        const { weeklyMembers } = reading;
+                        const props = { anchor: limitsRef, now, showUsed, accountLabel };
+                        if (!weeklyMembers) {
+                          return <LimitRow key={rowKey} {...props} reading={reading} />;
+                        }
+                        return weeklyMembers.map((member) => (
+                          <LimitRow
+                            key={JSON.stringify([rowKey, member.account.key])}
+                            {...props}
+                            member={member}
+                            reading={limitReading(member.window, now, showUsed)}
+                          />
+                        ));
+                      })}
+                    </div>
+                  </CollapsiblePanel>
+                </Collapsible>,
+              );
+            }
+            return sectionNodes;
+          },
+        )}
+        {canRefresh ? (
+          <div className="col-span-3 flex min-h-6 items-center justify-end gap-2 px-2.5">
+            {remoteQuotaStale && !busy ? (
+              <span className="text-warning-foreground">{gt`Unavailable`}</span>
+            ) : null}
+            <Button
+              size="micro"
+              variant="outline"
+              disabled={busy || !connected}
+              aria-busy={busy}
+              onClick={refreshLimits}
+            >
+              {busy ? gt`Refreshing…` : gt`Refresh limits`}
+            </Button>
+          </div>
+        ) : null}
         {remoteQuota ? (
           <>
             <UsageRow
@@ -518,6 +654,18 @@ export function ThreadDetailsUsage({
               }
             />
           </>
+        ) : key ? (
+          [gt`Daily quota`, gt`Monthly quota`].map((label) => (
+            <UsageRow
+              key={label}
+              label={label}
+              fill={null}
+              tone={null}
+              muted
+              value={MISSING_USAGE_VALUE}
+              tooltip={remoteQuotaStale ? gt`Unavailable` : gt`Refreshing…`}
+            />
+          ))
         ) : null}
       </div>
     </ThreadDetailsSection>
@@ -578,7 +726,7 @@ export function ThreadDetailsContext({
   telemetry,
 }: {
   readonly usage: ContextWindowSnapshot;
-  readonly telemetry?: ThreadDetailsTelemetry | null | undefined;
+  readonly telemetry?: ThreadThroughputTelemetry | null | undefined;
 }) {
   const maxTokens = usage.maxTokens != null && usage.maxTokens > 0 ? usage.maxTokens : null;
   const used =
@@ -596,56 +744,10 @@ export function ThreadDetailsContext({
   const locale = useFormattingLocale();
   const usedTokens = formatContextWindowTokens(usage.usedTokens, locale);
 
-  // Cache hit ratio (handles both Codex inclusive inputTokens & Claude additive cached tokens safely)
-  const hasCacheData =
-    (inputTokens !== null && inputTokens > 0) ||
-    (cachedInputTokens !== null && cachedInputTokens > 0);
-  const cacheHitDenom = hasCacheData ? Math.max(inputTokens ?? 0, cachedInputTokens ?? 0) : 0;
-  const cacheHitPct =
-    cacheHitDenom > 0
-      ? Math.round(Math.min(100, ((cachedInputTokens ?? 0) / cacheHitDenom) * 100))
-      : null;
-
-  // Live & settled output token throughput (tok/s), React Compiler safe (no ref reads or Date.now() during render)
+  const cacheHitPct = resolvePromptCacheHitPercent(inputTokens, cachedInputTokens);
   const isWorking = telemetry?.isWorking ?? false;
-  const workStartedAtMs = telemetry?.workStartedAtMs ?? null;
-  // P2-01: When working, ONLY use latestTurnOutputTokens from the active turn (never fall back to previous turn's contextWindow.outputTokens!)
-  const trackedOutput = isWorking
-    ? (telemetry?.latestTurnOutputTokens ?? null)
-    : (telemetry?.latestTurnOutputTokens ?? outputTokens);
-  const turnKey = `${telemetry?.latestTurnId ?? "none"}:${String(workStartedAtMs ?? usage.updatedAt)}`;
-  const [liveSample, setLiveSample] = useState<{
-    readonly turnKey: string;
-    readonly tokPerSec: number | null;
-  } | null>(null);
-
-  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- Samples live token output rate on a 500ms interval while streaming.
-  useEffect(() => {
-    if (!isWorking || trackedOutput === null || trackedOutput <= 0) return;
-    const sample = () => {
-      const nowMs = Date.now();
-      const startMs = workStartedAtMs !== null && workStartedAtMs < nowMs ? workStartedAtMs : nowMs;
-      const elapsedSec = Math.max(0.5, (nowMs - startMs) / 1000);
-      const rate = Math.min(Math.max(trackedOutput / elapsedSec, 0.1), 5000);
-      setLiveSample({ turnKey, tokPerSec: rate });
-    };
-    const timer = window.setInterval(sample, 500);
-    return () => window.clearInterval(timer);
-  }, [isWorking, trackedOutput, turnKey, workStartedAtMs]);
-
-  const settledDurationMs = telemetry?.latestTurnDurationMs ?? null;
-  const liveTokPerSec: number | null =
-    trackedOutput === null || trackedOutput <= 0
-      ? null
-      : isWorking
-        ? liveSample?.turnKey === turnKey
-          ? liveSample.tokPerSec
-          : null
-        : settledDurationMs !== null && settledDurationMs >= 150
-          ? Math.min(trackedOutput / (settledDurationMs / 1000), 5000)
-          : liveSample?.turnKey === turnKey
-            ? liveSample.tokPerSec
-            : null;
+  const trackedOutput = telemetry?.latestTurnOutputTokens ?? null;
+  const liveTokPerSec = useTokenThroughput(telemetry, true);
 
   return (
     <ThreadDetailsSection
@@ -654,7 +756,7 @@ export function ThreadDetailsContext({
       showHeading={false}
       data-thread-details-compact-rows
     >
-      <div className="grid grid-cols-[auto_minmax(3rem,1fr)_auto] gap-x-3 gap-y-0.5 text-xs">
+      <div className="@container/usage grid grid-cols-[auto_minmax(3rem,1fr)_auto] gap-x-3 gap-y-0.5 text-xs">
         <UsageRow
           label={gt({ context: "context window row label" })`Context`}
           fill={used}
@@ -695,19 +797,25 @@ export function ThreadDetailsContext({
               ) : null}
               {threshold !== null && threshold > 0 ? (
                 <span className="text-muted-foreground">
-                  {formatContextWindowCompactionMessage(threshold, m, locale)}
+                  {usage.thresholdSource === "configured" || usage.thresholdSource === "model" ? (
+                    <>
+                      {gt`Estimated threshold`} · {threshold.toLocaleString(locale)}
+                    </>
+                  ) : (
+                    formatContextWindowCompactionMessage(threshold, m, locale)
+                  )}
                 </span>
               ) : null}
             </>
           }
         />
-        {cacheHitPct !== null ? (
+        {cacheHitPct !== null && cachedInputTokens !== null && inputTokens !== null ? (
           <UsageRow
             label={gt`Cache hit`}
             fill={cacheHitPct}
             tone={null}
             muted
-            value={`${cacheHitPct}% · ${formatContextWindowTokens(cachedInputTokens ?? 0, locale)}`}
+            value={`${cacheHitPct}% · ${formatContextWindowTokens(cachedInputTokens, locale)}`}
             ariaValue={gt`${{ pct: cacheHitPct }}% cache hit`}
             tooltip={
               <>
@@ -715,13 +823,22 @@ export function ThreadDetailsContext({
                   {gt`Prompt cache hit: ${{ pct: cacheHitPct }}%`}
                 </span>
                 <span className="text-muted-foreground">
-                  {gt`${{ cached: (cachedInputTokens ?? 0).toLocaleString(locale) }} cached of ${{ input: cacheHitDenom.toLocaleString(locale) }} input tokens`}
+                  {gt`${{ cached: cachedInputTokens.toLocaleString(locale) }} cached of ${{ input: inputTokens.toLocaleString(locale) }} input tokens`}
                 </span>
               </>
             }
           />
-        ) : null}
-        {liveTokPerSec !== null || isWorking ? (
+        ) : (
+          <UsageRow
+            label={gt`Cache hit`}
+            fill={null}
+            tone={null}
+            muted
+            value={MISSING_USAGE_VALUE}
+            tooltip={gt`Usage unavailable`}
+          />
+        )}
+        {telemetry ? (
           <UsageRow
             label={gt`Token speed`}
             fill={null}
@@ -730,13 +847,30 @@ export function ThreadDetailsContext({
             value={
               liveTokPerSec !== null
                 ? `${liveTokPerSec >= 100 ? Math.round(liveTokPerSec) : liveTokPerSec.toFixed(1)} tok/s`
-                : gt`Streaming...`
+                : !isWorking || telemetry.waitingForTool
+                  ? MISSING_USAGE_VALUE
+                  : gt`Streaming...`
             }
             tooltip={
               <>
                 <span className="text-foreground">
                   {isWorking ? gt`Live generation speed` : gt`Last turn generation speed`}
                 </span>
+                {telemetry?.waitingForTool ? (
+                  <div className="text-muted-foreground">
+                    {telemetry.elapsedMs != null ? (
+                      <div>
+                        {m(
+                          msg`Worked for ${{ duration: formatWorkDuration(telemetry.elapsedMs, m) }}`,
+                        )}
+                      </div>
+                    ) : null}
+                    <div className="ms-1 border-s ps-2">
+                      {gt`Tool calls`} · {isWorking ? m(msg("Waiting")) : gt`waited`}
+                      {!isWorking ? ` ${MISSING_USAGE_VALUE}` : null}
+                    </div>
+                  </div>
+                ) : null}
                 {trackedOutput !== null ? (
                   <span className="text-muted-foreground">
                     {gt`Output: ${{ tokens: trackedOutput.toLocaleString(locale) }} tokens`}
@@ -776,7 +910,20 @@ function limitReading(
   const ahead =
     pace === "ahead" && left > 0 && untilReset !== null && left < untilReset && untilReset < 100;
   const tone = limitTone(left, ahead);
-  return { window, pool, weeklyMembers, left, displayed, pace, timeLeft, next, ahead, tone };
+  const resetsAt = "members" in window ? next?.member.window.resetsAt : window.resetsAt;
+  return {
+    window,
+    pool,
+    weeklyMembers,
+    left,
+    displayed,
+    pace,
+    timeLeft,
+    next,
+    ahead,
+    tone,
+    resetsAt,
+  };
 }
 
 function limitValueColor(tone: UsageTone) {
@@ -815,7 +962,8 @@ function LimitRow({
     ? [...from.hubs, ...(from.signedIn ? [gt`Signed-in accounts`] : [])]
     : [];
   const tick = timeLeft === null ? null : usageLimitDisplayPercent(timeLeft, showUsed);
-  const resetsAt = "members" in window ? next?.member.window.resetsAt : window.resetsAt;
+  const { resetsAt } = reading;
+  const label = usageWindowLabel(window.kind, window, m);
   const resetAt = resetsAt ? Date.parse(resetsAt) : Number.NaN;
   const reset =
     resetsAt && resetAt > now
@@ -839,28 +987,29 @@ function LimitRow({
   const details = account ? [account, ...timing] : timing;
   const title = showUsed
     ? accounts > 1
-      ? gt`${{ label: window.label }}: ${{ used: displayed }}% used across ${{ accounts }} accounts`
-      : gt`${{ label: window.label }}: ${{ used: displayed }}% used`
+      ? gt`${{ label }}: ${{ used: displayed }}% used across ${{ accounts }} accounts`
+      : gt`${{ label }}: ${{ used: displayed }}% used`
     : accounts > 1
-      ? gt`${{ label: window.label }}: ${{ left }}% left across ${{ accounts }} accounts`
-      : gt`${{ label: window.label }}: ${{ left }}% left`;
+      ? gt`${{ label }}: ${{ left }}% left across ${{ accounts }} accounts`
+      : gt`${{ label }}: ${{ left }}% left`;
   const ariaValue = showUsed ? gt`${{ used: displayed }}% used` : gt`${{ left }}% left`;
-  const wide = member !== undefined || window.label.length > 9 || window.label.includes("·");
+  const wide = member !== undefined || label.length > 12 || label.includes("·");
   return (
     <Tooltip>
       <TooltipTrigger
         render={
           <Link
             to="/usage"
-            onClick={openUsageLimits}
+            search={{ metric: "limits" }}
+            onClick={selectUsageLimitsMetric}
             // A description is only read on focus, so NVDA browse mode would skip these details.
             aria-label={[
-              accounts > 1 ? title : gt`${{ label: window.label }}: ${{ value: ariaValue }}`,
+              accounts > 1 ? title : gt`${{ label }}: ${{ value: ariaValue }}`,
               ...timing,
               ...(account ? [account] : []),
             ].join(". ")}
             className={cn(
-              "relative isolate flex min-h-8 min-w-[min(7rem,100%)] grow items-center justify-between gap-1 rounded-md px-2 py-1 text-foreground/80 outline-none hover:text-foreground hover:bg-black/[0.035] focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring active:bg-black/[0.06] data-popup-open:bg-black/[0.035] dark:hover:bg-white/[0.08] dark:active:bg-white/[0.12] dark:data-popup-open:bg-white/[0.08]",
+              "relative isolate flex min-h-8 min-w-[min(7rem,100%)] grow flex-col justify-center rounded-md px-2 py-1 text-foreground/80 outline-none hover:text-foreground hover:bg-black/[0.035] focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring active:bg-black/[0.06] data-popup-open:bg-black/[0.035] dark:hover:bg-white/[0.08] dark:active:bg-white/[0.12] dark:data-popup-open:bg-white/[0.08]",
               wide ? "basis-full" : "basis-[45%]",
             )}
           />
@@ -888,24 +1037,27 @@ function LimitRow({
             />
           ) : null}
         </span>
-        <span className="flex min-w-0 items-center gap-1.5 wrap-anywhere">
-          {window.label}
-          {chip ? (
-            <AccountChip email={chip} />
-          ) : name ? (
-            <span className="truncate text-muted-foreground">{name}</span>
-          ) : null}
+        <span className="flex min-w-0 items-center justify-between gap-1">
+          <span className="flex min-w-0 items-center gap-1.5">
+            <span className="whitespace-normal wrap-anywhere">{label}</span>
+            {chip ? (
+              <AccountChip email={chip} />
+            ) : name ? (
+              <span className="truncate text-muted-foreground">{name}</span>
+            ) : null}
+          </span>
+          <span
+            className={cn(
+              "inline-flex shrink-0 items-center gap-0.5 font-medium tabular-nums",
+              limitValueColor(tone),
+              tone && "light:brightness-85",
+            )}
+          >
+            {ahead ? <TrendingUpIcon className="size-3" aria-hidden /> : null}
+            {displayed}%
+          </span>
         </span>
-        <span
-          className={cn(
-            "inline-flex shrink-0 items-center gap-0.5 font-medium tabular-nums",
-            limitValueColor(tone),
-            tone && "light:brightness-85",
-          )}
-        >
-          {ahead ? <TrendingUpIcon className="size-3" aria-hidden /> : null}
-          {displayed}%
-        </span>
+        <LimitResetTime resetsAt={resetsAt} now={now} />
       </TooltipTrigger>
       <TooltipPopup anchor={anchor} side="left" sideOffset={16}>
         <div className="flex flex-col gap-0.5 text-muted-foreground">
@@ -953,6 +1105,7 @@ export function UsageRow({
     "aria-label": [gt`${{ label }}: ${{ value: ariaValue }}`, ...description].join(". "),
     className: cn(
       "col-span-3 grid h-6 grid-cols-subgrid items-center rounded-lg px-2.5 outline-none hover:bg-black/[0.035] focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring data-popup-open:bg-black/[0.035] dark:hover:bg-white/[0.08] dark:data-popup-open:bg-white/[0.08]",
+      "@max-[14rem]/usage:grid-cols-[minmax(0,1fr)_auto] @max-[14rem]/usage:gap-x-1.5",
       opensUsage
         ? "group cursor-pointer active:bg-black/[0.06] dark:active:bg-white/[0.12]"
         : "cursor-default",
@@ -963,7 +1116,12 @@ export function UsageRow({
       <TooltipTrigger
         render={
           opensUsage ? (
-            <Link to="/usage" onClick={openUsageLimits} {...rowProps} />
+            <Link
+              to="/usage"
+              search={{ metric: "limits" }}
+              onClick={selectUsageLimitsMetric}
+              {...rowProps}
+            />
           ) : (
             <div tabIndex={0} {...rowProps} />
           )
@@ -973,7 +1131,7 @@ export function UsageRow({
           {label}
         </span>
         {fill !== null ? (
-          <span className="relative h-[3px] rounded-full bg-muted-foreground/30 dark:bg-muted-foreground/20 forced-colors:outline">
+          <span className="relative h-[3px] rounded-full bg-muted-foreground/30 dark:bg-muted-foreground/20 forced-colors:outline @max-[14rem]/usage:hidden">
             {fill > 0 ? (
               <span
                 className={cn(
@@ -1003,7 +1161,7 @@ export function UsageRow({
           className={cn(
             // Text-only rows span the bar column so they never widen the shared value column.
             "text-end font-medium whitespace-nowrap tabular-nums",
-            fill === null && "col-span-2",
+            fill === null && "col-span-2 @max-[14rem]/usage:col-span-1",
             tone === "error"
               ? "text-error-foreground"
               : tone === "warning"

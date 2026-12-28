@@ -5,17 +5,22 @@ import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
 import * as Schema from "effect/Schema";
+import * as Stream from "effect/Stream";
 import * as Socket from "effect/socket/Socket";
 import * as TestClock from "effect/testing/TestClock";
 import { HttpRouter, HttpServer, HttpServerRequest, HttpServerResponse } from "effect/http";
 import { SpeechStreamEvent, DEFAULT_SPEECH_TRANSCRIPTION_OPTIONS } from "@t3tools/contracts";
 import type { SpeechService, SpeechStream } from "./SpeechService.ts";
+import type { CloudSpeech } from "./CloudSpeech.ts";
 import { runSpeechSocket } from "./stream.ts";
 import type * as NetAddress from "effect/net/NetAddress";
 
 const decodeEvent = Schema.decodeUnknownSync(Schema.fromJsonString(SpeechStreamEvent));
 
-function client(url: string, wire: { audioEncoding?: "pcm16"; partialText?: boolean } = {}) {
+function client(
+  url: string,
+  wire: { type?: "start-doubao"; audioEncoding?: "pcm16"; partialText?: boolean } = {},
+) {
   const socket = new WebSocket(url);
   socket.addEventListener("open", () =>
     socket.send(
@@ -47,6 +52,7 @@ function client(url: string, wire: { audioEncoding?: "pcm16"; partialText?: bool
 const withServer = Effect.fn("test.speech.withServer")(function* (
   startStream: SpeechService["Service"]["startStream"],
   run: (url: string) => Promise<void>,
+  cloud?: Pick<CloudSpeech["Service"], "startRealtime">,
 ) {
   const routes = HttpRouter.add(
     "GET",
@@ -54,7 +60,7 @@ const withServer = Effect.fn("test.speech.withServer")(function* (
     Effect.gen(function* () {
       const request = yield* HttpServerRequest.HttpServerRequest;
       const socket = yield* request.upgrade;
-      yield* runSpeechSocket(socket, { startStream }).pipe(Effect.scoped);
+      yield* runSpeechSocket(socket, { startStream }, cloud).pipe(Effect.scoped);
       return HttpServerResponse.empty();
     }),
   );
@@ -259,4 +265,51 @@ it.effect("releases the stream when the engine never answers a frame", () =>
     yield* TestClock.adjust("2 minutes");
     expect(yield* Deferred.isDone(released)).toBe(true);
   }),
+);
+
+it.live(
+  "routes Doubao audio to the cloud session and acknowledges silence before any partial transcript",
+  () => {
+    const releasePartial = Promise.withResolvers<void>();
+    const received: number[] = [];
+    return withServer(
+      () => Effect.die("A cloud stream must not start local recognition"),
+      async (url) => {
+        const connection = client(url, { type: "start-doubao", audioEncoding: "pcm16" });
+        try {
+          expect(await connection.next()).toEqual({ type: "ready" });
+          for (const sequence of [1, 2]) {
+            connection.socket.send(new Uint8Array(1280));
+            expect(await connection.next()).toEqual({ type: "ack", sequence });
+          }
+          releasePartial.resolve();
+          expect(await connection.next()).toEqual({
+            type: "transcript",
+            revision: 1,
+            text: { committed: "开始", tentative: "听" },
+          });
+          connection.socket.send(JSON.stringify({ type: "finish" }));
+          expect(await connection.next()).toEqual({ type: "finished", text: "开始听写。" });
+          expect(received).toEqual([1280, 1280]);
+        } finally {
+          connection.socket.close();
+        }
+      },
+      {
+        startRealtime: () =>
+          Effect.succeed({
+            feed: (pcm) =>
+              Effect.sync(() => {
+                received.push(pcm.byteLength);
+              }),
+            updates: Stream.fromEffect(
+              Effect.promise(() => releasePartial.promise).pipe(
+                Effect.as({ committed: "开始", tentative: "听" }),
+              ),
+            ),
+            finish: Effect.succeed("开始听写。"),
+          }),
+      },
+    ).pipe(Effect.scoped, Effect.provide(NodeHttpServer.layerTest));
+  },
 );

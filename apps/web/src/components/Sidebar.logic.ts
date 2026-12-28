@@ -211,38 +211,18 @@ export type SidebarSection = ThreadListSection;
 
 const SIDEBAR_MARKER_PREFIX = "sidebar-marker-";
 
-export type SidebarListMarker =
-  | "pinned-header"
-  | "active-placeholder"
-  | "settled-placeholder"
-  | "pinned-divider"
-  | "working-header"
-  | "snoozed-header"
-  | "settled-header";
+import type {
+  SidebarListItem,
+  SidebarListMarker,
+} from "@t3tools/client-runtime/state/sidebar-rows";
+export type {
+  SidebarListItem,
+  SidebarListMarker,
+} from "@t3tools/client-runtime/state/sidebar-rows";
 
 export function sidebarMarkerId(marker: SidebarListMarker): string {
   return `${SIDEBAR_MARKER_PREFIX}${marker}`;
 }
-
-export type SidebarListItem =
-  | {
-      readonly kind: "thread";
-      readonly key: string;
-      readonly section: SidebarSection;
-      /** The thread group this row lists under. */
-      readonly group?: string;
-      /** A member of a collapsed group. It keeps its place in the order and draws no row. */
-      readonly hidden?: true;
-    }
-  | {
-      /** A thread group's heading. Its members follow it. */
-      readonly kind: "group";
-      readonly key: string;
-      readonly section: SidebarSection;
-      readonly group: string;
-      readonly collapsed?: true;
-    }
-  | { readonly kind: "marker"; readonly marker: SidebarListMarker };
 
 export function sidebarListItemId(item: SidebarListItem): string {
   return item.kind === "marker" ? sidebarMarkerId(item.marker) : item.key;
@@ -1550,4 +1530,45 @@ export function threadGroupDestinations(input: {
     environmentLabel:
       machines.size > 1 ? input.environmentLabel(destination.projectRef.environmentId) : null,
   }));
+}
+
+export {
+  buildAttachedThreadDepthByKey,
+  buildAttachedThreadTree,
+  collectAttachedDescendantKeys,
+  getAttachedThreadDepth,
+  MAX_ATTACHED_PARENT_DEPTH,
+  type AttachedThreadRollupStatus,
+  type AttachedThreadTreeNode,
+} from "@t3tools/client-runtime/state/attached-threads";
+export { listAttachableParentCandidates } from "./threadActionMenu.logic";
+
+/**
+ * Filters a multi-selection drag into the composer so hidden threads (e.g. collapsed
+ * attached descendants or collapsed group members) are never silently dragged along.
+ */
+export function filterVisibleContextDragKeys(
+  draggedKey: string,
+  selectedThreadKeys: ReadonlySet<string>,
+  visibleThreadKeys: ReadonlySet<string>,
+): string[] {
+  if (!selectedThreadKeys.has(draggedKey)) {
+    return [draggedKey];
+  }
+  return [...selectedThreadKeys].filter(
+    (candidate) => candidate === draggedKey || visibleThreadKeys.has(candidate),
+  );
+}
+
+export function resolveAttachedDepthClassName(depth: 0 | 1 | 2 | 3): string {
+  switch (depth) {
+    case 1:
+      return "df-attached-depth-1";
+    case 2:
+      return "df-attached-depth-2";
+    case 3:
+      return "df-attached-depth-3";
+    default:
+      return "";
+  }
 }

@@ -1,4 +1,11 @@
 import type { OrchestrationV2AppThread, SideThreadOpenTarget } from "@t3tools/contracts";
+import { msg, type M } from "gt-i18n";
+
+export const DEFAULT_SIDE_CHAT_TITLE = msg("Side chat");
+
+export function sideChatDisplayTitle(title: string, resolve: M) {
+  return title === DEFAULT_SIDE_CHAT_TITLE ? resolve(DEFAULT_SIDE_CHAT_TITLE) : title;
+}
 
 /**
  * A thread that opens beside the one you are in. `linked` lives on a linked environment this client

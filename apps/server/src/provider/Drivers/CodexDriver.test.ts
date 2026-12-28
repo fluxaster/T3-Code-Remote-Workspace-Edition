@@ -1,3 +1,26 @@
+import * as AntigravityInstallation from "../AntigravityInstallation.ts";
+import * as ProviderInstallationGate from "../ProviderInstallationGate.ts";
+import * as ClaudeAdapterSupport from "../../orchestration-v2/Adapters/ClaudeAdapterSupport.ts";
+import { ClaudeDriver } from "./ClaudeDriver.ts";
+import { claudeRateLimitEventToUpdate } from "../claudeUsageLimits.ts";
+import { AntigravityDriver } from "./AntigravityDriver.ts";
+import * as ProviderHost from "@t3tools/provider-core/server/ProviderHost";
+import {
+  claudeSessionAccount,
+  makeRemoteWorkspaceRuntime,
+  probeRemoteProviderLimitsSnapshot,
+  remoteLimitsFromSnapshot,
+  resolveRemoteLimitsResponse,
+  type RemoteClaudeProxyHandleLike,
+  type RemoteCodexProxyHandleLike,
+} from "../../remote/remoteWorkspaceRuntime.ts";
+import { createRemoteClaudeSpawnProcess } from "../../orchestration-v2/Adapters/RemoteClaudeProcess.ts";
+import {
+  checkUsageRecovery,
+  recoveryCases,
+  registerUsageDrivers,
+} from "../../../testkit/RemoteUsageRecovery.ts";
+import { createClaudeUsageSessions, type ClaudeUsageSession } from "./ClaudeUsageSession.ts";
 import * as CodexInstallation from "../CodexInstallation.ts";
 import * as CodexManagedTokenBroker from "../CodexManagedTokenBroker.ts";
 import * as ServerSecretStore from "../../auth/ServerSecretStore.ts";
@@ -8,6 +31,8 @@ import { expect, it } from "@effect/vitest";
 import { EnvironmentId, ProviderInstanceId, ProviderSessionId, ThreadId } from "@t3tools/contracts";
 import * as HostProcess from "@t3tools/shared/HostProcess";
 import * as Cause from "effect/Cause";
+import * as Clock from "effect/Clock";
+import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
 import * as Exit from "effect/Exit";
 import * as Deferred from "effect/Deferred";
@@ -259,6 +284,7 @@ it.layer(layerTest)("CodexDriver", (it) => {
           yield* Deferred.succeed(resumeProbe, undefined);
         }
         const restored = yield* Fiber.join(refresh);
+        expect(restored.slashCommands.map((command) => command.name)).toContain("compact");
         if (replacementTiming === "during-probe") {
           expect(catalogTokens).toEqual([]);
           expect(restored.models).toEqual([]);
@@ -360,77 +386,99 @@ it.layer(layerTest)("CodexDriver", (it) => {
     checkManagedAccount,
   );
 
-  // regression: the sidebar Update button and "Check for updates" read versionAdvisory.
-  it.effect("an outdated managed Codex reports the offered release as an update", () =>
-    Effect.gen(function* () {
-      const path = yield* Path.Path;
-      const installation = yield* CodexInstallation.CodexInstallation;
-      const serverConfig = yield* ServerConfig.ServerConfig;
-      const executable = {
-        executablePath: "/managed/tools/codex/0.166.0/bin/codex",
-        managedVersionDirectory: "/managed/tools/codex/0.166.0",
-        source: "managed" as const,
-        version: "0.166.0",
-      };
-      const installState = {
-        driver: CodexDriver.driverKind,
-        operationId: null,
-        phase: "succeeded" as const,
-        downloadedBytes: 0,
-        totalBytes: null,
-        version: "0.177.3",
-        installedVersion: "0.166.0",
-        executablePath: executable.executablePath,
-        source: "managed" as const,
-        canRemove: true,
-        message: null,
-      };
-      const instance = yield* CodexDriver.create({
-        instanceId: ProviderInstanceId.make("outdated-managed"),
-        displayName: "Codex (managed)",
-        enabled: true,
-        environment: [],
-        config: {
-          ...CodexDriver.defaultConfig(),
-          setupMode: "managed",
-          homePath: path.join(serverConfig.stateDir, "outdated-managed-home"),
-        },
-      }).pipe(
-        Effect.provideService(
-          CodexInstallation.CodexInstallation,
-          CodexInstallation.CodexInstallation.of({
-            ...installation,
-            managedDirectory: "/managed/tools/codex",
-            resolve: () => Effect.succeed(executable),
-            acquire: () => Effect.succeed(executable),
-            state: Effect.succeed(installState),
-            changes: Stream.make(installState),
-            checkForUpdate: Effect.void,
-          }),
-        ),
-        Effect.provideService(ChildProcessSpawner.ChildProcessSpawner, noSpawn),
-      );
+  // P2-19: Background provider update checks are permanently disabled in this edition,
+  // so snapshots do not emit update advisories; version comparison itself is tested separately below.
+  it.effect(
+    "omits background update advisories for an outdated managed Codex when update checks are disabled",
+    () =>
+      Effect.gen(function* () {
+        const path = yield* Path.Path;
+        const installation = yield* CodexInstallation.CodexInstallation;
+        const serverConfig = yield* ServerConfig.ServerConfig;
+        const executable = {
+          executablePath: "/managed/tools/codex/0.166.0/bin/codex",
+          managedVersionDirectory: "/managed/tools/codex/0.166.0",
+          source: "managed" as const,
+          version: "0.166.0",
+        };
+        const installState = {
+          driver: CodexDriver.driverKind,
+          operationId: null,
+          phase: "succeeded" as const,
+          downloadedBytes: 0,
+          totalBytes: null,
+          version: "0.177.3",
+          installedVersion: "0.166.0",
+          executablePath: executable.executablePath,
+          source: "managed" as const,
+          canRemove: true,
+          message: null,
+        };
+        const instance = yield* CodexDriver.create({
+          instanceId: ProviderInstanceId.make("outdated-managed"),
+          displayName: "Codex (managed)",
+          enabled: true,
+          environment: [],
+          config: {
+            ...CodexDriver.defaultConfig(),
+            setupMode: "managed",
+            homePath: path.join(serverConfig.stateDir, "outdated-managed-home"),
+          },
+        }).pipe(
+          Effect.provideService(
+            CodexInstallation.CodexInstallation,
+            CodexInstallation.CodexInstallation.of({
+              ...installation,
+              managedDirectory: "/managed/tools/codex",
+              resolve: () => Effect.succeed(executable),
+              acquire: () => Effect.succeed(executable),
+              state: Effect.succeed(installState),
+              changes: Stream.make(installState),
+              checkForUpdate: Effect.void,
+            }),
+          ),
+          Effect.provideService(ChildProcessSpawner.ChildProcessSpawner, noSpawn),
+        );
 
-      const snapshot = yield* instance.snapshot.refresh;
-      expect(snapshot.version).toBe("0.166.0");
-      expect(snapshot.versionAdvisory).toMatchObject({
-        status: "behind_latest",
-        currentVersion: "0.166.0",
-        latestVersion: "0.177.3",
-        canUpdate: true,
-        updateCommand: null,
-      });
-    }).pipe(
-      Effect.provide(
-        ServerSecretStore.layer.pipe(
-          Layer.provide(
-            ServerConfig.layerTest(process.cwd(), { prefix: "t3-codex-driver-outdated-secrets-" }),
+        const snapshot = yield* instance.snapshot.refresh;
+        expect(snapshot.version).toBe("0.166.0");
+        expect(snapshot.versionAdvisory).toBeUndefined();
+      }).pipe(
+        Effect.provide(
+          ServerSecretStore.layer.pipe(
+            Layer.provide(
+              ServerConfig.layerTest(process.cwd(), {
+                prefix: "t3-codex-driver-outdated-secrets-",
+              }),
+            ),
           ),
         ),
+        Effect.scoped,
       ),
-      Effect.scoped,
-    ),
   );
+
+  it("computes behind_latest advisory from controlled version inputs independently of background checks", () => {
+    const advisory = createProviderVersionAdvisory({
+      driver: CodexDriver.driverKind,
+      currentVersion: "0.166.0",
+      latestVersion: "0.177.3",
+      checkedAt: "2026-10-01T00:00:00.000Z",
+      maintenanceCapabilities: {
+        provider: CodexDriver.driverKind,
+        packageName: null,
+        update: null,
+        latestVersion: "0.177.3",
+        managedUpdate: { lockKey: "codex-managed", run: () => Effect.void },
+      },
+    });
+    expect(advisory).toMatchObject({
+      status: "behind_latest",
+      currentVersion: "0.166.0",
+      latestVersion: "0.177.3",
+      canUpdate: true,
+      updateCommand: null,
+    });
+  });
 
   it.effect.skipIf(windowsHost)(
     "runs the standalone updater against the shared home, not the shadow home",
@@ -724,6 +772,40 @@ it.layer(layerTest)("CodexDriver", (it) => {
     }),
   );
 
+  const isCodexAppServerSpawnCommand = (command: ChildProcess.Command): boolean => {
+    if (!ChildProcess.isStandardCommand(command)) return false;
+    if (command.args.includes("app-server")) return true;
+    // On Windows, `.cmd`/`.bat` shims merge executable and args into a single command string
+    // with empty `args` and caret-escaped quotes (e.g. `^"app-server^"`).
+    return command.args.length === 0 && /(?:^|[\s"^])app-server(?:$|[\s"^])/.test(command.command);
+  };
+
+  it("matches both split-arg and Windows shell-wrapped Codex app-server commands (P2-22)", () => {
+    expect(isCodexAppServerSpawnCommand(ChildProcess.make("codex", ["app-server"]))).toBe(true);
+    expect(
+      isCodexAppServerSpawnCommand(
+        ChildProcess.make('^"C:\\Program^ Files\\codex\\codex.cmd^" ^"app-server^"', [], {
+          shell: true,
+        }),
+      ),
+    ).toBe(true);
+    expect(
+      isCodexAppServerSpawnCommand(
+        ChildProcess.make('"C:\\Program Files\\codex\\codex.cmd" app-server --stdio', [], {
+          shell: true,
+        }),
+      ),
+    ).toBe(true);
+    expect(isCodexAppServerSpawnCommand(ChildProcess.make("codex", ["--version"]))).toBe(false);
+    expect(
+      isCodexAppServerSpawnCommand(
+        ChildProcess.make('^"C:\\Program^ Files\\codex\\codex.cmd^" ^"--version^"', [], {
+          shell: true,
+        }),
+      ),
+    ).toBe(false);
+  });
+
   it.effect("ends idle retention and probes again when auth.json in the Codex home changes", () =>
     Effect.gen(function* () {
       const fs = yield* FileSystem.FileSystem;
@@ -749,7 +831,7 @@ it.layer(layerTest)("CodexDriver", (it) => {
         Effect.provideService(
           ChildProcessSpawner.ChildProcessSpawner,
           ChildProcessSpawner.make((command) =>
-            (ChildProcess.isStandardCommand(command) && command.args.includes("app-server")
+            (isCodexAppServerSpawnCommand(command)
               ? Queue.offer(probes, undefined)
               : Effect.void
             ).pipe(
@@ -808,7 +890,7 @@ it.layer(layerTest)("CodexDriver", (it) => {
         Effect.provideService(
           ChildProcessSpawner.ChildProcessSpawner,
           ChildProcessSpawner.make((command) =>
-            (ChildProcess.isStandardCommand(command) && command.args.includes("app-server")
+            (isCodexAppServerSpawnCommand(command)
               ? Queue.offer(probes, undefined)
               : Effect.void
             ).pipe(
@@ -899,7 +981,7 @@ it.layer(layerTest)("CodexDriver", (it) => {
         Effect.provideService(
           ChildProcessSpawner.ChildProcessSpawner,
           ChildProcessSpawner.make((command) =>
-            (ChildProcess.isStandardCommand(command) && command.args.includes("app-server")
+            (isCodexAppServerSpawnCommand(command)
               ? Queue.offer(probes, registered)
               : Effect.void
             ).pipe(
@@ -1052,5 +1134,712 @@ it.layer(layerTest)("CodexDriver", (it) => {
         expect(skillHelpers.map((helper) => helper.closed)).toEqual([true, true]);
       }).pipe(Effect.provideService(ChildProcessSpawner.ChildProcessSpawner, spawner));
     }),
+  );
+});
+
+const remoteDriverLayer = Layer.mergeAll(
+  AntigravityInstallation.AntigravityInstallation.layer,
+  ClaudeAdapterSupport.layerQueryRunner,
+  ProviderInstallationGate.layer,
+).pipe(Layer.provideMerge(layerTest));
+
+const remoteUsageFixture = Effect.fnUntraced(function* (
+  claudeId: string,
+  readSnapshot?: typeof probeRemoteProviderLimitsSnapshot,
+) {
+  const service = yield* ServerSettings.ServerSettingsService;
+  const baseHost = yield* ProviderHost.ProviderHost;
+  const path = yield* Path.Path;
+  const host = {
+    ...baseHost,
+    paths: {
+      ...baseHost.paths,
+      providerStatusCacheDir: path.join(baseHost.paths.providerStatusCacheDir, claudeId),
+    },
+  };
+  const { stateDir } = yield* ServerConfig.ServerConfig;
+  const requests: string[] = [];
+  let health = 0;
+  const limits: string[] = [];
+  const clock = yield* Clock.Clock;
+  const simulation = {
+    accountId: "fixture-a",
+    email: "test@example.com",
+    metadataAvailable: true,
+    fullPlan: false,
+    failProbe: false,
+    allowed: true,
+  };
+  class TestHost {
+    isConnected = false;
+    remoteHostName = "fixture";
+    get capabilities() {
+      health++;
+      return {
+        platform: "linux",
+        engines: (["agy", "claude", "codex"] as const).map((kind) => ({
+          kind,
+          version: "1.0.0",
+          available: true,
+          proxyEnforced: true,
+          ...(kind === "claude"
+            ? { slashCommands: [{ name: "review" }, { name: "Compact" }, { name: "review" }] }
+            : {}),
+        })),
+      };
+    }
+    async connect() {
+      this.isConnected = true;
+      return { hostName: this.remoteHostName, capabilities: this.capabilities };
+    }
+    async disconnect() {
+      this.isConnected = false;
+    }
+    async openAgyProxy(): Promise<never> {
+      throw new Error("An idle driver cannot open a session");
+    }
+    async openClaudeProxy({
+      threadId,
+    }: {
+      threadId?: string;
+    }): Promise<RemoteClaudeProxyHandleLike> {
+      if (!threadId?.startsWith("usage-session-")) throw new Error("Unexpected Claude session");
+      return {
+        threadId,
+        leaseId: threadId,
+        workspaceId: "fixture",
+        leaseGeneration: 1,
+        primaryDir: stateDir,
+        ...(simulation.metadataAvailable
+          ? { resolvedAccountId: simulation.accountId, resolvedAccountEmail: simulation.email }
+          : {}),
+        writeLine() {},
+        endStdin() {},
+        onStdoutLine: (listener) => {
+          listener("ready");
+          return () => {};
+        },
+        onStderrLine: () => () => {},
+        onTerminated: () => () => {},
+        close: async () => {},
+      };
+    }
+    async openCodexProxy(): Promise<RemoteCodexProxyHandleLike> {
+      return {
+        leaseId: "probe",
+        leaseGeneration: 1,
+        threadId: "health",
+        workspaceId: "fixture",
+        primaryDir: stateDir,
+        notify() {},
+        onNotification: () => () => {},
+        onServerRequest: () => () => {},
+        respondServerRequest() {},
+        respondServerRequestError() {},
+        onTerminated: () => () => {},
+        close: async () => {},
+        request: async (method) => {
+          requests.push(method);
+          switch (method) {
+            case "initialize":
+              return {
+                userAgent: "Codex/0.179.0",
+                codexHome: stateDir,
+                platformFamily: "unix",
+                platformOs: "linux",
+              };
+            case "account/read":
+              return {
+                requiresOpenaiAuth: true,
+                account: { type: "chatgpt", email: "test@example.com", planType: "pro" },
+              };
+            case "model/list":
+              return { data: [], nextCursor: null };
+            case "config/read":
+              return { config: {}, origins: {} };
+            case "configRequirements/read":
+              return { requirements: null };
+            default:
+              throw new Error(`Unexpected remote probe: ${method}`);
+          }
+        },
+      };
+    }
+  }
+  let metadataReads = 0;
+  const makeRuntime = () =>
+    makeRemoteWorkspaceRuntime(
+      stateDir,
+      async () => ({ RemoteWorkspaceClient: TestHost }),
+      readSnapshot ??
+        (async (_, engine, dir, fresh) => {
+          expect(dir).toBe(stateDir);
+          limits.push(`${engine}:${fresh}`);
+          if (simulation.failProbe) throw new Error("fixture offline");
+          return {
+            accountId: simulation.accountId,
+            email: simulation.email,
+            usageLimits: {
+              checkedAt: DateTime.formatIso(DateTime.makeUnsafe(clock.currentTimeMillisUnsafe())),
+              windows: [
+                ...(simulation.fullPlan
+                  ? [
+                      {
+                        id: "five_hour",
+                        kind: "session" as const,
+                        label: "Session",
+                        usedPercent: simulation.accountId === "fixture-a" ? 8 : 62,
+                      },
+                    ]
+                  : []),
+                {
+                  id: "seven_day",
+                  kind: "weekly",
+                  label: "Weekly",
+                  usedPercent: simulation.accountId === "fixture-a" ? 23 : 79,
+                },
+              ],
+            },
+          };
+        }),
+      async (settings) => {
+        metadataReads++;
+        return simulation.metadataAvailable
+          ? {
+              accountId: settings.remoteAccountId?.trim() || simulation.accountId,
+              email: simulation.email,
+            }
+          : undefined;
+      },
+    );
+  const remote = {
+    remoteExecutionMode: "remote" as const,
+    remoteWorkspaceUrl: "wss://fixture.example/ws",
+    remoteDeviceId: "fixture",
+    remotePairingToken: "test-token",
+    remoteSyncLocalSkills: false,
+  };
+  const common = {
+    displayName: "Remote test",
+    enabled: true,
+    environment: [],
+    usageAccess: Effect.sync(() => simulation.allowed),
+  };
+  const open = Effect.gen(function* () {
+    const runtime = makeRuntime();
+    yield* Effect.addFinalizer(() => Effect.promise(runtime.close));
+    const openCodex = CodexDriver.create({
+      ...common,
+      instanceId: ProviderInstanceId.make("remote-codex"),
+      config: { ...CodexDriver.defaultConfig(), ...remote },
+    });
+    const openClaude = (patch: Partial<ReturnType<typeof ClaudeDriver.defaultConfig>> = {}) =>
+      ClaudeDriver.create({
+        ...common,
+        instanceId: ProviderInstanceId.make(claudeId),
+        config: { ...ClaudeDriver.defaultConfig(), ...remote, ...patch },
+      });
+    const openAgy = AntigravityDriver.create({
+      ...common,
+      instanceId: ProviderInstanceId.make("remote-agy"),
+      config: { ...AntigravityDriver.defaultConfig(), ...remote },
+    });
+    const provide = <A, E, R>(effect: Effect.Effect<A, E, R>) =>
+      effect.pipe(
+        Effect.provideService(ServerSettings.ServerSettingsService, {
+          ...service,
+          remoteWorkspace: runtime,
+        }),
+        Effect.provideService(ProviderHost.ProviderHost, {
+          ...host,
+          shouldRunBackgroundWork: () => Effect.succeed(true),
+        }),
+        Effect.provideService(ChildProcessSpawner.ChildProcessSpawner, noSpawn),
+      );
+    return {
+      all: provide(Effect.all([openCodex, openClaude(), openAgy])),
+      attach: Effect.fnUntraced(function* (session: ClaudeUsageSession, id: string) {
+        const account = Promise.withResolvers<Parameters<ClaudeUsageSession["confirm"]>[0]>();
+        const bound = Promise.withResolvers<void>();
+        let confirmed = false;
+        const spawn = createRemoteClaudeSpawnProcess({
+          remoteWorkspace: runtime,
+          settings: { ...ClaudeDriver.defaultConfig(), ...remote, remoteBridgeLocalHooks: false },
+          threadId: `usage-session-${id}`,
+          runtimeMode: "approval-required",
+          cwd: stateDir,
+          onAccountConfirmed: (identity) => {
+            account.resolve(identity);
+            return bound.promise;
+          },
+        });
+        const child = spawn({
+          command: "fixture",
+          args: [],
+          cwd: stateDir,
+          env: {},
+          signal: yield* Effect.abortSignal,
+        });
+        const ready = Promise.withResolvers<boolean>();
+        const exited = Promise.withResolvers<void>();
+        child.once("exit", () => exited.resolve());
+        child.once("error", (error) => {
+          if (confirmed) ready.reject(error);
+          else account.reject(error);
+        });
+        child.stdout.once("data", () => ready.resolve(confirmed));
+        yield* Effect.addFinalizer(() =>
+          Effect.promise(() => {
+            child.kill("SIGTERM");
+            return exited.promise;
+          }),
+        );
+        yield* session.confirm(yield* Effect.promise(() => account.promise));
+        confirmed = true;
+        bound.resolve();
+        expect(yield* Effect.promise(() => ready.promise)).toBe(true);
+      }),
+      claude: (patch: Partial<ReturnType<typeof ClaudeDriver.defaultConfig>> = {}) =>
+        provide(openClaude(patch)),
+    };
+  });
+  const idleDay = Effect.fnUntraced(function* (stage: string) {
+    yield* TestClock.adjust("0 millis");
+    const before = { health, metadataReads, requests: [...requests], limits: [...limits] };
+    yield* TestClock.adjust("24 hours");
+    expect({ health, metadataReads, requests, limits }, stage).toEqual(before);
+  });
+  const sessionAccount = () =>
+    claudeSessionAccount({
+      resolvedAccountId: simulation.accountId,
+      resolvedAccountEmail: simulation.email,
+    })!;
+  return { simulation, sessionAccount, open, idleDay, limits, requests, remote, stateDir, host };
+});
+
+it.layer(remoteDriverLayer)("remote driver idle behavior", (it) => {
+  it.effect("does not flag healthy subscriptions when the Host has no Antigravity login", () =>
+    Effect.gen(function* () {
+      const checkedAt = DateTime.formatIso(yield* DateTime.now);
+      const { open } = yield* remoteUsageFixture("signed-out-agy", async (_, engine) =>
+        remoteLimitsFromSnapshot({
+          engine,
+          checkedAt,
+          accountId: "fixture-a",
+          email: "test@example.com",
+          ...(engine === "agy" ? { unavailableReason: "unauthenticated" } : {}),
+          windows:
+            engine === "agy"
+              ? []
+              : [
+                  { id: "five_hour", kind: "session", label: "Session", usedPercent: 40 },
+                  { id: "seven_day", kind: "weekly", label: "Weekly", usedPercent: 51 },
+                ],
+        }),
+      );
+      const drivers = yield* (yield* open).all;
+      for (const driver of drivers) yield* driver.snapshot.refresh;
+      const registry = yield* registerUsageDrivers(drivers);
+      expect(yield* registry.refreshUsageLimits(undefined, { fresh: true })).toEqual([]);
+      const providers = yield* registry.getProviders;
+      expect(providers).toHaveLength(3);
+      for (const { driver, usageLimits } of providers) {
+        if (driver === "antigravity") {
+          expect(usageLimits?.unavailable).toEqual({
+            reason: "unsupported",
+            remoteSignInRequired: true,
+          });
+        } else {
+          expect(usageLimits?.unavailable).toBeUndefined();
+          expect(usageLimits?.windows.map(({ usedPercent }) => 100 - usedPercent)).toEqual([
+            60, 49,
+          ]);
+        }
+      }
+    }),
+  );
+
+  it.effect.each(recoveryCases)(
+    "admits one bounded foreground retry through the Host (%s)",
+    (scenario) =>
+      Effect.gen(function* () {
+        const { open, stateDir } = yield* remoteUsageFixture(
+          `recover-${scenario.replaceAll(" ", "-")}`,
+          probeRemoteProviderLimitsSnapshot,
+        );
+        const drivers = yield* (yield* open).all;
+        for (const driver of drivers) yield* driver.snapshot.refresh;
+        yield* checkUsageRecovery(drivers, stateDir, scenario);
+        if (scenario === "auth changed during recovery") {
+          const restarted = yield* (yield* open).claude();
+          yield* restarted.snapshot.refresh;
+          expect((yield* restarted.snapshot.getSnapshot).usageLimits).toBeUndefined();
+        }
+      }),
+  );
+
+  it.effect("does not mistake the only cached profile for the current Claude default", () =>
+    Effect.promise(async () => {
+      const old = {
+        engine: "claude" as const,
+        checkedAt: "2026-12-27T12:00:00.000Z",
+        accountId: "fixture-a",
+        email: "a@example.com",
+        windows: [{ id: "seven_day", kind: "weekly" as const, label: "Weekly", usedPercent: 23 }],
+      };
+      const active = {
+        ...old,
+        accountId: "fixture-b",
+        email: "b@example.com",
+        windows: [{ ...old.windows[0]!, usedPercent: 79 }],
+      };
+      const unexpected = async (): Promise<never> => {
+        throw new Error("An explicit or resolved snapshot needs no account lookup");
+      };
+      const resolved = await resolveRemoteLimitsResponse(
+        { snapshot: active, limits: [old] },
+        "claude",
+        undefined,
+        unexpected,
+      );
+      expect(resolved.usageLimits.windows).toEqual(active.windows);
+      const explicit = await resolveRemoteLimitsResponse(
+        { limits: [old, active] },
+        "claude",
+        old.accountId,
+        unexpected,
+      );
+      expect(explicit.usageLimits.windows).toEqual(old.windows);
+      const lookup = async () => ({ accountId: active.accountId, email: active.email });
+      for (const limits of [[old], [{ ...old, accountId: active.accountId }]]) {
+        const stale = await resolveRemoteLimitsResponse({ limits }, "claude", undefined, lookup);
+        expect(stale.accountId).toBe(active.accountId);
+        expect(stale.usageLimits).toMatchObject({
+          windows: [],
+          unavailable: { reason: "probeFailed" },
+        });
+      }
+      const unconfirmed = await resolveRemoteLimitsResponse(
+        { limits: [old] },
+        "claude",
+        undefined,
+        async () => undefined,
+      );
+      expect(unconfirmed.usageLimits.windows).toEqual([]);
+      const selected = await resolveRemoteLimitsResponse(
+        { limits: [old, active] },
+        "claude",
+        undefined,
+        lookup,
+      );
+      expect(selected.usageLimits.windows).toEqual(active.windows);
+    }),
+  );
+
+  it.effect(
+    "keeps health and limits probes idle for 24 hours under active demand on all three drivers",
+    () =>
+      Effect.gen(function* () {
+        const {
+          simulation,
+          sessionAccount,
+          open,
+          idleDay,
+          limits,
+          requests,
+          remote,
+          stateDir,
+          host,
+        } = yield* remoteUsageFixture("remote-claude");
+        const first = yield* open;
+        const drivers = yield* first.all;
+        const [codex, claude] = drivers;
+        for (const driver of drivers) {
+          expect(driver.isRemote).toBe(true);
+          yield* driver.snapshot.refresh;
+          const snapshot = yield* driver.snapshot.getSnapshot;
+          expect(snapshot.installed, snapshot.message).toBe(true);
+          expect(snapshot.status, snapshot.message).not.toBe("error");
+          const commands = snapshot.slashCommands.map((command) => command.name);
+          if (driver === claude) expect(commands).toEqual(["compact", "review"]);
+          if (driver === codex) expect(commands).toContain("compact");
+        }
+        expect(limits).toEqual([]);
+        expect(requests).toContain("account/read");
+        expect(requests).not.toContain("account/rateLimits/read");
+        yield* idleDay("cold start");
+        simulation.failProbe = true;
+        for (const driver of drivers) {
+          yield* driver.snapshot.refreshUsage!({ fresh: true });
+          expect((yield* driver.snapshot.getSnapshot).usageLimits?.unavailable?.reason).toBe(
+            "probeFailed",
+          );
+        }
+        expect(limits.splice(0)).toEqual(["codex:true", "claude:true", "agy:true"]);
+        yield* idleDay("failed probes");
+        simulation.failProbe = false;
+        const completed = Effect.forEach(drivers, (driver) =>
+          driver.onTurnCompleted!({ status: "completed" }),
+        );
+        yield* completed;
+        expect(limits).toEqual(["codex:true", "claude:true", "agy:true"]);
+        yield* TestClock.adjust("179999 millis");
+        yield* completed;
+        expect(limits).toHaveLength(3);
+        yield* TestClock.adjust("1 millis");
+        yield* completed;
+        expect(limits.slice(3)).toEqual(["codex:true", "claude:true", "agy:true"]);
+        yield* idleDay("loaded windows");
+        expect(limits).toHaveLength(6);
+        for (const driver of drivers) {
+          yield* driver.snapshot.refreshUsage!({ fresh: true });
+        }
+        yield* completed;
+        expect(limits).toHaveLength(9);
+        const checkedAt = DateTime.formatIso(yield* DateTime.now);
+        simulation.failProbe = true;
+        yield* claude.onTurnCompleted!({ status: "failed", isUsageLimit: true });
+        expect(limits).toHaveLength(10);
+        expect((yield* claude.snapshot.getSnapshot).usageLimits?.unavailable?.reason).toBe(
+          "probeFailed",
+        );
+        simulation.failProbe = false;
+        const fs = yield* FileSystem.FileSystem;
+        const path = yield* Path.Path;
+        const cacheDir = path.join(host.paths.providerStatusCacheDir, "remote-usage");
+        const cacheFiles = yield* fs.readDirectory(cacheDir);
+        expect(cacheFiles).toHaveLength(3);
+        for (const file of cacheFiles) {
+          const contents = yield* fs.readFileString(path.join(cacheDir, file));
+          for (const value of [
+            remote.remotePairingToken,
+            remote.remoteDeviceId,
+            "test@example.com",
+            simulation.accountId,
+            stateDir,
+          ]) {
+            expect(file.includes(value) || contents.includes(value)).toBe(false);
+          }
+        }
+        const restart = yield* open;
+        const reopened = yield* restart.all;
+        for (const driver of reopened) {
+          yield* driver.snapshot.refresh;
+          const cached = (yield* driver.snapshot.getSnapshot).usageLimits;
+          expect(cached).toEqual({
+            checkedAt,
+            windows: [{ id: "seven_day", kind: "weekly", label: "Weekly", usedPercent: 23 }],
+          });
+          yield* driver.snapshot.refresh;
+          expect((yield* driver.snapshot.getSnapshot).usageLimits).toEqual(cached);
+          yield* driver.onTurnCompleted!({ status: "completed" });
+        }
+        expect(limits).toHaveLength(10);
+        for (const changes of [
+          { remoteAccountId: "another" },
+          { remoteDeviceId: "another-device" },
+          { remotePairingToken: "fixture-replacement" },
+          { remoteWorkspaceUrl: "wss://other.example/ws" },
+        ]) {
+          const replaced = yield* restart.claude(changes);
+          yield* replaced.snapshot.refresh;
+          expect((yield* replaced.snapshot.getSnapshot).usageLimits).toBeUndefined();
+        }
+        yield* idleDay("warm restart");
+        expect(limits).toHaveLength(10);
+        const [restoredCodex, restoredClaude, restoredAgy] = reopened;
+        for (const [id, kind] of [
+          ["five_hour", "session"],
+          ["seven_day", "weekly"],
+        ] as const) {
+          yield* restoredClaude.snapshot.applyUsageLimits({
+            sourceAccount: sessionAccount(),
+            checkedAt: DateTime.formatIso(yield* DateTime.now),
+            windows: [{ id, kind, label: id, usedPercent: 50 }],
+          });
+          const windows = (yield* restoredClaude.snapshot.getSnapshot).usageLimits?.windows;
+          expect(windows?.map((window) => window.id).toSorted()).toEqual([
+            "five_hour",
+            "seven_day",
+          ]);
+        }
+        yield* restoredClaude.onTurnCompleted!({ status: "completed" });
+        expect(limits).toHaveLength(10);
+        yield* TestClock.adjust("3 minutes");
+        yield* restoredClaude.snapshot.applyUsageLimits({
+          sourceAccount: sessionAccount(),
+          checkedAt: DateTime.formatIso(yield* DateTime.now),
+          windows: [{ id: "five_hour", kind: "session", label: "Session", usedPercent: 51 }],
+        });
+        yield* restoredClaude.onTurnCompleted!({ status: "completed" });
+        expect(limits.slice(10)).toEqual(["claude:true"]);
+        simulation.allowed = false;
+        for (const driver of [restoredCodex, restoredClaude, restoredAgy]) {
+          expect((yield* driver.snapshot.getSnapshot).usageLimits?.windows ?? []).toEqual([]);
+          yield* driver.onTurnCompleted!({ status: "completed" });
+        }
+        yield* idleDay("usage access denied");
+        expect(limits).toHaveLength(11);
+      }),
+  );
+
+  it.effect(
+    "keeps Claude stream reports bound to the opening ACK across live default changes",
+    () =>
+      Effect.gen(function* () {
+        const { simulation, sessionAccount, open, limits } =
+          yield* remoteUsageFixture("live-claude");
+        simulation.fullPlan = true;
+        const runtime = yield* open;
+        const driver = yield* runtime.claude();
+        const { snapshot } = driver;
+        yield* snapshot.refresh;
+        const start = createClaudeUsageSessions(snapshot);
+        const old = yield* start;
+        yield* runtime.attach(old, "old");
+        yield* snapshot.refreshUsage!({ fresh: true });
+        const readings = snapshot.getSnapshot.pipe(
+          Effect.map((provider) =>
+            provider.usageLimits?.windows.map((window) => window.usedPercent),
+          ),
+        );
+        expect(yield* readings).toEqual([8, 23]);
+        const report = Effect.fnUntraced(function* (
+          session: ClaudeUsageSession,
+          utilization: number,
+        ) {
+          const update = claudeRateLimitEventToUpdate(
+            { status: "allowed", rateLimitType: "five_hour", utilization },
+            { overageIncluded: undefined },
+          )!;
+          yield* session.report({ ...update, checkedAt: DateTime.formatIso(yield* DateTime.now) });
+        });
+        const delayed = yield* start;
+        const oldIdentity = sessionAccount();
+        yield* TestClock.adjust("1 minute");
+        simulation.accountId = "fixture-b";
+        const active = yield* start;
+        yield* runtime.attach(active, "new");
+        expect(yield* readings).toBeUndefined();
+        yield* report(active, 0.62);
+        expect(yield* readings).toEqual([62]);
+        yield* delayed.confirm(oldIdentity);
+        yield* report(delayed, 0.11);
+        expect(yield* readings).toEqual([62]);
+        yield* snapshot.refreshUsage!({ fresh: true });
+        expect(yield* readings).toEqual([62, 79]);
+        yield* report(old, 0.11);
+        const legacy = yield* start;
+        simulation.metadataAvailable = false;
+        yield* runtime.attach(legacy, "legacy");
+        simulation.metadataAvailable = true;
+        yield* report(legacy, 0.12);
+        yield* snapshot.applyUsageLimits({
+          checkedAt: DateTime.formatIso(yield* DateTime.now),
+          windows: [{ id: "five_hour", kind: "session", label: "Session", usedPercent: 13 }],
+        });
+        expect(yield* readings).toEqual([62, 79]);
+        const restarted = yield* (yield* open).claude();
+        yield* restarted.snapshot.refresh;
+        const cached = (yield* restarted.snapshot.getSnapshot).usageLimits;
+        expect(cached?.windows.map((window) => window.usedPercent)).toEqual([62, 79]);
+        expect(limits).toEqual(["claude:true", "claude:true"]);
+      }),
+  );
+
+  it.effect("keeps the account confirmed by a manual read ahead of a delayed Claude ACK", () =>
+    Effect.gen(function* () {
+      const { simulation, sessionAccount, open } = yield* remoteUsageFixture("delayed-claude");
+      simulation.fullPlan = true;
+      const { snapshot } = yield* (yield* open).claude();
+      yield* snapshot.refresh;
+      yield* snapshot.refreshUsage!({ fresh: true });
+      const pending = yield* createClaudeUsageSessions(snapshot);
+      const original = sessionAccount();
+      simulation.accountId = "fixture-b";
+      yield* TestClock.adjust("1 minute");
+      yield* snapshot.refreshUsage!({ fresh: true });
+      yield* pending.confirm(original);
+      yield* pending.report({
+        checkedAt: DateTime.formatIso(yield* DateTime.now),
+        windows: [{ id: "five_hour", kind: "session", label: "Session", usedPercent: 11 }],
+      });
+      const live = yield* snapshot.getSnapshot;
+      expect(live.auth.remoteAccountFingerprint).toBe(sessionAccount().remoteAccountFingerprint);
+      expect(live.usageLimits?.windows.map((window) => window.usedPercent)).toEqual([62, 79]);
+    }),
+  );
+
+  it.effect(
+    "isolates restored Claude windows and cooldowns across Host default account changes",
+    () =>
+      Effect.gen(function* () {
+        const { simulation, sessionAccount, open, limits } =
+          yield* remoteUsageFixture("switch-claude");
+        const initial = yield* open;
+        const original = yield* initial.claude();
+        yield* original.snapshot.refresh;
+        yield* original.snapshot.refreshUsage!({ fresh: true });
+        expect((yield* original.snapshot.getSnapshot).usageLimits?.windows).toMatchObject([
+          { id: "seven_day", usedPercent: 23 },
+        ]);
+        yield* TestClock.adjust("1 minute");
+        // Both profiles deliberately have the same email.
+        simulation.accountId = "fixture-b";
+        simulation.metadataAvailable = false;
+        const restarted = yield* open;
+        const switched = yield* restarted.claude();
+        const update = claudeRateLimitEventToUpdate(
+          { status: "allowed", rateLimitType: "five_hour", utilization: 0.62 },
+          { overageIncluded: undefined },
+        )!;
+        const tick = Effect.gen(function* () {
+          yield* switched.snapshot.applyUsageLimits({
+            ...update,
+            sourceAccount: sessionAccount(),
+            checkedAt: DateTime.formatIso(yield* DateTime.now),
+          });
+        });
+        yield* switched.snapshot.refresh;
+        yield* tick;
+        expect((yield* switched.snapshot.getSnapshot).usageLimits).toBeUndefined();
+        simulation.metadataAvailable = true;
+        yield* switched.snapshot.refresh;
+        expect((yield* switched.snapshot.getSnapshot).usageLimits).toBeUndefined();
+        yield* tick;
+        expect((yield* switched.snapshot.getSnapshot).usageLimits?.windows).toMatchObject([
+          { id: "five_hour", usedPercent: 62 },
+        ]);
+        yield* switched.onTurnCompleted!({ status: "completed" });
+        expect(limits.slice(1)).toEqual(["claude:true"]);
+        yield* tick;
+        expect((yield* switched.snapshot.getSnapshot).usageLimits?.windows).toMatchObject([
+          { id: "five_hour", usedPercent: 62 },
+          { id: "seven_day", usedPercent: 79 },
+        ]);
+        simulation.accountId = "fixture-a";
+        yield* switched.snapshot.refresh;
+        expect((yield* switched.snapshot.getSnapshot).usageLimits).toBeUndefined();
+        yield* tick;
+        yield* switched.onTurnCompleted!({ status: "completed" });
+        expect(limits.slice(2)).toEqual(["claude:true"]);
+        simulation.email = "other@example.com";
+        yield* switched.snapshot.refresh;
+        expect((yield* switched.snapshot.getSnapshot).usageLimits).toBeUndefined();
+        yield* switched.onTurnCompleted!({ status: "completed" });
+        expect(limits.slice(3)).toEqual(["claude:true"]);
+        simulation.email = "";
+        yield* switched.snapshot.refresh;
+        expect((yield* switched.snapshot.getSnapshot).usageLimits).toBeUndefined();
+        yield* tick;
+        expect((yield* switched.snapshot.getSnapshot).usageLimits?.windows).toMatchObject([
+          { id: "five_hour", usedPercent: 62 },
+        ]);
+        simulation.email = "third@example.com";
+        yield* switched.snapshot.refresh;
+        expect((yield* switched.snapshot.getSnapshot).usageLimits).toBeUndefined();
+        yield* switched.onTurnCompleted!({ status: "completed" });
+        expect(limits.slice(4)).toEqual(["claude:true"]);
+      }),
   );
 });

@@ -29,3 +29,7 @@ export function saveUsagePagePreferences(preferences: UsagePagePreferences): voi
     console.error("Could not save Usage page preferences.", error);
   }
 }
+
+export function selectUsageLimitsMetric() {
+  saveUsagePagePreferences({ ...readUsagePagePreferences(), metric: "limits" });
+}

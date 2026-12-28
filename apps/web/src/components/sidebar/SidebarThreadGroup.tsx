@@ -195,14 +195,12 @@ const NO_COLLAPSED_GROUPS: ReadonlyArray<string> = [];
 export function useSidebarOutlines(input: {
   readonly sections: ReadonlyArray<readonly [SidebarSection, readonly Thread[]]>;
   readonly routeKey: string | null;
-  /** Every thread key the sections list, in order. */
-  readonly threadKeys: readonly string[];
   /** Every loaded settled thread, to tell a group the Settled page shows in part. */
   readonly settledThreads: readonly Thread[];
   /** Every loaded thread, so a heading finds its group's icon in a closed section. */
   readonly loadedThreads: readonly Thread[];
 }) {
-  const { routeKey, threadKeys } = input;
+  const { routeKey } = input;
   const [stored, setStored] = useLocalStorage(
     COLLAPSED_GROUPS_KEY,
     NO_COLLAPSED_GROUPS,
@@ -234,10 +232,6 @@ export function useSidebarOutlines(input: {
       [...outlines.values()].map((outline) => [outline.group.id, outline]),
     ),
     toggleGroup,
-    // A collapsed group still shows the open thread's row, so settling it finds the thread after it.
-    orderedThreadKeys: threadKeys.filter(
-      (key) => key === routeKey || !outlines.get(key)?.collapsed,
-    ),
   };
 }
 

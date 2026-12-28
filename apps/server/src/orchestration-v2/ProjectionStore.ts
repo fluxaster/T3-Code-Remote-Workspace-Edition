@@ -72,6 +72,7 @@ import type {
 import {
   IDLE_COMPACTION_TEXT,
   idleCompactionOf,
+  isListedThreadLineage,
   isProviderNativeSubagentThread,
   isQueuedProviderThreadPlaceholder,
   OrchestrationV2AppThreadJson as OrchestrationV2AppThreadJsonSchema,
@@ -119,6 +120,13 @@ import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
 import * as Result from "effect/Result";
 import * as Schema from "effect/Schema";
+import {
+  appendThreadWrites,
+  nullableStringField,
+  parseEncodedPayload,
+  stringField,
+} from "./ThreadProjectionWrites.ts";
+import { readThreadLinkMetadata } from "./ThreadLinkMetadata.ts";
 import * as SqlClient from "effect/sql/SqlClient";
 import type * as Statement from "effect/sql/Statement";
 
@@ -778,6 +786,7 @@ export type ActiveThreadListEntry = Pick<
   | "projectId"
   | "title"
   | "lineage"
+  | "attachedParentThreadId"
   | "delegatedFrom"
   | "settledOverride"
   | "settledAt"
@@ -848,6 +857,10 @@ export interface ProjectionStoreV2Shape {
     ReadonlyArray<{ readonly threadId: ThreadId; readonly parentThreadId: ThreadId }>,
     ProjectionStoreV2Error
   >;
+  /** Undeleted threads directly attached under `parentThreadId`, archived ones included. */
+  readonly listLiveAttachedChildThreadIds: (
+    parentThreadId: ThreadId,
+  ) => Effect.Effect<ReadonlyArray<ThreadId>, ProjectionStoreV2Error>;
   readonly hasPendingDelegatedCompletion: (
     childThreadId: ThreadId,
   ) => Effect.Effect<boolean, ProjectionStoreV2Error>;
@@ -996,6 +1009,7 @@ export interface ProjectionStoreV2Shape {
   /** Titles of the given threads that exist, archived ones included. */
   readonly getThreadLinkMetadata: (
     threadIds: ReadonlyArray<ThreadId>,
+    includeArchivedAt?: boolean,
   ) => Effect.Effect<Record<ThreadId, OrchestrationV2ThreadLinkMetadata>, ProjectionStoreV2Error>;
   readonly getThreadTitles: (
     threadIds: ReadonlyArray<ThreadId>,
@@ -2000,23 +2014,6 @@ const decodeContextTransferPayload = Schema.decodeUnknownEffect(
 const isProjectionStoreThreadNotFoundError = Schema.is(ProjectionStoreThreadNotFoundError);
 const isProjectionStoreReadError = Schema.is(ProjectionStoreReadError);
 
-function parseEncodedPayload(json: string): Record<string, unknown> {
-  return JSON.parse(json) as Record<string, unknown>;
-}
-
-function stringField(payload: Record<string, unknown>, field: string): string {
-  const value = payload[field];
-  return typeof value === "string" ? value : String(value);
-}
-
-function nullableStringField(payload: Record<string, unknown>, field: string): string | null {
-  const value = payload[field];
-  if (value === null || value === undefined) {
-    return null;
-  }
-  return typeof value === "string" ? value : String(value);
-}
-
 function booleanInt(value: boolean): 0 | 1 {
   return value ? 1 : 0;
 }
@@ -2589,6 +2586,10 @@ export function threadShellFromProjection(
     autoSettleDisabledAt: projection.thread.autoSettleDisabledAt ?? null,
     pinOrderKey: projection.thread.pinOrderKey ?? null,
     ...(projection.thread.group ? { group: projection.thread.group } : {}),
+    ...(isListedThreadLineage(projection.thread.lineage) &&
+    projection.thread.attachedParentThreadId !== undefined
+      ? { attachedParentThreadId: projection.thread.attachedParentThreadId }
+      : {}),
     ...(projection.thread.tags?.length ? { tags: projection.thread.tags } : {}),
     ...(projection.thread.toolOverrides === undefined
       ? {}
@@ -2872,6 +2873,10 @@ function shellFromState(input: {
     autoSettleDisabledAt: input.state.thread.autoSettleDisabledAt ?? null,
     pinOrderKey: input.state.thread.pinOrderKey ?? null,
     ...(input.state.thread.group ? { group: input.state.thread.group } : {}),
+    ...(isListedThreadLineage(input.state.thread.lineage) &&
+    input.state.thread.attachedParentThreadId !== undefined
+      ? { attachedParentThreadId: input.state.thread.attachedParentThreadId }
+      : {}),
     ...(input.state.thread.tags?.length ? { tags: input.state.thread.tags } : {}),
     ...(input.state.thread.toolOverrides === undefined
       ? {}
@@ -3210,104 +3215,7 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, ProjectionStoreService
             case "thread.provider-switched":
             case "thread.guest-share-updated": {
               const payloadJson = yield* encodeThreadPayload(event.payload);
-              const payload = parseEncodedPayload(payloadJson);
-              const settledAt = nullableStringField(payload, "settledAt");
-              if (
-                event.type === "thread.settled" &&
-                event.payload.settledOverride === "settled" &&
-                event.payload.worktreePath !== null &&
-                settledAt !== null
-              ) {
-                // Queued with the settlement so a stop before its event is handled still runs the
-                // settle script on restart. A re-emitted settlement keeps its settledAt and is skipped.
-                writes.push(sql`
-                  INSERT INTO pending_settle_scripts (thread_id, settled_at)
-                  SELECT ${event.threadId}, ${settledAt}
-                  WHERE NOT EXISTS (
-                    SELECT 1 FROM orchestration_v2_projection_threads
-                    WHERE thread_id = ${event.threadId}
-                      AND json_extract(payload_json, '$.settledAt') = ${settledAt}
-                  )
-                  ON CONFLICT (thread_id) DO UPDATE SET settled_at = excluded.settled_at
-                `);
-              }
-              if (event.type === "thread.metadata-updated") {
-                // A queued settle script tears down the worktree it was settled in. Dropped with
-                // the move, so neither a restart nor a held retry runs it in the new folder.
-                writes.push(sql`
-                  DELETE FROM pending_settle_scripts
-                  WHERE thread_id = ${event.threadId}
-                    AND EXISTS (
-                      SELECT 1 FROM orchestration_v2_projection_threads
-                      WHERE thread_id = ${event.threadId}
-                        AND json_extract(payload_json, '$.worktreePath') IS NOT ${event.payload.worktreePath}
-                    )
-                `);
-              }
-              writes.push(sql`
-              INSERT INTO orchestration_v2_projection_threads (
-                thread_id,
-                project_id,
-                title,
-                default_provider,
-                provider_instance_id,
-                runtime_mode,
-                interaction_mode,
-                active_provider_thread_id,
-                created_at,
-                updated_at,
-                archived_at,
-                deleted_at,
-                payload_json
-              )
-              VALUES (
-                ${event.payload.id},
-                ${event.payload.projectId},
-                ${event.payload.title},
-                ${event.payload.providerInstanceId},
-                ${event.payload.providerInstanceId},
-                ${event.payload.runtimeMode},
-                ${event.payload.interactionMode},
-                ${event.payload.activeProviderThreadId},
-                ${stringField(payload, "createdAt")},
-                ${stringField(payload, "updatedAt")},
-                ${nullableStringField(payload, "archivedAt")},
-                ${nullableStringField(payload, "deletedAt")},
-                ${payloadJson}
-              )
-              ON CONFLICT(thread_id)
-              DO UPDATE SET
-                project_id = excluded.project_id,
-                title = excluded.title,
-                default_provider = excluded.default_provider,
-                provider_instance_id = excluded.provider_instance_id,
-                runtime_mode = excluded.runtime_mode,
-                interaction_mode = excluded.interaction_mode,
-                active_provider_thread_id = excluded.active_provider_thread_id,
-                created_at = excluded.created_at,
-                updated_at = excluded.updated_at,
-                archived_at = excluded.archived_at,
-                deleted_at = excluded.deleted_at,
-                payload_json = excluded.payload_json
-            `);
-              // EventSink applies committed events serially; retries retain the original membership.
-              if (event.type === "thread.created" && event.payload.forkedFrom?.type === "run") {
-                const fork = event.payload.forkedFrom;
-                writes.push(sql`
-                  UPDATE orchestration_v2_projection_threads
-                  SET fork_run_ids_json = (
-                    SELECT json_group_array(run_id)
-                    FROM orchestration_v2_projection_runs
-                    WHERE thread_id = ${fork.threadId}
-                      AND ordinal <= (
-                        SELECT ordinal FROM orchestration_v2_projection_runs
-                        WHERE thread_id = ${fork.threadId} AND run_id = ${fork.runId}
-                      )
-                      AND status <> 'rolled_back'
-                  )
-                  WHERE thread_id = ${event.threadId} AND fork_run_ids_json IS NULL
-                `);
-              }
+              appendThreadWrites(sql, writes, event, payloadJson);
               break;
             }
             case "run.created":
@@ -9543,6 +9451,20 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, ProjectionStoreService
         ),
         Effect.mapError(controlReadError(threadId)),
       );
+    const listLiveAttachedChildThreadIds: ProjectionStoreV2Shape["listLiveAttachedChildThreadIds"] =
+      (parentThreadId) =>
+        sql<{ readonly thread_id: string }>`SELECT t.thread_id
+          FROM orchestration_v2_projection_threads t
+          WHERE t.deleted_at IS NULL
+            AND json_valid(t.payload_json)
+            AND json_extract(t.payload_json, '$.attachedParentThreadId') = ${parentThreadId}
+            AND json_extract(t.payload_json, '$.lineage.relationshipToParent') IS NOT 'subagent'
+            AND json_extract(t.payload_json, '$.lineage.sideChat') IS NOT 1
+            AND json_extract(t.payload_json, '$.lineage.workflowStep') IS NOT 1
+          ORDER BY t.thread_id`.pipe(
+          Effect.map((rows) => rows.map((row) => ThreadId.make(row.thread_id))),
+          Effect.mapError(controlReadError(parentThreadId)),
+        );
     const hasPendingDelegatedCompletion: ProjectionStoreV2Shape["hasPendingDelegatedCompletion"] =
       Effect.fn("ProjectionStore.hasPendingDelegatedCompletion")((childThreadId) =>
         sql`SELECT 1 FROM orchestration_v2_projection_subagents AS task
@@ -13920,6 +13842,7 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, ProjectionStoreService
         readonly root_thread_id: string;
         readonly side_chat: number | null;
         readonly workflow_step: number | null;
+        readonly attached_parent_thread_id: string | null;
         readonly delegated_from_environment_id: string | null;
         readonly delegated_from_thread_id: string | null;
         readonly delegated_from_title: string | null;
@@ -13937,6 +13860,7 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, ProjectionStoreService
           json_extract(t.payload_json, '$.lineage.rootThreadId') AS root_thread_id,
           json_extract(t.payload_json, '$.lineage.sideChat') AS side_chat,
           json_extract(t.payload_json, '$.lineage.workflowStep') AS workflow_step,
+          json_extract(t.payload_json, '$.attachedParentThreadId') AS attached_parent_thread_id,
           json_extract(t.payload_json, '$.delegatedFrom.environmentId') AS delegated_from_environment_id,
           json_extract(t.payload_json, '$.delegatedFrom.threadId') AS delegated_from_thread_id,
           json_extract(t.payload_json, '$.delegatedFrom.title') AS delegated_from_title,
@@ -13950,50 +13874,46 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, ProjectionStoreService
           ${threadId === undefined ? sql`` : sql`AND t.thread_id = ${threadId}`}
           ${liveCandidatesOnly ? sql`AND (${mayBeLiveSql})` : sql``}
       `;
-      return rows.map((row): ActiveThreadListEntry => ({
-        id: ThreadId.make(row.thread_id),
-        projectId: ProjectId.make(row.project_id),
-        title: row.title,
-        lineage: {
+      return rows.map((row): ActiveThreadListEntry => {
+        const lineage = {
           ...shellIndexLineage(row),
           ...(row.workflow_step === 1 ? { workflowStep: true } : {}),
-        },
-        ...(row.delegated_from_environment_id === null || row.delegated_from_thread_id === null
-          ? {}
-          : {
-              delegatedFrom: {
-                environmentId: EnvironmentId.make(row.delegated_from_environment_id),
-                threadId: ThreadId.make(row.delegated_from_thread_id),
-                title: row.delegated_from_title ?? "",
-              },
-            }),
-        settledOverride:
-          row.settled_override === "settled" || row.settled_override === "active"
-            ? row.settled_override
-            : null,
-        settledAt: row.settled_at === null ? null : DateTime.makeUnsafe(row.settled_at),
-        snoozedUntil: row.snoozed_until === null ? null : DateTime.makeUnsafe(row.snoozed_until),
-        updatedAt: DateTime.makeUnsafe(row.updated_at),
-      }));
+        };
+        return {
+          id: ThreadId.make(row.thread_id),
+          projectId: ProjectId.make(row.project_id),
+          title: row.title,
+          lineage,
+          ...(isListedThreadLineage(lineage) && row.attached_parent_thread_id !== null
+            ? { attachedParentThreadId: ThreadId.make(row.attached_parent_thread_id) }
+            : {}),
+          ...(row.delegated_from_environment_id === null || row.delegated_from_thread_id === null
+            ? {}
+            : {
+                delegatedFrom: {
+                  environmentId: EnvironmentId.make(row.delegated_from_environment_id),
+                  threadId: ThreadId.make(row.delegated_from_thread_id),
+                  title: row.delegated_from_title ?? "",
+                },
+              }),
+          settledOverride:
+            row.settled_override === "settled" || row.settled_override === "active"
+              ? row.settled_override
+              : null,
+          settledAt: row.settled_at === null ? null : DateTime.makeUnsafe(row.settled_at),
+          snoozedUntil: row.snoozed_until === null ? null : DateTime.makeUnsafe(row.snoozed_until),
+          updatedAt: DateTime.makeUnsafe(row.updated_at),
+        };
+      });
     }, Effect.mapError(shellSnapshotReadError));
 
-    const getThreadLinkMetadata = Effect.fn("ProjectionStore.getThreadLinkMetadata")(function* (
-      threadIds: ReadonlyArray<ThreadId>,
-    ) {
-      if (threadIds.length === 0) return {};
-      const rows = yield* sql<{
-        readonly thread_id: ThreadId;
-        readonly title: string;
-        readonly project_id: ProjectId;
-      }>`
-        SELECT thread_id, title, project_id
-        FROM orchestration_v2_projection_threads
-        WHERE deleted_at IS NULL AND thread_id IN ${sql.in(threadIds)}
-      `;
-      return Object.fromEntries(
-        rows.map((row) => [row.thread_id, { title: row.title, projectId: row.project_id }]),
+    const getThreadLinkMetadata: ProjectionStoreV2Shape["getThreadLinkMetadata"] = (
+      ids,
+      includeArchivedAt,
+    ) =>
+      readThreadLinkMetadata(sql, ids, includeArchivedAt).pipe(
+        Effect.mapError(shellSnapshotReadError),
       );
-    }, Effect.mapError(shellSnapshotReadError));
 
     const getThreadTitles = Effect.fn("ProjectionStore.getThreadTitles")(function* (
       threadIds: ReadonlyArray<ThreadId>,
@@ -14220,6 +14140,7 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, ProjectionStoreService
       listAppOwnedChildThreadIds: readOnReader(listAppOwnedChildThreadIds),
       findAppOwnedTaskThreadId: readOnReader(findAppOwnedTaskThreadId),
       listLiveNestedThreads: readOnReader(listLiveNestedThreads),
+      listLiveAttachedChildThreadIds: readOnReader(listLiveAttachedChildThreadIds),
       hasPendingDelegatedCompletion: readOnReader(hasPendingDelegatedCompletion),
       getNextTurnItemOrdinal: readOnReader(getNextTurnItemOrdinal),
       getTurnItem: readOnReader(getTurnItem),

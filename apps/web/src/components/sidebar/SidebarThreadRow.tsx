@@ -1,3 +1,5 @@
+import { summarizeSidebarBackgroundTasks } from "@t3tools/client-runtime/state/thread-execution";
+import { SidebarBackgroundTasksChip } from "./SidebarBackgroundTasksChip";
 import { formatModelSlugName } from "@t3tools/shared/model";
 import { useSharedThreadPullRequestBadge } from "~/state/pullRequests";
 import { useAtomMount, useAtomValue } from "@effect/atom-react";
@@ -48,15 +50,19 @@ import {
   ArrowRightLeftIcon,
   BotIcon,
   CheckIcon,
+  ChevronDownIcon,
   CircleAlertIcon,
   CircleCheckIcon,
   CircleDashedIcon,
   CircleDotDashedIcon,
   ClockIcon,
+  CornerDownRightIcon,
+  EllipsisIcon,
   FolderGit2Icon,
   GitBranchIcon,
   PinIcon,
   PinOffIcon,
+  PlusIcon,
   SquarePenIcon,
   TerminalIcon,
   Undo2Icon,
@@ -116,7 +122,10 @@ import {
 } from "@t3tools/client-runtime/state/thread-status";
 import {
   animateSidebarLayoutChanges,
+  MAX_ATTACHED_PARENT_DEPTH,
+  resolveAttachedDepthClassName,
   resolveSidebarRowAccessibility,
+  type AttachedThreadRollupStatus,
   type SidebarDropVerb,
   type SidebarSection,
   resolveThreadLastVisitedAt,
@@ -860,7 +869,12 @@ export function ThreadTopStatusLabel(props: {
         ? (thread.latestRun?.completedAt ?? null)
         : null;
   return (
-    <span className={cn("inline-flex items-center gap-1 font-medium", topStatus.className)}>
+    <span
+      className={cn(
+        "inline-flex items-center gap-1 font-medium whitespace-nowrap",
+        topStatus.className,
+      )}
+    >
       <TopStatusIcon icon={topStatus.icon} />
       {/* Not a live region: a collapsed sidebar is inert, so
           BackgroundThreadAnnouncer and the open thread's
@@ -949,6 +963,24 @@ type SidebarThreadRowProps = {
   onUnpin: (threadRef: ScopedThreadRef) => void;
   onAcknowledgeWoke: (threadRef: ScopedThreadRef, visitedAt: string) => void;
   onFileDropThreads?: ((threadRef: ScopedThreadRef, files: File[]) => void) | undefined;
+  /** Attached child session tree nesting depth (0..3 -> +0/+20/+40/+60px). */
+  attachedDepth?: 0 | 1 | 2 | 3 | undefined;
+  /** Direct attached child session count under this thread. */
+  attachedChildCount?: number | undefined;
+  /** Whether this thread's attached children are collapsed. */
+  attachedCollapsed?: boolean | undefined;
+  /** Hidden descendant count while collapsed. */
+  attachedHiddenDescendantCount?: number | undefined;
+  /** Highest-priority status among attached descendants. */
+  attachedRollupState?: AttachedThreadRollupStatus | undefined;
+  /** Draws the 1px vertical project-folder accordion guide along the row's left rail. */
+  inProjectFolderGuide?: boolean | undefined;
+  /** Shortens the bottom of the project-folder vertical guide rail on the folder's last child. */
+  isLastInProjectFolder?: boolean | undefined;
+  /** Creates a new attached child session under this thread. */
+  onNewAttachedSession?: ((threadRef: ScopedThreadRef) => void) | undefined;
+  /** Toggles collapsing/expanding attached children under this thread. */
+  onToggleAttachedChildren?: ((threadKey: string) => void) | undefined;
   /** A sample row in the layout editor: no live git, pull request or issue lookups, no hover card. */
   preview?: boolean | undefined;
 };
@@ -1303,22 +1335,22 @@ export const SidebarThreadRow = memo(function SidebarThreadRow(props: SidebarThr
   };
 
   const rowSurfaceClassName = cn(
-    "group/sidebar-row relative w-full cursor-pointer overflow-hidden rounded-md text-left outline-none select-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring",
+    "group/sidebar-row relative w-full cursor-pointer overflow-hidden rounded-lg text-left outline-none select-none transition-[background-color,color] duration-120 ease-(--df-ease-out) focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring",
     variantAction === "unsettle" &&
       !props.isActive &&
       "[&:not(:hover):not(:focus-within)_*:not(.live-activity-focus_*)]:text-secondary-label",
     props.isActive
-      ? "bg-sidebar-row-active text-sidebar-foreground light:ring-1 light:ring-inset light:ring-sidebar-border/70 forced-colors:outline-2 forced-colors:outline-solid forced-colors:-outline-offset-2"
+      ? "bg-sidebar-row-active text-sidebar-foreground forced-colors:outline-2 forced-colors:outline-solid forced-colors:-outline-offset-2"
       : isSelected || props.sweepAction !== null
-        ? "bg-sidebar-row-selected text-sidebar-foreground light:ring-1 light:ring-inset light:ring-sidebar-border/70"
+        ? "bg-sidebar-row-selected text-sidebar-foreground"
         : hasUnsentDraft
           ? cn(draftSurfaceClassName, "text-sidebar-foreground")
           : shouldRecede
-            ? "text-sidebar-muted-foreground/75 hover:bg-sidebar-row-hover hover:text-sidebar-foreground"
+            ? "text-sidebar-muted-foreground/80 hover:bg-sidebar-row-hover hover:text-sidebar-foreground"
             : "bg-transparent text-sidebar-foreground hover:bg-sidebar-row-hover",
     shouldRecede &&
       (status === "preparing" || status === "working") &&
-      "opacity-70 transition-opacity hover:opacity-100 focus-within:opacity-100 motion-reduce:transition-none",
+      "opacity-75 transition-opacity hover:opacity-100 focus-within:opacity-100 motion-reduce:transition-none",
     isFileDragOver && "ring-1 ring-inset ring-primary/70",
     isFileDragOver && !props.isActive && !isSelected && "bg-sidebar-row-hover",
     props.sortable?.isDragging &&
@@ -1403,7 +1435,7 @@ export const SidebarThreadRow = memo(function SidebarThreadRow(props: SidebarThr
           ? "relative truncate text-muted-foreground"
           : variant !== "slim"
             ? cn(
-                titleWraps ? "line-clamp-2 break-words whitespace-normal" : "truncate",
+                titleWraps ? "line-clamp-2 break-words whitespace-normal" : "df-fade-mask",
                 shouldRecede
                   ? "text-sidebar-foreground/75 group-hover/sidebar-row:text-sidebar-foreground group-focus-visible/sidebar-row:text-sidebar-foreground"
                   : status === "failed" && !isUnread && !isWoke
@@ -1411,7 +1443,7 @@ export const SidebarThreadRow = memo(function SidebarThreadRow(props: SidebarThr
                     : "text-sidebar-foreground",
               )
             : cn(
-                "truncate group-focus-within/sidebar-row:text-foreground group-hover/sidebar-row:text-foreground",
+                "df-fade-mask group-focus-within/sidebar-row:text-foreground group-hover/sidebar-row:text-foreground",
                 shouldRecede
                   ? "text-secondary-label"
                   : props.isActive ||
@@ -1614,7 +1646,20 @@ export const SidebarThreadRow = memo(function SidebarThreadRow(props: SidebarThr
     />
   );
   const activityTime = <RelativeTimeLabel timestamp={resolveThreadActivityTimestamp(thread)} />;
-  const runningSubagents = thread.runningSubagentCount ?? 0;
+  const tasks = summarizeSidebarBackgroundTasks(
+    thread.pendingBackgroundTasks,
+    thread.runningSubagentCount ?? 0,
+  );
+  const runningSubagents = tasks.extraSubagents;
+  const background =
+    tasks.count > 0 && !isRenaming ? (
+      <SidebarBackgroundTasksChip
+        tasks={tasks.items}
+        count={tasks.count}
+        threadRef={threadRef}
+        onActivate={onThreadActivate}
+      />
+    ) : null;
   const subagentsLabel = gt`${plural(
     { count: runningSubagents },
     {
@@ -1728,6 +1773,7 @@ export const SidebarThreadRow = memo(function SidebarThreadRow(props: SidebarThr
         return (
           <>
             {title}
+            {background}
             {isRegeneratingTitle ? (
               <span role="status" className="sr-only">
                 <T>Regenerating title</T>
@@ -1871,9 +1917,128 @@ export const SidebarThreadRow = memo(function SidebarThreadRow(props: SidebarThr
   })}rem`;
   const shows = (id: SidebarRowItemId) => !props.layout.hidden.some((token) => token.id === id);
 
+  const attachedDepth = props.attachedDepth ?? 0;
+  const attachedDepthClass = resolveAttachedDepthClassName(attachedDepth);
+  const hasAttachedChildren = (props.attachedChildCount ?? 0) > 0;
+  const attachedRollupDotClass =
+    props.attachedRollupState === "approval"
+      ? "bg-warning"
+      : props.attachedRollupState === "input"
+        ? "bg-primary"
+        : props.attachedRollupState === "failed"
+          ? "bg-error"
+          : props.attachedRollupState === "working"
+            ? "bg-info animate-status-pulse"
+            : props.attachedRollupState === "unread"
+              ? "bg-success"
+              : null;
+  const attachedToggleControl =
+    hasAttachedChildren && props.onToggleAttachedChildren ? (
+      <SharedTooltipTrigger
+        side="top"
+        render={
+          <button
+            type="button"
+            data-testid="sidebar-attached-toggle"
+            aria-expanded={!props.attachedCollapsed}
+            aria-label={
+              props.attachedCollapsed ? gt`Show nested sessions` : gt`Hide nested sessions`
+            }
+            onClick={(event) => {
+              event.preventDefault();
+              event.stopPropagation();
+              props.onToggleAttachedChildren?.(threadKey);
+            }}
+            className={cn(
+              "df-reveal-ctl inline-flex h-5 shrink-0 cursor-pointer items-center gap-1 rounded px-1 text-2xs tabular-nums text-sidebar-muted-foreground hover:bg-sidebar-row-hover hover:text-sidebar-foreground",
+              props.attachedCollapsed
+                ? "opacity-100"
+                : "opacity-0 focus-visible:opacity-100 group-any-hover/sidebar-row:opacity-100 pointer-coarse:opacity-100",
+            )}
+          />
+        }
+        label={props.attachedCollapsed ? gt`Show nested sessions` : gt`Hide nested sessions`}
+      >
+        <ChevronDownIcon
+          aria-hidden
+          className={cn(
+            "size-3 shrink-0 transition-transform duration-150",
+            props.attachedCollapsed && "-rotate-90",
+          )}
+        />
+        {props.attachedCollapsed ? (
+          <>
+            <span>{props.attachedHiddenDescendantCount || props.attachedChildCount}</span>
+            {attachedRollupDotClass ? (
+              <span
+                aria-hidden
+                data-testid="sidebar-attached-rollup-dot"
+                className={cn("size-1.5 rounded-full", attachedRollupDotClass)}
+              />
+            ) : null}
+          </>
+        ) : null}
+      </SharedTooltipTrigger>
+    ) : null;
+
+  const newAttachedSessionButton =
+    props.onNewAttachedSession && attachedDepth < MAX_ATTACHED_PARENT_DEPTH ? (
+      <SharedTooltipTrigger
+        side="top"
+        render={
+          <button
+            type="button"
+            data-testid="sidebar-new-attached-button"
+            aria-label={gt`New attached session`}
+            onClick={(event) => {
+              event.preventDefault();
+              event.stopPropagation();
+              props.onNewAttachedSession?.(threadRef);
+            }}
+            className="inline-flex size-6 cursor-pointer items-center justify-center rounded-md bg-transparent text-muted-foreground hover:bg-sidebar-row-hover hover:text-foreground"
+          />
+        }
+        label={
+          <>
+            <T>New attached session</T>
+          </>
+        }
+      >
+        <PlusIcon aria-hidden className="size-3.5" />
+      </SharedTooltipTrigger>
+    ) : null;
+
+  const moreActionsButton = (
+    <SharedTooltipTrigger
+      side="top"
+      render={
+        <button
+          type="button"
+          data-testid="sidebar-thread-more-button"
+          aria-label={gt`Session actions`}
+          onClick={(event) => {
+            event.preventDefault();
+            event.stopPropagation();
+            const rect = event.currentTarget.getBoundingClientRect();
+            onContextMenu(threadRef, { x: rect.left, y: rect.bottom + 4 }, "mouse");
+          }}
+          className="inline-flex size-6 cursor-pointer items-center justify-center rounded-md bg-transparent text-muted-foreground hover:bg-sidebar-row-hover hover:text-foreground"
+        />
+      }
+      label={
+        <>
+          <T>More actions</T>
+        </>
+      }
+    >
+      <EllipsisIcon aria-hidden className="size-3.5" />
+    </SharedTooltipTrigger>
+  );
+
   if (variant !== "card") {
     const outline = variant === "outline";
     const multiline = variant === "folder-multiline" || outline;
+    const isProjectFolderVariant = variant === "folder" || variant === "folder-multiline";
     const inFolder = variant === "folder" || multiline;
     // content-visibility clips a box's contents to that box, and an outline row's connector crosses
     // the 1px gap above the row. So an outline row skips its surface, not the whole item. The hint
@@ -1886,25 +2051,35 @@ export const SidebarThreadRow = memo(function SidebarThreadRow(props: SidebarThr
           : "[contain-intrinsic-size:auto_--spacing(13.5)]"
         : outline
           ? "[contain-intrinsic-size:auto_--spacing(6)]"
-          : "[contain-intrinsic-size:auto_--spacing(9)]",
+          : "[contain-intrinsic-size:auto_--spacing(8)]",
     );
     // Outline rows show no time, so the hover controls take their own room instead of covering
     // the traits at the end of the line.
     const controlsTakeRoom = outline && "group-any-hover/sidebar-row:static";
     // The label only steps aside for a control that takes its place.
+    // Project-view rows always show the compact hover cluster (at most ▾, +, ···), tucking
+    // Snooze and Settle into ··· / context menu so titles keep generous breathing room.
     const hoverControlRenders =
       variantAction === "unsnooze"
         ? props.snoozeSupported
-        : props.settlementSupported || (variantAction !== "unsettle" && showSnoozeButton);
+        : variantAction === "unsettle"
+          ? props.settlementSupported
+          : isProjectFolderVariant
+            ? true
+            : props.settlementSupported || showSnoozeButton || Boolean(newAttachedSessionButton);
     return (
       <li
         data-thread-item={threadKey}
         data-sidebar-section={props.section}
+        data-attached-depth={attachedDepth > 0 ? attachedDepth : undefined}
+        data-folder-last-child={props.isLastInProjectFolder ? "true" : undefined}
         {...sortableRootProps}
         {...(fileDropHandlers ?? {})}
         className={cn(
           "list-none",
-          !outline && skipOffscreenClassName,
+          !outline && !props.inProjectFolderGuide && skipOffscreenClassName,
+          props.inProjectFolderGuide && "df-accordion-guide-item",
+          attachedDepthClass,
           sortable?.isDragging && "relative z-20",
           props.followsGroupDrag && "z-20 bg-sidebar",
           // A dragged row sits at the depth the drop gives it.
@@ -1963,10 +2138,10 @@ export const SidebarThreadRow = memo(function SidebarThreadRow(props: SidebarThr
                 rowSurfaceClassName,
                 outline && skipOffscreenClassName,
                 multiline
-                  ? "flex flex-col justify-center px-2.5 py-1.5"
-                  : "flex h-9 items-center gap-2.5 px-2.5",
-                // Lines titles up with the folder name, past its chevron and icon.
-                outline ? "ps-3" : inFolder && "ps-9",
+                  ? "flex flex-col justify-center px-2 py-1.5"
+                  : "flex h-8 items-center gap-1.5 px-2",
+                // Aligns folder titles cleanly right of the 1px accordion guide.
+                outline ? "ps-3" : inFolder && "ps-8",
               )}
               onClick={handleClick}
               onPointerEnter={intentPrefetch.onPointerEnter}
@@ -1979,7 +2154,13 @@ export const SidebarThreadRow = memo(function SidebarThreadRow(props: SidebarThr
           }
         >
           {/* `contents` keeps one-line rows a single flex row. */}
-          <div className={multiline ? "flex h-6 min-w-0 items-center gap-2.5" : "contents"}>
+          <div className={multiline ? "flex h-6 min-w-0 items-center gap-1.5" : "contents"}>
+            {attachedDepth > 0 ? (
+              <CornerDownRightIcon
+                aria-hidden
+                className="size-3 shrink-0 text-sidebar-muted-foreground/55"
+              />
+            ) : null}
             {inFolder || !shows("projectIcon") ? null : (
               <span
                 className={cn(
@@ -2000,6 +2181,8 @@ export const SidebarThreadRow = memo(function SidebarThreadRow(props: SidebarThr
             {outline ? projectFavicon : null}
             {draftIndicator}
             {title}
+            {background}
+            {attachedToggleControl}
             {outline ? (
               // The title keeps most of the line: a long machine name truncates first.
               <span className="flex max-w-[40%] min-w-0 items-center gap-1.5">
@@ -2022,7 +2205,7 @@ export const SidebarThreadRow = memo(function SidebarThreadRow(props: SidebarThr
             ) : (
               <span
                 className={cn(
-                  "relative ml-auto flex h-6 shrink-0 items-center justify-end",
+                  "group/sidebar-status-slot relative ml-auto flex h-6 shrink-0 items-center justify-end",
                   !outline && "min-w-8",
                   props.sweepAction !== null && "hidden",
                   jumpHintLabel && JUMP_HINT_SLOT_CLASS_NAME,
@@ -2030,12 +2213,12 @@ export const SidebarThreadRow = memo(function SidebarThreadRow(props: SidebarThr
               >
                 <span
                   className={cn(
-                    "inline-flex justify-end tabular-nums text-secondary-label transition-opacity",
-                    hoverControlRenders && "group-any-hover/sidebar-row:opacity-0",
-                    // Snooze and Settle are wider than the time, so they take its place instead of
+                    "inline-flex justify-end whitespace-nowrap tabular-nums text-secondary-label",
+                    hoverControlRenders &&
+                      "group-any-hover/sidebar-row:invisible group-has-[:focus-visible]/sidebar-status-slot:invisible",
+                    // Hover controls are wider than the time, so they take its place instead of
                     // covering the title. Hidden, it must not take their clicks.
                     hoverControlRenders &&
-                      ((variantAction === "settle" && showSnoozeButton) || outline) &&
                       "group-any-hover/sidebar-row:pointer-events-none group-any-hover/sidebar-row:absolute group-any-hover/sidebar-row:right-0",
                     // The open menu takes the row's hover, so it holds the label where hover put it.
                     snoozeMenuOpen && "pointer-events-none absolute right-0 opacity-0",
@@ -2056,7 +2239,7 @@ export const SidebarThreadRow = memo(function SidebarThreadRow(props: SidebarThr
                     // Outline rows keep the room for the title and show the icon alone.
                     <span
                       className={cn(
-                        "inline-flex items-center gap-1 text-xs font-medium",
+                        "inline-flex items-center gap-1 text-xs font-medium whitespace-nowrap",
                         topStatus.className,
                       )}
                     >
@@ -2082,7 +2265,7 @@ export const SidebarThreadRow = memo(function SidebarThreadRow(props: SidebarThr
                     onClick={handleUnsnoozeClick}
                     onPointerDown={handleActionPointerDown}
                     className={cn(
-                      "pointer-events-none absolute inset-y-0 right-0 -mr-1 inline-flex cursor-pointer items-center gap-1 rounded-md bg-transparent px-1.5 text-xs text-muted-foreground opacity-0 transition-opacity hover:text-foreground focus-visible:pointer-events-auto focus-visible:opacity-100 group-any-hover/sidebar-row:pointer-events-auto group-any-hover/sidebar-row:opacity-100",
+                      "pointer-events-none absolute inset-y-0 right-0 -mr-1 inline-flex cursor-pointer items-center gap-1 rounded-md bg-transparent px-1.5 text-xs text-muted-foreground opacity-0 hover:text-foreground focus-visible:pointer-events-auto focus-visible:opacity-100 group-any-hover/sidebar-row:pointer-events-auto group-any-hover/sidebar-row:opacity-100",
                       controlsTakeRoom,
                     )}
                   >
@@ -2098,7 +2281,7 @@ export const SidebarThreadRow = memo(function SidebarThreadRow(props: SidebarThr
                         onClick={handleUnsettleClick}
                         onPointerDown={handleActionPointerDown}
                         className={cn(
-                          "pointer-events-none absolute inset-y-0 right-0 -mr-1 inline-flex cursor-pointer items-center gap-1 rounded-md bg-transparent px-1.5 text-xs text-muted-foreground opacity-0 transition-opacity hover:text-foreground focus-visible:pointer-events-auto focus-visible:opacity-100 group-any-hover/sidebar-row:pointer-events-auto group-any-hover/sidebar-row:opacity-100",
+                          "pointer-events-none absolute inset-y-0 right-0 -mr-1 inline-flex cursor-pointer items-center gap-1 rounded-md bg-transparent px-1.5 text-xs text-muted-foreground opacity-0 hover:text-foreground focus-visible:pointer-events-auto focus-visible:opacity-100 group-any-hover/sidebar-row:pointer-events-auto group-any-hover/sidebar-row:opacity-100",
                           controlsTakeRoom,
                         )}
                       />
@@ -2114,14 +2297,13 @@ export const SidebarThreadRow = memo(function SidebarThreadRow(props: SidebarThr
                 ) : (
                   <span
                     className={cn(
-                      "pointer-events-none absolute inset-y-0 right-0 -mr-2 flex items-stretch self-stretch opacity-0 transition-opacity has-[:focus-visible]:pointer-events-auto has-[:focus-visible]:opacity-100 group-any-hover/sidebar-row:pointer-events-auto group-any-hover/sidebar-row:opacity-100",
-                      showSnoozeButton && "group-any-hover/sidebar-row:static",
+                      "pointer-events-none absolute inset-y-0 right-0 -mr-1 flex items-center gap-0.5 self-stretch opacity-0 has-[:focus-visible]:pointer-events-auto has-[:focus-visible]:static has-[:focus-visible]:opacity-100 group-any-hover/sidebar-row:pointer-events-auto group-any-hover/sidebar-row:static group-any-hover/sidebar-row:opacity-100",
                       controlsTakeRoom,
-                      showSnoozeButton && "has-[:focus-visible]:static",
                       snoozeMenuOpen && "pointer-events-auto static opacity-100",
                     )}
                   >
-                    {showSnoozeButton ? (
+                    {newAttachedSessionButton}
+                    {!isProjectFolderVariant && showSnoozeButton ? (
                       <SnoozeMenuButton
                         open={snoozeMenuOpen}
                         onOpenChange={setSnoozeMenuOpen}
@@ -2131,7 +2313,7 @@ export const SidebarThreadRow = memo(function SidebarThreadRow(props: SidebarThr
                         onDismissWoke={handleDismissWoke}
                       />
                     ) : null}
-                    {props.settlementSupported ? (
+                    {!isProjectFolderVariant && props.settlementSupported ? (
                       <SharedTooltipTrigger
                         side="right"
                         render={
@@ -2140,7 +2322,7 @@ export const SidebarThreadRow = memo(function SidebarThreadRow(props: SidebarThr
                             aria-label={gt`Settle thread`}
                             onClick={handleSettleClick}
                             onPointerDown={handleActionPointerDown}
-                            className="inline-flex cursor-pointer items-center gap-1 rounded-md bg-transparent px-2 text-xs text-muted-foreground hover:text-foreground"
+                            className="inline-flex size-6 cursor-pointer items-center justify-center rounded-md bg-transparent text-xs text-muted-foreground hover:bg-sidebar-row-hover hover:text-foreground"
                           />
                         }
                         label={
@@ -2152,6 +2334,7 @@ export const SidebarThreadRow = memo(function SidebarThreadRow(props: SidebarThr
                         <CheckIcon className="size-3" />
                       </SharedTooltipTrigger>
                     ) : null}
+                    {moreActionsButton}
                   </span>
                 )}
                 {jumpHintLabel ? <JumpHintBadge label={jumpHintLabel} /> : null}
@@ -2169,12 +2352,14 @@ export const SidebarThreadRow = memo(function SidebarThreadRow(props: SidebarThr
     <li
       data-thread-item={threadKey}
       data-sidebar-section={props.section}
+      data-attached-depth={attachedDepth > 0 ? attachedDepth : undefined}
       {...sortableRootProps}
       {...(fileDropHandlers ?? {})}
       // The hints are the rendered heights inside py-0.5. Revealing the open thread measures rows
       // that have not rendered yet, so a hint off by a pixel lands it a pixel short per row above.
       className={cn(
         "list-none py-0.5 [content-visibility:auto]",
+        attachedDepthClass,
         sortable?.isDragging && "relative z-20",
         props.dragInGroup && "ps-5",
       )}
@@ -2229,10 +2414,17 @@ export const SidebarThreadRow = memo(function SidebarThreadRow(props: SidebarThr
               )}
             >
               {draftIndicator}
+              {attachedDepth > 0 ? (
+                <CornerDownRightIcon
+                  aria-hidden
+                  className="size-3 shrink-0 text-sidebar-muted-foreground/55"
+                />
+              ) : null}
               {renderLine("top", topTokens.slice(0, leadingTopTokens))}
               {/* Left of the status slot, the pin would slide when hover swaps the
                   label for the wider row controls. */}
               {pinIndicator}
+              {attachedToggleControl}
               {hostPressureIcon}
               {renderLine("top", topTokens.slice(leadingTopTokens))}
             </div>
@@ -2252,12 +2444,12 @@ export const SidebarThreadRow = memo(function SidebarThreadRow(props: SidebarThr
                     !hasStatusSlotControls
                       ? undefined
                       : cn(
-                          "pointer-events-none group-has-[:focus-visible]/sidebar-status-slot:absolute group-has-[:focus-visible]/sidebar-status-slot:right-0 group-has-[:focus-visible]/sidebar-status-slot:opacity-0 group-any-hover/sidebar-row:absolute group-any-hover/sidebar-row:right-0 group-any-hover/sidebar-row:opacity-0",
+                          "pointer-events-none group-has-[:focus-visible]/sidebar-status-slot:hidden group-any-hover/sidebar-row:hidden",
                           // The open menu takes the row's hover, so it holds the label where hover
                           // put it.
-                          snoozeMenuOpen && "absolute right-0 opacity-0",
+                          snoozeMenuOpen && "invisible absolute right-0",
                         ),
-                    "flex items-center self-center justify-self-end tabular-nums text-secondary-label",
+                    "flex items-center self-center justify-self-end whitespace-nowrap tabular-nums text-secondary-label",
                   )}
                 >
                   {statusInSlot && statusNode !== null ? (
@@ -2275,6 +2467,7 @@ export const SidebarThreadRow = memo(function SidebarThreadRow(props: SidebarThr
                       snoozeMenuOpen && "pointer-events-auto static opacity-100",
                     )}
                   >
+                    {newAttachedSessionButton}
                     {hasUnsentDraft ? (
                       <SharedTooltipTrigger
                         render={

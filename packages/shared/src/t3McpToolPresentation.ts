@@ -20,6 +20,7 @@ export type T3McpToolSummaryAction =
   | "thread-read"
   | "thread-send"
   | "thread-wait"
+  | "thread-recover"
   | "thread-interrupt"
   | "workflow-stop"
   | "background-wait"
@@ -260,6 +261,10 @@ const T3_MCP_TOOL_DEFINITIONS = {
   t3_background_wait: tool(
     ["Update", "Updating", "Updated", "background waits"],
     "background-wait",
+  ),
+  t3_thread_recover: tool(
+    ["Recover", "Recovering", "Requested recovery for", "a T3 thread"],
+    "thread-recover",
   ),
   t3_thread_interrupt: tool(
     ["Interrupt", "Interrupting", "Requested an interrupt of", "a T3 thread"],

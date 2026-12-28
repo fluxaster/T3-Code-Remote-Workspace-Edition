@@ -1,6 +1,6 @@
 import { expect, it } from "vite-plus/test";
 
-import { PcmResampler } from "./pcmResampler";
+import { PcmResampler } from "@t3tools/client-runtime/voice-input/pcm-resampler";
 
 it("upsamples an 8 kHz headset to 16 kHz without a seam between capture blocks", () => {
   const tone = (rate: number, i: number) => Math.sin((2 * Math.PI * 440 * i) / rate);

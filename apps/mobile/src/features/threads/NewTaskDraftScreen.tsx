@@ -42,8 +42,12 @@ import {
 } from "@t3tools/contracts";
 
 import { ComposerEditor, type ComposerEditorHandle } from "../../components/ComposerEditor";
-import { composerContextImportsAtom } from "../../state/use-composer-drafts";
-import { abortComposerDraftOperations } from "../../state/composerDraftOperations";
+import { snapshotMobileProjectDrafts } from "../../state/projectDraftRemoval";
+import { removalDraftSummary } from "@t3tools/client-runtime/state/projects";
+import {
+  abortComposerDraftOperations,
+  startComposerDraftOperation,
+} from "../../state/composerDraftOperations";
 import { composerContextSendBlockReason } from "../../lib/composerContext";
 import { ComposerInlineControl } from "../../components/ComposerToolbar";
 
@@ -63,6 +67,8 @@ import {
   clearComposerDraftContent,
   getComposerDraftSnapshot,
   updateComposerDraftSettings,
+  composerContextImportsAtom,
+  waitForComposerDraftsLoaded,
   scheduleUnusedComposerAttachmentCleanup,
 } from "../../state/use-composer-drafts";
 import { useEnvironmentServerConfig, useProjects } from "../../state/entities";
@@ -241,6 +247,21 @@ export function NewTaskDraftScreen(props: {
   const removeClonedProject = async () => {
     if (!selectedProject) return;
     const removed = selectedProject;
+    await waitForComposerDraftsLoaded();
+    const drafts = snapshotMobileProjectDrafts(removed);
+    if (drafts.count) {
+      const confirmed = await new Promise<boolean>((resolve) =>
+        Dialog.confirm({
+          title: gt`Remove project`,
+          message: removalDraftSummary(gt`Remove project`, gt`Save draft`, drafts),
+          confirmText: gt`Remove project`,
+          destructive: true,
+          onCancel: () => resolve(false),
+          onConfirm: () => resolve(true),
+        }),
+      );
+      if (!confirmed) return;
+    }
     const result = await deleteProject({
       environmentId: removed.environmentId,
       input: { projectId: removed.id },
@@ -253,7 +274,11 @@ export function NewTaskDraftScreen(props: {
       );
       return;
     }
-    if (flow.getSelectedProjectKey() === scopedProjectKey(removed.environmentId, removed.id)) {
+    drafts.finish();
+    if (
+      navigation.isFocused() &&
+      flow.getSelectedProjectKey() === scopedProjectKey(removed.environmentId, removed.id)
+    ) {
       navigation.dispatch(StackActions.replace("Home"));
     }
   };
@@ -708,8 +733,11 @@ export function NewTaskDraftScreen(props: {
     }
     // Persist locally before clearing or leaving the draft; server setup runs on the thread.
     flow.setSubmitting(true);
-    const queued = await settlePromise(() => enqueueThreadOutboxMessage(message));
-    flow.setSubmitting(false);
+    const sending = startComposerDraftOperation(draftKey);
+    const queued = await settlePromise(() => enqueueThreadOutboxMessage(message)).finally(() => {
+      sending.finish();
+      flow.setSubmitting(false);
+    });
     if (AsyncResult.isFailure(queued)) {
       const error = squashAtomCommandFailure(queued);
       Dialog.alert(

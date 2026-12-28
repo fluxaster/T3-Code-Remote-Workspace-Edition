@@ -84,12 +84,18 @@ export const ServerProviderAuth = Schema.Struct({
   subscriptionSharing: Schema.optional(Schema.Boolean),
   profileId: Schema.optional(TrimmedNonEmptyString),
   workspaceId: Schema.optional(TrimmedNonEmptyString),
+  /** Opaque Host profile, including when the instance follows the Host default. */
+  remoteAccountFingerprint: Schema.optionalKey(TrimmedNonEmptyString),
   /** Origin of the custom endpoint the instance sends its requests to. */
   endpoint: Schema.optional(TrimmedNonEmptyString),
 });
 export type ServerProviderAuth = typeof ServerProviderAuth.Type;
 
 export const ServerProviderModel = Schema.Struct({
+  /** Fixed capacity or capacities by the model's contextWindow option. */
+  contextWindowTokens: Schema.optionalKey(
+    Schema.Union([PositiveInt, Schema.Record(TrimmedNonEmptyString, PositiveInt)]),
+  ),
   slug: TrimmedNonEmptyString,
   name: TrimmedNonEmptyString,
   shortName: Schema.optional(TrimmedNonEmptyString),
@@ -356,6 +362,8 @@ export const ServerProvider = Schema.Struct({
    */
   workspaceRescannedAt: Schema.optionalKey(IsoDateTime),
   usageLimits: Schema.optional(ServerProviderUsageLimits),
+  /** Opaque identity for a live remote configuration, renewed when the instance is rebuilt. */
+  remoteConfigurationId: Schema.optionalKey(TrimmedNonEmptyString),
   versionAdvisory: Schema.optionalKey(ServerProviderVersionAdvisory),
   compatibilityAdvisory: Schema.optionalKey(ServerProviderCompatibilityAdvisory),
   updateState: Schema.optionalKey(ServerProviderUpdateState),
@@ -368,6 +376,16 @@ export const ServerProvider = Schema.Struct({
   loadedCatalogDigest: Schema.optionalKey(TrimmedNonEmptyString),
 });
 export type ServerProvider = typeof ServerProvider.Type;
+
+/** The initial snapshot precedes both installation discovery and the first auth check. */
+export function isProviderCheckPlaceholder(status: ServerProvider) {
+  return (
+    !status.installed &&
+    status.status === "warning" &&
+    status.auth.status === "unknown" &&
+    /has not been checked in this session yet\.$/.test(status.message ?? "")
+  );
+}
 
 /** A provider without the lists that equal the ones its reader already holds. */
 export const ServerProviderDelta = ServerProvider.mapFields((fields) => ({
@@ -1630,6 +1648,7 @@ export type ServerLifecycleStreamEvent = typeof ServerLifecycleStreamEvent.Type;
 
 export const ServerProviderUpdatedPayload = Schema.Struct({
   providers: ServerProviders,
+  failedUsageInstanceIds: Schema.optionalKey(Schema.Array(ProviderInstanceId)),
 });
 export type ServerProviderUpdatedPayload = typeof ServerProviderUpdatedPayload.Type;
 

@@ -563,7 +563,13 @@ export function useThreadLifecycle(input: ThreadLifecycleInput) {
     messages,
   );
 
-  const sendStandaloneCommand = async (text: string, failureMessage: string) => {
+  const sendStandaloneCommand = async (
+    text: string,
+    failureMessage: string,
+    idleTarget?: {
+      readonly expectedProviderThreadId: import("@t3tools/contracts").ProviderThreadId | null;
+    },
+  ) => {
     if (!activeThread || !clientSettingsHydrated || sendInFlightRef.current) return;
     const context = composerRef.current?.getSendContext();
     if (!context?.providerAvailable) return;
@@ -603,6 +609,7 @@ export function useThreadLifecycle(input: ThreadLifecycleInput) {
             input: {
               threadId,
               message: { messageId, role: "user", text, attachments: [] },
+              ...(idleTarget ? { ...idleTarget, requireIdle: true, dispatchMode: "start" } : {}),
               modelSelection: context.selectedModelSelection,
               runtimeMode,
               interactionMode: DEFAULT_INTERACTION_MODE,

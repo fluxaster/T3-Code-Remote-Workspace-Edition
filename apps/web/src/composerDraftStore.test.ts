@@ -71,6 +71,7 @@ import {
   composerTargetKey,
   beginBackgroundDraftSubmissionByRef,
   clearBackgroundDraftSubmissionByRef,
+  finalizePromotedDraftThreadByRef,
   markPromotedDraftThreadByRef,
   resolveDraftPromotionNavigationTarget,
   restoreFailedDraftThread,
@@ -2153,5 +2154,57 @@ describe("composerDraftStore checkout pull request", () => {
     liveBranchSync("main");
 
     expect(toLink()).toBeNull();
+  });
+});
+
+describe("composerDraftStore attached parent drafts", () => {
+  const projectId = ProjectId.make("project-attached-draft");
+  const projectRef = scopeProjectRef(TEST_ENVIRONMENT_ID, projectId);
+  const logicalKey = scopedProjectKey(projectRef);
+  const parentThreadId = ThreadId.make("thread-parent-root");
+  const childThreadId = ThreadId.make("thread-attached-child");
+  const childDraftId = DraftId.make("draft-attached-child");
+
+  beforeEach(() => {
+    resetComposerDraftStore();
+  });
+
+  it("clears attachedParentThreadId and its mapping cleanly when promoted or detached", () => {
+    const store = useComposerDraftStore.getState();
+    store.setLogicalProjectDraftThreadId(logicalKey, projectRef, childDraftId, {
+      threadId: childThreadId,
+      attachedParentThreadId: parentThreadId,
+    });
+    store.setPrompt(childDraftId, "Child prompt");
+
+    expect(store.getDraftSession(childDraftId)?.attachedParentThreadId).toBe(parentThreadId);
+    expect(
+      store.getDraftSessionByLogicalProjectKey(logicalKey, undefined, parentThreadId)?.draftId,
+    ).toBe(childDraftId);
+
+    const childRef = scopeThreadRef(TEST_ENVIRONMENT_ID, childThreadId);
+    markPromotedDraftThreadByRef(childRef);
+    finalizePromotedDraftThreadByRef(childRef);
+
+    const afterPromotion = useComposerDraftStore.getState();
+    expect(afterPromotion.getDraftSession(childDraftId)).toBeNull();
+    expect(
+      afterPromotion.getDraftSessionByLogicalProjectKey(logicalKey, undefined, parentThreadId),
+    ).toBeNull();
+    expect(Object.keys(afterPromotion.logicalProjectDraftThreadKeyByLogicalProjectKey)).toEqual([]);
+
+    // Also verify detaching via setDraftThreadContext removes the stale attached-parent mapping.
+    const secondDraftId = DraftId.make("draft-attached-detach");
+    afterPromotion.setLogicalProjectDraftThreadId(logicalKey, projectRef, secondDraftId, {
+      threadId: ThreadId.make("thread-attached-detach"),
+      attachedParentThreadId: parentThreadId,
+    });
+    afterPromotion.setDraftThreadContext(secondDraftId, { attachedParentThreadId: null });
+
+    const afterDetach = useComposerDraftStore.getState();
+    expect(afterDetach.getDraftSession(secondDraftId)?.attachedParentThreadId).toBeUndefined();
+    expect(
+      afterDetach.getDraftSessionByLogicalProjectKey(logicalKey, undefined, parentThreadId),
+    ).toBeNull();
   });
 });

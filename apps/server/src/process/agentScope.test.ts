@@ -1,6 +1,5 @@
 // oxlint-disable effecttsgo/node-builtin-import -- fake systemd binaries live in a temp dir.
 import * as NodeFS from "node:fs";
-import * as NodeOS from "node:os";
 import * as NodePath from "node:path";
 
 import * as NodeServices from "@effect/platform-node/NodeServices";
@@ -49,11 +48,18 @@ const withFakeSystemd = <A, E>(
   } = {},
 ) =>
   Effect.gen(function* () {
-    const bin = NodeFS.mkdtempSync(NodePath.join(NodeOS.tmpdir(), "t3-agent-scope-"));
+    const fileSystem = yield* FileSystem.FileSystem;
+    // Keep the Linux PATH fixture relative so a Windows drive letter is not a path delimiter.
+    const bin = yield* fileSystem.makeTempDirectoryScoped({
+      directory: process.cwd(),
+      prefix: "t3-agent-scope-",
+    });
     for (const name of ["systemd-run", "systemctl", "agent"]) {
       NodeFS.writeFileSync(NodePath.join(bin, name), "", { mode: 0o755 });
     }
     const cgroupRoot = NodePath.join(bin, "cgroup");
+    const cgroupMount = NodePath.normalize("/sys/fs/cgroup");
+    const resolveFixturePath = (file: string) => file.replace(cgroupMount, cgroupRoot);
     const units = new Map<string, FakeUnit>();
     const calls: Array<ReadonlyArray<string>> = [];
     const failingVerbs = new Set<string>();
@@ -88,7 +94,6 @@ const withFakeSystemd = <A, E>(
           );
         }),
     });
-    const fileSystem = yield* FileSystem.FileSystem;
     const { stateDir } = yield* ServerConfig.ServerConfig;
     if (leftovers) {
       units.set(ownedAgentSlice(stateDir), { activeState: "active", result: "success" });
@@ -99,7 +104,7 @@ const withFakeSystemd = <A, E>(
       Effect.provideService(HostProcess.Platform, "linux"),
       Effect.provideService(HostProcess.TotalMemoryBytes, () => memory.total),
       Effect.provideService(HostProcess.Environment, {
-        PATH: bin,
+        PATH: NodePath.relative(process.cwd(), bin),
         XDG_RUNTIME_DIR: "/run/user/1",
       }),
       Effect.provideService(FileSystem.FileSystem, {
@@ -107,16 +112,14 @@ const withFakeSystemd = <A, E>(
         readFileString: (path, encoding) =>
           path === "/proc/meminfo"
             ? Effect.sync(() => `MemTotal:       16384 kB\nSwapTotal:      ${memory.swapKb} kB\n`)
-            : fileSystem.readFileString(path.replace("/sys/fs/cgroup", cgroupRoot), encoding),
+            : fileSystem.readFileString(resolveFixturePath(path), encoding),
         readDirectory: (path, options) =>
-          fileSystem.readDirectory(path.replace("/sys/fs/cgroup", cgroupRoot), options),
+          fileSystem.readDirectory(resolveFixturePath(path), options),
         writeFileString: (path, data, options) =>
-          fileSystem.writeFileString(path.replace("/sys/fs/cgroup", cgroupRoot), data, options),
+          fileSystem.writeFileString(resolveFixturePath(path), data, options),
       }),
     );
-    return yield* body({ scope, units, calls, failingVerbs, stateDir, cgroupRoot, memory }).pipe(
-      Effect.ensuring(Effect.sync(() => NodeFS.rmSync(bin, { recursive: true, force: true }))),
-    );
+    return yield* body({ scope, units, calls, failingVerbs, stateDir, cgroupRoot, memory });
   }).pipe(
     Effect.scoped,
     Effect.provide(

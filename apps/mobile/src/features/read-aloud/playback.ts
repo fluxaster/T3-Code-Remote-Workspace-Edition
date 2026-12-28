@@ -261,7 +261,7 @@ export const readAloudController = createReadAloudController(
         if (file) deleteSpeech(file);
         done();
       },
-      finished,
+      finished: speech.monitor(finished),
       words: (listener) => timedWords().subscribe(listener),
       seek: (at) => {
         const seconds = timed?.secondsAt(at);

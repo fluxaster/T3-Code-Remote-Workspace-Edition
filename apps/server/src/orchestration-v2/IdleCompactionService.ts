@@ -3,6 +3,7 @@ import {
   IDLE_COMPACTION_TEXT,
   MessageId,
   resolveIdleCompaction,
+  resolveIdleCompactionMinTokens,
   resolveProjectProviderInstanceEnabled,
   scheduledTaskThreadMode,
   type RunId,
@@ -134,7 +135,11 @@ export const make = Effect.gen(function* () {
           continue;
         }
         const nowMs = DateTime.toEpochMillis(yield* DateTime.now);
-        const window = idleCompactionWindow(records, nowMs);
+        const minContextTokens = resolveIdleCompactionMinTokens(
+          current,
+          records.thread.providerInstanceId,
+        );
+        const window = idleCompactionWindow(records, nowMs, minContextTokens);
         if (window?.runId !== run.id) return;
         // The next scheduled run would miss the cache, so compact while it is warm.
         const compactNow = nextRunMs !== null && nextRunMs > window.endMs;
@@ -159,10 +164,39 @@ export const make = Effect.gen(function* () {
             .pipe(Effect.timeoutOption(Duration.millis(window.endMs - nowMs)));
           if (Option.isNone(waited) || waited.value) continue;
         }
+        // P1-R3-03: Re-verify latest settings & scheduled-task eligibility AFTER awaiting
+        // backgroundCompactions.settled() so a task deleted/disabled/moved/retimed during the wait
+        // never dispatches a stale scheduled warm-cache compaction!
+        const finalSettings = yield* settings.getSettings;
+        const finalMode = resolveIdleCompaction(finalSettings, records.thread.providerInstanceId);
+        if (
+          finalMode === "off" ||
+          !resolveProjectProviderInstanceEnabled(
+            finalSettings,
+            records.thread.projectId,
+            records.thread.providerInstanceId,
+          )
+        )
+          return;
+        const finalNextRunMs = yield* nextScheduledRunMs(threadId, run.userMessageId);
+        const finalCompactNow = finalNextRunMs !== null && finalNextRunMs > window.endMs;
+        if (!finalCompactNow && finalMode !== "beforeCacheExpires") return;
+        // P1-R4-03: If scheduled eligibility vanished during backgroundCompactions.settled() while mode is
+        // "beforeCacheExpires", do NOT dispatch ~58 min early — loop back to wait for window.startMs!
+        const finalNowMs = DateTime.toEpochMillis(yield* DateTime.now);
+        if (!finalCompactNow && finalNowMs < window.startMs) {
+          continue;
+        }
         yield* orchestrator.dispatch({
           type: "message.dispatch",
           // One compaction per completed run, even across duplicate events.
-          commandId: CommandId.make(`server:idle-compact:${threadId}:${run.id}`),
+          // P1-R1-06 + P1-R3-03: Distinguish scheduled-run warm-cache compaction from normal idle compaction
+          // so Orchestrator can re-verify scheduled task validity & drop stale commands!
+          commandId: CommandId.make(
+            finalCompactNow
+              ? `server:idle-compact-scheduled:${threadId}:${run.id}`
+              : `server:idle-compact:${threadId}:${run.id}`,
+          ),
           messageId: MessageId.make(`idle-compact:${threadId}:${run.id}`),
           threadId,
           text: IDLE_COMPACTION_TEXT,

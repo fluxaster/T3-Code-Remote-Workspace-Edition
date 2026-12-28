@@ -6,6 +6,7 @@ import {
   SpeechSynthesisModelRequest,
   SpeechSynthesisPrepareRequest,
   SpeechSynthesisStream,
+  SpeechSynthesisPlayback,
   SpeechMath,
   SpeechMathRequest,
   SpeechSynthesisTimings,
@@ -94,6 +95,7 @@ import {
 } from "./speech.ts";
 import { PeerLinkClientPairingCredential, PeerLinkClientPairingRequest } from "./peerLink.ts";
 import { SecretReference } from "./secretReference.ts";
+import { DoubaoBaseUrl, DoubaoBindingId } from "./doubaoSpeech.ts";
 import {
   OrchestrationV2ShellHttpSnapshot,
   OrchestrationV2ShellResumable,
@@ -118,6 +120,19 @@ import {
   RelayEnvironmentMintResponse,
   RelayLinkProofRequest,
 } from "./relay.ts";
+
+const SpeechCredentialChange = Schema.NullOr(
+  Schema.Union([Schema.RedactedFromValue(CloudSpeechApiKey), SecretReference]),
+);
+export const DoubaoConfigurationChange = Schema.Struct({
+  bindingId: DoubaoBindingId,
+  apiKey: Schema.optionalKey(SpeechCredentialChange),
+  appId: Schema.optionalKey(SpeechCredentialChange),
+  accessToken: Schema.optionalKey(SpeechCredentialChange),
+  ttsBaseUrl: Schema.optionalKey(DoubaoBaseUrl),
+  asrBaseUrl: Schema.optionalKey(DoubaoBaseUrl),
+});
+export type DoubaoConfigurationChange = typeof DoubaoConfigurationChange.Type;
 
 const OptionalBearerHeaders = Schema.Struct({
   authorization: Schema.optionalKey(Schema.String),
@@ -962,6 +977,13 @@ export class EnvironmentVoiceHttpApi extends HttpApiGroup.make("voice")
     }).middleware(EnvironmentAuthenticatedAuth),
   )
   .add(
+    HttpApiEndpoint.post("synthesisPlayback", "/api/voice/synthesis/playback", {
+      headers: OptionalBearerHeaders,
+      payload: SpeechSynthesisPlayback,
+      error: EnvironmentScopedOperationErrors,
+    }).middleware(EnvironmentAuthenticatedAuth),
+  )
+  .add(
     // A token that expired or never existed reads as finished with no words.
     HttpApiEndpoint.post("synthesisTimings", "/api/voice/synthesis/timings", {
       headers: OptionalBearerHeaders,
@@ -1029,13 +1051,19 @@ export class EnvironmentVoiceHttpApi extends HttpApiGroup.make("voice")
     }).middleware(EnvironmentAuthenticatedAuth),
   )
   .add(
+    HttpApiEndpoint.post("configureDoubao", "/api/voice/cloud/doubao/configuration", {
+      headers: OptionalBearerHeaders,
+      payload: DoubaoConfigurationChange,
+      success: HttpApiSchema.NoContent,
+      error: [...EnvironmentScopedOperationErrors, CloudSpeechError],
+    }).middleware(EnvironmentAuthenticatedAuth),
+  )
+  .add(
     HttpApiEndpoint.post("setCloudKey", "/api/voice/cloud/:provider/key", {
       headers: OptionalBearerHeaders,
       params: Schema.Struct({ provider: CloudSpeechProvider }),
       payload: Schema.Struct({
-        key: Schema.NullOr(
-          Schema.Union([Schema.RedactedFromValue(CloudSpeechApiKey), SecretReference]),
-        ),
+        key: SpeechCredentialChange,
       }),
       success: HttpApiSchema.NoContent,
       error: EnvironmentScopedOperationErrors,

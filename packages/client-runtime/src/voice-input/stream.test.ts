@@ -21,7 +21,11 @@ class TestSocket extends EventTarget {
 function connect(
   bufferedAudio?: Float32Array,
   canSend = () => true,
-  wire: { readonly audioEncoding?: "pcm16"; readonly partialText?: boolean } = {},
+  wire: {
+    readonly audioEncoding?: "pcm16";
+    readonly partialText?: boolean;
+    readonly provider?: "doubao";
+  } = {},
 ) {
   const socket = new TestSocket();
   const abort = new AbortController();
@@ -39,9 +43,9 @@ function connect(
   });
   socket.dispatchEvent(new Event("open"));
   expect(JSON.parse(socket.sent.shift() as string)).toEqual({
-    type: "start",
+    type: wire.provider === "doubao" ? "start-doubao" : "start",
     options: DEFAULT_SPEECH_TRANSCRIPTION_OPTIONS,
-    ...wire,
+    ...(wire.provider ? { audioEncoding: "pcm16" } : wire),
   });
   if (bufferedAudio) {
     stream.feed(bufferedAudio);
@@ -50,6 +54,26 @@ function connect(
   socket.receive({ type: "ready" });
   return { socket, abort, onText, onError, stream };
 }
+
+it("releases Doubao's audio window on acknowledgments, never on tentative text", async () => {
+  const { socket, stream, onText } = connect(undefined, () => true, { provider: "doubao" });
+  for (const value of [0.1, 0.2, 0.3]) stream.feed(Float32Array.of(value));
+  expect(socket.sent).toHaveLength(2);
+  expect(socket.sent[0]).toHaveLength(2);
+  const text = { committed: "", tentative: "重新" };
+  socket.receive({ type: "transcript", revision: 2, text });
+  socket.receive({ type: "transcript", revision: 1, text: { committed: "", tentative: "重" } });
+  expect(onText.mock.calls).toEqual([[text]]);
+  expect(socket.sent).toHaveLength(2);
+  socket.receive({ type: "ack", sequence: 1 });
+  expect(socket.sent).toHaveLength(3);
+  const result = stream.finish();
+  expect(socket.sent[3]).toBe('{"type":"finish"}');
+  socket.receive({ type: "ack", sequence: 2 });
+  socket.receive({ type: "ack", sequence: 3 });
+  socket.receive({ type: "finished", text: "重新开始。" });
+  await expect(result).resolves.toBe("重新开始。");
+});
 
 it("drains ordered PCM before finishing and replaces tentative hypotheses", async () => {
   const { socket, stream, onText } = connect(new Float32Array([0.1]));
@@ -144,4 +168,17 @@ it("sends negotiated PCM16 in merged frames and accepts acknowledgements without
   socket.receive({ type: "finished", text: "hello" });
   await expect(final).resolves.toBe("hello");
   expect(onText).not.toHaveBeenCalled();
+});
+
+it("preserves Doubao's activation guidance when recognition fails after stop", async () => {
+  const { socket, stream, onError } = connect(undefined, () => true, { provider: "doubao" });
+  const pending = stream.finish();
+  socket.receive({ type: "error", reason: "service-not-enabled", message: "mock" });
+  await expect(pending).rejects.toMatchObject({
+    code: "transcription-failed",
+    message: expect.stringContaining("Volcengine"),
+    i18nMessage: expect.any(Array),
+  });
+  expect(onError).toHaveBeenCalledOnce();
+  expect(socket.closed).toBe(true);
 });

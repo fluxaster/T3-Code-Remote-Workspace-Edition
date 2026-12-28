@@ -100,6 +100,7 @@ export function createOrchestrationEnvironmentAtoms<R, E>(
       refreshTrigger: refreshThreadLookup,
       execute: Effect.fn("orchestration.threadLinkMetadata")(function* (input: {
         readonly threadIds: ReadonlyArray<ThreadId>;
+        readonly includeArchivedAt?: true;
       }) {
         const supervisor = yield* EnvironmentSupervisor.EnvironmentSupervisor;
         const session = yield* SubscriptionRef.get(supervisor.session);
@@ -113,13 +114,16 @@ export function createOrchestrationEnvironmentAtoms<R, E>(
         if (config.threadLinkMetadata === true) {
           return yield* request(ORCHESTRATION_V2_WS_METHODS.getThreadLinkMetadata, input);
         }
-        const titles = yield* request(ORCHESTRATION_V2_WS_METHODS.getThreadTitles, input);
-        return Object.fromEntries(
+        const titles = yield* request(ORCHESTRATION_V2_WS_METHODS.getThreadTitles, {
+          threadIds: input.threadIds,
+        });
+        const metadata: Record<ThreadId, OrchestrationV2ThreadLinkMetadata> = Object.fromEntries(
           Object.entries(titles).map(([id, title]) => [
             id,
             { title, projectId: null } satisfies OrchestrationV2ThreadLinkMetadata,
           ]),
         );
+        return metadata;
       }),
     }),
     threadTranscript: createEnvironmentCommand(runtime, {

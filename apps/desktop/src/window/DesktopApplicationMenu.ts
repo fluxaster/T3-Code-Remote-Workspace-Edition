@@ -484,16 +484,15 @@ export const make = Effect.gen(function* () {
     yield* electronMenu.setApplicationMenu(template);
   }).pipe(Effect.withSpan("desktop.menu.configure"));
 
-  // Load the saved language before the first build so the menu never starts in English.
+  // On first launch there is no settings file yet, but the menu already needs the OS locale.
   const applySavedLanguage = Effect.gen(function* () {
-    if (Option.isNone(clientSettings)) return;
-    const saved = yield* clientSettings.value.get.pipe(Effect.orElseSucceed(() => Option.none()));
-    if (Option.isSome(saved)) {
-      yield* applyLanguage(saved.value.language).pipe(
-        Effect.provideService(ElectronApp.ElectronApp, electronApp),
-      );
-    }
-  });
+    const saved = Option.isSome(clientSettings) ? yield* clientSettings.value.get : Option.none();
+    yield* applyLanguage(DesktopClientSettings.initialLanguage(saved)).pipe(
+      Effect.provideService(ElectronApp.ElectronApp, electronApp),
+    );
+  }).pipe(
+    Effect.catch((error) => Effect.logWarning("Failed to load the menu language", error.operation)),
+  );
 
   yield* frontend.onChange(() => runFork(configure));
   let rebuildsOnLocaleChange = false;

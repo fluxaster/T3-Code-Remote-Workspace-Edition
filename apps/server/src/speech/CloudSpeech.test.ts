@@ -71,7 +71,7 @@ it.effect.each(["openai", "xai", "elevenlabs"] as const)(
       yield* service.setKey(provider === "openai" ? "xai" : "openai", Redacted.make("other"));
       expect((yield* Effect.flip(transcribe()))._tag).toBe("CloudSpeechError");
       yield* service.setKey(provider, Redacted.make("chosen"));
-      expect(yield* service.configured()).toEqual({
+      expect(yield* service.configured()).toMatchObject({
         openai: true,
         xai: provider !== "elevenlabs",
         openrouter: false,

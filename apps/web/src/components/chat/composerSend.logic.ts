@@ -1,4 +1,4 @@
-import type { EnvironmentId, ThreadContextRecord } from "@t3tools/contracts";
+import type { EnvironmentId, ThreadContextRecord, ThreadId } from "@t3tools/contracts";
 import { mSource, msg } from "gt-react";
 import type { MessageResolver } from "../../i18n/messages";
 import { collectInlineContextIds } from "@t3tools/client-runtime/composer-editor/inline-context-references";
@@ -141,4 +141,19 @@ export function approvalRedirectNotice(
     return resolve(msg("Another approval arrived, so your message wasn't sent."));
   }
   return null;
+}
+
+/**
+ * Resolves the optional `attachedParentThreadId` to forward when promoting a draft thread.
+ * Guards against empty values and self-attachment (`attachedParentThreadId === targetThreadId`).
+ */
+export function resolveDraftAttachedParentThreadId(
+  draft: { readonly attachedParentThreadId?: ThreadId | null } | null | undefined,
+  targetThreadId: ThreadId,
+): ThreadId | undefined {
+  const attachedParentThreadId = draft?.attachedParentThreadId ?? null;
+  if (attachedParentThreadId === null || attachedParentThreadId === targetThreadId) {
+    return undefined;
+  }
+  return attachedParentThreadId;
 }

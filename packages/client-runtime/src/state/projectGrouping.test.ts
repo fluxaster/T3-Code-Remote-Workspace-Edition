@@ -191,6 +191,15 @@ describe("buildProjectGroups", () => {
             isScratch: true,
             repositoryIdentity: null,
           }),
+          makeProject("unresolved-root", "/scratch/d", {
+            title: "No project",
+            repositoryIdentity: null,
+          }),
+          makeProject("named-project", "/work/named", {
+            title: "No project",
+            hasCustomTitle: true,
+            repositoryIdentity: null,
+          }),
         ],
         settings: settings("repository"),
       },
@@ -200,6 +209,8 @@ describe("buildProjectGroups", () => {
       "[No project]",
       "Sketches",
       "[No project]",
+      "[No project]",
+      "No project",
     ]);
   });
 

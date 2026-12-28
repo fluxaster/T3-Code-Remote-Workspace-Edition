@@ -46,6 +46,7 @@ import {
   writeProviderStatusCache,
 } from "../providerStatusCache.ts";
 import * as ProviderEventLoggers from "@t3tools/provider-core/server/ProviderEventLoggers";
+import { createProviderVersionAdvisory } from "@t3tools/provider-core/server/maintenanceResolver";
 import * as McpProviderSessions from "@t3tools/provider-core/server/McpProviderSessions";
 import * as ModelCatalog from "@t3tools/provider-core/server/ModelCatalog";
 import * as ModelManifest from "../ModelManifest.ts";
@@ -770,28 +771,72 @@ it.layer(layerTest)("AntigravityDriver", (it) => {
       }),
   );
 
+  // P2-19: Background update checks are disabled in this edition, so snapshots omit versionAdvisory;
+  // version comparison itself is verified in the pure unit test below.
   it.effect.skipIf(windowsHost)(
-    "reports an outdated managed runtime as a provider update (#43402)",
+    "omits update advisories for an outdated managed runtime while update checks are disabled (#43402)",
     () =>
       Effect.gen(function* () {
         const h = yield* makeHarness({ installState: outdatedManagedRuntime });
         h.controls.selected = yield* h.makeExecutable("1.5.17", { agentVersion: "1.5.17" });
         yield* h.refresh();
         const snapshot = yield* h.instance.snapshot.getSnapshot;
-        expect(snapshot.versionAdvisory?.status).toBe("behind_latest");
-        expect(snapshot.versionAdvisory?.latestVersion).toBe("1.5.18");
-        expect(snapshot.versionAdvisory?.canUpdate).toBe(true);
-        // An install replaces the runtime before the next probe reads its version.
+        expect(snapshot.version).toBe("1.5.17");
+        expect(snapshot.versionAdvisory).toBeUndefined();
         yield* SubscriptionRef.set(h.installState, {
           ...outdatedManagedRuntime,
           installedVersion: "1.5.18",
         });
-        expect((yield* h.instance.snapshot.getSnapshot).versionAdvisory?.status).toBe("current");
+        expect((yield* h.instance.snapshot.getSnapshot).versionAdvisory).toBeUndefined();
         yield* h.instance.invalidateCaches ?? Effect.void;
         expect(h.updateCheckInvalidations()).toBe(1);
         yield* h.assertClosed;
       }),
   );
+
+  it("computes Antigravity version advisories from controlled inputs independently of background checks", () => {
+    const outdated = createProviderVersionAdvisory({
+      driver: AntigravityDriver.driverKind,
+      currentVersion: "1.5.11",
+      latestVersion: "1.5.18",
+      checkedAt: "2026-10-01T00:00:00.000Z",
+      maintenanceCapabilities: {
+        provider: AntigravityDriver.driverKind,
+        packageName: null,
+        update: {
+          executable: "/home/user/.local/bin/agy",
+          args: ["update"],
+          command: "agy update",
+          lockKey: "antigravity-path:/home/user/.local/bin/agy",
+        },
+        latestVersion: "1.5.18",
+      },
+    });
+    expect(outdated).toMatchObject({
+      status: "behind_latest",
+      currentVersion: "1.5.11",
+      latestVersion: "1.5.18",
+      canUpdate: true,
+      updateCommand: "agy update",
+    });
+
+    const current = createProviderVersionAdvisory({
+      driver: AntigravityDriver.driverKind,
+      currentVersion: "1.5.18",
+      latestVersion: "1.5.18",
+      checkedAt: "2026-10-01T00:00:00.000Z",
+      maintenanceCapabilities: {
+        provider: AntigravityDriver.driverKind,
+        packageName: null,
+        update: null,
+        latestVersion: "1.5.18",
+      },
+    });
+    expect(current).toMatchObject({
+      status: "current",
+      latestVersion: "1.5.18",
+    });
+  });
 
   it.effect.skipIf(windowsHost)(
     "routes outdated standalone PATH agy updates through agy update even when an older managed runtime exists",
@@ -824,13 +869,7 @@ it.layer(layerTest)("AntigravityDriver", (it) => {
         const snapshot = yield* h.instance.snapshot.getSnapshot;
         expect(snapshot.version).toBe("1.5.11");
         expect(snapshot.setup?.canInstall).toBe(false);
-        expect(snapshot.versionAdvisory).toMatchObject({
-          status: "behind_latest",
-          currentVersion: "1.5.11",
-          latestVersion: "1.5.18",
-          canUpdate: true,
-          updateCommand: "agy update",
-        });
+        expect(snapshot.versionAdvisory).toBeUndefined();
         const maintenance = yield* h.instance.snapshot.resolveMaintenance();
         expect(maintenance.managedUpdate).toBeUndefined();
         expect(maintenance.latestVersion).toBeNull();
@@ -847,8 +886,6 @@ it.layer(layerTest)("AntigravityDriver", (it) => {
         );
         expect(maintenance.update?.env?.AGY_CLI_DISABLE_AUTO_UPDATE).toBeUndefined();
 
-        // A PATH agy at the manifest version stays current even if a newer managed build pins
-        // installer state.version above the manifest.
         yield* SubscriptionRef.set(h.installState, {
           ...outdatedManagedRuntime,
           installedVersion: "1.5.20",
@@ -861,10 +898,7 @@ it.layer(layerTest)("AntigravityDriver", (it) => {
           managedVersionDirectory: null,
         };
         yield* h.instance.snapshot.refresh;
-        expect((yield* h.instance.snapshot.getSnapshot).versionAdvisory).toMatchObject({
-          status: "current",
-          latestVersion: "1.5.18",
-        });
+        expect((yield* h.instance.snapshot.getSnapshot).versionAdvisory).toBeUndefined();
       }),
   );
 
@@ -1015,14 +1049,7 @@ it.layer(layerTest)("AntigravityDriver", (it) => {
           yield* h.instance.snapshot.refresh;
           const snapshot = yield* h.instance.snapshot.getSnapshot;
           expect(snapshot.setup?.canInstall).toBe(false);
-          expect(snapshot.versionAdvisory).toMatchObject({
-            status: "behind_latest",
-            currentVersion: "1.5.11",
-            latestVersion: "1.5.18",
-            canUpdate: false,
-            updateCommand: null,
-          });
-          expect(snapshot.versionAdvisory?.message).toContain(expectedInstallPath);
+          expect(snapshot.versionAdvisory).toBeUndefined();
           const maintenance = yield* h.instance.snapshot.resolveMaintenance();
           expect(maintenance.update).toBeNull();
           expect(maintenance.managedUpdate).toBeUndefined();
@@ -1039,11 +1066,7 @@ it.layer(layerTest)("AntigravityDriver", (it) => {
           managedVersionDirectory: null,
         };
         yield* h.instance.snapshot.refresh;
-        expect((yield* h.instance.snapshot.getSnapshot).versionAdvisory).toMatchObject({
-          status: "behind_latest",
-          canUpdate: false,
-          updateCommand: null,
-        });
+        expect((yield* h.instance.snapshot.getSnapshot).versionAdvisory).toBeUndefined();
         expect((yield* h.instance.snapshot.resolveMaintenance()).update).toBeNull();
         yield* fs.chmod(wrapperPath, 0o755);
       }),

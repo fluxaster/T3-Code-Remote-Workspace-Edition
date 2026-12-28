@@ -2,6 +2,7 @@ import { scopeThreadRef } from "@t3tools/client-runtime/environment";
 import { EnvironmentId, RunId, ThreadId } from "@t3tools/contracts";
 import { beforeEach, describe, expect, it } from "vite-plus/test";
 
+import { resolveSideChatTab, toggleExistingSideChat } from "./lib/sideChatPane";
 import { useClosedViewStore } from "./closedViewStore";
 import {
   hostRightPanel,
@@ -1069,4 +1070,39 @@ describe("rightPanelStore", () => {
       "file:src/next.ts",
     ]);
   });
+});
+
+it("hides a side chat without closing it, preserves tools and restores only a matching child", () => {
+  const store = useRightPanelStore.getState();
+  const panel = () => selectThreadRightPanelState(useRightPanelStore.getState().byThreadKey, refA);
+  const side = {
+    id: refB.threadId,
+    environmentId: refA.environmentId,
+    deletedAt: null,
+    archivedAt: null,
+    lineage: {
+      relationshipToParent: null,
+      parentThreadId: refA.threadId,
+      rootThreadId: refA.threadId,
+      sideChat: true,
+    },
+  };
+  store.openFile(refA, "file.ts");
+  store.openThread(refA, refB.threadId);
+  const tab = resolveSideChatTab(refA, panel(), [side])!;
+  toggleExistingSideChat(refA, tab);
+  expect(panel().isOpen).toBe(false);
+  expect(panel().surfaces).toHaveLength(2);
+  expect(useClosedViewStore.getState().entries).toHaveLength(0);
+  store.openThread(refA, ThreadId.make("attached"));
+  expect(
+    resolveSideChatTab(refA, panel(), [{ ...side, lineage: { ...side.lineage, sideChat: false } }]),
+  ).toBeNull();
+  expect(
+    resolveSideChatTab(refA, panel(), [{ ...side, environmentId: EnvironmentId.make("another") }]),
+  ).toBeNull();
+  toggleExistingSideChat(refA, tab);
+  expect(panel().surfaces).toHaveLength(3);
+  expect(panel().isOpen).toBe(true);
+  expect(panel().activeSurfaceId).toBe(tab.id);
 });

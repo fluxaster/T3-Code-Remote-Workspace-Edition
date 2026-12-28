@@ -45,6 +45,8 @@ import { EnvironmentMachineIcon } from "./EnvironmentMachineIcon";
 import { ProjectPinButton } from "./ProjectPinButton";
 import { useProject } from "../state/entities";
 import { environmentThreadShells } from "../state/threads";
+import type { EnvironmentThreadShell } from "@t3tools/client-runtime/state/shell";
+import { WorkspaceProjectPicker } from "./chat/WorkspaceProjectPicker";
 import {
   ADD_TO_MACHINE_LABEL_CLASS,
   type EnvMode,
@@ -148,6 +150,13 @@ interface BranchToolbarProps {
   projectId: ProjectId;
   worktreePath: string | null;
   isServerThread: boolean;
+  activeThreadShell?:
+    | Pick<EnvironmentThreadShell, "lineage" | "handoff" | "archivedAt" | "runtime">
+    | null
+    | undefined;
+  currentCwd?: string | null;
+  isWorking?: boolean;
+  canOperateThread?: boolean;
   /** Offers the workspace choice: the project folder is a repository or tracks one. */
   showGitControls: boolean;
   /** False when the project folder has no branch of its own to pick. Defaults to `showGitControls`. */
@@ -741,6 +750,10 @@ export const BranchToolbar = memo(function BranchToolbar({
   projectId,
   worktreePath,
   isServerThread,
+  activeThreadShell = null,
+  currentCwd = null,
+  isWorking = false,
+  canOperateThread = true,
   showGitControls,
   showBranchControls = showGitControls,
   draftId,
@@ -916,6 +929,29 @@ export const BranchToolbar = memo(function BranchToolbar({
       data-compact={labelsOverflow ? "" : undefined}
       className={cn("gap-1 text-xs font-normal text-foreground/70 dark:text-muted-foreground")}
     >
+      <div className="flex min-h-7 min-w-0 shrink items-center gap-1 sm:min-h-6">
+        <WorkspaceProjectPicker
+          variant="composer"
+          environmentId={environmentId}
+          threadId={threadId}
+          isServerThread={isServerThread}
+          draftId={draftId ?? null}
+          activeProject={activeProject}
+          activeWorktreePath={activeWorktreePath}
+          activeThreadShell={activeThreadShell}
+          currentCwd={currentCwd ?? activeWorktreePath ?? activeProject.workspaceRoot}
+          isWorking={isWorking}
+          canOperateThread={canOperateThread}
+          onComposerFocusRequest={onComposerFocusRequest}
+        />
+        {showGitControls || showEnvironmentIndicator ? (
+          <Separator
+            orientation="vertical"
+            className="mx-0.5 h-3.5!"
+            data-composer-context-control
+          />
+        ) : null}
+      </div>
       {showGitControls ? (
         <div className="contents @xl/composer-surface:hidden">
           <RunContextSelector {...runContextProps} />

@@ -468,8 +468,10 @@ export class LocalWebConsole {
         workspaceDir: req.workspaceDir,
         tool: req.tool,
         args: req.args,
-        clientDisplayPath: req.clientDisplayPath,
-        subagentThreadId: req.subagentThreadId,
+        ...(req.clientDisplayPath !== undefined
+          ? { clientDisplayPath: req.clientDisplayPath }
+          : {}),
+        ...(req.subagentThreadId !== undefined ? { subagentThreadId: req.subagentThreadId } : {}),
         resolve: (dec) => {
           req.signal.removeEventListener("abort", onAbort);
           resolve(dec);
@@ -594,7 +596,10 @@ export class LocalWebConsole {
         return;
       }
       if (!this.verifyAuth(req)) {
-        res.writeHead(401, { "content-type": "text/plain; charset=utf-8", "x-frame-options": "DENY" });
+        res.writeHead(401, {
+          "content-type": "text/plain; charset=utf-8",
+          "x-frame-options": "DENY",
+        });
         res.end("Unauthorized: open the tokenized launch URL printed by the CLI.");
         return;
       }
@@ -698,7 +703,7 @@ export class LocalWebConsole {
       if (req.method === "POST" && pathname === "/api/turn/interrupt") {
         const body = await this.readJsonBody(req);
         await this.client.interruptTurn(String(body.threadId ?? ""), {
-          turnId: typeof body.turnId === "string" ? body.turnId : undefined,
+          ...(typeof body.turnId === "string" ? { turnId: body.turnId } : {}),
         });
         this.sendJson(res, 200, { ok: true });
         return;

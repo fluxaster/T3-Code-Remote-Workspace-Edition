@@ -282,6 +282,10 @@
       "types": "./src/remote.ts",
       "import": "./src/remote.ts"
     },
+    "./remoteWorkspace": {
+      "types": "./src/remoteWorkspace.ts",
+      "import": "./src/remoteWorkspace.ts"
+    },
     "./relaySigning": {
       "types": "./src/relaySigning.ts",
       "import": "./src/relaySigning.ts"
@@ -581,6 +585,10 @@
     "./orchestrationV2PendingBackgroundWork": {
       "types": "./src/orchestrationV2PendingBackgroundWork.ts",
       "import": "./src/orchestrationV2PendingBackgroundWork.ts"
+    },
+    "./threadRecovery": {
+      "types": "./src/threadRecovery.ts",
+      "import": "./src/threadRecovery.ts"
     },
     "./orchestrationV2ManualContinuation": {
       "types": "./src/orchestrationV2ManualContinuation.ts",

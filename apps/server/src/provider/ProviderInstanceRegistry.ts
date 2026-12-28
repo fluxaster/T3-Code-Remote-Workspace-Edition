@@ -1,3 +1,6 @@
+import { randomUuidV4 } from "@t3tools/provider-core/server/randomUuid";
+import { isRemoteExecution, usesConfigSecret } from "../remote/remoteExecutionPolicy.ts";
+import { remoteUsageAccessAllowed } from "@t3tools/shared/remoteWorkspace";
 import {
   PROVIDER_DISPLAY_NAMES,
   providerInstanceConfigEnabledFlag,
@@ -78,26 +81,54 @@ const withoutPresentation = ({
   displayName: _displayName,
   accentColor: _accentColor,
   usageAccess: _usageAccess,
+  config,
   ...runtime
-}: ProviderInstanceConfig) => runtime;
+}: ProviderInstanceConfig) => {
+  // P1-06 + P2-R1-03: Normalize missing/null config to `{}` and strip live-read idle compaction fields
+  // so transitioning an implicit default instance (`undefined`) to `{ idleCompaction: "off" }` stays runtimeEqual!
+  if (config == null) {
+    return { ...runtime, config: {} };
+  }
+  if (typeof config === "object" && !Array.isArray(config)) {
+    const {
+      idleCompaction: _idleCompaction,
+      idleCompactionMinTokens: _idleCompactionMinTokens,
+      ...runtimeConfig
+    } = config as Record<string, unknown>;
+    return { ...runtime, config: runtimeConfig };
+  }
+  return { ...runtime, config };
+};
 
 // Labels and the usage access grant must not stop the instance's sessions; drivers read the grant live.
 const runtimeEqual = (a: ProviderInstanceConfig, b: ProviderInstanceConfig): boolean =>
   Equal.equals(withoutPresentation(a), withoutPresentation(b));
 
-// Only a catalog edit can leave an old provider alive. Never delay a credential,
-// permission, executable, environment, disable or removal change.
+// Only catalog or next-session-only edits can leave an old provider alive (draining).
+// Never delay a credential, permission, executable, environment, disable or removal change.
 function catalogOnly(a: ProviderInstanceConfig, b: ProviderInstanceConfig): boolean {
-  const omitModels = (config: unknown) => {
+  const omitDrainedFields = (config: unknown) => {
     // The first custom model turns an implicit default instance into an explicit config.
     if (config == null) return {};
     if (typeof config !== "object" || Array.isArray(config)) return config;
-    const { customModels: _models, ...rest } = config as Record<string, unknown>;
+    // P1-06: autoCompactWindow & remote local skills/hooks settings only take effect on newly opened sessions;
+    // draining the old instance preserves active turns while new sessions pick up the updated values immediately.
+    const {
+      customModels: _models,
+      autoCompactWindow: _autoCompactWindow,
+      remoteSyncLocalSkills: _remoteSyncLocalSkills,
+      remoteLocalSkillsPath: _remoteLocalSkillsPath,
+      remoteBridgeLocalHooks: _remoteBridgeLocalHooks,
+      ...rest
+    } = config as Record<string, unknown>;
     return rest;
   };
   return (
     a.usageAccess === b.usageAccess &&
-    runtimeEqual({ ...a, config: omitModels(a.config) }, { ...b, config: omitModels(b.config) })
+    runtimeEqual(
+      { ...a, config: omitDrainedFields(a.config) },
+      { ...b, config: omitDrainedFields(b.config) },
+    )
   );
 }
 
@@ -107,12 +138,14 @@ const withLivePresentation = (
   instance: ProviderInstance,
   created: ProviderInstanceConfig,
   defaultSnapshotDisplayName: string | undefined,
+  remoteConfigurationId: string | undefined,
 ) => {
   let current = created;
   const restamp = <S extends ServerProvider>(snapshot: S): S => {
     const next: { -readonly [K in keyof S]: S[K] } = {
       ...snapshot,
       investigatesCheckout: instance.investigatesCheckout === true,
+      ...(remoteConfigurationId ? { remoteConfigurationId } : {}),
     };
     for (const key of ["displayName", "accentColor"] as const) {
       const value = current[key];
@@ -154,7 +187,11 @@ const secretReferencesIn = (environment: ProviderInstanceEnvironment): Array<Sec
 const configSecretReferences = <R>(
   driver: AnyProviderDriver<R> | undefined,
   entry: ProviderInstanceConfig,
-) => (driver === undefined ? [] : secretReferencesInSettings(driver.configSchema, entry.config));
+) => {
+  if (driver === undefined) return [];
+  const refs = secretReferencesInSettings(driver.configSchema, entry.config);
+  return refs.filter(({ field, key }) => usesConfigSecret(entry, key ?? field));
+};
 
 const secretReferencesOf = <R>(
   driversById: ReadonlyMap<ProviderDriverKind, AnyProviderDriver<R>>,
@@ -400,7 +437,12 @@ const buildEntry = Effect.fn("ProviderInstanceRegistry.buildEntry")(function* <R
   }
 
   const childScope = yield* Scope.fork(parentScope);
-  let usageAccess = entry.usageAccess === "allowed";
+  const liveUsageAccess = (config: ProviderInstanceConfig) =>
+    isRemoteExecution(config.config) &&
+    (config.driver === "claudeAgent" || config.driver === "codex")
+      ? remoteUsageAccessAllowed(config.driver, config.usageAccess)
+      : config.usageAccess === "allowed";
+  let usageAccess = liveUsageAccess(entry);
 
   const createResult = yield* driver
     .create({
@@ -482,10 +524,11 @@ const buildEntry = Effect.fn("ProviderInstanceRegistry.buildEntry")(function* <R
     },
     entry,
     driver.metadata.snapshotOmitsDisplayName ? undefined : driver.metadata.displayName,
+    created.isRemote ? yield* randomUuidV4 : undefined,
   );
   const setLiveEntry = (next: ProviderInstanceConfig) => {
     setPresentation(next);
-    usageAccess = next.usageAccess === "allowed";
+    usageAccess = liveUsageAccess(next);
   };
   return {
     kind: "live" as const,

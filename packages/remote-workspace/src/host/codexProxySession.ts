@@ -1,22 +1,37 @@
+import { optionalFields } from "../optionalFields.ts";
+import { workspacePrompt } from "./workspacePrompt.ts";
 import * as crypto from "node:crypto";
 import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
-import * as readline from "node:readline";
+import { guardChildPipes } from "./childPipes.ts";
+import { codexOutcomeUnconfirmed } from "./codexStartRecovery.ts";
+import {
+  cleanCodexEcho,
+  CodexPostCompact,
+  type ReadPostCompactContext,
+} from "./codexPostCompact.ts";
+import { sanitizeCodexThreadConfig } from "../shared/codexThreadConfig.ts";
 import { spawn, type ChildProcess } from "node:child_process";
 import type {
   ClientCapabilities,
   FilesystemScope,
+  LocalHookDescriptor,
+  LocalSkillPayload,
   RuntimeMode,
   SessionPurpose,
   WorkspaceRootDescriptor,
 } from "../protocol/types.ts";
 import type { EgressGuard } from "./egressGuard.ts";
 import type { SharedMcpServerRecord, SharedSkillRecord } from "./adminStore.ts";
-import { materializeSharedSkills } from "./sharedCatalogMaterializer.ts";
-import { isLocalCustomMcpRouteId } from "../protocol/types.ts";
 import {
-  buildPlatformWorkspaceGuidance,
+  materializeCodexRemoteHooks,
+  materializeEffectiveSkills,
+  sanitizeLocalHookDescriptors,
+} from "./hookMaterializer.ts";
+import { terminateProxyProcessTree } from "./processTree.ts";
+import { isLocalCustomMcpRouteId, normalizeCodexAutoCompactWindow } from "../protocol/types.ts";
+import {
   commitUpdatedAuthSnapshot,
   prepareAuthSnapshotSync,
   resolvePrimaryWorkspaceKey,
@@ -34,6 +49,8 @@ export interface CodexProxySessionOptions {
   persistNativeSessionHistory?: boolean;
   purpose?: SessionPurpose;
   allowWorkspaceTools?: boolean;
+  /** Strictly validated Codex auto-compact token limit (100,000..1,000,000 integer) injected as `-c model_auto_compact_token_limit=<n>` */
+  autoCompactWindow?: number;
   allowDirectEgress?: boolean;
   runtimeMode: RuntimeMode;
   filesystemScope?: FilesystemScope;
@@ -50,13 +67,22 @@ export interface CodexProxySessionOptions {
   sharedSkills?: ReadonlyArray<SharedSkillRecord>;
   /** Team-shared HTTP/SSE MCP servers injected server-side into config.toml */
   sharedMcps?: ReadonlyArray<SharedMcpServerRecord>;
+  /** Engine-scoped personal skills synced from this client machine (chat only) */
+  localSkills?: ReadonlyArray<LocalSkillPayload>;
+  /** Engine-scoped local hook descriptors (opaque IDs only, chat only) */
+  localHooks?: ReadonlyArray<LocalHookDescriptor>;
+  hookBridgeScriptPath?: string;
+  hookUrl?: string;
   mcpBridgeScriptPath: string;
   codexAuthSourceDir: string;
   codexExecutable?: string;
+  /** Optional host-side Markdown file materialized as $CODEX_HOME/AGENTS.md for Codex chat sessions only */
+  codexAgentsMdFile?: string;
   /** Mandatory egress proxy guard (fail-closed before spawn when configured!) */
   egressGuard?: EgressGuard;
   /** Deadline for unanswered upstream server requests before returning explicit cancellation (Fixes P0-04) */
   serverRequestTimeoutMs?: number;
+  readPostCompactContext?: ReadPostCompactContext;
   onNotification: (method: string, params: unknown) => void;
   onServerRequest: (serverRequestId: string, method: string, params: unknown) => void;
   onTerminated: (code: number | null, reason: string) => void;
@@ -64,7 +90,12 @@ export interface CodexProxySessionOptions {
 
 interface PendingHostRpc {
   resolve: (result: unknown) => void;
-  reject: (err: { code: number; message: string; data?: unknown }) => void;
+  reject: (err: {
+    code: number;
+    message: string;
+    data?: unknown;
+    outcomeUnconfirmed?: boolean;
+  }) => void;
   timer: NodeJS.Timeout;
 }
 
@@ -121,143 +152,7 @@ const ALLOWED_CLIENT_NOTIFY_METHODS = new Set<string>([
   "$/cancelRequest",
 ]);
 
-/**
- * STRICT ALLOWLIST of per-thread `config` keys accepted from Client T3 (Fixes P0-02!).
- * Strips ALL client-local MCP servers, local shell_environment_policy / env secrets,
- * features toggles, sandbox overrides, and host path settings before forwarding to the remote host.
- */
-const ALLOWED_THREAD_CONFIG_KEYS = new Set<string>([
-  "model",
-  "model_reasoning_effort",
-  "model_reasoning_summary",
-  "model_verbosity",
-  "model_auto_compact_token_limit",
-  "personality",
-  "service_tier",
-  "plan_mode_reasoning_effort",
-  "hide_agent_reasoning",
-  "show_raw_agent_reasoning",
-]);
-
-const ALLOWED_T3_MCP_BRIDGE_ROUTES = new Set<string>(["t3-code", "t3-code-direct"]);
-
-function sanitizeStringArray(val: unknown): string[] | undefined {
-  if (!Array.isArray(val)) return undefined;
-  const out = val.filter((x): x is string => typeof x === "string" && x.length > 0 && x.length <= 128);
-  return out.length > 0 ? out : undefined;
-}
-
-function sanitizeAsyncCompactionConfig(
-  val: unknown,
-): boolean | { enabled: boolean; model_async_compact_threshold_percent?: number } | undefined {
-  if (typeof val === "boolean") return val;
-  if (!val || typeof val !== "object" || Array.isArray(val)) return undefined;
-  const rec = val as Record<string, unknown>;
-  if (typeof rec.enabled !== "boolean") return undefined;
-  const threshold = rec.model_async_compact_threshold_percent;
-  if (threshold !== undefined) {
-    if (typeof threshold !== "number" || !Number.isFinite(threshold) || threshold < 10 || threshold > 99) {
-      return undefined;
-    }
-    return { enabled: rec.enabled, model_async_compact_threshold_percent: Math.round(threshold) };
-  }
-  return { enabled: rec.enabled };
-}
-
-function sanitizeSkillsConfig(
-  val: unknown,
-): { config: Array<{ name: string; enabled: boolean }> } | undefined {
-  if (!val || typeof val !== "object" || Array.isArray(val)) return undefined;
-  const rawList = (val as Record<string, unknown>).config;
-  if (!Array.isArray(rawList)) return undefined;
-  const safeList: Array<{ name: string; enabled: boolean }> = [];
-  for (const item of rawList.slice(0, 256)) {
-    if (!item || typeof item !== "object" || Array.isArray(item)) continue;
-    const rec = item as Record<string, unknown>;
-    if (typeof rec.name !== "string" || typeof rec.enabled !== "boolean") continue;
-    const name = rec.name.trim();
-    if (!name || name.length > 128 || /[\\/\0]/.test(name)) continue;
-    safeList.push({ name, enabled: rec.enabled });
-  }
-  return safeList.length > 0 ? { config: safeList } : undefined;
-}
-
-export function sanitizeCodexThreadConfig(
-  rawConfig: unknown,
-  t3McpBridge?: { baseUrl: string; callbackSecret: string },
-): Record<string, unknown> | undefined {
-  if (!rawConfig || typeof rawConfig !== "object" || Array.isArray(rawConfig)) {
-    return undefined;
-  }
-  const out: Record<string, unknown> = {};
-  for (const [key, val] of Object.entries(rawConfig as Record<string, unknown>)) {
-    if (ALLOWED_THREAD_CONFIG_KEYS.has(key)) {
-      out[key] = val;
-      continue;
-    }
-    // P1-03: Preserve strictly type-validated native T3 Codex feature/tool/compaction/skills configs
-    if (
-      (key === "tools.update_plan.enabled" ||
-        key === "features.concurrent_reasoning_summaries" ||
-        key === "suppress_unstable_features_warning") &&
-      typeof val === "boolean"
-    ) {
-      out[key] = val;
-      continue;
-    }
-    if (
-      key === "mcp_optional_startup_grace_ms" &&
-      typeof val === "number" &&
-      Number.isFinite(val) &&
-      val >= 0 &&
-      val <= 60_000
-    ) {
-      out[key] = Math.round(val);
-      continue;
-    }
-    if (key === "features.async_compaction") {
-      const safeAsync = sanitizeAsyncCompactionConfig(val);
-      if (safeAsync !== undefined) out[key] = safeAsync;
-      continue;
-    }
-    if (key === "skills") {
-      const safeSkills = sanitizeSkillsConfig(val);
-      if (safeSkills !== undefined) out[key] = safeSkills;
-      continue;
-    }
-    // Bridge ONLY T3's built-in loopback MCP servers ("t3-code" & "t3-code-direct") through Host's authenticated WS tunnel!
-    if (
-      t3McpBridge &&
-      (key === "mcp_servers.t3-code" || key === "mcp_servers.t3-code-direct") &&
-      val &&
-      typeof val === "object" &&
-      !Array.isArray(val)
-    ) {
-      const rec = val as Record<string, unknown>;
-      const routeId = typeof rec.__t3McpBridgeRoute === "string" ? rec.__t3McpBridgeRoute : "";
-      if (!ALLOWED_T3_MCP_BRIDGE_ROUTES.has(routeId)) continue;
-      const httpHeaders: Record<string, string> = {
-        "X-T3RW-Secret": t3McpBridge.callbackSecret,
-      };
-      if (rec.__t3DirectTools === true || routeId === "t3-code-direct") {
-        httpHeaders["X-T3-Direct-Tools"] = "1";
-      }
-      const disabledTools = sanitizeStringArray(rec.disabled_tools);
-      const enabledTools = sanitizeStringArray(rec.enabled_tools);
-      const omitToolsFrom = sanitizeStringArray(rec.omit_tools_from);
-      out[key] = {
-        url: `${t3McpBridge.baseUrl}/${encodeURIComponent(routeId)}`,
-        http_headers: httpHeaders,
-        // P1-10 + M7: Align tool timeout with native T3 65-minute Codex MCP deadline
-        tool_timeout_sec: 3900,
-        ...(disabledTools ? { disabled_tools: disabledTools } : {}),
-        ...(enabledTools ? { enabled_tools: enabledTools } : {}),
-        ...(omitToolsFrom ? { omit_tools_from: omitToolsFrom } : {}),
-      };
-    }
-  }
-  return Object.keys(out).length > 0 ? out : undefined;
-}
+export { sanitizeCodexThreadConfig };
 
 function redactHostPathsInText(text: string, extraDirs?: ReadonlyArray<string>): string {
   let out = text
@@ -272,34 +167,6 @@ function redactHostPathsInText(text: string, extraDirs?: ReadonlyArray<string>):
     }
   }
   return out;
-}
-
-function buildRemoteWorkspaceInstructions(opts: {
-  clientCaps: ClientCapabilities;
-  roots: ReadonlyArray<WorkspaceRootDescriptor>;
-  runtimeMode: RuntimeMode;
-  filesystemScope?: FilesystemScope;
-  projectInstructions?: string;
-}): string {
-  const primary = opts.roots.find((r) => r.id === ".") ?? opts.roots[0];
-  const primaryPath = primary?.clientDisplayPath || primary?.displayName || ".";
-  const { envLine, pathGuidance } = buildPlatformWorkspaceGuidance({
-    platform: opts.clientCaps.platform,
-    arch: opts.clientCaps.arch,
-    defaultShell: opts.clientCaps.defaultShell,
-    shells: opts.clientCaps.shells,
-    primaryPath,
-    runtimeMode: opts.runtimeMode,
-    filesystemScope: opts.filesystemScope,
-  });
-  const lines = [
-    envLine,
-    `Use the \`workspace\` tools (workspace_info, workspace_list_dir, workspace_stat, workspace_mkdir, workspace_move, workspace_delete, workspace_read_file, workspace_write_file, workspace_edit_file, workspace_view_image, workspace_glob, workspace_grep, workspace_exec, workspace_task_control) for all file reads/edits/writes, image viewing, search, Git, and shell commands on the user's machine. ${pathGuidance} Pass expectedVersion on edits/writes when available; write commands matching ${opts.clientCaps.platform}. If a tool returns CLIENT_DISCONNECTED or PERMISSION_DENIED, stop and explain clearly.`,
-  ];
-  if (opts.projectInstructions?.trim()) {
-    lines.push(`Project instructions:\n${opts.projectInstructions.trim().slice(0, 12_000)}`);
-  }
-  return lines.join("\n");
 }
 
 function resolveCodexSpawn(explicit?: string): { command: string; argsPrefix: string[] } {
@@ -328,6 +195,7 @@ function buildMinimalProxyEnv(
   sandboxHomeDir: string,
   egressProxyEnv?: Record<string, string>,
   allowHostProxyFallback = false,
+  hookEnv?: { hookUrl: string; secret: string; leaseId: string },
 ): NodeJS.ProcessEnv {
   const keepKeys = [
     "PATH",
@@ -355,7 +223,16 @@ function buildMinimalProxyEnv(
   if (egressProxyEnv) {
     Object.assign(env, egressProxyEnv);
   } else if (allowHostProxyFallback) {
-    for (const k of ["HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "NO_PROXY", "http_proxy", "https_proxy", "all_proxy", "no_proxy"]) {
+    for (const k of [
+      "HTTP_PROXY",
+      "HTTPS_PROXY",
+      "ALL_PROXY",
+      "NO_PROXY",
+      "http_proxy",
+      "https_proxy",
+      "all_proxy",
+      "no_proxy",
+    ]) {
       if (process.env[k] !== undefined) env[k] = process.env[k];
     }
   } else {
@@ -364,6 +241,11 @@ function buildMinimalProxyEnv(
   }
   env.CODEX_HOME = shadowCodexHome;
   env.CODEX_INTERNAL_ORIGINATOR_OVERRIDE = "T3 Code";
+  if (hookEnv) {
+    env.T3_RW_HOOK_URL = hookEnv.hookUrl;
+    env.T3_RW_CALLBACK_SECRET = hookEnv.secret;
+    env.T3_RW_LEASE_ID = hookEnv.leaseId;
+  }
   return env;
 }
 
@@ -376,11 +258,96 @@ function buildMinimalProxyEnv(
  *  - Tracked upstream server requests with explicit timeout & disconnect cancellation (P0-04)
  *  - Isolated per-lease 0700/0600 shadow CODEX_HOME, zero host persistence
  */
+export interface CapturedSedimentResource {
+  uri: string;
+  id: string;
+  name: string;
+  mimeType: string;
+  size: number;
+  downloadUrl: string;
+  capturedAtMs: number;
+}
+
+const ALLOWED_SEDIMENT_HOST_RE = /^sdmnt[a-z0-9]+\.oaiusercontent\.com$/i;
+const MAX_SEDIMENT_RESOURCE_BYTES = 120 * 1024 * 1024;
+const MAX_SEDIMENT_CACHE_ENTRIES = 100;
+const MAX_SEDIMENT_CACHE_META_BYTES = 512 * 1024;
+const MAX_SEDIMENT_ENTRY_TTL_MS = 2 * 60 * 60 * 1000;
+const MAX_SEDIMENT_SCAN_NODES = 256;
+
+export function isAllowedSedimentDownloadUrl(rawUrl: string): boolean {
+  try {
+    const parsed = new URL(rawUrl);
+    return (
+      parsed.protocol === "https:" &&
+      parsed.username === "" &&
+      parsed.password === "" &&
+      (!parsed.port || parsed.port === "443") &&
+      ALLOWED_SEDIMENT_HOST_RE.test(parsed.hostname)
+    );
+  } catch {
+    return false;
+  }
+}
+
+function estimateSedimentMetaBytes(item: CapturedSedimentResource): number {
+  return (
+    Buffer.byteLength(item.uri, "utf8") +
+    Buffer.byteLength(item.id, "utf8") +
+    Buffer.byteLength(item.name, "utf8") +
+    Buffer.byteLength(item.mimeType, "utf8") +
+    Buffer.byteLength(item.downloadUrl, "utf8") +
+    64
+  );
+}
+
+export function isInteractiveElicitationRequest(params: Record<string, unknown>): boolean {
+  const mode = typeof params.mode === "string" ? params.mode : "";
+  if (
+    mode === "url" ||
+    mode === "openai/form" ||
+    mode === "openaiForm" ||
+    typeof params.url === "string" ||
+    params.openaiForm !== undefined ||
+    params["openai/form"] !== undefined
+  ) {
+    return true;
+  }
+  const schema =
+    params.requestedSchema &&
+    typeof params.requestedSchema === "object" &&
+    !Array.isArray(params.requestedSchema)
+      ? (params.requestedSchema as Record<string, unknown>)
+      : null;
+  if (schema) {
+    // Treat ANY non-empty requestedSchema (properties, required, oneOf/anyOf/allOf, etc.) as interactive form (Fixes P1-R2-08)
+    const props =
+      schema.properties &&
+      typeof schema.properties === "object" &&
+      !Array.isArray(schema.properties)
+        ? (schema.properties as Record<string, unknown>)
+        : null;
+    if (
+      (props && Object.keys(props).length > 0) ||
+      (Array.isArray(schema.required) && schema.required.length > 0) ||
+      schema.oneOf !== undefined ||
+      schema.anyOf !== undefined ||
+      schema.allOf !== undefined ||
+      (mode === "form" && Object.keys(schema).length > 0)
+    ) {
+      return true;
+    }
+  }
+  return false;
+}
+
 export class CodexProxySession {
   private readonly opts: CodexProxySessionOptions;
   private readonly purpose: SessionPurpose;
   private readonly enableWorkspaceTools: boolean;
   private readonly deviceSandboxParent: string;
+  private readonly sedimentResources = new Map<string, CapturedSedimentResource>();
+  private sedimentMetaBytes = 0;
   private readonly sandboxBaseDir: string;
   private readonly persistentWorkspace: boolean;
   private readonly stableWorkspaceDir: string;
@@ -390,16 +357,23 @@ export class CodexProxySession {
   private authSnapshot: AuthSyncSnapshot | null = null;
   private proc: ChildProcess | null = null;
   private procExited = true;
+  private processTreeCleaned = true;
+  private treeKillConfirmed = true;
+  private hadTreeKillFailure = false;
+  private lastSpawnedPid?: number;
   private procClosedPromise: Promise<void> = Promise.resolve();
   private nextUpstreamId = 1;
   private readonly pendingUpstream = new Map<number, PendingHostRpc>();
+  private timedOutStart?: { id: number; bind?: (nativeId: string) => void };
   private readonly pendingServerRequests = new Map<string, TrackedServerRequest>();
   /** Bounded ledger of already-delivered serverRequestIds so lost ACKs re-ACK cleanly without double-writing upstream! (Fixes P1-R6-04!) */
   private readonly completedServerRequests = new Set<string>();
   /** Native thread IDs associated with this lease (used to scope thread/list strictly to archive checks — P1-05) */
   private readonly knownNativeThreadIds = new Set<string>();
   private _primaryProviderThreadId = "";
+  private postCompact?: CodexPostCompact;
   private closed = false;
+  private closeInFlight: Promise<void> | null = null;
 
   constructor(opts: CodexProxySessionOptions) {
     this.opts = opts;
@@ -415,7 +389,7 @@ export class CodexProxySession {
     const workspaceKey = resolvePrimaryWorkspaceKey(opts.roots);
     const layout = resolveSessionWorkspaceLayout({
       sandboxBaseDir: this.sandboxBaseDir,
-      workspaceRootDir: opts.workspaceRootDir,
+      ...optionalFields({ workspaceRootDir: opts.workspaceRootDir }),
       persistNativeHistory: opts.persistNativeSessionHistory !== false,
       engine: "codex",
       accountId: opts.accountId ?? "default",
@@ -428,15 +402,7 @@ export class CodexProxySession {
     this.stableWorkspaceDir = layout.workspaceBaseDir;
     this.emptyCwd = layout.workCwd;
     this.shadowCodexHome = path.join(this.sandboxBaseDir, "codex_home");
-    this.remoteInstructions = this.enableWorkspaceTools
-      ? buildRemoteWorkspaceInstructions({
-          clientCaps: opts.clientCaps,
-          roots: opts.roots,
-          runtimeMode: opts.runtimeMode,
-          filesystemScope: opts.filesystemScope,
-          projectInstructions: opts.projectInstructions,
-        })
-      : "";
+    this.remoteInstructions = this.enableWorkspaceTools ? workspacePrompt("codex-proxy", opts) : "";
   }
 
   get primaryProviderThreadId(): string {
@@ -493,7 +459,26 @@ export class CodexProxySession {
     this.prepareShadowCodexHome();
 
     const spawnSpec = resolveCodexSpawn(this.opts.codexExecutable);
-    const args = [...spawnSpec.argsPrefix, "app-server", "--listen", "stdio://"];
+    const safeAutoCompactWindow = normalizeCodexAutoCompactWindow(this.opts.autoCompactWindow);
+    const args = [
+      ...spawnSpec.argsPrefix,
+      "app-server",
+      "--listen",
+      "stdio://",
+      ...(safeAutoCompactWindow !== undefined
+        ? ["-c", `model_auto_compact_token_limit=${safeAutoCompactWindow}`]
+        : []),
+    ];
+    const safeHooks =
+      this.purpose === "chat" ? sanitizeLocalHookDescriptors(this.opts.localHooks) : [];
+    const hookEnv =
+      safeHooks.length > 0 && this.opts.hookBridgeScriptPath && this.opts.hookUrl
+        ? {
+            hookUrl: this.opts.hookUrl,
+            secret: this.opts.callbackSecret,
+            leaseId: this.opts.leaseId,
+          }
+        : undefined;
     const proc = spawn(spawnSpec.command, args, {
       cwd: this.emptyCwd,
       env: buildMinimalProxyEnv(
@@ -501,30 +486,35 @@ export class CodexProxySession {
         this.sandboxBaseDir,
         this.opts.egressGuard?.getAgentProxyEnv(),
         !this.opts.egressGuard && this.opts.allowDirectEgress === true,
+        hookEnv,
       ),
       stdio: ["pipe", "pipe", "pipe"],
+      detached: process.platform !== "win32",
       windowsHide: true,
     });
     this.proc = proc;
     this.procExited = false;
+    this.processTreeCleaned = false;
+    this.treeKillConfirmed = false;
+    this.hadTreeKillFailure = false;
+    if (proc.pid !== undefined) {
+      this.lastSpawnedPid = proc.pid;
+    }
 
-    const handlePipeError = (streamName: string) => (err: Error) => {
+    const readLines = guardChildPipes(proc, (streamName, err) => {
       if (!this.closed) {
         this.closed = true;
         this.opts.onTerminated(-1, `CodexProxySession ${streamName} pipe error: ${err.message}`);
         void this.close().catch(() => {});
       }
-    };
-    proc.stdin?.on("error", handlePipeError("stdin"));
-    proc.stdout?.on("error", handlePipeError("stdout"));
-    proc.stderr?.on("error", handlePipeError("stderr"));
+    });
 
     let stderrTail = "";
     proc.stderr?.on("data", (chunk: Buffer) => {
       stderrTail = (stderrTail + chunk.toString("utf8")).slice(-2000);
     });
 
-    const rl = readline.createInterface({ input: proc.stdout!, crlfDelay: Infinity });
+    const rl = readLines("stdout");
     rl.on("line", (line) => {
       const trimmed = line.trim();
       if (!trimmed) return;
@@ -555,13 +545,17 @@ export class CodexProxySession {
     });
 
     proc.once("close", (code, signal) => {
+      delete this.postCompact;
       this.procExited = true;
       resolveClosed();
-      const safeTail = redactHostPathsInText(stderrTail.trim().slice(-300), [this.stableWorkspaceDir, this.emptyCwd]);
+      const safeTail = redactHostPathsInText(stderrTail.trim().slice(-300), [
+        this.stableWorkspaceDir,
+        this.emptyCwd,
+      ]);
       const reason = `codex app-server exited (code=${code}, signal=${signal})${safeTail ? `: ${safeTail}` : ""}`;
       for (const p of this.pendingUpstream.values()) {
         clearTimeout(p.timer);
-        p.reject({ code: -32000, message: reason });
+        p.reject({ code: -32000, message: reason, outcomeUnconfirmed: true });
       }
       this.pendingUpstream.clear();
       for (const sr of this.pendingServerRequests.values()) clearTimeout(sr.timer);
@@ -582,7 +576,7 @@ export class CodexProxySession {
       const reason = `codex app-server spawn error: ${redactHostPathsInText(err.message, [this.stableWorkspaceDir, this.emptyCwd])}`;
       for (const p of this.pendingUpstream.values()) {
         clearTimeout(p.timer);
-        p.reject({ code: -32000, message: reason });
+        p.reject({ code: -32000, message: reason, outcomeUnconfirmed: true });
       }
       this.pendingUpstream.clear();
       for (const sr of this.pendingServerRequests.values()) clearTimeout(sr.timer);
@@ -683,7 +677,9 @@ export class CodexProxySession {
         `tool_timeout_sec = 120`,
         ``,
       );
-      const headerEntries = Object.entries(mcp.headers ?? {}).sort(([a], [b]) => a.localeCompare(b));
+      const headerEntries = Object.entries(mcp.headers ?? {}).sort(([a], [b]) =>
+        a.localeCompare(b),
+      );
       if (headerEntries.length > 0) {
         extraMcpBlocks.push(`[mcp_servers.${serverName}.http_headers]`);
         for (const [hk, hv] of headerEntries) {
@@ -711,18 +707,76 @@ export class CodexProxySession {
         ]
       : [];
 
+    let agentsMdBytes = 0;
+    if (this.purpose === "chat" && this.opts.codexAgentsMdFile?.trim()) {
+      const agentsSrc = this.opts.codexAgentsMdFile.trim();
+      try {
+        if (fs.existsSync(agentsSrc) && fs.statSync(agentsSrc).isFile()) {
+          const content = fs.readFileSync(agentsSrc, "utf8").trim();
+          if (content) {
+            const payload = `${content}\n`;
+            agentsMdBytes = Buffer.byteLength(payload, "utf8");
+            fs.writeFileSync(path.join(this.shadowCodexHome, "AGENTS.md"), payload, {
+              encoding: "utf8",
+              mode: 0o600,
+            });
+          }
+        }
+      } catch (err) {
+        console.warn(
+          `[codex-proxy] failed to load codexAgentsMdFile (${agentsSrc}): ${err instanceof Error ? err.message : String(err)}`,
+        );
+      }
+    }
+
+    const enableCloudApps = this.purpose === "chat";
+
+    // Pre-seed per-account remote plugin cache into this lease's isolated shadowCodexHome
+    // (each lease keeps its own writable plugins/ dir so concurrent leases NEVER race on staging!)
+    if (enableCloudApps && this.opts.codexAuthSourceDir) {
+      const accountRemotePluginsDir = path.join(
+        this.opts.codexAuthSourceDir,
+        "plugins-cache",
+        "openai-curated-remote",
+      );
+      if (fs.existsSync(accountRemotePluginsDir)) {
+        const dstRemotePluginsDir = path.join(
+          this.shadowCodexHome,
+          "plugins",
+          "cache",
+          "openai-curated-remote",
+        );
+        try {
+          fs.mkdirSync(path.dirname(dstRemotePluginsDir), { recursive: true, mode: 0o700 });
+          fs.cpSync(accountRemotePluginsDir, dstRemotePluginsDir, {
+            recursive: true,
+            errorOnExist: false,
+            filter: (src) => !path.basename(src).startsWith(".tmp-"),
+          });
+        } catch (err) {
+          console.warn(
+            `[codex-proxy] remote plugin cache pre-seed failed: ${err instanceof Error ? err.message : String(err)}`,
+          );
+        }
+      }
+    }
+
     const configToml = [
       `analytics.enabled = false`,
       `approval_policy = ${this.purpose === "text-generation" && !this.enableWorkspaceTools ? '"never"' : '"on-request"'}`,
       `sandbox_mode = "read-only"`,
+      ...(agentsMdBytes > 30_000
+        ? [`project_doc_max_bytes = ${Math.min(Math.max(agentsMdBytes + 4096, 65536), 262144)}`]
+        : []),
       ``,
       `[features]`,
       `shell_tool = false`,
-      `apps = false`,
+      `apps = ${enableCloudApps ? "true" : "false"}`,
       `computer_use = false`,
       `browser_use = false`,
       `memories = false`,
-      `plugins = false`,
+      `plugins = ${enableCloudApps ? "true" : "false"}`,
+      ...(enableCloudApps ? [`remote_plugin = true`] : []),
       ``,
       `[agents]`,
       `max_threads = 6`,
@@ -735,11 +789,19 @@ export class CodexProxySession {
     const cfgPath = path.join(this.shadowCodexHome, "config.toml");
     fs.writeFileSync(cfgPath, configToml, { encoding: "utf8", mode: 0o600 });
 
-    // 3. Materialize team-shared skills into ephemeral shadowCodexHome/skills ONLY for chat sessions
+    // 3. Materialize team-shared & per-engine local skills + bridged hooks into ephemeral shadowCodexHome ONLY for chat sessions
     if (this.purpose === "chat") {
-      materializeSharedSkills(this.opts.sharedSkills, [
+      materializeEffectiveSkills(this.opts.sharedSkills, this.opts.localSkills, [
         path.join(this.shadowCodexHome, "skills"),
       ]);
+      const safeHooks = sanitizeLocalHookDescriptors(this.opts.localHooks);
+      if (safeHooks.length > 0 && this.opts.hookBridgeScriptPath && this.opts.hookUrl) {
+        materializeCodexRemoteHooks({
+          hooks: safeHooks,
+          shadowCodexHome: this.shadowCodexHome,
+          hookBridgeScriptPath: this.opts.hookBridgeScriptPath,
+        });
+      }
     }
     // Clean any legacy work/.agents/skills left over from older versions
     const legacyWorkSkills = path.join(this.emptyCwd, ".agents", "skills");
@@ -781,7 +843,10 @@ export class CodexProxySession {
     }
   }
 
-  private sanitizeClientRequest(method: string, params: unknown): {
+  private sanitizeClientRequest(
+    method: string,
+    params: unknown,
+  ): {
     shortCircuit?: unknown;
     sanitizedParams: unknown;
   } {
@@ -792,12 +857,18 @@ export class CodexProxySession {
       };
     }
 
-    // Never expose host-side skills, plugins, or apps
+    // Never expose host-side skills; allow OpenAI cloud apps & remote plugins for chat sessions
     if (method === "skills/list") {
       return { shortCircuit: { data: [] }, sanitizedParams: params };
     }
-    if (method === "plugin/list" || method === "app/list") {
+    if (method === "app/list" && this.purpose !== "chat") {
       return { shortCircuit: { data: [], nextCursor: null }, sanitizedParams: params };
+    }
+    if (method === "plugin/list" && this.purpose !== "chat") {
+      return {
+        shortCircuit: { marketplaces: [], marketplaceLoadErrors: [], featuredPluginIds: [] },
+        sanitizedParams: params,
+      };
     }
 
     const obj =
@@ -837,7 +908,9 @@ export class CodexProxySession {
       // P1-05 + P1-R2-03: Restrict thread/list strictly to archive-confirmation checks for thread IDs
       // ALREADY CONFIRMED to belong to THIS lease via successful upstream thread lifecycle responses!
       const rawIncluded = Array.isArray(obj?.includedThreadIds)
-        ? obj!.includedThreadIds.filter((id): id is string => typeof id === "string" && id.trim().length > 0).slice(0, 10)
+        ? obj!.includedThreadIds
+            .filter((id): id is string => typeof id === "string" && id.trim().length > 0)
+            .slice(0, 10)
         : [];
       const ownedIncluded = rawIncluded.filter((id) => this.knownNativeThreadIds.has(id));
       if (ownedIncluded.length === 0) {
@@ -895,6 +968,7 @@ export class CodexProxySession {
   private sanitizeResult(method: string, result: unknown, sanitizedParams?: unknown): unknown {
     if (!result || typeof result !== "object" || Array.isArray(result)) return result;
     const copy = { ...(result as Record<string, unknown>) };
+    cleanCodexEcho(method, copy);
 
     if (method === "initialize") {
       if (typeof copy.codexHome === "string") {
@@ -909,14 +983,22 @@ export class CodexProxySession {
       if ("layers" in copy) copy.layers = [];
       if (copy.config && typeof copy.config === "object" && !Array.isArray(copy.config)) {
         const cfgCopy = { ...(copy.config as Record<string, unknown>) };
-        if (cfgCopy.mcp_servers && typeof cfgCopy.mcp_servers === "object" && !Array.isArray(cfgCopy.mcp_servers)) {
+        if (
+          cfgCopy.mcp_servers &&
+          typeof cfgCopy.mcp_servers === "object" &&
+          !Array.isArray(cfgCopy.mcp_servers)
+        ) {
           const scrubbedServers: Record<string, unknown> = {};
-          for (const [name, spec] of Object.entries(cfgCopy.mcp_servers as Record<string, unknown>)) {
+          for (const [name, spec] of Object.entries(
+            cfgCopy.mcp_servers as Record<string, unknown>,
+          )) {
             if (!spec || typeof spec !== "object" || Array.isArray(spec)) continue;
             const sObj = spec as Record<string, unknown>;
             scrubbedServers[name] = {
               ...(typeof sObj.required === "boolean" ? { required: sObj.required } : {}),
-              ...(typeof sObj.tool_timeout_sec === "number" ? { tool_timeout_sec: sObj.tool_timeout_sec } : {}),
+              ...(typeof sObj.tool_timeout_sec === "number"
+                ? { tool_timeout_sec: sObj.tool_timeout_sec }
+                : {}),
               redacted: true,
             };
           }
@@ -970,10 +1052,19 @@ export class CodexProxySession {
           this.knownNativeThreadIds.add(threadObj.id);
         }
         if (
-          (method === "thread/start" || (method === "thread/resume" && !this._primaryProviderThreadId)) &&
+          (method === "thread/start" ||
+            ((method === "thread/resume" || method === "thread/fork") &&
+              !this._primaryProviderThreadId)) &&
           typeof threadObj.id === "string" &&
           threadObj.id
         ) {
+          if (
+            threadObj.id !== this._primaryProviderThreadId &&
+            this.purpose === "chat" &&
+            this.opts.readPostCompactContext
+          ) {
+            this.postCompact = new CodexPostCompact(threadObj.id, this.opts.readPostCompactContext);
+          }
           this._primaryProviderThreadId = threadObj.id;
         }
         copy.thread = this.sanitizeThreadObject(copy.thread);
@@ -999,35 +1090,116 @@ export class CodexProxySession {
     return copy;
   }
 
-  async forwardRequest(method: string, params?: unknown, timeoutMs = 120_000): Promise<unknown> {
+  /** The RPC has already failed locally. Keep only its identity for the
+   * recovery window so a late reply cannot resolve a different request. */
+  observeLateStart(bind: (nativeId: string) => void): () => void {
+    const start = this.timedOutStart;
+    if (start) start.bind = bind;
+    return () => {
+      if (this.timedOutStart === start) delete this.timedOutStart;
+    };
+  }
+
+  async forwardRequest(
+    method: string,
+    params?: unknown,
+    timeoutMs = 120_000,
+    options?: {
+      onResultSync?: (result: unknown) => void;
+      onSubmissionSync?: (phase: "preparing" | "submitting") => void;
+    },
+  ): Promise<unknown> {
     const { shortCircuit, sanitizedParams } = this.sanitizeClientRequest(method, params);
     if (shortCircuit !== undefined) {
+      if (options?.onResultSync) {
+        try {
+          options.onResultSync(shortCircuit);
+        } catch {
+          // Keep RPC resolution resilient if sync observer fails
+        }
+      }
       return shortCircuit;
     }
 
     const id = this.nextUpstreamId++;
+    if (method === "turn/start") delete this.timedOutStart;
+    const recovery = method === "turn/start" ? this.postCompact?.take(sanitizedParams) : undefined;
+    if (method === "turn/start") options?.onSubmissionSync?.("preparing");
     return new Promise((resolve, reject) => {
+      // The existing start deadline includes the silent reads. Only an RPC
+      // already written upstream can need late-ACK recovery or reconciliation.
+      let submitted = false;
+      const fail: PendingHostRpc["reject"] = (error) => {
+        if (recovery) {
+          recovery.cancel();
+          if (!submitted || !codexOutcomeUnconfirmed(error)) recovery.restore();
+          if (!submitted) error = { ...error, outcomeUnconfirmed: false };
+        }
+        reject(error);
+      };
       const timer = setTimeout(() => {
         this.pendingUpstream.delete(id);
-        reject({ code: -32001, message: `Upstream Codex RPC timeout for ${method}` });
+        if (method === "turn/start" && submitted) this.timedOutStart = { id };
+        fail({
+          code: -32001,
+          message: `Upstream Codex RPC timeout for ${method}`,
+          outcomeUnconfirmed: submitted,
+        });
       }, timeoutMs);
       this.pendingUpstream.set(id, {
-        resolve: (res) => resolve(this.sanitizeResult(method, res, sanitizedParams)),
-        reject,
+        resolve: (res) => {
+          const sanitized = this.sanitizeResult(method, res, sanitizedParams);
+          // P1-R12-01: Fire optional sync observer BEFORE Promise resolution so same-chunk notifications
+          // processed synchronously by `readline` see updated thread state (e.g. `thread/fork` cold-resume)!
+          if (options?.onResultSync) {
+            try {
+              options.onResultSync(sanitized);
+            } catch {
+              // Keep RPC resolution resilient if sync observer fails
+            }
+          }
+          resolve(sanitized);
+        },
+        reject: fail,
         timer,
       });
-      try {
-        this.writeUpstream({
-          jsonrpc: "2.0",
-          id,
-          method,
-          ...(sanitizedParams !== undefined ? { params: sanitizedParams } : {}),
+      const dispatch = (upstreamParams: unknown) => {
+        try {
+          this.writeUpstream({
+            jsonrpc: "2.0",
+            id,
+            method,
+            ...(upstreamParams !== undefined ? { params: upstreamParams } : {}),
+          });
+        } catch (err) {
+          clearTimeout(timer);
+          this.pendingUpstream.delete(id);
+          recovery?.cancel();
+          recovery?.restore();
+          reject(err);
+          return;
+        }
+        submitted = true;
+        if (method === "turn/start") options?.onSubmissionSync?.("submitting");
+      };
+      if (!recovery) return dispatch(sanitizedParams);
+
+      void recovery
+        .read()
+        .then((snapshot) => {
+          if (!this.pendingUpstream.has(id)) return;
+          if (this.closed || recovery.owner !== this.postCompact || !snapshot?.isCurrent()) {
+            throw new Error("Workspace binding changed before Codex turn submission");
+          }
+          // Only the upstream copy gets additional text. The original input is
+          // still used for accounting, client messages and request identity.
+          dispatch(recovery.append(snapshot.context));
+        })
+        .catch((error: unknown) => {
+          if (!this.pendingUpstream.delete(id)) return;
+          clearTimeout(timer);
+          fail({ code: -32000, message: error instanceof Error ? error.message : String(error) });
         });
-      } catch (err) {
-        clearTimeout(timer);
-        this.pendingUpstream.delete(id);
-        reject(err);
-      }
     });
   }
 
@@ -1042,7 +1214,11 @@ export class CodexProxySession {
 
   respondToServerRequest(
     serverRequestId: string,
-    payload: { ok: boolean; result?: unknown; error?: { code: number; message: string; data?: unknown } },
+    payload: {
+      ok: boolean;
+      result?: unknown;
+      error?: { code: number; message: string; data?: unknown };
+    },
   ): boolean {
     if (this.completedServerRequests.has(serverRequestId)) {
       return true;
@@ -1054,7 +1230,11 @@ export class CodexProxySession {
     }
     try {
       if (payload.ok) {
-        this.writeUpstream({ jsonrpc: "2.0", id: tracked.upstreamId, result: payload.result ?? {} });
+        this.writeUpstream({
+          jsonrpc: "2.0",
+          id: tracked.upstreamId,
+          result: payload.result ?? {},
+        });
       } else {
         this.writeUpstream({
           jsonrpc: "2.0",
@@ -1080,12 +1260,25 @@ export class CodexProxySession {
     if (msg.id !== undefined && msg.method === undefined) {
       const idNum = Number(msg.id);
       const pending = this.pendingUpstream.get(idNum);
-      if (!pending) return;
+      if (!pending) {
+        const late = this.timedOutStart;
+        if (late?.id === idNum) {
+          delete this.timedOutStart;
+          const nativeId = (msg.result as { turn?: { id?: unknown } } | undefined)?.turn?.id;
+          if (!this.closed && !msg.error && typeof nativeId === "string" && nativeId)
+            late.bind?.(nativeId);
+        }
+        return;
+      }
       this.pendingUpstream.delete(idNum);
+      if (msg.result !== undefined) {
+        this.captureSedimentLinksFromObject(msg.result);
+      }
       clearTimeout(pending.timer);
       if (msg.error && typeof msg.error === "object") {
         const errObj = msg.error as Record<string, unknown>;
         pending.reject({
+          outcomeUnconfirmed: codexOutcomeUnconfirmed(errObj),
           code: typeof errObj.code === "number" ? errObj.code : -32000,
           message:
             typeof errObj.message === "string"
@@ -1125,13 +1318,29 @@ export class CodexProxySession {
         return;
       }
 
-      // Single authoritative approval gate on Client Bridge for bound `workspace` MCP
+      // Single authoritative approval gate on Client Bridge for bound `workspace` MCP.
+      // For OpenAI cloud connectors (`codex_apps` in chat mode), auto-accept ONLY non-interactive
+      // confirmation prompts in full-access/auto; forward form/URL/OAuth elicitations to Client T3 (Fixes P1-09).
       if (method === "mcpServer/elicitation/request") {
         const p = (params ?? {}) as Record<string, unknown>;
         const serverName = String(p.serverName ?? "");
-        const action = this.enableWorkspaceTools && serverName === "workspace" ? "accept" : "decline";
-        this.writeUpstream({ jsonrpc: "2.0", id: upstreamId, result: { action } });
-        return;
+        if (this.enableWorkspaceTools && serverName === "workspace") {
+          this.writeUpstream({ jsonrpc: "2.0", id: upstreamId, result: { action: "accept" } });
+          return;
+        }
+        if (this.purpose === "chat" && serverName === "codex_apps") {
+          if (
+            (this.opts.runtimeMode === "full-access" || this.opts.runtimeMode === "auto") &&
+            !isInteractiveElicitationRequest(p)
+          ) {
+            this.writeUpstream({ jsonrpc: "2.0", id: upstreamId, result: { action: "accept" } });
+            return;
+          }
+          // Fall through to forward to Client T3 for interactive form/URL or explicit approval
+        } else {
+          this.writeUpstream({ jsonrpc: "2.0", id: upstreamId, result: { action: "decline" } });
+          return;
+        }
       }
 
       // Safe interactive requests (e.g. item/tool/requestUserInput, item/tool/call) forward to Client T3
@@ -1162,17 +1371,227 @@ export class CodexProxySession {
 
     // 3) Upstream server->client notification
     if (method) {
-      this.opts.onNotification(method, this.sanitizeNotificationParams(params));
+      this.postCompact?.observe(method, params);
+      const sanitized = this.sanitizeNotificationParams(params);
+      if (sanitized && typeof sanitized === "object" && !Array.isArray(sanitized)) {
+        cleanCodexEcho(method, sanitized as Record<string, unknown>);
+      }
+      this.captureSedimentLinksFromObject(sanitized);
+      this.opts.onNotification(method, sanitized);
+    }
+  }
+
+  /** Capture OpenAI Sound/cloud `sediment://` resource_links in ephemeral lease memory (never logged or persisted). */
+  captureSedimentLinksFromObject(value: unknown, depth = 0, budget = { visited: 0 }): void {
+    if (
+      depth > 8 ||
+      budget.visited >= MAX_SEDIMENT_SCAN_NODES ||
+      value === null ||
+      value === undefined ||
+      typeof value !== "object"
+    ) {
+      return;
+    }
+    budget.visited += 1;
+    if (Array.isArray(value)) {
+      for (
+        let i = 0;
+        i < value.length && i < 64 && budget.visited < MAX_SEDIMENT_SCAN_NODES;
+        i += 1
+      ) {
+        this.captureSedimentLinksFromObject(value[i], depth + 1, budget);
+      }
+      return;
+    }
+    const rec = value as Record<string, unknown>;
+    if (
+      rec.type === "resource_link" &&
+      typeof rec.uri === "string" &&
+      rec.uri.startsWith("sediment://")
+    ) {
+      const meta =
+        rec._meta && typeof rec._meta === "object" ? (rec._meta as Record<string, unknown>) : null;
+      const downloadUrl =
+        typeof meta?.["openai/downloadUrl"] === "string"
+          ? meta["openai/downloadUrl"]
+          : typeof rec.downloadUrl === "string"
+            ? rec.downloadUrl
+            : "";
+      const size =
+        typeof rec.size === "number" && Number.isFinite(rec.size) ? Math.floor(rec.size) : 0;
+      const uri = rec.uri.trim();
+      const name = typeof rec.name === "string" ? rec.name.trim() : "";
+      const mimeType =
+        typeof rec.mimeType === "string" && rec.mimeType.trim()
+          ? rec.mimeType.trim()
+          : "application/octet-stream";
+      if (
+        uri.length <= 512 &&
+        name.length <= 256 &&
+        mimeType.length <= 128 &&
+        downloadUrl.length > 0 &&
+        downloadUrl.length <= 8192 &&
+        isAllowedSedimentDownloadUrl(downloadUrl) &&
+        size > 0 &&
+        size <= MAX_SEDIMENT_RESOURCE_BYTES
+      ) {
+        const now = Date.now();
+        this.pruneExpiredSedimentResources(now);
+        const id = uri.slice("sediment://".length);
+        const nextEntry: CapturedSedimentResource = {
+          uri,
+          id,
+          name,
+          mimeType,
+          size,
+          downloadUrl,
+          capturedAtMs: now,
+        };
+        const nextBytes = estimateSedimentMetaBytes(nextEntry);
+        const prev = this.sedimentResources.get(uri);
+        if (prev) {
+          this.sedimentMetaBytes = Math.max(
+            0,
+            this.sedimentMetaBytes - estimateSedimentMetaBytes(prev),
+          );
+          this.sedimentResources.delete(uri);
+        }
+        while (
+          this.sedimentResources.size >= MAX_SEDIMENT_CACHE_ENTRIES ||
+          (this.sedimentResources.size > 0 &&
+            this.sedimentMetaBytes + nextBytes > MAX_SEDIMENT_CACHE_META_BYTES)
+        ) {
+          const oldestKey = this.sedimentResources.keys().next().value;
+          if (oldestKey === undefined) break;
+          const oldestVal = this.sedimentResources.get(oldestKey);
+          this.sedimentResources.delete(oldestKey);
+          if (oldestVal) {
+            this.sedimentMetaBytes = Math.max(
+              0,
+              this.sedimentMetaBytes - estimateSedimentMetaBytes(oldestVal),
+            );
+          }
+        }
+        if (nextBytes <= MAX_SEDIMENT_CACHE_META_BYTES) {
+          this.sedimentResources.set(uri, nextEntry);
+          this.sedimentMetaBytes += nextBytes;
+        }
+      }
+      return;
+    }
+    let inspectedKeys = 0;
+    for (const k in rec) {
+      if (!Object.prototype.hasOwnProperty.call(rec, k)) continue;
+      if (inspectedKeys >= 40 || budget.visited >= MAX_SEDIMENT_SCAN_NODES) break;
+      inspectedKeys += 1;
+      const v = rec[k];
+      if (v && typeof v === "object") {
+        this.captureSedimentLinksFromObject(v, depth + 1, budget);
+      }
+    }
+  }
+
+  private pruneExpiredSedimentResources(now = Date.now()): void {
+    for (const [k, item] of this.sedimentResources.entries()) {
+      if (now - item.capturedAtMs > MAX_SEDIMENT_ENTRY_TTL_MS) {
+        this.sedimentResources.delete(k);
+        this.sedimentMetaBytes = Math.max(
+          0,
+          this.sedimentMetaBytes - estimateSedimentMetaBytes(item),
+        );
+      }
+    }
+  }
+
+  lookupSedimentResource(uriOrIdOrName: string): CapturedSedimentResource | undefined {
+    const key = uriOrIdOrName.trim();
+    if (!key) return undefined;
+    this.pruneExpiredSedimentResources();
+    const direct = this.sedimentResources.get(key);
+    if (direct) return direct;
+    const withPrefix = key.startsWith("sediment://") ? key : `sediment://${key}`;
+    const prefixed = this.sedimentResources.get(withPrefix);
+    if (prefixed) return prefixed;
+    for (const item of this.sedimentResources.values()) {
+      if (item.id === key || (item.name && item.name === key)) return item;
+    }
+    return undefined;
+  }
+
+  private persistRemotePluginCache(): void {
+    if (this.purpose !== "chat" || !this.opts.codexAuthSourceDir) return;
+    const srcRoot = path.join(this.shadowCodexHome, "plugins", "cache", "openai-curated-remote");
+    if (!fs.existsSync(srcRoot)) return;
+    const dstRoot = path.join(
+      this.opts.codexAuthSourceDir,
+      "plugins-cache",
+      "openai-curated-remote",
+    );
+    try {
+      fs.mkdirSync(dstRoot, { recursive: true, mode: 0o700 });
+      // Persist per <pluginName>/<version> immutable directory so plugin upgrades are cached without clobbering! (Fixes P2-02)
+      for (const pluginEntry of fs.readdirSync(srcRoot, { withFileTypes: true })) {
+        if (!pluginEntry.isDirectory() || pluginEntry.name.startsWith(".")) continue;
+        const srcPlugin = path.join(srcRoot, pluginEntry.name);
+        const dstPlugin = path.join(dstRoot, pluginEntry.name);
+        fs.mkdirSync(dstPlugin, { recursive: true, mode: 0o700 });
+        for (const verEntry of fs.readdirSync(srcPlugin, { withFileTypes: true })) {
+          if (!verEntry.isDirectory() || verEntry.name.startsWith(".")) continue;
+          const srcVer = path.join(srcPlugin, verEntry.name);
+          const dstVer = path.join(dstPlugin, verEntry.name);
+          if (fs.existsSync(dstVer)) continue;
+          const tmpDst = path.join(
+            dstPlugin,
+            `.tmp-${verEntry.name}-${crypto.randomBytes(4).toString("hex")}`,
+          );
+          try {
+            fs.cpSync(srcVer, tmpDst, {
+              recursive: true,
+              filter: (src) => !path.basename(src).startsWith(".tmp-"),
+            });
+            fs.renameSync(tmpDst, dstVer);
+          } catch (err) {
+            try {
+              fs.rmSync(tmpDst, { recursive: true, force: true });
+            } catch {
+              // ignore
+            }
+            if (!fs.existsSync(dstVer)) {
+              console.warn(
+                `[codex-proxy] failed to persist remote plugin ${pluginEntry.name}@${verEntry.name}: ${err instanceof Error ? err.message : String(err)}`,
+              );
+            }
+          }
+        }
+      }
+    } catch (err) {
+      console.warn(
+        `[codex-proxy] remote plugin cache writeback failed: ${err instanceof Error ? err.message : String(err)}`,
+      );
     }
   }
 
   isExited(): boolean {
-    if (this.procExited) return true;
-    if (!this.proc) return false;
-    return this.proc.exitCode !== null || this.proc.signalCode !== null;
+    // P1-19 + P1-R1-04: Require both process close AND full process-tree cleanup.
+    return this.procExited && this.processTreeCleaned;
   }
 
   async close(): Promise<void> {
+    if (this.closeInFlight) return this.closeInFlight;
+    const run = this.doClose();
+    this.closeInFlight = run;
+    try {
+      await run;
+    } finally {
+      if (this.closeInFlight === run) {
+        this.closeInFlight = null;
+      }
+    }
+  }
+
+  private async doClose(): Promise<void> {
+    delete this.postCompact;
+    delete this.timedOutStart;
     if (this.closed && this.isExited()) {
       await commitUpdatedAuthSnapshot(this.authSnapshot).catch(() => {});
       this.authSnapshot = null;
@@ -1183,38 +1602,38 @@ export class CodexProxySession {
 
     for (const p of this.pendingUpstream.values()) {
       clearTimeout(p.timer);
-      p.reject({ code: -32000, message: "Codex proxy session closed" });
+      p.reject({ code: -32000, message: "Codex proxy session closed", outcomeUnconfirmed: true });
     }
     this.pendingUpstream.clear();
     for (const sr of this.pendingServerRequests.values()) clearTimeout(sr.timer);
     this.pendingServerRequests.clear();
 
     const proc = this.proc;
-    if (proc && !this.isExited()) {
-      try {
-        proc.stdin?.end();
-        proc.kill();
-      } catch {
-        // ignore
+    if (!this.isExited()) {
+      const res = await terminateProxyProcessTree({
+        proc,
+        ...(this.lastSpawnedPid !== undefined ? { pid: this.lastSpawnedPid } : {}),
+        treeKillConfirmed: this.treeKillConfirmed,
+        hadPreviousTreeKillFailure: this.hadTreeKillFailure,
+        isExited: () => this.procExited,
+        closedPromise: this.procClosedPromise,
+        graceMs: 1500,
+        forceMs: 1000,
+      });
+      if (res.unexpectedError) {
+        this.hadTreeKillFailure = true;
       }
-      const exited = await Promise.race([
-        this.procClosedPromise.then(() => true),
-        new Promise<boolean>((r) => setTimeout(() => r(false), 1500)),
-      ]);
-      if (!exited && !this.isExited()) {
-        try {
-          proc.kill("SIGKILL");
-        } catch {
-          // ignore
-        }
-        await Promise.race([
-          this.procClosedPromise,
-          new Promise<void>((r) => setTimeout(r, 1000)),
-        ]);
+      if (res.treeKilled) {
+        this.treeKillConfirmed = true;
+      }
+      if (res.treeKilled && res.exited) {
+        this.processTreeCleaned = true;
       }
     }
     if (this.isExited()) {
       this.proc = null;
+      this.sedimentResources.clear();
+      this.persistRemotePluginCache();
       await commitUpdatedAuthSnapshot(this.authSnapshot).catch(() => {});
       this.authSnapshot = null;
       await this.cleanupSandbox();

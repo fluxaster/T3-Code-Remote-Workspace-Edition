@@ -1,14 +1,12 @@
 import * as CodexSampleUsage from "../../usage/CodexSampleUsage.ts";
-import {
-  isRemoteCodexSettings,
-  openRemoteCodexAppServerClient,
-} from "./RemoteCodexAppServerClient.ts";
+import { isRemoteExecution } from "../../remote/remoteExecutionPolicy.ts";
+import { openRemoteCodexAppServerClient } from "./RemoteCodexAppServerClient.ts";
 import {
   recordCodexSteers,
   type CodexSteerState,
   type CodexSteerUpdate,
 } from "./CodexSteerReceipts.ts";
-import { pipe } from "effect/Function";
+import { makeCodexAppServerProtocolLogger } from "../../remote/codexProtocolLogger.ts";
 import * as DocumentText from "../../provider/DocumentText.ts";
 import { brokenRuntimeError } from "../../provider/providerCompatibility.ts";
 import {
@@ -58,6 +56,7 @@ import {
   codexMcpToolApprovalKey,
   CodexSettings,
   isOrchestrationV2WorkActive,
+  parseAutoCompactWindow,
   type OrchestrationV2GoalCommand,
   mcpServerVariableRecord,
   OrchestrationV2ProviderGoal,
@@ -119,6 +118,8 @@ import type {
 import * as CodexClient from "effect-codex-app-server/client";
 import * as CodexErrors from "effect-codex-app-server/errors";
 import * as CodexSchema from "effect-codex-app-server/schema";
+import { codexProviderTurnTokenUsage } from "../../provider/CodexContextUsage.ts";
+export { codexProviderTurnTokenUsage } from "../../provider/CodexContextUsage.ts";
 import * as Cause from "effect/Cause";
 import * as Digest from "effect/crypto/Digest";
 import * as DateTime from "effect/DateTime";
@@ -171,12 +172,11 @@ import {
   resolveCodexHomeLayout,
   withCodexSqliteHome,
 } from "../../provider/Drivers/CodexHomeLayout.ts";
-import {
-  boundProviderEventForLogging,
-  shouldPersistProviderEvent,
-} from "../../provider/EventNdjsonLogger.ts";
 import * as ProviderEventLoggers from "@t3tools/provider-core/server/ProviderEventLoggers";
-import { resolveCodexLaunchArgs } from "../../provider/codexLaunchArgs.ts";
+import {
+  resolveCodexLaunchArgs,
+  withCodexAutoCompactWindowArgs,
+} from "../../provider/codexLaunchArgs.ts";
 import {
   mergeProviderInstanceEnvironment,
   withVendorCliInstallPath,
@@ -370,20 +370,6 @@ function canReuseCodexContextUsage(previous: ModelSelection, next: ModelSelectio
   );
 }
 
-export function codexProviderTurnTokenUsage(
-  tokenUsage: CodexSchema.V2ThreadTokenUsageUpdatedNotification["tokenUsage"],
-  updatedAt: string,
-) {
-  return {
-    usedTokens: Math.max(0, tokenUsage.last.totalTokens),
-    maxTokens: tokenUsage.modelContextWindow ?? null,
-    inputTokens: Math.max(0, tokenUsage.last.inputTokens),
-    cachedInputTokens: Math.max(0, tokenUsage.last.cachedInputTokens),
-    outputTokens: Math.max(0, tokenUsage.last.outputTokens),
-    reasoningOutputTokens: Math.max(0, tokenUsage.last.reasoningOutputTokens),
-    updatedAt,
-  };
-}
 const CODEX_ASSISTANT_DELTA_FLUSH_INTERVAL_MS = 50;
 // Plan flushes store three copies; use the client's assistant-text cadence.
 const CODEX_PLAN_DELTA_FLUSH_INTERVAL_MS = 400;
@@ -1844,11 +1830,17 @@ const NO_CODEX_MCP_SERVER_NAMES: CodexMcpServerNames = {
 };
 
 /** Names of the MCP servers in a `config/read` config. */
-function codexMcpServerNames(config: {
-  readonly mcp_servers?: unknown;
-  readonly model_auto_compact_token_limit?: number | null;
-}): CodexMcpServerNames {
-  const defaultCompactLimit = config.model_auto_compact_token_limit == null;
+function codexMcpServerNames(
+  config: {
+    readonly mcp_servers?: unknown;
+    readonly model_auto_compact_token_limit?: number | null;
+  },
+  options?: { readonly hasExplicitCompactLimit?: boolean },
+): CodexMcpServerNames {
+  const defaultCompactLimit =
+    options?.hasExplicitCompactLimit === true
+      ? false
+      : config.model_auto_compact_token_limit == null;
   const mcpServers = config.mcp_servers;
   if (mcpServers === null || typeof mcpServers !== "object")
     return { ...NO_CODEX_MCP_SERVER_NAMES, defaultCompactLimit };
@@ -2071,167 +2063,8 @@ export const makeCodexAppServerSpawnCommand = Effect.fn(
   return { command, unit: launch.unit };
 });
 
-function readCodexProtocolPath(value: unknown, ...path: ReadonlyArray<string>): unknown {
-  let current = value;
-  for (const key of path) {
-    if (current === null || typeof current !== "object") return undefined;
-    current = Reflect.get(current, key);
-  }
-  return current;
-}
-
 /** Codex sets this on every command it starts, to that command's item id. */
 const CODEX_COMMAND_ITEM_ENV = "CODEX_TOOL_CALL_ID";
-const CODEX_THREAD_ENV_CONFIG_KEY = `shell_environment_policy.set.${PortScanner.AGENT_THREAD_ENV}`;
-
-/**
- * One app-server serves every Codex thread on an instance, so each frame is routed to the
- * T3 thread it belongs to. Frames tied to no thread, such as `initialize`, go to the global log.
- */
-function makeCodexProtocolThreadRouter() {
-  const threadIdsByNativeId = new Map<string, ThreadId>();
-  const threadIdsByRequest = new Map<string, ThreadId>();
-  return (direction: "incoming" | "outgoing", frame: unknown): ThreadId | null => {
-    const id = readCodexProtocolPath(frame, "id");
-    const method = readCodexProtocolPath(frame, "method");
-    const isRequest = typeof method === "string";
-    const requestKey =
-      typeof id === "string" || typeof id === "number"
-        ? `${isRequest === (direction === "outgoing") ? "client" : "server"}:${id}`
-        : undefined;
-    if (!isRequest) {
-      if (requestKey === undefined) return null;
-      const threadId = threadIdsByRequest.get(requestKey);
-      threadIdsByRequest.delete(requestKey);
-      const nativeThreadId = readCodexProtocolPath(frame, "result", "thread", "id");
-      if (threadId !== undefined && typeof nativeThreadId === "string") {
-        threadIdsByNativeId.set(nativeThreadId, threadId);
-      }
-      return threadId ?? null;
-    }
-
-    const params = readCodexProtocolPath(frame, "params");
-    const configuredThreadId = readCodexProtocolPath(params, "config", CODEX_THREAD_ENV_CONFIG_KEY);
-    const nativeThreadId =
-      readCodexProtocolPath(params, "threadId") ?? readCodexProtocolPath(params, "thread", "id");
-    let threadId =
-      typeof configuredThreadId === "string"
-        ? ThreadId.make(configuredThreadId)
-        : typeof nativeThreadId === "string"
-          ? threadIdsByNativeId.get(nativeThreadId)
-          : undefined;
-    if (threadId === undefined && typeof nativeThreadId === "string") {
-      const parentNativeThreadId = readCodexProtocolPath(
-        params,
-        "thread",
-        "source",
-        "subAgent",
-        "thread_spawn",
-        "parent_thread_id",
-      );
-      threadId =
-        typeof parentNativeThreadId === "string"
-          ? threadIdsByNativeId.get(parentNativeThreadId)
-          : undefined;
-      if (threadId !== undefined) threadIdsByNativeId.set(nativeThreadId, threadId);
-    }
-    if (threadId !== undefined && requestKey !== undefined) {
-      threadIdsByRequest.set(requestKey, threadId);
-    }
-    return threadId ?? null;
-  };
-}
-
-export function makeCodexAppServerProtocolLogger(input: {
-  readonly nativeEventLogger: ProviderEventLoggers.EventNdjsonLogger | undefined;
-  readonly providerSessionId: OrchestrationV2ProviderSession["id"];
-}): CodexClient.CodexAppServerClientOptions["logger"] | undefined {
-  const { nativeEventLogger } = input;
-  if (nativeEventLogger === undefined) {
-    return undefined;
-  }
-
-  const routeThread = makeCodexProtocolThreadRouter();
-  return (event) => {
-    if (!shouldPersistProviderEvent("native", event)) return Effect.void;
-    const threadId = event.stage === "decoded" ? routeThread(event.direction, event.payload) : null;
-    return nativeEventLogger
-      .write(
-        {
-          provider: CODEX_PROVIDER,
-          protocol: "codex.app-server",
-          kind: "protocol",
-          providerSessionId: input.providerSessionId,
-          event: redactCodexProtocolValue(boundProviderEventForLogging(event)),
-        },
-        threadId,
-      )
-      .pipe(Effect.ignore);
-  };
-}
-
-function redactCodexProtocolValue(value: unknown): unknown {
-  if (Array.isArray(value)) {
-    return value.map(redactCodexProtocolValue);
-  }
-  if (value === null || typeof value !== "object") {
-    if (typeof value !== "string") {
-      return value;
-    }
-    if (/^Bearer\s+/i.test(value)) {
-      return "[REDACTED]";
-    }
-    const trimmed = value.trim();
-    if (!(
-      (trimmed.startsWith("{") && trimmed.endsWith("}")) ||
-      (trimmed.startsWith("[") && trimmed.endsWith("]"))
-    )) {
-      return value;
-    }
-    try {
-      return pipe(
-        JSON.parse(trimmed) as unknown,
-        boundProviderEventForLogging,
-        redactCodexProtocolValue,
-        JSON.stringify,
-      );
-    } catch {
-      return value;
-    }
-  }
-  return Object.fromEntries(
-    Object.entries(value).map(([key, nested]) => [
-      key,
-      isSensitiveCodexProtocolKey(key)
-        ? "[REDACTED]"
-        : isVariableMap(key, nested)
-          ? Object.fromEntries(Object.keys(nested).map((name) => [name, "[REDACTED]"]))
-          : redactCodexProtocolValue(nested),
-    ]),
-  );
-}
-
-// Any value in an MCP server's env or headers may be a secret, whatever its name.
-function isVariableMap(key: string, value: unknown): value is Record<string, unknown> {
-  return (
-    (key === "env" || key === "http_headers") &&
-    typeof value === "object" &&
-    value !== null &&
-    !Array.isArray(value)
-  );
-}
-
-function isSensitiveCodexProtocolKey(key: string): boolean {
-  const normalized = key.replace(/[^a-z0-9]/gi, "").toLowerCase();
-  return (
-    normalized.endsWith("authorization") ||
-    normalized.endsWith("apikey") ||
-    normalized.endsWith("token") ||
-    normalized.endsWith("password") ||
-    normalized.endsWith("secret")
-  );
-}
-
 export const openCodexAppServerClient: (
   input: CodexAppServerClientOpenInput,
 ) => Effect.Effect<
@@ -2242,7 +2075,7 @@ export const openCodexAppServerClient: (
   | PortScanner.PortDiscovery
   | ProviderEventLoggers.ProviderEventLoggers
 > = Effect.fn("CodexAdapter.open")(function* (input: CodexAppServerClientOpenInput) {
-  if (isRemoteCodexSettings(input.settings)) {
+  if (isRemoteExecution(input.settings)) {
     return yield* openRemoteCodexAppServerClient(input);
   }
   const spawner = yield* ChildProcessSpawner.ChildProcessSpawner;
@@ -2255,12 +2088,13 @@ export const openCodexAppServerClient: (
     ...(input.settings.homePath ? { CODEX_HOME: input.settings.homePath } : {}),
   };
   const binaryPath = input.settings.binaryPath || "codex";
-  const args = yield* resolveCodexAppServerArgs({
+  const baseArgs = yield* resolveCodexAppServerArgs({
     binaryPath,
     launchArgs: resolveCodexLaunchArgs(input.settings.launchArgs, input.environment),
     cwd: yield* HostProcess.WorkingDirectory,
     environment,
   }).pipe(Effect.provideService(ChildProcessSpawner.ChildProcessSpawner, spawner));
+  const args = withCodexAutoCompactWindowArgs(baseArgs, input.settings.autoCompactWindow);
   const { command, unit } = yield* makeCodexAppServerSpawnCommand({
     command: binaryPath,
     args,
@@ -2345,7 +2179,7 @@ export const createCodexAdapter = Effect.fn("CodexAdapter.createCodexAdapter")(f
   const serverConfig = yield* ServerConfig;
   const homeLayout = yield* resolveCodexHomeLayout(config);
 
-  if (!isRemoteCodexSettings(config)) {
+  if (!isRemoteExecution(config)) {
     yield* materializeCodexShadowHome(homeLayout).pipe(
       Effect.mapError(
         (cause) =>
@@ -2442,7 +2276,7 @@ export const makeCodexAdapter = Effect.fn("makeCodexAdapter")(function* (
     threadId === null ? Effect.undefined : mcpSessions.read(threadId);
   const { clientFactory, digest, fileSystem, idAllocator, serverConfig } = adapterOptions;
   const continuationRequests = adapterOptions.continuationRequests;
-  const effectiveCapabilities = isRemoteCodexSettings(adapterOptions.settings)
+  const effectiveCapabilities = isRemoteExecution(adapterOptions.settings)
     ? RemoteCodexProviderCapabilities
     : CodexProviderCapabilities;
   return ProviderAdapter.ProviderAdapter.of({
@@ -2489,12 +2323,19 @@ export const makeCodexAdapter = Effect.fn("makeCodexAdapter")(function* (
                     }),
                 ),
               );
+        const effectiveSettings = resolvedRuntime?.config ?? adapterOptions.settings;
         const client = yield* clientFactory.open({
           instanceId: adapterOptions.instanceId,
           threadId: input.threadId,
           providerSessionId: input.providerSessionId,
           runtimePolicy: input.runtimePolicy,
-          settings: resolvedRuntime?.config ?? adapterOptions.settings,
+          settings: effectiveSettings,
+          ...(isRemoteExecution(effectiveSettings)
+            ? {
+                remoteWorkspace: serverSettings.remoteWorkspace,
+                attachmentsDir: serverConfig.attachmentsDir,
+              }
+            : {}),
           environment: resolvedRuntime?.environment ?? adapterOptions.environment,
         });
         const backgroundCompactionEnabled = input.backgroundCompaction ?? Effect.succeed(false);
@@ -2658,6 +2499,8 @@ export const makeCodexAdapter = Effect.fn("makeCodexAdapter")(function* (
                 },
               }),
             );
+        const hasExplicitAutoCompactLimit =
+          parseAutoCompactWindow(adapterOptions.settings.autoCompactWindow) !== null;
         // Read per thread: a workspace's project config can add its own servers.
         const readMcpServerNames = (cwd: string | null | undefined) =>
           ensureInitialized.pipe(
@@ -2667,7 +2510,11 @@ export const makeCodexAdapter = Effect.fn("makeCodexAdapter")(function* (
                 includeLayers: false,
               }),
             ),
-            Effect.map((response) => codexMcpServerNames(response.config)),
+            Effect.map((response) =>
+              codexMcpServerNames(response.config, {
+                hasExplicitCompactLimit: hasExplicitAutoCompactLimit,
+              }),
+            ),
             Effect.catch(() =>
               Effect.logDebug("Codex config read failed.").pipe(
                 Effect.as(NO_CODEX_MCP_SERVER_NAMES),
@@ -6116,6 +5963,7 @@ export const makeCodexAdapter = Effect.fn("makeCodexAdapter")(function* (
             const tokenUsage = codexProviderTurnTokenUsage(
               payload.tokenUsage,
               DateTime.formatIso(yield* DateTime.now),
+              effectiveSettings.autoCompactWindow,
             );
             context.latestContextUsage = tokenUsage;
             yield* emitProviderEvent({
@@ -7200,7 +7048,10 @@ export const makeCodexAdapter = Effect.fn("makeCodexAdapter")(function* (
                 }),
               ),
             );
-            if (!isRemoteBridgeApproval && (resolved === "acceptForSession" || resolved === "acceptAlways")) {
+            if (
+              !isRemoteBridgeApproval &&
+              (resolved === "acceptForSession" || resolved === "acceptAlways")
+            ) {
               allowance.add("command");
             }
             return {
@@ -7276,7 +7127,10 @@ export const makeCodexAdapter = Effect.fn("makeCodexAdapter")(function* (
                 }),
               ),
             );
-            if (!isRemoteBridgeApproval && (resolved === "acceptForSession" || resolved === "acceptAlways")) {
+            if (
+              !isRemoteBridgeApproval &&
+              (resolved === "acceptForSession" || resolved === "acceptAlways")
+            ) {
               allowance.add("file-change");
             }
             return {
@@ -7886,14 +7740,24 @@ export const makeCodexAdapter = Effect.fn("makeCodexAdapter")(function* (
           context: ActiveCodexTurnContext,
           event: CodexRootTerminalEvent,
         ) {
+          const allowActiveQuotaRead =
+            !isRemoteExecution(effectiveSettings) || codexTurnTrigger(context.input) === "user";
           let awaitsReset = false;
-          if (event.status === "failed" && context.latestProviderFailure?.needsQuotaCheck) {
+          if (
+            allowActiveQuotaRead &&
+            event.status === "failed" &&
+            context.latestProviderFailure?.needsQuotaCheck
+          ) {
             const limit = activeCodexUsageLimit(
               yield* Ref.get(rateLimitSnapshot),
               yield* DateTime.now,
             );
             awaitsReset = limit?.resetAt == null;
-          } else if (event.status === "failed" && event.failure.class === "usage_limit") {
+          } else if (
+            allowActiveQuotaRead &&
+            event.status === "failed" &&
+            event.failure.class === "usage_limit"
+          ) {
             // The account read only reports the ordinary allowance, never a sharing cap's reset.
             awaitsReset =
               event.failure.resetAt == null &&
@@ -9154,7 +9018,12 @@ export const makeCodexAdapter = Effect.fn("makeCodexAdapter")(function* (
                 withAppServerDeadline("config/read"),
               );
             const configuredReasoningSummary = config?.model_reasoning_summary ?? undefined;
-            const mcpServerNames = config === undefined ? undefined : codexMcpServerNames(config);
+            const mcpServerNames =
+              config === undefined
+                ? undefined
+                : codexMcpServerNames(config, {
+                    hasExplicitCompactLimit: hasExplicitAutoCompactLimit,
+                  });
             const pinned = loadedConfig.get(threadId);
             const asyncCompaction = yield* backgroundCompactionEnabled;
             // Reloading without the server list would lose the user's disabled MCP overrides.

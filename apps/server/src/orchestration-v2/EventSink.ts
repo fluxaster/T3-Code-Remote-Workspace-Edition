@@ -626,6 +626,13 @@ const layerBase: Layer.Layer<
     const applyStoredEvents =
       /* This helper runs for individual orchestration events; the enclosing operation owns the span. */
       Effect.fnUntraced(function* (storedEvents: ReadonlyArray<OrchestrationV2StoredEvent>) {
+        for (const { event } of storedEvents) {
+          if (event.type !== "thread.created") continue;
+          const deleted = yield* sql`
+            SELECT 1 FROM projection_projects WHERE project_id = ${event.payload.projectId}
+            AND deleted_at IS NOT NULL`;
+          if (deleted.length) return yield* Effect.fail("The destination project was deleted.");
+        }
         yield* projectionStore.applyStoredEvents(storedEvents);
         // Read lineage here, on the connection this transaction holds; see makeRunOutcomeRecorder.
         return yield* runOutcomes.prepare(storedEvents);
@@ -1246,6 +1253,21 @@ const layerBase: Layer.Layer<
             );
           }
           const outcomes = yield* applyStoredEvents(storedEvents);
+          // The binding follows the projected thread inside this receipt's transaction. Neither
+          // a failed projection nor an interrupted caller can leave tasks in another project.
+          if (
+            input.commandType === "thread.project.adopt-folder" ||
+            input.commandType === "thread.workspace.move"
+          ) {
+            for (const { event } of storedEvents) {
+              if (event.type !== "thread.metadata-updated" || event.threadId !== input.threadId)
+                continue;
+              yield* sql`
+                UPDATE scheduled_tasks SET project_id = ${event.payload.projectId}
+                WHERE thread_id = ${input.threadId} AND project_id <> ${event.payload.projectId}
+              `;
+            }
+          }
           const cancelledEffectIds = yield* cancelUnsettledEffects(
             input.threadId,
             input.cancelUnsettledEffects,
@@ -1338,6 +1360,12 @@ const layerBase: Layer.Layer<
           };
           if (!(yield* commandReceipts.insertIfAbsent(reserved))) {
             return { receipt: yield* existingProjectReceipt(input.commandId), event: undefined };
+          }
+          if (input.event.type === "project.deleted") {
+            const members = yield* sql`
+              SELECT 1 FROM orchestration_v2_projection_threads
+              WHERE project_id = ${input.projectId} AND deleted_at IS NULL LIMIT 1`;
+            if (members.length) return yield* Effect.fail("Project still has live threads.");
           }
           const event = yield* eventStore.appendProjectEvent(input.event);
           yield* projectStore.apply(event);

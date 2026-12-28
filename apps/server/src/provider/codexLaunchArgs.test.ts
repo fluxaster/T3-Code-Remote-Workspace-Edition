@@ -8,6 +8,7 @@ import {
   codexAppServerArgs,
   codexExecLaunchArgs,
   resolveCodexLaunchArgs,
+  withCodexAutoCompactWindowArgs,
 } from "./codexLaunchArgs.ts";
 
 const decodeCodexSettings = Schema.decodeUnknownSync(CodexSettings);
@@ -67,5 +68,24 @@ describe("codexExecLaunchArgs", () => {
       codexExecLaunchArgs('--strict-config --enable foo --listen off --config model="gpt 5"'),
       ["--strict-config", "--enable", "foo", "--config", "model=gpt 5"],
     );
+  });
+});
+
+describe("withCodexAutoCompactWindowArgs", () => {
+  it("injects model_auto_compact_token_limit only for valid 100K-1M values", () => {
+    const base = ["app-server", "-c", "thread_unload_delay_secs=0"];
+    NodeAssert.deepStrictEqual(withCodexAutoCompactWindowArgs(base, "300000"), [
+      ...base,
+      "-c",
+      "model_auto_compact_token_limit=300000",
+    ]);
+    NodeAssert.deepStrictEqual(withCodexAutoCompactWindowArgs(base, "1000000"), [
+      ...base,
+      "-c",
+      "model_auto_compact_token_limit=1000000",
+    ]);
+    NodeAssert.deepStrictEqual(withCodexAutoCompactWindowArgs(base, ""), base);
+    NodeAssert.deepStrictEqual(withCodexAutoCompactWindowArgs(base, "50000"), base);
+    NodeAssert.deepStrictEqual(withCodexAutoCompactWindowArgs(base, undefined), base);
   });
 });

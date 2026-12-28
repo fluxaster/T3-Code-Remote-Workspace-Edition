@@ -33,7 +33,6 @@ import {
   type EnvironmentId,
   type ModelSelection,
   type PreviewAnnotationPayload,
-  type ResponseContextRecord,
   type ScopedThreadRef,
   type ThreadContextRecord,
   type ThreadId,
@@ -108,7 +107,7 @@ import {
   buildMessageContext,
   copyableAttachmentContextRecord,
   previewAnnotationContextReference,
-  responseContextReference,
+  withReplyReference,
 } from "../../lib/composerContextRecords";
 import { environmentServerConfigsAtom, serverEnvironment } from "../../state/server";
 import { useAtomCommand } from "../../state/use-atom-command";
@@ -124,6 +123,7 @@ import {
   loadBalancingSendWarning,
   multipleModelSendBlock,
   referencedThreadContexts,
+  resolveDraftAttachedParentThreadId,
 } from "./composerSend.logic";
 import { useMultipleModelSend } from "./useMultipleModelSend";
 import type { SideChatMessage } from "./useSideChat";
@@ -216,14 +216,6 @@ function liveAttachmentCapabilities(
       m,
     ),
   };
-}
-
-// The reply leads the message, so its card sits above the text it is about. Text that
-// already points at that response, from a pasted card, keeps its one reference.
-function withReplyReference(prompt: string, replyTo: ResponseContextRecord | null) {
-  return replyTo && !collectInlineContextIds(prompt).includes(replyTo.contextId)
-    ? `${formatInlineContextReference(responseContextReference(replyTo))} ${prompt}`
-    : prompt;
 }
 
 function draftHasNonPromptContent(target: ComposerThreadTarget) {
@@ -1670,6 +1662,13 @@ export function useComposerSend(input: ComposerSendInput) {
     let turnStartSucceeded = false;
     if (failure === null && turnAttachmentsResult._tag === "Success") {
       const sendGroup = draftSendGroup(draftThread?.group, environmentId);
+      const liveDraftSession =
+        isLocalDraftThread && draftId !== null
+          ? (useComposerDraftStore.getState().getDraftSession(draftId) ?? draftThread)
+          : draftThread;
+      const attachedParentThreadId = isLocalDraftThread
+        ? resolveDraftAttachedParentThreadId(liveDraftSession, threadIdForSend)
+        : undefined;
       const bootstrap =
         isLocalDraftThread || prepareWorktree
           ? {
@@ -1685,6 +1684,7 @@ export function useComposerSend(input: ComposerSendInput) {
                       worktreePath: activeThread.worktreePath,
                       createdAt: activeThread.createdAt,
                       ...(sendGroup ? { group: sendGroup } : {}),
+                      ...(attachedParentThreadId ? { attachedParentThreadId } : {}),
                     },
                   }
                 : {

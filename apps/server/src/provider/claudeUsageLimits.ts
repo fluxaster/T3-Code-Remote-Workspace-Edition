@@ -148,24 +148,78 @@ function makeWindow(
   };
 }
 
+function isoFromEpochOrString(value: unknown): string | undefined {
+  if (typeof value === "number") return isoFromEpochSeconds(value);
+  if (typeof value === "string") return isoFromString(value);
+  return undefined;
+}
+
+const UNIFIED_WINDOW_KEY_MAP: Readonly<Record<string, keyof typeof WINDOWS & string>> = {
+  "5h": "five_hour",
+  five_hour: "five_hour",
+  "7d": "seven_day",
+  seven_day: "seven_day",
+};
+
+interface UnifiedRateLimitWindowEntry {
+  readonly utilization?: unknown;
+  readonly resetsAt?: unknown;
+  readonly resets_at?: unknown;
+}
+
+function readUnifiedWindows(info: SDKRateLimitInfo): ReadonlyArray<ServerProviderUsageWindow> {
+  const raw = (info as { readonly unifiedWindows?: unknown }).unifiedWindows;
+  if (typeof raw !== "object" || raw === null || Array.isArray(raw)) {
+    return [];
+  }
+  const byId = new Map<string, ServerProviderUsageWindow>();
+  for (const [key, value] of Object.entries(raw as Record<string, unknown>)) {
+    const windowId = UNIFIED_WINDOW_KEY_MAP[key];
+    if (!windowId || typeof value !== "object" || value === null || Array.isArray(value)) {
+      continue;
+    }
+    const entry = value as UnifiedRateLimitWindowEntry;
+    if (typeof entry.utilization !== "number" || !Number.isFinite(entry.utilization)) {
+      continue;
+    }
+    const usedPercent = entry.utilization * 100;
+    const resetsAt = isoFromEpochOrString(entry.resetsAt ?? entry.resets_at);
+    byId.set(windowId, makeWindow(windowId, usedPercent, resetsAt));
+  }
+  return [...byId.values()];
+}
+
 /** Stream utilization is 0-1. Drop unnamed overage buckets until probed to avoid unreconcilable rows. */
 export function claudeRateLimitEventToUpdate(
   info: SDKRateLimitInfo,
   names: ClaudeScopedLimitNames,
 ): ProviderUsageLimitsUpdate | undefined {
+  const byId = new Map<string, ServerProviderUsageWindow>();
+  for (const window of readUnifiedWindows(info)) {
+    byId.set(window.id, window);
+  }
   const type: string | undefined = info.rateLimitType;
-  if (!type || typeof info.utilization !== "number") {
+  if (type && typeof info.utilization === "number" && Number.isFinite(info.utilization)) {
+    const usedPercent = info.utilization * 100;
+    const resetsAt = isoFromEpochSeconds(info.resetsAt);
+    if (type in WINDOWS) {
+      const existing = byId.get(type);
+      byId.set(type, makeWindow(type, usedPercent, resetsAt ?? existing?.resetsAt));
+    } else if (type === OVERAGE_INCLUDED_EVENT_TYPE && names.overageIncluded) {
+      const scoped = scopedWindow(names.overageIncluded, usedPercent, resetsAt);
+      const existing = byId.get(scoped.id);
+      byId.set(
+        scoped.id,
+        scoped.resetsAt === undefined && existing?.resetsAt !== undefined
+          ? { ...scoped, resetsAt: existing.resetsAt }
+          : scoped,
+      );
+    }
+  }
+  if (byId.size === 0) {
     return undefined;
   }
-  const usedPercent = info.utilization * 100;
-  const resetsAt = isoFromEpochSeconds(info.resetsAt);
-  if (type in WINDOWS) {
-    return { windows: [makeWindow(type, usedPercent, resetsAt)] };
-  }
-  if (type === OVERAGE_INCLUDED_EVENT_TYPE && names.overageIncluded) {
-    return { windows: [scopedWindow(names.overageIncluded, usedPercent, resetsAt)] };
-  }
-  return undefined;
+  return { windows: [...byId.values()] };
 }
 
 /** get_usage percentages are already 0-100. */

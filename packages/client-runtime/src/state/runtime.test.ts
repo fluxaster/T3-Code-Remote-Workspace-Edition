@@ -3,6 +3,7 @@ import { vi } from "vite-plus/test";
 import {
   DEFAULT_MAX_TERMINAL_BUFFER_BYTES,
   EnvironmentId,
+  ProviderInstanceId,
   type ReviewDiffPreviewInput,
   type ReviewDiffPreviewResult,
   type PreviewEvent,
@@ -31,13 +32,22 @@ import {
   AVAILABLE_CONNECTION_STATE,
   ConnectionTransientError,
   PrimaryConnectionTarget,
+  RelayConnectionTarget,
   type PreparedConnection,
   type SupervisorConnectionState,
 } from "../connection/model.ts";
 import * as EnvironmentRegistry from "../connection/registry.ts";
 import * as EnvironmentSupervisor from "../connection/supervisor.ts";
+import { makeFakeHost } from "../../testkit/FakeHost.ts";
+import { makeFakePlatform } from "../../testkit/FakePlatform.ts";
+import { makeFakeDpopSigner, makeFakeRelay } from "../../testkit/FakeRelay.ts";
+import * as RemoteAuthorization from "../authorization/service.ts";
+import { DpopConnectionCredential } from "../connection/catalog.ts";
+import { layerRemoteHttpClient } from "../rpc/http.ts";
+import { createRemoteSyncHttpCommand } from "./remoteSyncHttp.ts";
 import { EnvironmentRpcUnavailableError } from "../rpc/client.ts";
 import type * as RpcSession from "../rpc/session.ts";
+import { providerRefreshConcurrency } from "./usageLimitsRefreshPolicy.ts";
 import { createReviewEnvironmentAtoms } from "./review.ts";
 import { createPreviewEnvironmentAtoms } from "./preview.ts";
 import type { QueryPersistence } from "./queryPersistence.ts";
@@ -49,6 +59,8 @@ import {
   selectEnvironmentQueryData,
   createEnvironmentSubscriptionAtomFamily,
   createRuntimeCommand,
+  isAtomCommandInterrupted,
+  runAtomCommand,
   squashAtomCommandFailure,
   type QueryAnswerHandler,
 } from "./runtime.ts";
@@ -154,6 +166,8 @@ const makeEnvironmentQueryHarness = Effect.fn("TestEnvironmentQuery.makeHarness"
 
   return {
     runtime,
+    environmentRegistry,
+    prepared: supervisor.prepared,
     family,
     atom: family({ environmentId: QUERY_ENVIRONMENT.environmentId, input: undefined }),
     supervisorSession,
@@ -2332,6 +2346,146 @@ describe("environment query lifecycle", () => {
   );
 });
 
+describe("environment quota HTTP requests", () => {
+  it.effect.each(["relay", "direct"] as const)(
+    "renews a rejected %s DPoP authorization and signs the resolved URL on each read",
+    (route) =>
+      Effect.gen(function* () {
+        const { environmentRegistry, prepared } = yield* makeEnvironmentQueryHarness(Effect.void);
+        const { environmentId, label, httpBaseUrl } = QUERY_ENVIRONMENT;
+        const endpoint = route === "relay" ? "https://active.example.test" : httpBaseUrl;
+        const directConnection = { connectionId: "direct", httpBaseUrl };
+        const authorization = (accessToken: string) => ({
+          _tag: "Dpop" as const,
+          accessToken,
+          expiresAtEpochMs: 1_900_000_000_000,
+          ...(route === "direct" ? { directConnection } : {}),
+        });
+        yield* SubscriptionRef.set(
+          prepared,
+          Option.some({
+            environmentId,
+            label,
+            httpBaseUrl,
+            socketUrl: QUERY_ENVIRONMENT.wsBaseUrl,
+            httpAuthorization: authorization("prepared"),
+            target:
+              route === "relay"
+                ? new RelayConnectionTarget({ environmentId, label })
+                : QUERY_ENVIRONMENT,
+          }),
+        );
+        const platform = yield* makeFakePlatform({
+          initialCloudAccount: { accountId: "quota-client" },
+        });
+        const relay = yield* makeFakeRelay();
+        const signer = makeFakeDpopSigner();
+        const host = yield* makeFakeHost({
+          environmentId,
+          label,
+          httpBaseUrl: endpoint,
+          dpopEnabled: true,
+        });
+        if (route === "relay") relay.linkHost(host);
+        else
+          platform.storage.credentials.set(
+            directConnection.connectionId,
+            new DpopConnectionCredential({
+              accessToken: "first",
+              expiresAtEpochMs: 1_900_000_000_000,
+            }),
+          );
+        const headers: Array<[string | null, string | null]> = [];
+        const http = layerRemoteHttpClient(async (input, init) => {
+          const url = new URL(
+            typeof input === "string" || input instanceof URL ? input : input.url,
+          );
+          if (url.origin === relay.origin) return relay.handleFetch(url, init ?? {});
+          expect(url.origin).toBe(endpoint);
+          if (url.pathname !== "/api/remote-sync/quota") return host.handleFetch(url, init ?? {});
+          expect(url.searchParams.get("instanceId")).toBe("remote instance");
+          const request = new Headers(init?.headers);
+          headers.push([request.get("authorization"), request.get("dpop")]);
+          return Response.json(
+            { ok: headers.length === 2 },
+            { status: headers.length === 1 ? 401 : 200 },
+          );
+        });
+        const dependencies = Layer.mergeAll(
+          Layer.succeed(EnvironmentRegistry.EnvironmentRegistry, environmentRegistry),
+          platform.makeLayer(),
+          http,
+          signer.layer,
+          relay.layerClient.pipe(Layer.provide(Layer.merge(http, signer.layer))),
+        );
+        const runtime = Atom.runtime(
+          RemoteAuthorization.layerWithOptions().pipe(Layer.provideMerge(dependencies)),
+        );
+        const registry = AtomRegistry.make();
+        yield* Effect.addFinalizer(() => Effect.sync(() => registry.dispose()));
+        const response = yield* createRemoteSyncHttpCommand(runtime).run(registry, {
+          environmentId,
+          input: { pathname: "/api/remote-sync/quota", query: { instanceId: "remote instance" } },
+        });
+        expect(response).toEqual({ ok: true });
+        const requestUrl = `${endpoint}/api/remote-sync/quota?instanceId=remote+instance`;
+        const reads = signer.proofs.filter((proof) => proof.url === requestUrl);
+        expect(reads).toHaveLength(2);
+        expect(reads[0]?.accessToken).toBeTruthy();
+        expect(reads[1]?.accessToken).not.toBe(reads[0]?.accessToken);
+        expect(headers.map(([header]) => header)).toEqual(
+          reads.map(({ accessToken }) => `DPoP ${accessToken}`),
+        );
+        expect(headers[0]?.[1]).toBeTruthy();
+        expect(headers[1]?.[1]).toBeTruthy();
+        expect(headers[0]?.[1]).not.toBe(headers[1]?.[1]);
+      }),
+  );
+
+  it.effect("aborts the host quota HTTP read when the details panel changes hosts", () =>
+    Effect.gen(function* () {
+      const { environmentRegistry } = yield* makeEnvironmentQueryHarness(Effect.void);
+      const started = Promise.withResolvers<AbortSignal>();
+      const runtime = Atom.runtime(
+        Layer.mergeAll(
+          Layer.succeed(EnvironmentRegistry.EnvironmentRegistry, environmentRegistry),
+          layerRemoteHttpClient(
+            (_url, init) =>
+              new Promise<Response>((_resolve, reject) => {
+                const signal = init?.signal;
+                if (!signal) throw new Error("Missing quota cancellation signal");
+                signal.addEventListener("abort", () => reject(signal.reason), { once: true });
+                started.resolve(signal);
+              }),
+          ),
+        ),
+      );
+      const registry = AtomRegistry.make();
+      yield* Effect.addFinalizer(() => Effect.sync(() => registry.dispose()));
+      const { result, requestSignal } = yield* Effect.scoped(
+        Effect.gen(function* () {
+          const result = runAtomCommand(
+            registry,
+            createRemoteSyncHttpCommand(runtime),
+            {
+              environmentId: QUERY_ENVIRONMENT.environmentId,
+              input: {
+                pathname: "/api/remote-sync/quota",
+                fallbackHttpBaseUrl: QUERY_ENVIRONMENT.httpBaseUrl,
+              },
+            },
+            { signal: yield* Effect.abortSignal },
+          );
+          return { result, requestSignal: yield* Effect.promise(() => started.promise) };
+        }),
+      );
+      const interrupted = yield* Effect.promise(() => result);
+      expect(isAtomCommandInterrupted(interrupted)).toBe(true);
+      expect(requestSignal.aborted).toBe(true);
+    }),
+  );
+});
+
 describe("runtime command runner", () => {
   const start = <A, E>(effect: Effect.Effect<A, E>) =>
     Effect.forkChild(Effect.exit(effect), { startImmediately: true });
@@ -2412,6 +2566,38 @@ describe("runtime command runner", () => {
       yield* Fiber.interrupt(second);
       expect(stopped).toBe(true);
       registry.dispose();
+    }),
+  );
+
+  it.effect("coalesces limits reads by excluded set and freshness at the command boundary", () =>
+    Effect.gen(function* () {
+      const gate = Latch.makeUnsafe();
+      const registry = AtomRegistry.make();
+      yield* Effect.addFinalizer(() => Effect.sync(() => registry.dispose()));
+      const environmentId = EnvironmentId.make("limits");
+      const first = ProviderInstanceId.make("first");
+      const second = ProviderInstanceId.make("second");
+      const config = Atom.make(null);
+      const scheduler = createAtomCommandScheduler();
+      const concurrency = providerRefreshConcurrency(() => config);
+      let calls = 0;
+      const send = (excludeInstanceIds: ProviderInstanceId[], fresh = false) =>
+        start(
+          scheduler.schedule(
+            registry,
+            concurrency,
+            { environmentId, input: { limitsOnly: true, excludeInstanceIds, fresh } },
+            Effect.sync(() => ++calls).pipe(Effect.tap(() => gate.await)),
+          ),
+        );
+      const initial = yield* send([first, second]);
+      const same = yield* send([second, first, second]);
+      const different = yield* send([first]);
+      const manual = yield* send([first], true);
+      gate.openUnsafe();
+      const result = yield* Effect.forEach([initial, same, different, manual], Fiber.join);
+      expect(result).toEqual([Exit.succeed(1), Exit.succeed(1), Exit.succeed(2), Exit.succeed(3)]);
+      expect(calls).toBe(3);
     }),
   );
 

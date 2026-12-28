@@ -793,6 +793,8 @@ interface ProviderInstanceCardProps {
   readonly isUpdating?: boolean | undefined;
   readonly onAcceptUrlAuth?: ((action: AcpRegistryUrlAuthAction) => void) | undefined;
   readonly environmentId?: EnvironmentId | undefined;
+  readonly hasUnifiedRemoteHost?: boolean | undefined;
+  readonly unifiedRemoteHostUrl?: string | undefined;
   readonly secretSources?: ReadonlyArray<SecretSource>;
   readonly projectOverride?: ProjectOverrideControl | undefined;
   readonly acpProjects?:
@@ -837,6 +839,8 @@ function useCustomModelSaves(
 
 /** Unknown drivers stay read-only to preserve fork config. projectOverride switches affect only the
  * project, not instance.enabled. */
+const MANAGED_CODEX_COMPACTION_KEYS: ReadonlySet<string> = new Set(["autoCompactWindow"]);
+
 export function ProviderInstanceCard({
   instanceId,
   instance,
@@ -864,6 +868,8 @@ export function ProviderInstanceCard({
   isUpdating = false,
   onAcceptUrlAuth,
   environmentId,
+  hasUnifiedRemoteHost,
+  unifiedRemoteHostUrl,
   acpProjects = EMPTY_ACP_PROJECTS,
   secretSources = NO_SECRET_SOURCES,
   projectOverride,
@@ -1019,9 +1025,9 @@ export function ProviderInstanceCard({
     );
   };
 
-  const updateConfig = (nextConfig: Record<string, unknown> | undefined) => {
+  const updateConfig = (nextConfig: Record<string, unknown> | undefined): Promise<boolean> => {
     const { config: _omit, ...rest } = instance;
-    onUpdate(
+    return onUpdate(
       nextConfig !== undefined
         ? ({ ...rest, config: nextConfig } as ProviderInstanceConfig)
         : (rest as ProviderInstanceConfig),
@@ -1415,6 +1421,8 @@ export function ProviderInstanceCard({
       onChange={updateConfig}
       managed={instanceLocks && { keys: instanceLocks.configKeys, reason: instanceLocks.reason }}
       environmentId={environmentId}
+      hasUnifiedRemoteHost={hasUnifiedRemoteHost}
+      unifiedRemoteHostUrl={unifiedRemoteHostUrl}
     />
   ) : (
     <SettingsRow
@@ -1532,6 +1540,20 @@ export function ProviderInstanceCard({
             headerPlacement="outside"
           >
             {runtime ?? runtimeFields}
+            {runtime && driverOption ? (
+              <ProviderSettingsForm
+                definition={driverOption}
+                value={instance.config}
+                idPrefix={`provider-instance-${instanceId}-managed-compaction`}
+                variant="settings"
+                onChange={updateConfig}
+                managed={
+                  instanceLocks && { keys: instanceLocks.configKeys, reason: instanceLocks.reason }
+                }
+                environmentId={environmentId}
+                onlyKeys={MANAGED_CODEX_COMPACTION_KEYS}
+              />
+            ) : null}
           </FoldedSettingsSection>
         </div>
       ) : !driverOption || deriveProviderSettingsFields(driverOption, undefined, m).length > 0 ? (

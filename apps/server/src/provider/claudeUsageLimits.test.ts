@@ -1,4 +1,5 @@
 import { describe, expect, it } from "vite-plus/test";
+import { applyUsageLimitsUpdate } from "@t3tools/provider-core/server/usageLimits";
 
 import { claudeRateLimitEventToUpdate, claudeUsageResponseToLimits } from "./claudeUsageLimits.ts";
 
@@ -149,5 +150,162 @@ describe("claudeRateLimitEventToUpdate", () => {
         },
       ],
     });
+  });
+
+  it("extracts 5h and 7d windows from unifiedWindows even on allowed events without top-level utilization", () => {
+    expect(
+      claudeRateLimitEventToUpdate(
+        {
+          status: "allowed",
+          ...({
+            unifiedWindows: {
+              "5h": { utilization: 0.42, resetsAt: 1_784_000_000 },
+              "7d": { utilization: 0.195, resets_at: "2026-07-24T08:59:00Z" },
+            },
+          } as object),
+        },
+        noNames,
+      ),
+    ).toEqual({
+      windows: [
+        {
+          id: "five_hour",
+          kind: "session",
+          label: "Session",
+          usedPercent: 42,
+          windowDurationMins: 300,
+          resetsAt: "2026-07-14T03:33:20.000Z",
+        },
+        {
+          id: "seven_day",
+          kind: "weekly",
+          label: "Weekly",
+          usedPercent: 19.5,
+          windowDurationMins: 10080,
+          resetsAt: "2026-07-24T08:59:00.000Z",
+        },
+      ],
+    });
+  });
+
+  it("deduplicates matching windows when both unifiedWindows and top-level fields are present", () => {
+    expect(
+      claudeRateLimitEventToUpdate(
+        {
+          status: "allowed_warning",
+          rateLimitType: "five_hour",
+          utilization: 0.78,
+          resetsAt: 1_784_000_000,
+          ...({
+            unifiedWindows: {
+              five_hour: { utilization: 0.71, resetsAt: 1_784_000_000 },
+              seven_day: { utilization: 0.25, resetsAt: 1_784_500_000 },
+            },
+          } as object),
+        },
+        noNames,
+      ),
+    ).toEqual({
+      windows: [
+        {
+          id: "five_hour",
+          kind: "session",
+          label: "Session",
+          usedPercent: 78,
+          windowDurationMins: 300,
+          resetsAt: "2026-07-14T03:33:20.000Z",
+        },
+        {
+          id: "seven_day",
+          kind: "weekly",
+          label: "Weekly",
+          usedPercent: 25,
+          windowDurationMins: 10080,
+          resetsAt: "2026-07-19T22:26:40.000Z",
+        },
+      ],
+    });
+  });
+
+  it("preserves unifiedWindows resetsAt when top-level rateLimitType omits resetsAt (P2-06)", () => {
+    expect(
+      claudeRateLimitEventToUpdate(
+        {
+          status: "allowed_warning",
+          rateLimitType: "five_hour",
+          utilization: 0.38,
+          ...({
+            unifiedWindows: {
+              five_hour: { utilization: 0.34, resetsAt: 1_784_000_000 },
+            },
+          } as object),
+        },
+        noNames,
+      ),
+    ).toEqual({
+      windows: [
+        {
+          id: "five_hour",
+          kind: "session",
+          label: "Session",
+          usedPercent: 38,
+          windowDurationMins: 300,
+          resetsAt: "2026-07-14T03:33:20.000Z",
+        },
+      ],
+    });
+  });
+
+  it("clears probeFailed when stream delivers both five_hour and seven_day while keeping extra windows (P1-03)", () => {
+    const update = claudeRateLimitEventToUpdate(
+      {
+        status: "allowed",
+        ...({
+          unifiedWindows: {
+            "5h": { utilization: 0.24, resetsAt: 1_784_000_000 },
+            "7d": { utilization: 0.13, resetsAt: 1_784_500_000 },
+          },
+        } as object),
+      },
+      noNames,
+    )!;
+    const recovered = applyUsageLimitsUpdate({
+      previous: {
+        checkedAt: "2026-07-14T00:00:00.000Z",
+        windows: [
+          {
+            id: "monthly_spend",
+            kind: "monthly",
+            label: "Monthly spend",
+            usedPercent: 12,
+          },
+        ],
+        unavailable: { reason: "probeFailed" },
+      },
+      update,
+      checkedAt: "2026-07-14T01:00:00.000Z",
+    });
+    expect(recovered?.unavailable).toBeUndefined();
+    expect(recovered?.windows.map((w) => w.id)).toEqual([
+      "five_hour",
+      "seven_day",
+      "monthly_spend",
+    ]);
+
+    const delayed = applyUsageLimitsUpdate({ previous: recovered, update, checkedAt });
+    expect(delayed?.windows.map((window) => window.id)).toEqual(["seven_day", "monthly_spend"]);
+    expect(delayed?.unavailable?.reason).toBe("resetPending");
+
+    const unsupported = applyUsageLimitsUpdate({
+      previous: {
+        checkedAt: "2026-07-14T00:00:00.000Z",
+        windows: [],
+        unavailable: { reason: "unsupported" },
+      },
+      update,
+      checkedAt,
+    });
+    expect(unsupported?.unavailable?.reason).toBe("unsupported");
+    expect(unsupported?.windows).toEqual([]);
   });
 });

@@ -14,6 +14,7 @@ import * as Fiber from "effect/Fiber";
 import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
 import * as Path from "effect/Path";
+import * as PlatformError from "effect/PlatformError";
 import * as PubSub from "effect/PubSub";
 import * as Queue from "effect/Queue";
 import * as Redacted from "effect/Redacted";
@@ -39,7 +40,7 @@ import {
 import { HttpClient, HttpClientResponse } from "effect/http";
 import { ChildProcessSpawner } from "effect/process";
 import * as HostProcess from "@t3tools/shared/HostProcess";
-import { WindowsShellEnvironment } from "@t3tools/shared/shell";
+import { SpawnExecutableResolution, WindowsShellEnvironment } from "@t3tools/shared/shell";
 import { deepMerge } from "@t3tools/shared/Struct";
 import { createModelCapabilities } from "@t3tools/shared/model";
 import { applyServerSettingsPatch } from "@t3tools/shared/serverSettings";
@@ -81,6 +82,7 @@ import type {
 import * as ProviderInstanceRegistry from "./ProviderInstanceRegistry.ts";
 import * as ProviderInstanceRegistryMutator from "./ProviderInstanceRegistryMutator.ts";
 import * as ProviderRegistry from "./ProviderRegistry.ts";
+import { refreshUsageLimits } from "../usage/refreshUsageLimits.ts";
 import { ProviderDriverError } from "@t3tools/provider-core/server/errors";
 import { mergeProviderInstanceEnvironment } from "@t3tools/provider-core/server/instanceEnvironment";
 import { makeManualOnlyProviderMaintenanceCapabilities } from "@t3tools/provider-core/server/maintenanceResolver";
@@ -369,15 +371,18 @@ function layerMockSpawner(
     code: number;
   },
 ) {
-  return Layer.succeed(
-    ChildProcessSpawner.ChildProcessSpawner,
-    ChildProcessSpawner.make((command) => {
-      const args =
-        command._tag === "StandardCommand"
-          ? command.args.map((arg) => (typeof arg === "string" ? arg : Redacted.value(arg)))
-          : [];
-      return Effect.succeed(mockHandle(handler(args)));
-    }),
+  return Layer.merge(
+    Layer.succeed(SpawnExecutableResolution, async () => undefined),
+    Layer.succeed(
+      ChildProcessSpawner.ChildProcessSpawner,
+      ChildProcessSpawner.make((command) => {
+        const args =
+          command._tag === "StandardCommand"
+            ? command.args.map((arg) => (typeof arg === "string" ? arg : Redacted.value(arg)))
+            : [];
+        return Effect.succeed(mockHandle(handler(args)));
+      }),
+    ),
   );
 }
 
@@ -462,6 +467,23 @@ function makeMutableServerSettingsService(
           yield* Ref.set(settingsRef, next);
           yield* PubSub.publish(changes, next);
           return next;
+        }),
+      updateProviderInstanceWithCurrent: (instanceId, transform) =>
+        Effect.gen(function* () {
+          const current = yield* Ref.get(settingsRef);
+          const decision = transform(current);
+          if (decision.kind === "skip") {
+            return { applied: false, settings: current };
+          }
+          const next = ServerSettingsModule.applyProviderInstanceMutation(current, {
+            operation: "upsert",
+            instanceId,
+            instance: decision.instance,
+          });
+          encodeServerSettings(next);
+          yield* Ref.set(settingsRef, next);
+          yield* PubSub.publish(changes, next);
+          return { applied: true, settings: next };
         }),
       updateProjectMcpServer: () => Effect.die("Unexpected MCP server update"),
       updateProjectSettingsOverrides: () => Effect.die("Unexpected project settings update"),
@@ -2048,8 +2070,10 @@ it.layer(
         const updateEvents = yield* Ref.make<ReadonlyArray<string>>([]);
         const hookFails = yield* Ref.make(false);
         const installerRefreshes = yield* Ref.make(0);
+        // The desktop settings service locks updates off. Exercise both registry inputs independently.
+        const updateChecks = yield* Ref.make(false);
         const settings = yield* ServerSettingsModule.ServerSettingsService;
-        const makeInstance = (name: string) =>
+        const makeInstance = (name: string, isRemote = false) =>
           Effect.gen(function* () {
             const driver = ProviderDriverKind.make("codex");
             const instanceId = ProviderInstanceId.make(name);
@@ -2072,6 +2096,7 @@ it.layer(
             const maintenanceReads = yield* Ref.make<ReadonlyArray<boolean | "afterUpdate">>([]);
             const usageReads = yield* Ref.make<ReadonlyArray<boolean>>([]);
             const instance = {
+              isRemote,
               instanceId,
               driverKind: driver,
               continuationIdentity: {
@@ -2138,7 +2163,7 @@ it.layer(
             return { instance, invalidations, probes, takeMaintenanceReads, takeUsageReads };
           });
         const first = yield* makeInstance("codex_first");
-        const second = yield* makeInstance("codex_second");
+        const second = yield* makeInstance("codex_second", true);
         const instances = [first.instance, second.instance];
         const layerInstanceRegistry = Layer.succeed(
           ProviderInstanceRegistry.ProviderInstanceRegistry,
@@ -2183,10 +2208,10 @@ it.layer(
           yield* first.takeMaintenanceReads;
 
           // With update checks off, an explicit refresh still drops caches but fetches nothing.
-          yield* settings.updateSettings({ enableProviderUpdateChecks: false });
+          yield* Ref.set(updateChecks, false);
           yield* registry.invalidateModelCaches({ instanceId: first.instance.instanceId });
           assert.strictEqual(yield* Ref.get(installerRefreshes), 0);
-          yield* settings.updateSettings({ enableProviderUpdateChecks: true });
+          yield* Ref.set(updateChecks, true);
           // The instance refresh that follows resolves installer metadata fresh itself.
           assert.deepStrictEqual(yield* first.takeMaintenanceReads, [false]);
           assert.strictEqual(yield* Ref.get(forceRefreshCalls), 1);
@@ -2240,7 +2265,33 @@ it.layer(
           yield* registry.refreshUsageLimits(undefined, { fresh: true });
           yield* registry.refreshUsageLimits(second.instance.instanceId, { fresh: true });
           assert.deepStrictEqual(yield* first.takeUsageReads, [true]);
-          assert.deepStrictEqual(yield* second.takeUsageReads, [false, true, true]);
+          assert.deepStrictEqual(yield* second.takeUsageReads, [true, true]);
+          const standalone = yield* Ref.make(0);
+          const sources = { refresh: Ref.update(standalone, (count) => count + 1) };
+          assert.deepStrictEqual(
+            yield* refreshUsageLimits(
+              {
+                limitsOnly: true,
+                excludeInstanceIds: [first.instance.instanceId],
+              },
+              registry,
+              sources,
+            ),
+            { providers: [] },
+          );
+          assert.strictEqual(yield* Ref.get(standalone), 1);
+          assert.deepStrictEqual(yield* first.takeUsageReads, []);
+          assert.deepStrictEqual(yield* second.takeUsageReads, []);
+          yield* refreshUsageLimits(
+            {
+              limitsOnly: true,
+              instanceId: second.instance.instanceId,
+            },
+            registry,
+            sources,
+          );
+          assert.strictEqual(yield* Ref.get(standalone), 1);
+          assert.deepStrictEqual(yield* second.takeUsageReads, [false]);
 
           yield* first.takeMaintenanceReads;
           yield* Ref.set(updateEvents, []);
@@ -2271,6 +2322,19 @@ it.layer(
               Layer.provideMerge(layerInstanceRegistry),
               Layer.provideMerge(layerModelManifest),
               Layer.provideMerge(layerLatestVersions),
+              Layer.provide(
+                Layer.succeed(ServerSettingsModule.ServerSettingsService, {
+                  ...settings,
+                  getSettings: Effect.zipWith(
+                    settings.getSettings,
+                    Ref.get(updateChecks),
+                    (current, enableProviderUpdateChecks) => ({
+                      ...current,
+                      enableProviderUpdateChecks,
+                    }),
+                  ),
+                }),
+              ),
               Layer.provide(layerUnusedMutator),
               Layer.provideMerge(
                 ServerConfig.layerTest(process.cwd(), {
@@ -2377,21 +2441,6 @@ it.layer(
         }),
     );
 
-    // A login shell stand-in that prints the capture with one more PATH entry, as a profile edited
-    // after launch would.
-    const withLateLoginShell = <A, E, R>(effect: (shell: string) => Effect.Effect<A, E, R>) =>
-      Effect.gen(function* () {
-        const fs = yield* FileSystem.FileSystem;
-        const dir = yield* fs.makeTempDirectoryScoped({ prefix: "t3-login-shell-" });
-        const shell = `${dir}/sh`;
-        yield* fs.writeFileString(
-          shell,
-          '#!/bin/sh\nPATH=/opt/late:/usr/bin exec /bin/sh -c "$2"\n',
-        );
-        yield* fs.chmod(shell, 0o755);
-        return yield* effect(shell);
-      }).pipe(Effect.scoped, Effect.provide(NodeServices.layer));
-
     it.effect.each([
       {
         name: "Windows PATH",
@@ -2406,8 +2455,8 @@ it.layer(
         expectedPath: "/opt/late:/usr/bin",
       },
     ])("rebuilds only instances missing their CLI when a refresh finds a new $name", (host) =>
-      withLateLoginShell((shell) => {
-        const env: NodeJS.ProcessEnv = { PATH: host.path, SHELL: shell };
+      Effect.suspend(() => {
+        const env: NodeJS.ProcessEnv = { PATH: host.path, SHELL: "/bin/sh" };
         return Effect.gen(function* () {
           const driver = ProviderDriverKind.make("codex");
           const makeInstance = (id: string, installed: boolean): ProviderInstance => {
@@ -2454,6 +2503,17 @@ it.layer(
           const registry = yield* ProviderRegistry.ProviderRegistry.pipe(
             Effect.provide(
               ProviderRegistry.layer.pipe(
+                Layer.provide(
+                  layerMockSpawner((args) => {
+                    assert.strictEqual(args[0], "-ilc");
+                    return {
+                      stdout:
+                        "__T3CODE_ENV_PATH_START__\n/opt/late:/usr/bin\n__T3CODE_ENV_PATH_END__\n",
+                      stderr: "",
+                      code: 0,
+                    };
+                  }),
+                ),
                 Layer.provide(
                   Layer.succeed(
                     ProviderInstanceRegistryMutator.ProviderInstanceRegistryMutator,
@@ -3268,18 +3328,31 @@ it.layer(
           Layer.provideMerge(
             OpenCodeRuntime.layer.pipe(Layer.provide(OpenCodeServerLedger.layerTest)),
           ),
-          Layer.updateService(ChildProcessSpawner.ChildProcessSpawner, (spawner) =>
-            ChildProcessSpawner.make((command) => {
-              if (command._tag !== "StandardCommand") return spawner.spawn(command);
-              spawnedCommands.push(command.command);
-              const beforeSpawn =
-                command.command === secondMissing
-                  ? Deferred.succeed(secondProbeStarted, undefined).pipe(
-                      Effect.andThen(Deferred.await(releaseSecondProbe)),
-                    )
-                  : Effect.void;
-              return beforeSpawn.pipe(Effect.andThen(spawner.spawn(command)));
-            }),
+          Layer.provideMerge(Layer.succeed(SpawnExecutableResolution, async () => undefined)),
+          Layer.provideMerge(
+            Layer.succeed(
+              ChildProcessSpawner.ChildProcessSpawner,
+              ChildProcessSpawner.make((command) => {
+                if (command._tag !== "StandardCommand") return Effect.die("Expected a CLI probe");
+                spawnedCommands.push(command.command);
+                const beforeSpawn =
+                  command.command === secondMissing
+                    ? Deferred.succeed(secondProbeStarted, undefined).pipe(
+                        Effect.andThen(Deferred.await(releaseSecondProbe)),
+                      )
+                    : Effect.void;
+                return beforeSpawn.pipe(
+                  Effect.andThen(
+                    PlatformError.systemError({
+                      _tag: "NotFound",
+                      module: "ChildProcessSpawner",
+                      method: "spawn",
+                      pathOrDescriptor: command.command,
+                    }),
+                  ),
+                );
+              }),
+            ),
           ),
           Layer.provideMerge(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer)),
           Layer.provideMerge(layerBackgroundPolicyAlwaysRun),
@@ -3296,23 +3369,23 @@ it.layer(
             ),
             Stream.filter((provider): provider is ServerProvider => provider !== undefined),
           );
-          const firstError = yield* Stream.toPull(
-            codexSnapshots.pipe(Stream.filter((provider) => provider.status === "error")),
-          );
+          const observed = yield* Queue.unbounded<ServerProvider>();
+          yield* Stream.runForEach(codexSnapshots, (provider) =>
+            Queue.offer(observed, provider),
+          ).pipe(Effect.forkScoped({ startImmediately: true }));
+          const nextStatus = (status: ServerProvider["status"]) =>
+            Queue.take(observed).pipe(
+              Effect.repeat({ until: (provider) => provider.status === status }),
+            );
           const currentCodex = (yield* registry.getProviders).find(
             (provider) => provider.instanceId === "codex",
           );
           const initialCodex =
-            currentCodex?.status === "error" ? currentCodex : (yield* firstError)[0];
+            currentCodex?.status === "error" ? currentCodex : yield* nextStatus("error");
           assert.strictEqual(initialCodex?.status, "error");
           assert.strictEqual(initialCodex?.installed, false);
           assert.deepStrictEqual(spawnedCommands, [firstMissing]);
 
-          const pendingRebuild = yield* Stream.toPull(
-            codexSnapshots.pipe(
-              Stream.filter((provider) => provider.status === "warning" && !provider.installed),
-            ),
-          );
           yield* serverSettings.updateSettings({
             providerInstances: {
               ...disabledDefaultSlots("claudeAgent", "cursor", "grok", "opencode"),
@@ -3326,12 +3399,9 @@ it.layer(
           yield* Deferred.succeed(allowLazySettingsStream, undefined);
 
           yield* Deferred.await(secondProbeStarted);
-          yield* pendingRebuild;
-          const rebuiltError = yield* Stream.toPull(
-            codexSnapshots.pipe(Stream.filter((provider) => provider.status === "error")),
-          );
+          expect((yield* nextStatus("warning")).installed).toBe(false);
           yield* Deferred.succeed(releaseSecondProbe, undefined);
-          const [reprobedCodex] = yield* rebuiltError;
+          const reprobedCodex = yield* nextStatus("error");
           assert.deepStrictEqual(spawnedCommands, [firstMissing, secondMissing]);
           assert.strictEqual(reprobedCodex?.status, "error");
           assert.strictEqual(reprobedCodex?.installed, false);

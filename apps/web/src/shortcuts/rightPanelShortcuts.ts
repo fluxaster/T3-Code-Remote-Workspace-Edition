@@ -3,5 +3,10 @@ import type { KeybindingCommand } from "@t3tools/contracts";
 import { isContextMenuOpen } from "../contextMenuFallback";
 
 export function isRightPanelShortcutBlockedByContextMenu(command: KeybindingCommand | null) {
-  return (command === "rightPanel.close" || command === "rightPanel.toggle") && isContextMenuOpen();
+  return (
+    (command === "rightPanel.close" ||
+      command === "rightPanel.toggle" ||
+      command === "chat.toggleSideChat") &&
+    isContextMenuOpen()
+  );
 }

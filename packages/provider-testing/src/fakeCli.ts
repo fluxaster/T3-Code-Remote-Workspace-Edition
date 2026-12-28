@@ -10,9 +10,10 @@ export interface FakeCliOptions {
   readonly source: string;
   readonly env?: Readonly<Record<string, string>>;
   readonly platform?: NodeJS.Platform;
+  readonly windowsEntryPoint?: "cmd" | "node";
 }
 
-/** Returns a POSIX shell launcher or Windows .cmd shim; shebang files are not executable on Windows. */
+/** Windows launchers may use a .cmd shim or the script directly with resolveSpawnCommand. */
 export function writeFakeCli(options: FakeCliOptions): string {
   NodeFS.mkdirSync(options.directory, { recursive: true });
   const stubPath = NodePath.join(options.directory, `${options.name}-stub.mjs`);
@@ -30,6 +31,7 @@ export function writeFakeCli(options: FakeCliOptions): string {
   );
 
   if ((options.platform ?? HostProcess.Platform.defaultValue()) === "win32") {
+    if (options.windowsEntryPoint === "node") return stubPath;
     const launcherPath = NodePath.join(options.directory, `${options.name}.cmd`);
     NodeFS.writeFileSync(
       launcherPath,

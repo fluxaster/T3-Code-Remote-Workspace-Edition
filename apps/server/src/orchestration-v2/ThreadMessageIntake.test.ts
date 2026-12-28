@@ -7,6 +7,10 @@ import { expect, it } from "@effect/vitest";
 import {
   ChatAttachmentId,
   CommandId,
+  ComposerContextId,
+  EnvironmentId,
+  ProjectId,
+  ProviderInstanceId,
   EventId,
   GuestMessageId,
   GuestShareId,
@@ -20,6 +24,13 @@ import {
 import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
+import * as Ref from "effect/Ref";
+import { threadContextRecord } from "@t3tools/shared/composerContextReferences";
+import {
+  makeCapturingCodexAdapter,
+  type CapturedTurn,
+} from "../../testkit/CapturingCodexAdapter.ts";
+import { clientDispatchResult } from "./MessageDelivery.ts";
 
 import {
   createAttachmentId,
@@ -486,4 +497,109 @@ it.effect("replays an accepted queued-run.edit receipt even after its pending up
     ]);
     expect(missing._tag).toBe("AttachmentClaimError");
   }).pipe(Effect.provide(layerIntakeTest)),
+);
+
+it.effect(
+  "confirms a cross-thread send with its claimed file, context and authenticated provenance on replay",
+  () =>
+    Effect.gen(function* () {
+      const config = yield* ServerConfig.ServerConfig;
+      const modelSelection = { instanceId: ProviderInstanceId.make("codex"), model: "gpt-5.4" };
+      const captured = yield* Ref.make<readonly CapturedTurn[]>([]);
+      const adapter = makeCapturingCodexAdapter(captured, { modelSelection, response: "Done" });
+      const id = ChatAttachmentId.make(createPendingAttachmentId()!);
+      const bytes = new Uint8Array([1, 2, 3]);
+      NodeFS.writeFileSync(NodePath.join(config.attachmentsDir, `${id}.png`), bytes);
+      const metadata = { name: "example.png", mimeType: "image/png", sizeBytes: bytes.length };
+      const threadId = ThreadId.make("receiving-thread");
+      const senderThreadId = ThreadId.make("source-thread");
+      const ref = threadContextRecord(
+        {
+          environmentId: EnvironmentId.make("local-test"),
+          threadId: senderThreadId,
+        },
+        "Source",
+      );
+      const send = {
+        type: "message.dispatch",
+        commandId: CommandId.make("client-send"),
+        messageId: MessageId.make("client-message"),
+        threadId,
+        senderThreadId,
+        text: "Review the diagram",
+        createdBy: "agent",
+        creationSource: "web",
+        attachments: [{ type: "image", id, ...metadata }],
+        context: {
+          version: 1,
+          records: [
+            ref,
+            {
+              version: 1,
+              kind: "image",
+              contextId: ComposerContextId.make("image-test"),
+              label: metadata.name,
+              attachmentId: id,
+              ...metadata,
+            },
+          ],
+        },
+        dispatchMode: { type: "start_immediately" },
+      } as const;
+      yield* Effect.gen(function* () {
+        const threads = yield* ThreadManagementService.ThreadManagementService;
+        for (const targetId of [threadId, senderThreadId]) {
+          yield* threads.dispatch({
+            type: "thread.create",
+            commandId: CommandId.make(`new:${targetId}`),
+            threadId: targetId,
+            projectId: ProjectId.make(`project:${targetId}`),
+            title: "Example",
+            modelSelection,
+            branch: null,
+            worktreePath: null,
+            runtimeMode: "full-access",
+            interactionMode: "default",
+            createdBy: "user",
+            creationSource: "web",
+          });
+        }
+        const accepted = yield* ThreadMessageIntake.dispatchClientInput(send, false);
+        const replayed = yield* ThreadMessageIntake.dispatchClientInput(send, false);
+        expect(clientDispatchResult(accepted)).toEqual({
+          sequence: accepted.sequence,
+          delivery: "started",
+        });
+        expect(clientDispatchResult(replayed)).toEqual(clientDispatchResult(accepted));
+        expect(replayed.replayed).toBe(true);
+        const { messages } = yield* threads.getThreadProjection(threadId);
+        expect(messages).toHaveLength(1);
+        const message = messages[0]!;
+        const attachment = message.attachments[0]!;
+        expect(attachment.id).not.toBe(id);
+        expect(message).toMatchObject({
+          id: send.messageId,
+          threadId,
+          senderThreadId,
+          text: send.text,
+          createdBy: "user",
+          creationSource: "web",
+          attachments: [{ ...metadata, type: "image" }],
+          context: { version: 1, records: [ref, { ...metadata, attachmentId: attachment.id }] },
+        });
+        const storedPath = resolveAttachmentPath({
+          attachmentsDir: config.attachmentsDir,
+          attachment,
+        });
+        expect([...NodeFS.readFileSync(storedPath!)]).toEqual([...bytes]);
+      }).pipe(
+        Effect.provide(
+          ProviderReplayHarness.layerWithRegistry(
+            { name: "intake-cross-thread" },
+            ProviderAdapterRegistry.layerFromAdapters([adapter]),
+            { databaseLayer: SqlitePersistence.layerMemory, runEffectWorker: false },
+          ),
+        ),
+      );
+    }).pipe(Effect.provide(layerIntakeTest)),
 );

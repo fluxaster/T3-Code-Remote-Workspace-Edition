@@ -1,191 +1,461 @@
 # T3 Code · Remote Workspace Edition
 
-> 本项目基于 [pingdotgg/t3code](https://github.com/pingdotgg/t3code)（MIT 许可协议）进行二次开发，为独立维护的非官方社区分支，与 T3 Tools, Inc. 不存在隶属、授权或背书关系。
+**当前版本：v0.1.17-remote.19**
 
-## 概述
+基于 [T3 Code](https://github.com/pingdotgg/t3code) 开发的非官方社区分支，面向远程模型运行、本地工作区开发及多设备协作场景。
 
-**T3 Code · Remote Workspace Edition** 是一套面向 **小型团队集中使用** 与 **寻求低风控检测风险、追求运行稳定的个人用户** 的远程代理架构桌面客户端及服务端方案。
+将 Codex、Claude Code 和 Antigravity 的模型调用、官方凭据与会话运行环境集中在 Linux 宿主机，代码仓库、文件操作、终端、Git、人工审批及私有 MCP 服务保留在本地电脑。开发者可以使用同一套桌面客户端连接远程宿主机，无需在每台设备上分别配置模型运行环境和官方账号。
 
-本方案将上游模型运行时（Codex CLI、Claude Code CLI、Antigravity CLI）及其认证凭证集中部署在受控的 Linux 远程宿主机中，同时将代码仓库、文件系统操作、Git 命令、本地终端、文件审批流与本机私有 MCP 保留在用户终端本地执行。通过“计算与认证在远端、工作区在本地”的分离架构，可以解决以下核心问题：
+**[完整部署与使用教程](./docs/REMOTE_USER_GUIDE.md)** · **[版本下载](https://github.com/fluxaster/T3-Code-Remote-Workspace-Edition/releases)** · **[GitHub 仓库](https://github.com/fluxaster/T3-Code-Remote-Workspace-Edition)**
 
-- **面向小型团队**：统一托管多引擎与多账号凭证，通过标准 API Key（`t3sk_...`）分配使用权限。管理员可在自建 Web 管理台集中实施引擎/账号范围限制、Token 日月额度、并发上限、IP 访问控制、会话审计、团队共享 Skills/MCP 下发与云端快照备份，避免官方账号凭证在成员设备之间分散流转。
-- **面向追求少检测与高稳定的个人用户**：在办公电脑、家用电脑或多台开发机之间切换时，所有上游模型请求始终源自固定、受控的远程宿主机及校验后的固定出口，降低多设备频繁切换网络环境与登录态触发风控的概率；同时免去在每台本地设备上重复安装、登录和维护多套官方 CLI 的成本。
+## 功能概览
 
----
+- **远程运行、本地开发**：模型运行环境与工作区分离，本地代码仓库无需迁移至服务器。
+- **三引擎支持**：统一接入 Codex、Claude Code 和 Antigravity，支持单引擎多账号管理。
+- **多设备连接**：同一 API Key 支持多台设备独立在线，设备之间互不挤占连接。
+- **多会话协作**：支持附属子会话、跨会话通信、通信回执及独立侧聊。
+- **订阅额度管理**：统一查看三引擎订阅额度、重置时间及账号用量。
+- **上下文管理**：支持默认 1M 上下文配置、压缩阈值管理及压缩后的工作区状态恢复。
+- **Web 管理台**：集中管理账号、密钥、用量、会话、访问策略、共享工具及数据库备份。
+- **语音交互**：可选本地语音转写、豆包语音识别及模型回复朗读。
+- **网络安全**：默认启用 Fail-Closed 出口安全锁，不包含第三方遥测及后台自动更新。
 
-## 系统架构
+## 架构
 
-```text
-终端设备（T3 Code 桌面客户端：Windows / macOS / Linux）
-   │  WSS over TLS（配置远程主机地址与 t3sk_... API Key）
-   │  • 代码仓库、文件读写、ripgrep 检索、Git、终端执行、人工审批与私有 MCP 均在本地运行
-   ▼
-可选无状态 TLS 反向代理 / 中转层（HAProxy / Nginx / Cloudflare Tunnel）
-   │  • 不存储密钥与会话状态，仅转发 /ws、/admin 与 /api/sync/* 路由
-   ▼
-Linux 远程宿主机（t3-remote-host）
-   ├─ 唯一鉴权与策略控制面，内置中英双语、支持深浅色主题的 Web 管理台（/admin）
-   ├─ 以隔离沙箱方式运行官方无头 CLI（Codex / Claude Code / Antigravity）
-   ├─ 出口治理：默认强制校验固定出口代理 IP（可配合 systemd eBPF 阻断直连），亦可显式开启直连模式
-   └─ 通过加密 WebSocket + MCP 协议回调本地工作区工具，并支持流式跨模型子会话委派
+Remote Workspace Edition 将模型运行环境与实际开发环境分离。
+
+| 组件                            | 运行位置     |
+| ------------------------------- | ------------ |
+| Codex、Claude Code、Antigravity | Linux 宿主机 |
+| 官方账号与认证凭据              | Linux 宿主机 |
+| 模型调用与会话运行              | Linux 宿主机 |
+| 账号管理与用量统计              | Linux 宿主机 |
+| 团队共享 Skills、HTTP/SSE MCP   | Linux 宿主机 |
+| 代码仓库与文件读写              | 本地电脑     |
+| ripgrep、Git、终端              | 本地电脑     |
+| 人工审批与本地 Hooks            | 本地电脑     |
+| 本机私有 MCP                    | 本地电脑     |
+| 桌面界面与语音播放              | 本地电脑     |
+
+远程宿主机通过工作区协议调用本地工具。模型运行在服务器上，但文件修改、代码检索、Git 操作及终端命令仍在实际工作区内执行。
+
+同一宿主机可以服务多台电脑。客户端使用 `t3sk_...` 格式的 API Key 连接，无需持有宿主机上的官方模型账号凭据。
+
+工作区分离不代表代码内容完全不经过服务器。模型处理任务所需的文件内容、工具结果及会话消息仍会通过远程连接传输。
+
+## 桌面客户端
+
+### 项目与会话管理
+
+侧边栏提供以项目为单位的工作区管理方式：
+
+- 通过系统原生文件夹选择器添加本地项目。
+- 在指定项目下直接创建会话。
+- 按项目组织、分组和排序会话。
+- 在多个项目及会话之间切换。
+
+项目路径对应客户端所在电脑的实际文件系统，不要求远程宿主机存在相同目录。
+
+### 附属子会话
+
+Attached Sub-Sessions 用于将相关任务拆分到独立会话中，同时保留主会话与子会话之间的归属关系。
+
+适用于并行开发、独立调研、代码审查及测试验证等任务。不同会话之间支持消息传递与通信回执，可以确认跨会话消息的接收情况。
+
+### 侧聊
+
+使用 Ctrl+; 打开 Side Chat。
+
+侧聊适合处理临时问题、技术讨论及与当前开发任务相关的补充询问，避免将这些内容混入主会话的连续工作记录。
+
+### 多语言界面
+
+客户端提供 11 种界面语言，默认跟随系统语言，也可以手动切换。
+
+维护翻译资源时，可运行以下命令检查国际化内容：
+
+```
+node scripts/i18n-check.ts
 ```
 
----
+## 模型引擎与订阅额度
 
-## 核心特性
+### 三引擎接入
 
-### 1. 统一接入与多设备共享 API Key
-- 桌面端 **设置 → 智能体提供方 → Remote Workspace Host** 提供集中配置入口，填入远程主机地址（支持 `https://`、`wss://` 或 `host:port`）与 `t3sk_...` API Key，即可一次性完成 Codex、Claude Code 与 Antigravity 的远程接入。
-- 标准 `t3sk_...` API Key 不与单台设备绑定，多台终端可同时使用同一把密钥在线工作，各终端的会话上下文、租约与本地工作区彼此独立，互不挤占或顶号。
+| 引擎        | 运行位置   | 账号管理   | 订阅额度查看 |
+| ----------- | ---------- | ---------- | ------------ |
+| Codex       | 远程宿主机 | 支持多账号 | 支持         |
+| Claude Code | 远程宿主机 | 支持多账号 | 支持         |
+| Antigravity | 远程宿主机 | 支持多账号 | 支持         |
 
-### 2. 自建 Web 管理控制台（`/admin`）
-服务端内置零外部依赖的单页 Web 控制台，提供中英文切换、深色 / 浅色 / 跟随系统主题切换、桌面与移动端响应式侧边栏抽屉及完整运维治理能力：
-- **多维度运行概览与用量分析**：支持按 `24h / 7 天 / 14 天 / 30 天 / 90 天` 切换统计周期；展示日/月 Token 消耗、未缓存输入/缓存命中/输出堆叠趋势、24 小时活跃时段分布、请求成功率、平均/峰值生成速率（Tok/s）、`P50 / P95` 响应延迟、上下文均值/峰值、宿主进程内存与代理连接数；支持按引擎、模型、API Key、账号、客户端设备多维下钻，并提供带搜索筛选和分页的原始消耗明细流水及 **CSV（UTF-8 BOM）/ JSON** 一键导出。
-- **引擎与多账号隔离管理**：支持为每个引擎创建多个独立账号配置（自动隔离凭证目录），通过管理台发起无头 OAuth 或设备码登录、导入 Codex `auth.json`、实时探测各账号的 **5 小时 / 7 天官方订阅限额**，并按 Key 粒度分配允许使用的引擎与账号范围。
-- **会话与完整消息审查**：支持实时查看并强制终止活跃租约；历史对话支持按关键词、引擎、API Key、状态（成功 / 中断 / 异常）组合筛选与服务端分页，支持查看完整输入输出、工具调用列表及一键复制。
-- **IP 访问控制与安全审计**：支持全局黑名单/白名单模式切换与单 Key 专属 IP/CIDR 规则；已观测客户端 IP 列表支持搜索、仅看鉴权失败筛选、分页及一键联动定位审计日志；安全审计日志支持按严重级别（Info / Warn / Error 实时计数）、事件分类、来源 IP、关键词组合过滤与服务端分页（每页 20 / 50 / 100 / 200 条）。
-- **额度并发控制与即时生效**：支持全局及单 Key 的日月 Token 限额、全局/单设备最大并发会话数、空闲会话回收时长与日志保留天数配置；吊销密钥、调整 IP 策略或收紧账号权限后，服务端立即断开受影响连接并终止关联会话。
-- **云端数据库快照备份与迁移**：桌面端可将本地 `statev2.sqlite`（含全部历史线程与消息）压缩加密上传至服务端，支持多版本保留、SHA-256 完整性校验与换机/故障一键复原。
+各引擎使用对应的官方认证与运行环境。客户端通过远程宿主机访问引擎，不需要在本地重复安装和登录。
 
-### 3. 双轨 Skills 与 MCP 体系
-- **双轨 Skills 自动发现（三引擎统一）**：Codex、Claude Code 与 Antigravity 均在客户端自动发现当前设备的用户级与项目级 Skills，同时合并服务端下发的团队共享 `SKILL.md`，兼顾个人技能独立与团队规范统一。
-- **双轨 MCP 接入**：除内置的 `workspace` 本地工作区工具与流式 `t3-code` 跨模型委派 MCP 外，支持在服务端 `/admin` 统一托管团队共享 HTTP/SSE MCP（鉴权 Header 仅存于服务端并严格脱敏），同时支持用户在桌面端配置或一键导入本机私有 MCP（支持 HTTP/SSE 与本地 Stdio 进程），通过加密 WebSocket 反向隧道供远程会话调用，本地凭据与进程严格保留在本机。
+模型可用范围、订阅额度及上下文容量受对应引擎、模型和账号限制。
 
-### 4. 本地工作区桥接与客户端遥测
-- 支持仅限项目根目录（`workspace-only`）或随运行模式开放本机文件系统（`follow-runtime-mode`）两种路径作用域。
-- 内置本地 `ripgrep` 高速代码检索、大文件流式分页读取（兼容 UTF-8 与 GB18030）、原子无覆盖文件移动、回收站安全删除、本地图片压缩优化、PowerShell / Bash 终端执行（自动清理 CLIXML 噪音）与跨会话后台任务管理。
-- 桌面端右侧会话详情面板默认展示实时 **Token 消耗、上下文占用比例、缓存命中率、即时生成速率（Tok/s）** 及当前账号订阅限额。
+### 订阅额度面板
 
-### 5. 默认 Fail-Closed 出口安全策略
-- **受控固定代理模式（默认）**：宿主机启动与运行期间通过 `--egress-proxy` 与 `--require-exit-ip` 持续校验公网出口 IP，建议配合 Linux systemd 的 `IPAddressDeny=any` 规则在系统层阻断非代理直连。若代理不可达或出口 IP 发生漂移，宿主机自动熔断并终止活跃会话，无头登录与限额探针同样受该策略约束。
-- **独立海外主机直连模式（显式启用）**：若部署在单台海外 Linux 服务器且无需二级代理，启动时显式传入 `--allow-direct-egress`（或设置环境变量 `T3_RW_ALLOW_DIRECT_EGRESS=1`）即可启用直连。若同时配置了 `--egress-proxy`，代理校验策略始终优先。
+客户端左下角提供三引擎额度快览环，与右侧额度详情面板联动。
 
-### 6. 零第三方遥测与禁止自动更新
-- **移除第三方数据上报**：停用内置 PostHog 上报端点、Relay Axiom 追踪、通用 OTLP 远程导出、客户端设备/账号分析参数、Agent Feedback 自动上报、移动端崩溃上传及上游 GitHub Star 计数查询。服务端 `/admin` 的对话记录、用量统计、审计日志与云端备份仅存储在用户自建宿主机本地，且每一项均可在管理台独立开关。
-- **禁止后台自动更新**：永久关闭 Electron 桌面端自动更新（避免被上游原版覆盖）、服务端自更新、移动端 OTA 更新、Provider CLI 后台版本轮询与上游模型清单静默拉取。
-- **兼容原版纯本地模式**：未配置远程宿主机或在设置中切回本地模式时，客户端完全保持原版 T3 Code 的本地执行行为。
+额度详情包含当前用量及重置时间。重置倒计时采用紧凑的行内显示方式，例如：
 
----
+- 4小时后重置
+- 6天15小时后重置
 
-## 部署与使用指南
+折叠后的额度行仍会显示重置时间。倒计时根据已获取的数据在客户端计算，不产生额外网络请求。
 
-### 1. 部署远程宿主机（`t3-remote-host`）
+### 额度刷新机制
 
-目标 Linux 主机需安装 Node.js 20 及以上版本，以及所需使用的官方 CLI（`@openai/codex`、`@anthropic-ai/claude-code`、`agy` 等）。
+额度查询采用事件驱动方式，不进行持续后台轮询。
 
-从 [GitHub Releases](https://github.com/fluxaster/T3-Code-Remote-Workspace-Edition/releases) 下载对应版本的 `t3-remote-host-*.tar.gz` 并解压至 `/opt/t3-remote-host`：
+刷新由以下事件触发：
 
-```bash
-mkdir -p /opt/t3-remote-host
-tar -xzf t3-remote-host-0.1.17-remote.13.tar.gz -C /opt/t3-remote-host
-cd /opt/t3-remote-host
-npm install --omit=dev
+| 触发条件           | 行为                        |
+| ------------------ | --------------------------- |
+| 客户端启动         | 获取额度数据                |
+| 客户端重新获得焦点 | 距上次刷新至少 5 分钟时触发 |
+| 模型回合结束       | 更新额度数据                |
+| 用户手动刷新       | 主动获取额度数据            |
+| 瞬时请求失败       | 15 秒后进行一次自动恢复尝试 |
+| 客户端持续闲置     | 不进行后台轮询              |
+
+客户端连续闲置 24 小时不会产生额度后台轮询请求。瞬时失败后的自动恢复仅尝试一次，不形成持续重试循环。
+
+多账号的额度状态在运行期间及宿主机重启后均保持隔离，避免账号切换造成额度数据串用。
+
+## 工作区工具与上下文管理
+
+### 本地工作区工具
+
+远程引擎通过工作区协议使用客户端提供的工具，包括文件读取与修改、目录检索、ripgrep、Git、终端及本机私有 MCP。
+
+核心工作区工具支持 alwaysLoad 热加载。模型可以直接访问常用工具，避免在每次需要操作工作区时重新发现工具。
+
+只读检索支持并发执行，适用于多个文件读取、目录检索及相互独立的代码查询。
+
+### 异步任务
+
+工作区支持 MCP Tasks，用于处理耗时较长的工具调用及异步任务。
+
+模型可以通过 workspace_task_query(waitMs) 等待任务状态变化。等待采用异步事件机制，减少为获取任务进度而进行的重复查询。
+
+### 上下文压缩与状态恢复
+
+客户端提供默认 1M 上下文配置，并根据引擎的实际上下文容量与压缩阈值管理会话。
+
+针对 Claude Code 和 Codex 的上下文压缩过程，实现了工作区状态恢复机制：
+
+| 引擎        | 恢复机制                                        |
+| ----------- | ----------------------------------------------- |
+| Claude Code | 通过 SessionStart(compact) 在压缩后恢复相关状态 |
+| Codex       | 在上下文压缩后重新注入相关工作区状态            |
+
+恢复内容包括 5 个相关文件及活跃任务信息，使模型在压缩后能够继续处理已有工作。
+
+状态恢复仅在上下文压缩后触发，不在正常对话轮次重复注入，避免影响正常轮次的上下文缓存命中。
+
+### 生成速率
+
+客户端提供以 Tok/s 为单位的实时生成速率统计。
+
+统计以活跃生成阶段为基准，不将模型等待、工具执行及人工审批等非生成时间混入生成速率。
+
+### 本地 Hooks
+
+通过 hookBridge.js 提供本地钩子桥接能力，使远程引擎能够与客户端已有的本地工作流程协作。
+
+钩子桥接不提供远程任意代码执行入口。媒体内容回传采用白名单机制，限制可通过桥接返回的媒体类型。
+
+本地终端、文件修改及钩子执行仍应遵循工作区权限与人工审批策略。
+
+## Web 管理台
+
+远程宿主机内置 Web 管理台，访问路径为 /admin。
+
+管理台面向个人多设备部署及团队共享宿主机场景，用于集中维护引擎账号、访问权限、使用记录及服务配置。
+
+### 账号管理
+
+- Codex、Claude Code 和 Antigravity 多引擎账号管理。
+- 单引擎下多个账号的独立配置与运行隔离。
+- 无头 OAuth 及 setup-token 登录方式。
+- 账号订阅额度查看。
+- API Key 管理。
+- 多账号运行状态管理。
+
+官方账号凭据由宿主机统一维护，不需要分发给桌面客户端。
+
+### 用量分析
+
+管理台提供多维度用量统计，支持按引擎、模型、账号及会话等维度查看使用情况。
+
+支持多模型调用及子代理用量的独立计费拆分，便于区分不同模型和任务产生的消耗。
+
+统计数据支持导出为 CSV 或 JSON，用于进一步分析及内部用量核算。
+
+### 会话与消息
+
+管理员可以查看宿主机上的会话及消息记录，用于问题排查、使用审查和服务管理。
+
+会话记录可能包含用户输入、模型输出及工具调用相关内容，应限制管理台访问权限。
+
+### 访问控制
+
+- IP 黑名单与白名单。
+- API Key 访问管理。
+- 使用额度限制。
+- 并发限制。
+
+管理员可以根据宿主机的实际资源及账号订阅额度配置访问策略。
+
+### 团队共享工具
+
+支持在宿主机统一配置团队共享 Skills 及 HTTP/SSE MCP 服务。
+
+共享工具由宿主机维护，客户端无需分别配置。本机私有 MCP 则继续保留在各自的本地环境中，与团队共享工具分开管理。
+
+### 数据备份
+
+支持云端数据库快照备份与复原，用于服务迁移、故障恢复及日常数据维护。
+
+数据库快照可能包含账号、会话及用量相关信息，应妥善保管备份文件并限制访问权限。
+
+## 语音交互
+
+语音功能为可选组件，不影响常规文本开发流程。用户可以根据设备条件及使用需求配置本地转写模型，或接入火山引擎豆包语音服务。
+
+### 语音输入
+
+支持以下语音转写方式：
+
+- 本地语音转写模型。
+- 可选的豆包语音识别服务。
+
+本地转写方式无需配置豆包语音服务凭据。
+
+### 回复朗读
+
+支持接入 Doubao-Seed-TTS-3.0，将模型的文本回复转换为语音。
+
+| 功能       | 说明                               |
+| ---------- | ---------------------------------- |
+| 音色选择   | 配置朗读使用的音色                 |
+| 音色试听   | 在使用前试听音色效果               |
+| 复刻音色   | 支持配置复刻音色 ID                |
+| 高保真朗读 | 支持高保真语音合成                 |
+| 情绪控制   | 支持内联情绪标签                   |
+| 口播风格   | 支持自定义口播风格指令             |
+| 发音词典   | 配置专有名词及技术术语的发音       |
+| 语速调节   | 调整回复朗读速度                   |
+| 跳过代码块 | 避免朗读大段代码                   |
+| 本地缓存   | 复用已生成的语音，减少重复合成请求 |
+
+豆包语音相关凭据由用户自行申请和配置。语音服务的可用性、音色范围及费用以对应服务为准。
+
+## 部署与使用
+
+完整的环境要求、依赖安装、宿主机部署、账号登录、网络配置及客户端连接步骤，请参阅：
+
+- **[完整部署与使用教程](./docs/REMOTE_USER_GUIDE.md)**
+
+### 1. 部署远程宿主机
+
+远程宿主机运行于 Linux，负责模型引擎、官方账号认证、远程会话及管理台服务。
+
+仓库提供宿主机部署脚本：
+
+```
+packages/remote-workspace/scripts/deploy-host.py
 ```
 
-若从本仓库源码部署，可使用内置的参数化 SSH 部署脚本（支持 `--ssh-target`、环境变量 `T3_RW_DEPLOY_SSH` 或 `.deploy.local.json`；默认不覆盖服务端已有的 systemd 单元文件与认证目录）：
+同时提供 systemd 服务配置示例：
 
-```bash
-python packages/remote-workspace/scripts/deploy-host.py --ssh-target root@remote.example.com --restart
+```
+packages/remote-workspace/scripts/t3-remote-host.service.example
 ```
 
-参照 [t3-remote-host.service.example](./packages/remote-workspace/scripts/t3-remote-host.service.example) 配置 systemd 服务：
-- **固定出口代理模式**：传入 `--egress-proxy socks5h://127.0.0.1:1080 --require-exit-ip 203.0.113.10`，按需启用 `IPAddressDeny=any` 放行代理地址。
-- **独立海外主机直连模式**：移除上述代理参数，传入 `--allow-direct-egress`。
+部署时需要配置模型引擎运行环境、服务监听地址、网络出口及相关数据存储，并根据实际部署环境调整服务配置。
 
-宿主机默认监听 `127.0.0.1:18920`。建议在前端部署无状态 TLS 反向代理转发 `/ws`、`/admin` 与 `/api/sync/*`：
-- [relay-haproxy.cfg.example](./packages/remote-workspace/scripts/relay-haproxy.cfg.example)
-- [relay-nginx.conf.example](./packages/remote-workspace/scripts/relay-nginx.conf.example)
-- 临时调试或内网接入可使用 SSH 端口转发脚本 [connect-ssh-tunnel.ps1](./packages/remote-workspace/scripts/connect-ssh-tunnel.ps1)。
+### 2. 配置网络连接
 
-### 2. 初始化控制台与创建 API Key
+客户端可以通过配置好的远程服务地址连接宿主机，也可以通过 SSH 隧道或中继建立连接。
 
-1. 浏览器打开 `https://remote.example.com:52018/admin` 登录管理台（可通过 `--admin-password` 或环境变量 `T3_RW_ADMIN_PASSWORD` 指定管理员密码；未指定时首次启动会在服务日志中输出随机初始密码）。
-2. 在 **引擎与登录** 页面为 Codex、Claude Code 或 Antigravity 添加账号并完成无头登录（或导入 Codex `auth.json`），核实引擎就绪状态与 5h/7d 限额探针正常。
-3. 在 **API Key** 页面生成 `t3sk_...` 密钥并立即复制保存（服务端仅保存 SHA-256 哈希值）。
+仓库提供以下配置及脚本：
 
-### 3. 安装桌面端与初始化本地环境
+| 文件                                                                                       | 用途                     |
+| ------------------------------------------------------------------------------------------ | ------------------------ |
+| [relay-haproxy.cfg.example](./packages/remote-workspace/scripts/relay-haproxy.cfg.example) | HAProxy 中继配置示例     |
+| [relay-nginx.conf.example](./packages/remote-workspace/scripts/relay-nginx.conf.example)   | Nginx 中继配置示例       |
+| [connect-ssh-tunnel.ps1](./packages/remote-workspace/scripts/connect-ssh-tunnel.ps1)       | Windows SSH 隧道连接脚本 |
 
-从 [GitHub Releases](https://github.com/fluxaster/T3-Code-Remote-Workspace-Edition/releases) 下载对应系统的桌面端安装包（Windows `.exe` / macOS `.dmg` / Linux `.AppImage`）并安装。
+远程服务地址示例：
 
-为确保高速代码检索、HTML 预览截图冷启动与本地 Git 仓库操作正常，建议在终端运行内置环境准备脚本 [scripts/setup-client-env.mjs](./scripts/setup-client-env.mjs)：
-
-```bash
-# 只读检查当前终端环境状态
-node scripts/setup-client-env.mjs --check
-
-# 预安装与当前版本匹配的 chrome-headless-shell（自动校验 SHA-256，支持代理）
-node scripts/setup-client-env.mjs --proxy http://127.0.0.1:7890
-
-# 同时安装 ripgrep（启用高速 rg 检索）并通过 Corepack 启用 pnpm
-node scripts/setup-client-env.mjs --install-tools --proxy http://127.0.0.1:7890
-
-# 按指定工作目录局部修复 Windows Git dubious ownership 告警
-node scripts/setup-client-env.mjs --workspace D:/Projects --fix-git-safe-dir
+```
+remote.example.com:52018
 ```
 
-### 4. 在桌面端配置远程连接
+网络连接方式应根据宿主机所在网络、访问权限及部署环境选择。
 
-1. 启动 T3 Code 桌面客户端，进入 **设置 → 智能体提供方**。
-2. 在顶部 **Remote Workspace Host** 区域填写：
-   - **远程宿主机地址**：如 `https://remote.example.com:52018`
-   - **访问密钥（API Key）**：步骤 2 创建的 `t3sk_...` 密钥
-3. 选择需要远程托管的引擎，点击 **测试并应用到所有引擎** 即可开始使用。
+### 3. 配置模型账号
 
----
+宿主机部署完成后，通过 /admin 管理台配置所需的模型引擎账号。
 
-## 常见问题
+根据对应引擎支持的认证方式完成登录，并确认账号状态、订阅额度及网络出口配置。
 
-- **提示 `Locked offline until verified egress proxy is configured`**：宿主机默认启用 Fail-Closed 出口保护，未配置有效代理前不会启动受控引擎。单台海外主机直连部署时，请在启动参数中加入 `--allow-direct-egress`。
-- **HTML 预览首次调用长时间停留在下载进度**：内置无头浏览器安装包约 128 MB，网络波动可能导致中断。执行 `node scripts/setup-client-env.mjs --proxy <代理地址>` 预装即可消除冷启动等待。
-- **Windows 下 Git 提示 `detected dubious ownership`**：执行 `node scripts/setup-client-env.mjs --workspace <代码目录> --fix-git-safe-dir` 添加局部安全目录规则，无需全局关闭校验。
-- **跨地域链路的工具调用延迟**：服务端、中转模板与客户端已默认开启 `TCP_NODELAY`、HTTP Keep-Alive、WebSocket 自适应帧压缩与 `/admin` Gzip 预缓存；跨地域单次串行往返仍受物理 RTT 限制，建议在工作流中尽量使用并行工具调用。
+随后创建供桌面客户端使用的 API Key。
 
----
+```
+`t3sk_...`
+```
 
-## 面向开发者
+### 4. 安装并连接客户端
 
-### 依赖要求
-- Node.js 24+ 与 `pnpm`（建议通过 Corepack 启用仓库声明版本）。
-- 如需从源码编译原生资源监控组件（`t3-resource-monitor`），需安装 Rust 工具链及对应平台 C++ 编译环境（Windows 需安装 Visual Studio Build Tools 与 Spectre 缓解库）。
+从 [Releases](https://github.com/fluxaster/T3-Code-Remote-Workspace-Edition/releases) 下载对应版本的客户端。
 
-### 本地开发与验证
+当前版本：
 
-```bash
+```
+0.1.17-remote.19
+```
+
+在客户端配置远程服务地址及 API Key：
+
+| 配置项       | 示例                     |
+| ------------ | ------------------------ |
+| 远程服务地址 | remote.example.com:52018 |
+| API Key      | `t3sk_...`               |
+
+连接成功后，通过侧边栏添加本地项目，选择模型引擎并创建会话。
+
+同一个 API Key 可以配置在多台设备上，各设备保持独立连接。
+
+## 网络出口与安全
+
+### Fail-Closed 出口安全锁
+
+远程宿主机默认启用 Fail-Closed 出口安全锁，防止固定出口代理失效后，模型请求未经预期地切换至宿主机直连网络。
+
+支持两种出口模式：
+
+| 模式             | 行为                                                       |
+| ---------------- | ---------------------------------------------------------- |
+| 固定出口代理模式 | 默认模式，使用配置的固定出口代理；代理不可用时阻止相关请求 |
+| 显式直连模式     | 通过 --allow-direct-egress 明确允许宿主机直接访问外部服务  |
+
+固定出口 IP 示例：
+
+```
+203.0.113.10
+```
+
+使用固定出口代理时，代理不可用不会自动降级为直连模式。
+
+### 凭据与工作区边界
+
+官方模型账号凭据保留在远程宿主机，桌面客户端使用独立的 API Key 建立连接。
+
+代码仓库及本地私有 MCP 无需迁移至宿主机。远程引擎通过工作区协议获取任务所需的内容，并调用客户端提供的工具。
+
+API Key、官方账号凭据、数据库备份及管理台访问权限应分别管理。不要将实际凭据写入公开仓库、配置示例或问题反馈。
+
+### 遥测与更新
+
+本分支不包含第三方遥测，不在后台自动下载或安装客户端更新。
+
+版本更新由用户主动进行。模型引擎及外部语音服务自身的网络行为和数据处理方式遵循对应服务的配置与政策。
+
+## 从源码开发
+
+### 获取源码
+
+```
 git clone https://github.com/fluxaster/T3-Code-Remote-Workspace-Edition.git
 cd T3-Code-Remote-Workspace-Edition
-pnpm install
+git checkout v0.1.17-remote.19
+```
 
-# 启动本地开发环境（Web + Server）或桌面端开发环境
-pnpm dev
-pnpm dev:desktop
+### 客户端环境配置
 
-# 运行核心自动化测试与多语言目录校验
+仓库提供客户端环境配置脚本：
+
+```
+node scripts/setup-client-env.mjs
+```
+
+具体依赖及开发环境配置参阅 [完整部署与使用教程](./docs/REMOTE_USER_GUIDE.md)。
+
+### Windows 本地构建
+
+Windows 客户端本地构建脚本：
+
+```
+scripts/build-win-local.ps1
+```
+
+在完成开发环境配置后，可通过 PowerShell 执行：
+
+```
+.\scripts\build-win-local.ps1 -Version 0.1.17-remote.19 -ReuseResourceMonitor
+```
+
+### 国际化检查
+
+修改界面文本或翻译资源后，运行：
+
+```
 node scripts/i18n-check.ts
-pnpm --dir apps/server test -- --run src/orchestration-v2/Adapters/RemoteCodexAppServerClient.test.ts src/orchestration-v2/Adapters/RemoteAgyProcess.test.ts src/telemetry/AnalyticsService.test.ts
-pnpm --filter @t3tools/web test -- --run src/components/settings/RemoteWorkspaceHostSection.logic.test.ts src/components/settings/CodexSetupSection.logic.test.ts
 ```
 
-### 自动发版与本地打包
+### 自动化构建与发布
 
-#### GitHub Actions 自动化发版（推荐）
-本仓库已配置免私有签名证书的自动化发版工作流 [`.github/workflows/release-remote-fork.yml`](./.github/workflows/release-remote-fork.yml)：
-- 推送符合 `v*-remote*` 格式的标签（例如 `v0.1.17-remote.13`），或在 GitHub Actions 页面手动触发 `workflow_dispatch`。
-- 工作流将并行构建 Windows x64（`.exe`）、macOS arm64（`.dmg`）、Linux x64（`.AppImage`）桌面端安装包与服务端部署包（`t3-remote-host-*.tar.gz`），并自动发布 GitHub Release。
+远程工作区分支的自动化发布工作流位于：
 
-#### 本地构建 Windows 安装包
-
-```powershell
-# 完整本地构建（含 Rust 原生组件）
-pnpm run dist:desktop:win:x64
-
-# 复用已构建的 t3-resource-monitor.exe 快速生成 Windows NSIS 安装包
-pwsh -File .\scripts\build-win-local.ps1 -Version 0.1.17-remote.13 -ReuseResourceMonitor
 ```
+.github/workflows/release-remote-fork.yml
+```
+
+版本号及 Git Tag 分别采用以下格式：
+
+```
+0.1.17-remote.19
+v0.1.17-remote.19
+```
+
+## 与上游项目的关系
+
+Remote Workspace Edition 基于 [pingdotgg/t3code](https://github.com/pingdotgg/t3code) 开发，主要维护远程工作区架构、模型引擎接入、多账号管理、桌面交互、语音功能及相关部署工具。
+
+本项目是独立维护的非官方社区分支，不代表上游项目的开发方向，也不保证与上游版本保持完全一致。
+
+本分支特有功能的问题及建议，请提交至本仓库。能够在上游项目独立复现的问题，可以向上游项目反馈。
+
+## 问题反馈与贡献
+
+欢迎通过本仓库的 Issues 和 Pull Requests 提交问题、功能建议及代码贡献。
+
+反馈问题时，建议提供：
+
+- 客户端及宿主机版本。
+- 操作系统与部署方式。
+- 涉及的模型引擎。
+- 问题复现步骤及预期行为。
+- 已脱敏的相关日志。
+
+涉及远程连接、账号认证及网络出口的问题，请同时说明相关配置方式，但不要提交真实服务地址、API Key、账号凭据或其他私人信息。
+
+## 许可证
+
+本项目基于采用 MIT License 的 [pingdotgg/t3code](https://github.com/pingdotgg/t3code) 开发，遵循 MIT License，并保留上游项目的版权及许可证声明。
+
+第三方依赖、模型引擎及外部服务适用各自的许可证与服务条款。
+
+## 商标声明
+
+T3 Code、Codex、Claude Code、Antigravity、豆包及其他相关产品名称和商标归各自权利人所有。
+
+本项目与上述产品的官方开发者及所属公司不存在官方隶属、授权或背书关系。相关名称仅用于说明项目来源、兼容性及所支持的服务。
 
 ---
 
-## 许可协议与商标声明
+**仓库：** [fluxaster/T3-Code-Remote-Workspace-Edition](https://github.com/fluxaster/T3-Code-Remote-Workspace-Edition)
 
-本项目源代码沿用上游仓库的 [MIT License](./LICENSE)。
-
-`T3 Code` 名称、徽标及相关图形商标归 T3 Tools, Inc. 所有。基于本仓库进行二次分发或商业部署时，请遵守上游商标规范，替换应用名称、徽标与图标，并明确标注为非官方社区分支。
+**文档：** [完整部署与使用教程](./docs/REMOTE_USER_GUIDE.md)

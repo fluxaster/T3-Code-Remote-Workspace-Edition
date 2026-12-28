@@ -15,7 +15,8 @@ import {
   type SecretProviderId,
   type SettingsSecretValue,
 } from "@t3tools/contracts";
-import { T, useGT, useMessages, Var } from "gt-react";
+import { readAloudEnvironmentLabel } from "@t3tools/shared/speechCopy";
+import { T, useGT, useLocale, useMessages, Var } from "gt-react";
 import * as Option from "effect/Option";
 import * as Schema from "effect/Schema";
 import { AsyncResult } from "effect/reactivity";
@@ -61,6 +62,7 @@ export function ReadAloudKeyDialog({
   const name = READ_ALOUD_LABELS[provider];
   const company = CLOUD_SPEECH_PROVIDER_NAMES[provider];
   const gt = useGT();
+  const locale = useLocale();
   const messages = useMessages();
   const formId = useId();
   const prepared = Option.getOrNull(usePreparedConnection(id));
@@ -137,7 +139,7 @@ export function ReadAloudKeyDialog({
               <T>
                 Replies you play are sent to <Var>{company}</Var> through{" "}
                 <strong className="font-medium text-foreground">
-                  <Var>{environment.label}</Var>
+                  <Var>{readAloudEnvironmentLabel(environment.label, locale)}</Var>
                 </strong>
                 , which bills its API key. The key is shared with dictation.
               </T>

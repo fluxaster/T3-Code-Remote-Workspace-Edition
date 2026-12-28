@@ -36,6 +36,7 @@ import type * as ProviderContinuationRequests from "@t3tools/provider-core/serve
 import * as ProviderHost from "@t3tools/provider-core/server/ProviderHost";
 import * as AdapterHarness from "@t3tools/provider-testing/adapterHarness";
 import { resolveSelfInvocation } from "@t3tools/shared/nodeRuntime";
+import { linkTestDirectory, symlinksSupported } from "@t3tools/shared/testing/symlinks";
 import {
   compactDynamicToolOutput,
   htmlRenderFromToolItem,
@@ -1186,12 +1187,6 @@ describe("AntigravityAdapter client file system", () => {
       }
 
       assert.isTrue(Exit.isFailure(yield* read(outsideFile).pipe(Effect.exit)));
-      const linkPath = path.join(workspace, "linked-secret.txt");
-      yield* fileSystem.symlink(outsideFile, linkPath);
-      assert.isTrue(Exit.isFailure(yield* read(linkPath).pipe(Effect.exit)));
-      const insideLink = path.join(workspace, "inside-link.ts");
-      yield* fileSystem.symlink(insidePath, insideLink);
-      assert.equal((yield* read(insideLink)).content, "inside");
       assert.equal((yield* read(path.join("src", "inside.ts"))).content, "inside");
       const dotDotFile = path.join(workspace, "..notes.txt");
       yield* fileSystem.writeFileString(dotDotFile, "dotdot");
@@ -1199,6 +1194,31 @@ describe("AntigravityAdapter client file system", () => {
       assert.isTrue(
         Exit.isFailure(yield* read(path.relative(workspace, outsideFile)).pipe(Effect.exit)),
       );
+    }).pipe(Effect.provide(layerSession)),
+  );
+
+  it.effect.skipIf(!symlinksSupported)("confines file symlinks to the session workspace", () =>
+    Effect.gen(function* () {
+      const fileSystem = yield* FileSystem.FileSystem;
+      const path = yield* Path.Path;
+      const workspace = yield* fileSystem.makeTempDirectoryScoped({ prefix: "t3-ag-ws-link-" });
+      const outside = yield* fileSystem.makeTempDirectoryScoped({ prefix: "t3-ag-out-link-" });
+      const outsideFile = path.join(outside, "secret.txt");
+      yield* fileSystem.writeFileString(outsideFile, "secret");
+      const insidePath = path.join(workspace, "src", "inside.ts");
+      yield* fileSystem.makeDirectory(path.dirname(insidePath), { recursive: true });
+      yield* fileSystem.writeFileString(insidePath, "inside");
+
+      const agy = yield* openAgyHarness({ cwd: workspace });
+      const read = (filePath: string) =>
+        agy.controller().readTextFile({ sessionId: SESSION_ID, path: filePath });
+
+      const linkPath = path.join(workspace, "linked-secret.txt");
+      yield* fileSystem.symlink(outsideFile, linkPath);
+      assert.isTrue(Exit.isFailure(yield* read(linkPath).pipe(Effect.exit)));
+      const insideLink = path.join(workspace, "inside-link.ts");
+      yield* fileSystem.symlink(insidePath, insideLink);
+      assert.equal((yield* read(insideLink)).content, "inside");
     }).pipe(Effect.provide(layerSession)),
   );
 });
@@ -1295,9 +1315,11 @@ describe("AntigravityAdapter workspace changes", () => {
         yield* fileSystem.makeTempDirectoryScoped({ prefix: "t3-ag-links-" }),
         "linked",
       );
-      yield* fileSystem.symlink(linkTarget.folder, linkedFolder);
+      yield* linkTestDirectory(fileSystem, linkTarget.folder, linkedFolder);
       const escapingLink = path.join(added.folder, "escape.txt");
-      yield* fileSystem.symlink(unrelated.file, escapingLink);
+      if (symlinksSupported) {
+        yield* fileSystem.symlink(unrelated.file, escapingLink);
+      }
 
       const workspacePolicy = (
         extraRoots: ReadonlyArray<string>,
@@ -1330,8 +1352,10 @@ describe("AntigravityAdapter workspace changes", () => {
       assert.equal(yield* read(added.file), "from added");
       assert.equal(yield* read(viaLinked), "from link-target");
       assert.equal(yield* read(linkTarget.file), "from link-target");
-      for (const denied of [escapingLink, unrelated.file, replacement.file])
-        assert.equal(yield* read(denied), outside(denied));
+      const deniedInitial = symlinksSupported
+        ? [escapingLink, unrelated.file, replacement.file]
+        : [unrelated.file, replacement.file];
+      for (const denied of deniedInitial) assert.equal(yield* read(denied), outside(denied));
 
       yield* agy.thread.turn("switch", { runtimePolicy: workspacePolicy([replacement.folder]) });
       assert.equal(yield* read(replacement.file), "from replacement");
@@ -1342,6 +1366,39 @@ describe("AntigravityAdapter workspace changes", () => {
       assert.equal(yield* read(replacement.file), outside(replacement.file));
       assert.equal(yield* read(primary.file), "from primary");
     }).pipe(Effect.provide(layerSession)),
+  );
+
+  it.effect.skipIf(!symlinksSupported)(
+    "blocks escaping file symlinks inside added workspace folders",
+    () =>
+      Effect.gen(function* () {
+        const fileSystem = yield* FileSystem.FileSystem;
+        const path = yield* Path.Path;
+        const primary = yield* fileSystem.makeTempDirectoryScoped({ prefix: "t3-ag-prim-link-" });
+        const added = yield* fileSystem.makeTempDirectoryScoped({ prefix: "t3-ag-add-link-" });
+        const unrelated = yield* fileSystem.makeTempDirectoryScoped({
+          prefix: "t3-ag-unrel-link-",
+        });
+        const unrelatedFile = path.join(unrelated, "secret.txt");
+        yield* fileSystem.writeFileString(unrelatedFile, "from unrelated");
+        const escapingLink = path.join(added, "escape.txt");
+        yield* fileSystem.symlink(unrelatedFile, escapingLink);
+
+        const agy = yield* openAgyHarness({
+          runtimePolicy: {
+            cwd: primary,
+            workspace: {
+              folders: [{ name: path.basename(added), path: added, isGitRepository: false }],
+              extraRoots: [added],
+            },
+          },
+        });
+        const message = yield* agy
+          .controller()
+          .readTextFile({ sessionId: SESSION_ID, path: escapingLink })
+          .pipe(Effect.match({ onFailure: (e) => e.message, onSuccess: (r) => r.content }));
+        assert.equal(message, `Path '${escapingLink}' is outside the session workspace.`);
+      }).pipe(Effect.provide(layerSession)),
   );
 });
 

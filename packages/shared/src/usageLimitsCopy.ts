@@ -13,6 +13,8 @@ import {
   type LimitPool,
   type LimitPresentations,
   providersWithLimits,
+  hasUsageWindows,
+  usageLimitsAt,
   type ResetCreditChoice,
   resetCountdown,
   unshownFailedHubAccounts,
@@ -63,13 +65,24 @@ export function limitsNotice(
   limits: ServerProviderUsageLimits,
   resolve: M = mSource,
 ): string | null {
+  return hasUsageWindows(limits) ? null : usageLimitsStatus(limits, resolve);
+}
+
+export function usageLimitsStatus(
+  limits: ServerProviderUsageLimits,
+  resolve: M = mSource,
+): string | null {
+  if (limits.unavailable?.reason === "resetPending") return resolve(msg("resets now"));
   if (limits.needsUsageAccess) {
     return resolve(msg("Allow usage access to show this agent's limits."));
   }
   if (limits.unavailable?.reason === "unsupported") {
+    if (limits.unavailable.remoteSignInRequired)
+      return resolve(msg("Not signed in on the remote host."));
     return limits.unavailable.message ?? resolve(msg("This account has no subscription limits."));
   }
   if (limits.unavailable?.reason === "probeFailed") {
+    if (hasUsageWindows(limits)) return resolve(msg("Data not updated"));
     return limits.unavailable.message ?? resolve(msg("Could not read limits."));
   }
   return limits.windows.length === 0 ? resolve(msg("No limits reported.")) : null;
@@ -79,6 +92,7 @@ export function limitsNotice(
 export function collectLimitNotices(
   presentations: LimitPresentations,
   resolve: M = mSource,
+  now?: number,
 ): readonly string[] {
   const label = (environmentLabel: string, subject: string) =>
     presentations.size > 1 ? `${environmentLabel} · ${subject}` : subject;
@@ -92,11 +106,14 @@ export function collectLimitNotices(
       // A bare unsupported means the account has no limits; an external usage link shows its message.
       if (
         limits?.unavailable?.reason === "unsupported" &&
+        !limits.unavailable.remoteSignInRequired &&
         (!limits.unavailable.message || limits.externalUsage)
       ) {
         continue;
       }
-      const notice = limits ? limitsNotice(limits, resolve) : null;
+      const notice = limits
+        ? usageLimitsStatus(now === undefined ? limits : usageLimitsAt(limits, now), resolve)
+        : null;
       const name = provider.displayName?.trim() || String(provider.driver);
       if (notice) notices.add(`${label(environmentLabel, name)}: ${notice}`);
     }
@@ -134,8 +151,10 @@ export function formatDuration(ms: number, resolve: M = mSource): string {
   const days = Math.floor(remaining / DAY);
   const hours = Math.floor((remaining % DAY) / HOUR);
   const minutes = Math.floor((remaining % HOUR) / MINUTE);
-  if (days > 0) return resolve(msg`${{ days }}d ${{ hours }}h`);
-  if (hours > 0) return resolve(msg`${{ hours }}h ${{ minutes }}m`);
+  if (days > 0)
+    return hours ? resolve(msg`${{ days }}d ${{ hours }}h`) : resolve(msg`${{ days }}d`);
+  if (hours > 0)
+    return minutes ? resolve(msg`${{ hours }}h ${{ minutes }}m`) : resolve(msg`${{ hours }}h`);
   // Time still left under a minute counts as a minute, so a countdown never reads "0m" early.
   return resolve(msg`${{ minutes: remaining > 0 ? Math.max(1, minutes) : 0 }}m`);
 }
@@ -218,7 +237,7 @@ export function resetCreditChoices(
  * @public
  */
 export function formatResetsIn(
-  window: ServerProviderUsageWindow,
+  window: Pick<ServerProviderUsageWindow, "resetsAt">,
   now: number,
   resolve: M = mSource,
   style: "full" | "in" | "refill" = "full",

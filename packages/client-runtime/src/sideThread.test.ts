@@ -1,11 +1,24 @@
 import { ThreadId } from "@t3tools/contracts";
+import { mSource, type M } from "gt-i18n";
 import { describe, expect, it } from "vite-plus/test";
 
 import {
+  DEFAULT_SIDE_CHAT_TITLE,
   resolveSideThreadOpenTarget,
+  sideChatDisplayTitle,
   sideThreadKindOf,
   sideThreadOpenIntentOf,
 } from "./sideThread.ts";
+
+it("localizes saved side chat defaults while preserving a custom title", () => {
+  const resolve: M = (item, options) => {
+    const title = mSource(item, options);
+    return `[${title}]` as typeof title;
+  };
+  expect(DEFAULT_SIDE_CHAT_TITLE).toBe("Side chat");
+  expect(sideChatDisplayTitle("Side chat", resolve)).toBe("[Side chat]");
+  expect(sideChatDisplayTitle("My side chat", resolve)).toBe("My side chat");
+});
 
 const parentThreadId = ThreadId.make("parent");
 const lineage = (

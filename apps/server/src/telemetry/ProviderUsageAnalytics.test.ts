@@ -14,11 +14,11 @@ import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
 
-import * as ProviderRegistry from "../provider/ProviderRegistry.ts";
 import * as AnalyticsService from "./AnalyticsService.ts";
 import { modelLabel } from "./ProviderDimensions.ts";
 import {
   ProviderTurnAnalytics,
+  RequestUsageLedger,
   layer,
   providerTurnProperties,
   type ProviderTurnAnalyticsContext,
@@ -101,104 +101,94 @@ const settled = (runId: string) => ({
 });
 
 describe("provider usage reporting", () => {
-  it.effect(
-    "records one request across a continuation, a child, a replay, and a late child",
-    () => {
-      const recorded: Array<readonly [string, unknown]> = [];
-      const layerTest = layer.pipe(
-        Layer.provide(
-          Layer.mergeAll(
-            Layer.succeed(
-              AnalyticsService.AnalyticsService,
-              AnalyticsService.AnalyticsService.of({
-                record: (event, properties) =>
-                  Effect.sync(() => {
-                    recorded.push([event, properties]);
-                    return true;
-                  }),
-                flush: Effect.void,
-                recordOwners: () => Effect.void,
-              }),
-            ),
-            Layer.effect(
-              ProviderRegistry.ProviderRegistry,
-              Effect.map(ProviderRegistry.ProviderRegistry, (base) =>
-                ProviderRegistry.ProviderRegistry.of({
-                  ...base,
-                  getProviders: Effect.succeed(providers),
-                }),
-              ),
-            ).pipe(Layer.provide(ProviderRegistry.layerEmpty)),
-          ),
-        ),
-      );
-      return Effect.gen(function* () {
-        const analytics = yield* ProviderTurnAnalytics;
-        const root = context("run-a", "initial");
-        yield* analytics.runStarted({ runId: RunId.make("run-a"), driver: "codex", context: root });
-        const first = { driver: "codex", context: root };
-        const firstTurn = turn("root", complete(100, 10, { models: ["gpt-6-sol"] }));
-        yield* analytics.turnCompleted({ ...first, providerTurn: firstTurn });
-        yield* analytics.turnCompleted({ ...first, providerTurn: firstTurn });
-        yield* analytics.turnCompleted({
-          driver: "codex",
-          context: context("run-a", "continuation"),
-          providerTurn: turn("goal", complete(50, 5, { models: ["gpt-6-sol"] })),
-        });
-        yield* analytics.turnCompleted({
-          driver: "codex",
-          context: context("run-a", "native_child"),
-          providerTurn: turn("child", complete(20, 2)),
-        });
-        yield* analytics.runSettled(settled("run-a"));
-        yield* analytics.turnCompleted({
-          driver: "codex",
-          context: context("run-a", "native_child"),
-          providerTurn: turn("late-child", complete(7, 1)),
-        });
-        yield* analytics.runSettled(settled("run-a"));
-        yield* analytics.runStarted({
-          runId: RunId.make("run-b"),
-          driver: "codex",
-          context: context("run-b", "initial"),
-        });
-        yield* analytics.runSettled(settled("run-b"));
+  it("counts a continuation and a child once, even with a replay and a late child", () => {
+    const ledger = new RequestUsageLedger();
+    const root = context("run-a", "initial");
+    ledger.start(RunId.make("run-a"), "codex", root);
+    const first = {
+      driver: "codex",
+      context: root,
+      providerTurn: turn("root", complete(100, 10, { models: ["gpt-6-sol"] })),
+    };
+    ledger.add(first);
+    ledger.add(first);
+    ledger.add({
+      driver: "codex",
+      context: context("run-a", "continuation"),
+      providerTurn: turn("goal", complete(50, 5, { models: ["gpt-6-sol"] })),
+    });
+    ledger.add({
+      driver: "codex",
+      context: context("run-a", "native_child"),
+      providerTurn: turn("child", complete(20, 2)),
+    });
+    const firstRequest = ledger.settle(settled("run-a"), label);
+    ledger.add({
+      driver: "codex",
+      context: context("run-a", "native_child"),
+      providerTurn: turn("late-child", complete(7, 1)),
+    });
+    expect(ledger.settle(settled("run-a"), label)).toBeUndefined();
+    ledger.start(RunId.make("run-b"), "codex", context("run-b", "initial"));
+    const emptyRequest = ledger.settle(settled("run-b"), label);
+    // The whole payload: no run, turn, or thread ids, prompts, or raw model names.
+    expect(firstRequest).toEqual({
+      reportVersion: 2,
+      provider: "codex",
+      requestKind: "user",
+      terminalStatus: "completed",
+      lifecycleObserved: true,
+      model: "gpt-6-sol",
+      effort: "xhigh",
+      serviceTier: "fast",
+      runtimeMode: "full-access",
+      interactionMode: "default",
+      createdBy: "user",
+      creationSource: "web",
+      scheduled: false,
+      subagent: false,
+      providerTurns: 2,
+      continuations: 1,
+      steeringRestarts: 0,
+      usageStatus: "complete",
+      inputTokens: 150,
+      outputTokens: 15,
+      nativeChildTurns: 1,
+      childUsageStatus: "complete",
+      childInputTokens: 20,
+      childOutputTokens: 2,
+      durationMs: 8_000,
+    });
+    expect(emptyRequest).toMatchObject({ providerTurns: 0, usageStatus: "unavailable" });
+  });
 
-        const requests = recorded.filter(([event]) => event === "provider.request.completed");
-        expect(recorded.filter(([event]) => event === "provider.turn.completed")).toHaveLength(5);
-        expect(requests).toHaveLength(2);
-        // The whole payload: no run, turn, or thread ids, prompts, or raw model names.
-        expect(requests[0]?.[1]).toEqual({
-          reportVersion: 2,
-          provider: "codex",
-          requestKind: "user",
-          terminalStatus: "completed",
-          lifecycleObserved: true,
-          model: "gpt-6-sol",
-          effort: "xhigh",
-          serviceTier: "fast",
-          runtimeMode: "full-access",
-          interactionMode: "default",
-          createdBy: "user",
-          creationSource: "web",
-          scheduled: false,
-          subagent: false,
-          providerTurns: 2,
-          continuations: 1,
-          steeringRestarts: 0,
-          usageStatus: "complete",
-          inputTokens: 150,
-          outputTokens: 15,
-          nativeChildTurns: 1,
-          childUsageStatus: "complete",
-          childInputTokens: 20,
-          childOutputTokens: 2,
-          durationMs: 8_000,
-        });
-        expect(requests[1]?.[1]).toMatchObject({ providerTurns: 0, usageStatus: "unavailable" });
-      }).pipe(Effect.provide(layerTest));
-    },
-  );
+  it.effect("keeps reporting disabled for remote workspace turns", () => {
+    const recorded: string[] = [];
+    const sink = Layer.succeed(
+      AnalyticsService.AnalyticsService,
+      AnalyticsService.AnalyticsService.of({
+        record: (event) =>
+          Effect.sync(() => {
+            recorded.push(event);
+            return true;
+          }),
+        flush: Effect.void,
+        recordOwners: () => Effect.void,
+      }),
+    );
+    return Effect.gen(function* () {
+      const analytics = yield* ProviderTurnAnalytics;
+      const root = context("run-a", "initial");
+      yield* analytics.runStarted({ runId: RunId.make("run-a"), driver: "codex", context: root });
+      yield* analytics.turnCompleted({
+        driver: "codex",
+        context: root,
+        providerTurn: turn("root", complete(100, 10)),
+      });
+      yield* analytics.runSettled(settled("run-a"));
+      expect(recorded).toEqual([]);
+    }).pipe(Effect.provide(Layer.merge(layer, sink)));
+  });
 
   it("reports catalog models by slug, custom models by driver, and closed efforts only", () => {
     const routed = (model: string, variant: string) =>

@@ -117,6 +117,7 @@ import { msg, T, useGT, useMessages, Var, plural, part } from "gt-react";
 import { createPortal, flushSync } from "react-dom";
 import {
   clampCollapsedComposerCursor,
+  createPromptCursorClamper,
   type ComposerTrigger,
   type ComposerSubmissionIntent,
   collapseExpandedComposerCursor,
@@ -286,6 +287,10 @@ import {
   ComposerPrimaryActions,
   type ComposerStopHandle,
 } from "./ComposerPrimaryActions";
+import type { CompactAvailability } from "@t3tools/client-runtime/state/compaction-availability";
+import type { ContextWindowSnapshot } from "@t3tools/client-runtime/state/context-window";
+import { ComposerContextIndicator } from "./ComposerContextIndicator";
+import { useComposerMobileFocus } from "./useComposerMobileFocus";
 import { ComposerFooterPrimaryActions } from "./ComposerFooterControls";
 import { ComposerPendingUserInputPanel } from "./ComposerPendingUserInputPanel";
 import { resolveComposerMenuActiveItemId } from "./composerMenuHighlight";
@@ -306,7 +311,11 @@ import {
   submitComposerDraft,
 } from "./composerSubmission";
 import { ComposerPromptLengthValidation } from "./ComposerPromptLengthValidation";
-import { notifyIfDraftWorkPending, pendingDraftWork } from "./pendingDraftWork";
+import {
+  hasPendingDraftWork,
+  notifyIfDraftWorkPending,
+  pendingDraftWork,
+} from "./pendingDraftWork";
 import { importComposerThreadAttachment } from "./composerThreadImport";
 import { observeResize } from "~/lib/observeResize";
 
@@ -573,7 +582,7 @@ export interface ChatComposerProps {
   projectName?: string | undefined;
 
   compactThreadUnavailable: boolean;
-  compactDisabled: boolean;
+  compactAvailability: CompactAvailability;
 
   resolvedTheme: "light" | "dark";
   settings: UnifiedSettings;
@@ -655,6 +664,7 @@ export interface ChatComposerProps {
 
   focusComposer: () => void;
   scheduleComposerFocus: () => void;
+  contextWindow?: ContextWindowSnapshot | null | undefined;
   setThreadError: (threadId: ThreadId | null, error: string | null) => void;
   onExpandImage: (preview: ExpandedImagePreview) => void;
   onFileOpen: (attachment: ChatFileAttachment) => void;
@@ -668,32 +678,6 @@ const LazyComposerAddProviderDialog = lazy(() =>
 
 const NO_PROVIDER_SKILLS: ServerProvider["skills"] = [];
 const NO_PROVIDER_SLASH_COMMANDS: ServerProvider["slashCommands"] = [];
-
-// Component-local cursor clamp cache: avoids re-tokenizing unchanged prompts on caret moves
-// and reuses already-bounded selections emitted by the Tiptap editor on edits.
-function createPromptCursorClamper() {
-  let cachedPrompt: string | undefined;
-  let cachedCollapsedLength = 0;
-  let boundedEditorPrompt: string | undefined;
-  let boundedEditorCursor = -1;
-  return {
-    markEditorCursor(prompt: string, cursor: number) {
-      boundedEditorPrompt = prompt;
-      boundedEditorCursor = cursor;
-    },
-    clamp(prompt: string, cursor: number): number {
-      if (prompt === boundedEditorPrompt && cursor === boundedEditorCursor) {
-        return cursor;
-      }
-      if (prompt !== cachedPrompt) {
-        cachedCollapsedLength = clampCollapsedComposerCursor(prompt, Number.POSITIVE_INFINITY);
-        cachedPrompt = prompt;
-      }
-      if (!Number.isFinite(cursor)) return cachedCollapsedLength;
-      return Math.max(0, Math.min(cachedCollapsedLength, Math.floor(cursor)));
-    },
-  };
-}
 
 function createComposerCitationVoiceDraft(input: {
   readonly label: string | null;
@@ -781,7 +765,7 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
     activeProjectId,
     projectName,
     compactThreadUnavailable,
-    compactDisabled,
+    compactAvailability,
     resolvedTheme,
     settings,
     keybindings,
@@ -817,6 +801,7 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
     handleRuntimeModeChange,
     focusComposer,
     scheduleComposerFocus,
+    contextWindow,
     setThreadError,
     onExpandImage,
     onFileOpen,
@@ -1467,10 +1452,15 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
   const composerSelectLockRef = useRef(false);
   const composerMenuItemsRef = useRef<ComposerCommandItem[]>([]);
   const activeComposerMenuItemRef = useRef<ComposerCommandItem | null>(null);
-  const composerBlurFrameRef = useRef<number | null>(null);
-  const mobileComposerExpandFrameRef = useRef<number | null>(null);
-  const mobileComposerExpandReleaseFrameRef = useRef<number | null>(null);
-  const mobileComposerExpandInFlightRef = useRef(false);
+  const { expandMobileComposer, scheduleComposerCollapseCheck, cancelBlur, focusControls } =
+    useComposerMobileFocus({
+      mobile: isMobileViewport,
+      editor: composerEditorRef,
+      surface: composerSurfaceRef,
+      form: composerFormRef,
+      pendingQuestion: pendingUserInputs[0]?.requestId ?? null,
+      setFocused: setIsComposerFocused,
+    });
   const pendingThreadImportsRef = useRef<Map<string, number>>(new Map());
   const isRevertingCheckpointRef = useRef(isRevertingCheckpoint);
   // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- publishes the committed checkpoint revert flag to a ref read by async handlers
@@ -2918,10 +2908,7 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
 
   const blurMobileComposerAfterSend = () => {
     if (!isSoftwareKeyboardOpen) return;
-    if (composerBlurFrameRef.current !== null) {
-      window.cancelAnimationFrame(composerBlurFrameRef.current);
-      composerBlurFrameRef.current = null;
-    }
+    cancelBlur();
     const activeElement = document.activeElement;
     if (activeElement instanceof HTMLElement) {
       activeElement.blur();
@@ -2991,12 +2978,7 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
           });
           return;
         }
-        if (
-          pendingDraftWork.has(queuedOwnerKey) ||
-          countPreparingComposerImages(queuedOwnerKey) > 0
-        ) {
-          return;
-        }
+        if (hasPendingDraftWork(queuedOwnerKey)) return;
         const liveTarget = resolveLiveComposerDraftTarget(capturedDraftTarget);
         const latestDraft =
           liveTarget !== null
@@ -3202,45 +3184,18 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
     setPrompt(savedValue);
   };
   const saveCitationDraftToPromptStable = useStableCallback(saveCitationDraftToPrompt);
-  const compactThreadContext = () => {
+  const immediateCompact: CompactAvailability =
+    compactAvailability.available && noProviderAvailable
+      ? { available: false, reason: "unavailable" }
+      : compactAvailability;
+  const compactThreadContextStable = useStableCallback(() => {
     if (
-      !readEnvironmentScope(environmentId, AuthOrchestrationOperateScope) ||
-      compactDisabled ||
-      noProviderAvailable ||
-      activePendingApproval !== null ||
-      pendingUserInputs.length > 0 ||
-      phase === "running" ||
-      isSendBusy ||
-      !activeThreadId
+      immediateCompact.available &&
+      readEnvironmentScope(environmentId, AuthOrchestrationOperateScope)
     ) {
-      return;
+      onCompactContext();
     }
-    onCompactContext();
-  };
-  const compactThreadContextStable = useStableCallback(compactThreadContext);
-  const expandMobileComposer = () => {
-    if (composerBlurFrameRef.current !== null) {
-      window.cancelAnimationFrame(composerBlurFrameRef.current);
-      composerBlurFrameRef.current = null;
-    }
-    if (mobileComposerExpandFrameRef.current !== null) {
-      window.cancelAnimationFrame(mobileComposerExpandFrameRef.current);
-    }
-    if (mobileComposerExpandReleaseFrameRef.current !== null) {
-      window.cancelAnimationFrame(mobileComposerExpandReleaseFrameRef.current);
-    }
-    mobileComposerExpandInFlightRef.current = true;
-    setIsComposerFocused(true);
-    mobileComposerExpandFrameRef.current = window.requestAnimationFrame(() => {
-      mobileComposerExpandFrameRef.current = null;
-      composerEditorRef.current?.focusAtEnd();
-      mobileComposerExpandReleaseFrameRef.current = window.requestAnimationFrame(() => {
-        mobileComposerExpandReleaseFrameRef.current = null;
-        mobileComposerExpandInFlightRef.current = false;
-      });
-    });
-  };
-  const expandMobileComposerStable = useStableCallback(expandMobileComposer);
+  });
 
   // Escape dismisses the suggestion so Tab moves focus again.
   const { suggestion: promptSuggestion, dismiss: dismissPromptSuggestion } = usePromptSuggestion(
@@ -3367,7 +3322,7 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
     setComposerCursor,
     setComposerTrigger,
     importContextRecords,
-    expandMobileComposer: expandMobileComposerStable,
+    expandMobileComposer,
     editingQueuedMessage:
       activeEditingQueuedAttachments !== null && onMoveEditingQueuedMessageToStash
         ? {
@@ -4446,7 +4401,7 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
       addComposerDraftThreadContexts(questionAttachmentTarget, records, {
         appendReference: false,
       });
-      if (isComposerCollapsedMobile) expandMobileComposerStable();
+      if (isComposerCollapsedMobile) expandMobileComposer();
     } else {
       addComposerDraftThreadContexts(composerDraftTarget, records);
     }
@@ -4474,67 +4429,8 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
     void onInterrupt();
   };
   const handleInterruptPrimaryActionStable = useStableCallback(handleInterruptPrimaryAction);
-  const scheduleComposerCollapseCheck = () => {
-    if (!isMobileViewport || mobileComposerExpandInFlightRef.current) {
-      return;
-    }
-    if (composerBlurFrameRef.current !== null) {
-      window.cancelAnimationFrame(composerBlurFrameRef.current);
-    }
-    composerBlurFrameRef.current = window.requestAnimationFrame(() => {
-      composerBlurFrameRef.current = null;
-      if (mobileComposerExpandInFlightRef.current) {
-        return;
-      }
-      const composerSurface = composerSurfaceRef.current;
-      const composerForm = composerFormRef.current;
-      const activeElement = document.activeElement;
-      if (isInsideRestingComposerControlScope(activeElement)) {
-        return;
-      }
-      if (
-        activeElement instanceof Node &&
-        ((composerSurface && composerSurface.contains(activeElement)) ||
-          (composerForm && composerForm.contains(activeElement)))
-      ) {
-        return;
-      }
-      setIsComposerFocused(false);
-    });
-  };
-  const scheduleComposerCollapseCheckStable = useStableCallback(scheduleComposerCollapseCheck);
-
-  // Question dismissal unmounts focused controls without firing blur.
-  const activePendingUserInputRequestId = activePendingUserInput?.requestId ?? null;
-  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- schedules the collapse check after a dismissed question unmounts focused controls without a blur
-  useEffect(() => {
-    if (activePendingUserInputRequestId !== null) return;
-    scheduleComposerCollapseCheckStable();
-  }, [activePendingUserInputRequestId, scheduleComposerCollapseCheckStable]);
-
-  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- cancels pending blur and mobile expand animation frames when the composer unmounts
-  useEffect(() => {
-    return () => {
-      if (composerBlurFrameRef.current !== null) {
-        window.cancelAnimationFrame(composerBlurFrameRef.current);
-      }
-      if (mobileComposerExpandFrameRef.current !== null) {
-        window.cancelAnimationFrame(mobileComposerExpandFrameRef.current);
-      }
-      if (mobileComposerExpandReleaseFrameRef.current !== null) {
-        window.cancelAnimationFrame(mobileComposerExpandReleaseFrameRef.current);
-      }
-    };
-  }, []);
-
   const openModelPicker = () => {
-    if (composerControlsHidden) {
-      if (composerBlurFrameRef.current !== null) {
-        window.cancelAnimationFrame(composerBlurFrameRef.current);
-        composerBlurFrameRef.current = null;
-      }
-      setIsComposerFocused(true);
-    }
+    if (composerControlsHidden) focusControls();
     setIsComposerModelPickerOpen(true);
   };
   const openModelPickerStable = useStableCallback(openModelPicker);
@@ -4590,9 +4486,7 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
         });
       },
       addDroppedFolders: addComposerFoldersStable,
-      hasPendingAttachments: () =>
-        countPreparingComposerImages(attachmentTargetKey) > 0 ||
-        pendingDraftWork.has(attachmentTargetKey),
+      hasPendingAttachments: () => hasPendingDraftWork(attachmentTargetKey),
       insertTextAtEnd: insertComposerTextAtEndStable,
       pasteTextAtEnd: (clipboardData, options) => {
         if (!canInsertComposerText) return false;
@@ -4680,11 +4574,7 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
         }
       },
       openControl: (command) => {
-        if (composerBlurFrameRef.current !== null) {
-          window.cancelAnimationFrame(composerBlurFrameRef.current);
-          composerBlurFrameRef.current = null;
-        }
-        flushSync(() => setIsComposerFocused(true));
+        flushSync(focusControls);
         const shell = composerFormRef.current?.closest('[data-slot="composer-shell"]');
         const trigger = Array.from(
           shell?.querySelectorAll<HTMLButtonElement>(
@@ -4898,6 +4788,7 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
       selectedProvider,
       selectedProviderModels,
       compactThreadContextStable,
+      focusControls,
       isComposerCollapsedMobile,
       routeComposerPasteStable,
     ],
@@ -5005,11 +4896,7 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
         if (isInsideCollapsedComposerControls(activeElement)) {
           return;
         }
-        if (composerBlurFrameRef.current !== null) {
-          window.cancelAnimationFrame(composerBlurFrameRef.current);
-          composerBlurFrameRef.current = null;
-        }
-        setIsComposerFocused(true);
+        focusControls();
       }}
       onBlurCapture={(event) => {
         if (
@@ -5092,7 +4979,12 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
       <div className="relative">
         <div
           data-chat-composer-main-surface="true"
-          className={composerMainSurfaceClassName(composerProviderState.composerFrameClassName)}
+          className={composerMainSurfaceClassName(
+            cn(
+              "rounded-(--composer-radius,var(--radius-xl))",
+              composerProviderState.composerFrameClassName,
+            ),
+          )}
           ref={composerMainSurfaceRef}
           data-inline-resting-controls="true"
         >
@@ -5101,7 +4993,7 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
             data-chat-composer-surface="true"
             data-chat-composer-mobile-collapsed={isComposerCollapsedMobile ? "true" : "false"}
             className={cn(
-              "rounded-2xl transition-[background-color] duration-200",
+              "rounded-(--composer-radius,var(--radius-xl)) transition-[background-color] duration-200",
               "in-data-[thread-context-over]:bg-accent/45 in-data-[thread-context-over]:ring-1 in-data-[thread-context-over]:ring-inset in-data-[thread-context-over]:ring-primary/70",
               isDragOverComposer ? "bg-accent/45 ring-1 ring-inset ring-primary/70" : null,
               projectSelectionRequired ? "opacity-75" : null,
@@ -5118,7 +5010,7 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
                     prompt.trim() ? "text-foreground" : "text-placeholder",
                   )}
                   onPointerDown={(event) => event.preventDefault()}
-                  onClick={expandMobileComposerStable}
+                  onClick={expandMobileComposer}
                   aria-label={gt`Expand composer`}
                 >
                   {prompt.trim() ? (
@@ -5467,6 +5359,11 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
                   >
                     {composerControls}
                   </div>
+                  <ComposerContextIndicator
+                    usage={contextWindow}
+                    availability={immediateCompact}
+                    onCompact={compactThreadContextStable}
+                  />
                   <ComposerFooterPrimaryActions
                     // Stop state belongs to one thread; the composer stays mounted across threads.
                     key={`${environmentId}:${activeThreadId ?? "new"}`}

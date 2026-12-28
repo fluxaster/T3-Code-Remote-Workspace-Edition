@@ -15,6 +15,7 @@ import {
 import { Atom } from "effect/reactivity";
 import { useProjects, useServerConfigs } from "~/state/entities";
 import { environmentThreadShells } from "~/state/threads";
+import { sideChatDisplayTitle } from "@t3tools/client-runtime/side-thread";
 import type {
   ContextMenuItem,
   EnvironmentId,
@@ -840,12 +841,6 @@ function sideChatTabState(shell: EnvironmentThreadShell | null) {
 const NO_THREAD_SHELL = Atom.make<EnvironmentThreadShell | null>(null);
 const selectIsSubagentTab = (shell: EnvironmentThreadShell | null) =>
   shell !== null && shell.lineage.sideChat !== true;
-const selectSideChatTabTitle = (shell: EnvironmentThreadShell | null) =>
-  shell === null
-    ? null
-    : shell.lineage.sideChat === true
-      ? shell.title
-      : formatSubagentDisplayTitle(shell.title);
 
 // Static dots: a side chat or subagent tab can stay open for a whole run.
 function SideChatTabIcon(props: { environmentId: EnvironmentId | null; threadId: ThreadId }) {
@@ -1121,7 +1116,13 @@ function RightPanelTab(
           scopeThreadRef(props.environmentId, surface.threadId),
         )
       : NO_THREAD_SHELL;
-  const sideChatTitle = useAtomValue(sideChatShellAtom, selectSideChatTabTitle);
+  const sideChatTitle = useAtomValue(sideChatShellAtom, (shell) =>
+    shell === null
+      ? null
+      : shell.lineage.sideChat === true
+        ? sideChatDisplayTitle(shell.title, messages)
+        : formatSubagentDisplayTitle(shell.title),
+  );
   const title = sideChatTitle ?? props.title;
   const sideChatState = useAtomValue(sideChatShellAtom, sideChatTabState);
   const subagentsTabState =

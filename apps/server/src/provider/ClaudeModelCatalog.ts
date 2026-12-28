@@ -9,7 +9,7 @@ import {
 import type { ModelInfo as ClaudeModelInfo } from "@anthropic-ai/claude-agent-sdk";
 import * as Option from "effect/Option";
 import {
-  getModelSelectionStringOptionValue,
+  resolveModelContextWindowTokens,
   getProviderOptionCurrentValue,
   getProviderOptionDescriptors,
   readCustomModelEntries,
@@ -356,7 +356,16 @@ export function resolveClaudeModelsForVersion(
 ): ReadonlyArray<ClaudeCatalogModel["model"]> {
   return catalog.models
     .filter((entry) => isVersionSupported(entry.compatibility, version))
-    .map((entry) => entry.model);
+    .map(modelWithWindow);
+}
+
+function modelWithWindow(entry: ClaudeCatalogModel): ServerProviderModel {
+  const windows = entry.runtime.fixedContextWindowTokens ?? entry.runtime.contextWindowTokens;
+  if (!windows) return entry.model;
+  const values = typeof windows === "number" ? [windows] : Object.values(windows);
+  return values.length && values.every((value) => Number.isSafeInteger(value) && value > 0)
+    ? { ...entry.model, contextWindowTokens: windows }
+    : entry.model;
 }
 
 export function resolveClaudeUpdateRequiredModels(
@@ -599,21 +608,6 @@ export function normalizeClaudeCatalogEffort(
   return effortMap[effort] ?? undefined;
 }
 
-function resolveClaudeCatalogContextWindow(
-  catalog: ClaudeModelCatalog,
-  modelSelection: ModelSelection | undefined,
-): string | undefined {
-  const caps = getClaudeCatalogModelCapabilities(catalog, modelSelection?.model);
-  const raw = getModelSelectionStringOptionValue(modelSelection, "contextWindow");
-  const descriptors = getProviderOptionDescriptors({
-    caps,
-    ...(raw ? { selections: [{ id: "contextWindow", value: raw }] } : {}),
-  });
-  const descriptor = descriptors.find((candidate) => candidate.id === "contextWindow");
-  const value = getProviderOptionCurrentValue(descriptor);
-  return typeof value === "string" ? value : undefined;
-}
-
 export function resolveClaudeCatalogApiModelId(
   catalog: ClaudeModelCatalog,
   modelSelection: ModelSelection,
@@ -639,7 +633,5 @@ export function resolveClaudeCatalogContextWindowTokens(
 ): number | undefined {
   const entry = resolveClaudeCatalogModel(catalog, modelSelection?.model);
   if (!entry) return undefined;
-  if (entry.runtime.fixedContextWindowTokens) return entry.runtime.fixedContextWindowTokens;
-  const contextWindow = resolveClaudeCatalogContextWindow(catalog, modelSelection);
-  return contextWindow ? entry.runtime.contextWindowTokens?.[contextWindow] : undefined;
+  return resolveModelContextWindowTokens(modelWithWindow(entry), modelSelection);
 }

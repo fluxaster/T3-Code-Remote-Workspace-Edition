@@ -127,6 +127,17 @@ function pullRequestCount(
   return count;
 }
 
+export function threadRecoveryToolLabel(action: unknown, status: unknown, resolve: M) {
+  if (status === "deferred")
+    return resolve(msg("The session will reconnect on your next message."));
+  if (status === "connected") return resolve(msg("Session reconnected."));
+  if (status === "unconfirmed")
+    return resolve(msg("Delivery is unconfirmed. The original message may still arrive."));
+  if (action === "reconnect") return resolve(msg("Reconnect session"));
+  if (action === "continue") return resolve(msg("Continue turn"));
+  return resolve(msg("Retry turn"));
+}
+
 export function summarizeT3ToolCalls(
   action: T3McpToolSummaryAction,
   calls: ReadonlyArray<T3ToolSummaryCall>,
@@ -185,6 +196,11 @@ export function summarizeT3ToolCalls(
               },
             )}`,
           );
+      break;
+    }
+    case "thread-recover": {
+      const latest = selected.at(-1);
+      label = threadRecoveryToolLabel(latest?.input?.action, latest?.output?.status, resolve);
       break;
     }
     case "thread-interrupt": {

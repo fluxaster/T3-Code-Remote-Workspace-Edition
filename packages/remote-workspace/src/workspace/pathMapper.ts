@@ -17,7 +17,7 @@ export interface ResolvedWorkspacePath {
   isInsideWorkspace: boolean;
   /** Canonical POSIX relative path inside the root ("" for root itself, no leading slash) */
   relativePosix: string;
-  /** Protocol-level virtual path ("." or "src/app.ts" or "@extra/foo.txt" or "C:/Users/..." for full-disk paths) */
+  /** Protocol-level virtual path ("." or "src/app.ts" or "@extra/foo.txt" or "C:/workspace/example.txt" for full-disk paths) */
   virtualPath: string;
   /** Native OS absolute path for local display & standard APIs (on-disk realpath casing) */
   nativePath: string;
@@ -158,9 +158,7 @@ function resolveRealPathWithMissingTail(absPath: string): {
       // but mark canonicalized=false so callers NEVER treat an unverified path as inside workspace! (Fixes P0-03!)
       if (code === "EPERM" || code === "EACCES" || code === "EBUSY") {
         const fallback =
-          missingSegments.length === 0
-            ? cursor
-            : path.join(cursor, ...missingSegments.reverse());
+          missingSegments.length === 0 ? cursor : path.join(cursor, ...missingSegments.reverse());
         return { realPath: fallback, canonicalized: false };
       }
       if (code !== "ENOENT" && code !== "ENOTDIR") {
@@ -353,7 +351,10 @@ export class WorkspacePathMapper {
    * enforces mode-appropriate prompts for outside-workspace paths).
    * Enforces strictest-wins read-only checks across ALL matching roots.
    */
-  resolve(inputPath: string | undefined, opts?: { requireWritable?: boolean }): ResolvedWorkspacePath {
+  resolve(
+    inputPath: string | undefined,
+    opts?: { requireWritable?: boolean },
+  ): ResolvedWorkspacePath {
     const raw = inputPath === undefined || inputPath === "" ? "." : inputPath;
     const parsed = this.parseRootAndSegments(raw);
 
@@ -386,9 +387,8 @@ export class WorkspacePathMapper {
     const candidateNative =
       segments.length === 0 ? targetRoot.realPath : path.join(targetRoot.realPath, ...segments);
 
-    const { realPath: realCandidate, canonicalized } = resolveRealPathWithMissingTail(
-      candidateNative,
-    );
+    const { realPath: realCandidate, canonicalized } =
+      resolveRealPathWithMissingTail(candidateNative);
     if (!canonicalized || !isInsideRoot(realCandidate, targetRoot.realPath, this.caseInsensitive)) {
       const matched = canonicalized ? this.matchAuthorizedRoot(realCandidate) : null;
       if (matched && this.allowFullFilesystem) {
@@ -503,7 +503,9 @@ export class WorkspacePathMapper {
     let targetRoot = this.primaryRoot;
     let relCandidate = "";
 
-    const handleAbsoluteNative = (absNative: string): {
+    const handleAbsoluteNative = (
+      absNative: string,
+    ): {
       targetRoot: AuthorizedRoot;
       segments: string[];
       externalAbs?: string;
@@ -526,11 +528,12 @@ export class WorkspacePathMapper {
       const afterRoot = absNative.slice(parsedFs.root.length).replaceAll("\\", "/");
       const extSegments = afterRoot === "" ? [] : afterRoot.split("/").filter(Boolean);
       validatePathSegmentsForPlatform(extSegments, this.platform);
+      const leafName = extSegments.at(-1);
       return {
         targetRoot: makeExternalRoot(absNative),
         segments: extSegments,
         externalAbs: absNative,
-        leafName: extSegments.length > 0 ? extSegments[extSegments.length - 1] : undefined,
+        ...(leafName !== undefined ? { leafName } : {}),
       };
     };
 
@@ -573,11 +576,7 @@ export class WorkspacePathMapper {
     }
 
     const posixClean = path.posix.normalize(relCandidate === "" ? "." : relCandidate);
-    if (
-      posixClean === ".." ||
-      posixClean.startsWith("../") ||
-      path.posix.isAbsolute(posixClean)
-    ) {
+    if (posixClean === ".." || posixClean.startsWith("../") || path.posix.isAbsolute(posixClean)) {
       if (this.allowFullFilesystem) {
         const resolvedAbs = path.resolve(targetRoot.realPath, relCandidate);
         return handleAbsoluteNative(resolvedAbs);
@@ -667,11 +666,11 @@ export class WorkspacePathMapper {
     if (segments.length === 0) {
       if (opts?.requireWritable) {
         for (const root of this.roots.values()) {
-          if (root.readOnly && isInsideRoot(targetRoot.realPath, root.realPath, this.caseInsensitive)) {
-            throw new WorkspacePathError(
-              "PATH_DENIED",
-              `Root is read-only: "${inputPath}"`,
-            );
+          if (
+            root.readOnly &&
+            isInsideRoot(targetRoot.realPath, root.realPath, this.caseInsensitive)
+          ) {
+            throw new WorkspacePathError("PATH_DENIED", `Root is read-only: "${inputPath}"`);
           }
         }
       }
@@ -766,7 +765,10 @@ export class WorkspacePathMapper {
     }
   }
 
-  reverify(resolved: ResolvedWorkspacePath, opts?: { requireWritable?: boolean }): ResolvedWorkspacePath {
+  reverify(
+    resolved: ResolvedWorkspacePath,
+    opts?: { requireWritable?: boolean },
+  ): ResolvedWorkspacePath {
     const fresh = this.resolve(resolved.virtualPath, opts);
     if (fresh.canonicalKey !== resolved.canonicalKey) {
       throw new WorkspacePathError(

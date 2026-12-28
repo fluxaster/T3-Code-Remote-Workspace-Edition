@@ -10,6 +10,7 @@ export const CursorProviderCapabilities = {
   },
   threads: {
     canCreateEmptyThread: true,
+    confirmsConnectionOnResume: true,
     canReadThreadSnapshot: true,
     canRollbackThread: true,
     canForkThread: false,

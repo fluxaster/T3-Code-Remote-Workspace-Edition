@@ -1,7 +1,7 @@
-import * as NodeFs from "node:fs";
-import * as NodeOs from "node:os";
+// oxlint-disable effecttsgo/node-builtin-import -- These integration fixtures create executable CLI scripts and inspect their files synchronously.
+import * as NodeFS from "node:fs";
+import * as NodeOS from "node:os";
 import * as NodePath from "node:path";
-import { pathToFileURL } from "node:url";
 
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import { ClaudeSettings } from "@t3tools/contracts";
@@ -10,14 +10,25 @@ import * as Schema from "effect/Schema";
 import { afterEach, describe, expect, it } from "@effect/vitest";
 
 import { checkClaudeProviderStatus } from "../../provider/ClaudeProvider.ts";
+import { isRemoteExecution } from "../../remote/remoteExecutionPolicy.ts";
+import { createRemoteClaudeSpawnProcess } from "./RemoteClaudeProcess.ts";
 import {
-  createRemoteClaudeSpawnProcess,
-  isRemoteClaudeSettings,
-} from "./RemoteClaudeProcess.ts";
+  loadRemoteHostRuntime,
+  resolveRemoteWorkspaceMcpBridgePath,
+} from "./remoteWorkspaceTestHost.ts";
 
+import {
+  claudeSessionAccount,
+  makeRemoteWorkspaceRuntime,
+  makeScopedRemoteWorkspaceRuntime,
+  remoteLimitsFromSnapshot,
+} from "../../remote/remoteWorkspaceRuntime.ts";
+import { resolveUsageLimitsAfterProbe } from "@t3tools/provider-core/server/usageLimits";
+
+const decodeClaudeSettings = Schema.decodeSync(ClaudeSettings);
 const tempDirs: string[] = [];
 function makeTempDir(prefix: string): string {
-  const dir = NodeFs.mkdtempSync(NodePath.join(NodeOs.tmpdir(), prefix));
+  const dir = NodeFS.mkdtempSync(NodePath.join(NodeOS.tmpdir(), prefix));
   tempDirs.push(dir);
   return dir;
 }
@@ -25,49 +36,27 @@ function makeTempDir(prefix: string): string {
 afterEach(() => {
   while (tempDirs.length > 0) {
     const dir = tempDirs.pop()!;
-    try {
-      NodeFs.rmSync(dir, { recursive: true, force: true });
-    } catch {
-      // ignore
-    }
+    NodeFS.rmSync(dir, { recursive: true, force: true });
   }
 });
 
-async function loadRemoteHostRuntime() {
-  const siblingDist = NodePath.resolve(
-    process.cwd(),
-    "..",
-    "..",
-    "..",
-    "t3-remote-workspace",
-    "dist",
-    "index.js",
-  );
-  return (await import(pathToFileURL(siblingDist).href)) as {
-    DeviceRegistry: new (path?: string) => {
-      pairDevice(id: string, name: string): { deviceId: string; token: string };
-    };
-    RemoteWorkspaceHost: new (opts: Record<string, unknown>) => {
-      url: string;
-      start(): Promise<void>;
-      stop(): Promise<void>;
-    };
-  };
-}
-
 describe("Native T3 RemoteClaudeProcess Integration (Egress-Gated)", () => {
-  it("reports locked warning when egress is unverified, and ready + streams NDJSON over spawnClaudeCodeProcess with ZERO local claude CLI when egress is verified", async () => {
-    const { DeviceRegistry, RemoteWorkspaceHost } = await loadRemoteHostRuntime();
-    const dataDir = makeTempDir("t3-remote-claude-data-");
-    const authDir = makeTempDir("t3-remote-claude-auth-");
-    const fakeBinDir = makeTempDir("t3-remote-claude-bin-");
-    const wsDir = makeTempDir("t3-remote-claude-ws-");
-    NodeFs.writeFileSync(NodePath.join(authDir, "auth.json"), '{"tokens":{}}', "utf8");
+  it.live(
+    "reports locked warning when egress is unverified, and ready + streams NDJSON over spawnClaudeCodeProcess with ZERO local claude CLI when egress is verified",
+    () =>
+      Effect.gen(function* () {
+        const { DeviceRegistry, RemoteWorkspaceHost } =
+          yield* Effect.promise(loadRemoteHostRuntime);
+        const dataDir = makeTempDir("t3-remote-claude-data-");
+        const authDir = makeTempDir("t3-remote-claude-auth-");
+        const fakeBinDir = makeTempDir("t3-remote-claude-bin-");
+        const wsDir = makeTempDir("t3-remote-claude-ws-");
+        NodeFS.writeFileSync(NodePath.join(authDir, "auth.json"), '{"tokens":{}}', "utf8");
 
-    const fakeClaudeJs = NodePath.join(fakeBinDir, "fake-claude.mjs");
-    NodeFs.writeFileSync(
-      fakeClaudeJs,
-      `
+        const fakeClaudeJs = NodePath.join(fakeBinDir, "fake-claude.mjs");
+        NodeFS.writeFileSync(
+          fakeClaudeJs,
+          `
 import * as readline from "node:readline";
 const args = process.argv.slice(2);
 const rl = readline.createInterface({ input: process.stdin });
@@ -85,131 +74,249 @@ rl.on("line", (line) => {
   process.exit(0);
 });
 `,
-      "utf8",
-    );
+          "utf8",
+        );
 
-    const mcpBridge = NodePath.resolve(
-      process.cwd(),
-      "..",
-      "..",
-      "..",
-      "t3-remote-workspace",
-      "dist",
-      "mcp",
-      "stdioBridge.js",
-    );
+        const mcpBridge = resolveRemoteWorkspaceMcpBridgePath();
 
-    const registry = new DeviceRegistry(NodePath.join(dataDir, "devices.json"));
-    const paired = registry.pairDevice("school-claude-win11", "School PC B Claude");
+        const registry = new DeviceRegistry(NodePath.join(dataDir, "devices.json"));
+        const paired = registry.pairDevice("school-claude-win11", "School PC B Claude");
 
-    // 1) Host WITHOUT strict verified egress -> checkClaudeProviderStatus MUST report warning (locked)
-    const lockedHost = new RemoteWorkspaceHost({
-      host: "127.0.0.1",
-      port: 0,
-      dataDir,
-      registry,
-      codexAuthSourceDir: authDir,
-      claudeExecutable: fakeClaudeJs,
-      mcpBridgeScriptPath: mcpBridge,
-    });
-    await lockedHost.start();
-    try {
-      const lockedSettings = Schema.decodeSync(ClaudeSettings)({
-        enabled: true,
-        binaryPath: "/nonexistent/claude-not-installed",
-        remoteWorkspaceUrl: lockedHost.url,
-        remoteDeviceId: paired.deviceId,
-        remotePairingToken: paired.token,
-      });
-      expect(isRemoteClaudeSettings(lockedSettings)).toBe(true);
-      const lockedDraft = await Effect.runPromise(
-        Effect.scoped(
-          checkClaudeProviderStatus(lockedSettings).pipe(Effect.provide(NodeServices.layer)),
-        ),
-      );
-      expect(lockedDraft.status).toBe("warning");
-      expect(lockedDraft.message).toContain("verified egress proxy");
-    } finally {
-      await lockedHost.stop();
-    }
-
-    // 2) Host WITH strict verified egress -> ready + full virtual SpawnedProcess streaming!
-    const verifiedHost = new RemoteWorkspaceHost({
-      host: "127.0.0.1",
-      port: 0,
-      dataDir,
-      registry,
-      codexAuthSourceDir: authDir,
-      claudeExecutable: fakeClaudeJs,
-      egressProxyUrl: "http://127.0.0.1:17890",
-      requireExitIp: "203.0.113.10",
-      egressVerifier: async () => "203.0.113.10",
-      mcpBridgeScriptPath: mcpBridge,
-    });
-    await verifiedHost.start();
-    try {
-      const settings = Schema.decodeSync(ClaudeSettings)({
-        enabled: true,
-        binaryPath: "/nonexistent/claude-not-installed",
-        remoteWorkspaceUrl: verifiedHost.url,
-        remoteDeviceId: paired.deviceId,
-        remotePairingToken: paired.token,
-      });
-
-      const readyDraft = await Effect.runPromise(
-        Effect.scoped(checkClaudeProviderStatus(settings).pipe(Effect.provide(NodeServices.layer))),
-      );
-      expect(readyDraft.status).toBe("ready");
-      expect(readyDraft.auth.status).toBe("authenticated");
-      expect(readyDraft.models.length).toBeGreaterThan(0);
-
-      const spawner = createRemoteClaudeSpawnProcess({
-        settings,
-        threadId: "t3-claude-thr-1",
-        runtimeMode: "approval-required",
-        cwd: wsDir,
-      });
-
-      const child = spawner({
-        command: "/nonexistent/claude",
-        args: ["--model", "claude-sonnet-4-6", "--add-dir", "/etc/passwd"],
-        cwd: wsDir,
-        env: {},
-        signal: new AbortController().signal,
-      });
-
-      const stdoutLines: Array<Record<string, unknown>> = [];
-      let partial = "";
-      const exited = new Promise<number | null>((resolve) => {
-        child.stdout.on("data", (chunk: Buffer | string) => {
-          partial += chunk.toString();
-          let idx = partial.indexOf("\n");
-          while (idx >= 0) {
-            const line = partial.slice(0, idx).trim();
-            partial = partial.slice(idx + 1);
-            if (line) stdoutLines.push(JSON.parse(line) as Record<string, unknown>);
-            idx = partial.indexOf("\n");
-          }
+        // 1) Host WITHOUT strict verified egress -> checkClaudeProviderStatus MUST report warning (locked)
+        const lockedHost = new RemoteWorkspaceHost({
+          host: "127.0.0.1",
+          port: 0,
+          dataDir,
+          registry,
+          codexAuthSourceDir: authDir,
+          claudeExecutable: fakeClaudeJs,
+          mcpBridgeScriptPath: mcpBridge,
         });
-        child.once("exit", (code) => resolve(code));
+        yield* Effect.promise(() => lockedHost.start());
+        try {
+          const lockedSettings = decodeClaudeSettings({
+            enabled: true,
+            binaryPath: "/nonexistent/claude-not-installed",
+            remoteWorkspaceUrl: lockedHost.url,
+            remoteDeviceId: paired.deviceId,
+            remotePairingToken: paired.token,
+          });
+          expect(isRemoteExecution(lockedSettings)).toBe(true);
+          const lockedDraft = yield* Effect.scoped(
+            checkClaudeProviderStatus(lockedSettings).pipe(Effect.provide(NodeServices.layer)),
+          );
+          expect(lockedDraft.status).toBe("warning");
+          expect(lockedDraft.message).toContain("verified egress proxy");
+        } finally {
+          yield* Effect.promise(() => lockedHost.stop());
+        }
+
+        // 2) Host WITH strict verified egress -> ready + full virtual SpawnedProcess streaming!
+        const verifiedHost = new RemoteWorkspaceHost({
+          host: "127.0.0.1",
+          port: 0,
+          dataDir,
+          registry,
+          codexAuthSourceDir: authDir,
+          claudeExecutable: fakeClaudeJs,
+          egressProxyUrl: "http://127.0.0.1:17890",
+          requireExitIp: "203.0.113.10",
+          egressVerifier: async () => "203.0.113.10",
+          mcpBridgeScriptPath: mcpBridge,
+        });
+        yield* Effect.promise(() => verifiedHost.start());
+        try {
+          const settings = decodeClaudeSettings({
+            enabled: true,
+            binaryPath: "/nonexistent/claude-not-installed",
+            remoteWorkspaceUrl: verifiedHost.url,
+            remoteDeviceId: paired.deviceId,
+            remotePairingToken: paired.token,
+          });
+
+          const readyDraft = yield* Effect.scoped(
+            checkClaudeProviderStatus(settings).pipe(Effect.provide(NodeServices.layer)),
+          );
+          expect(readyDraft.status).toBe("ready");
+          expect(readyDraft.auth.status).toBe("authenticated");
+          expect(readyDraft.models.length).toBeGreaterThan(0);
+
+          let effectiveWindow: string | undefined;
+          let confirmedProfile: string | undefined;
+          const spawner = createRemoteClaudeSpawnProcess({
+            onAccountConfirmed: async (account) => {
+              confirmedProfile = account?.remoteAccountFingerprint;
+            },
+            onCompactWindow: (value) => {
+              effectiveWindow = value;
+            },
+            remoteWorkspace: yield* makeScopedRemoteWorkspaceRuntime(dataDir),
+            settings,
+            threadId: "t3-claude-thr-1",
+            runtimeMode: "approval-required",
+            cwd: wsDir,
+          });
+
+          const child = spawner({
+            command: "/nonexistent/claude",
+            args: ["--model", "claude-sonnet-4-6", "--add-dir", "/etc/passwd"],
+            cwd: wsDir,
+            env: { CLAUDE_CODE_AUTO_COMPACT_WINDOW: "0.75M" },
+            signal: yield* Effect.abortSignal,
+          });
+
+          const stdoutLines: Array<Record<string, unknown>> = [];
+          let partial = "";
+          const exited = new Promise<number | null>((resolve, reject) => {
+            child.once("error", reject);
+            child.stdout.on("data", (chunk: Buffer | string) => {
+              partial += chunk.toString();
+              let idx = partial.indexOf("\n");
+              while (idx >= 0) {
+                const line = partial.slice(0, idx).trim();
+                partial = partial.slice(idx + 1);
+                if (line) stdoutLines.push(JSON.parse(line) as Record<string, unknown>);
+                idx = partial.indexOf("\n");
+              }
+            });
+            child.once("exit", (code) => resolve(code));
+          });
+
+          // Write early line immediately (even before async openClaudeProxy finishes — tests buffering!)
+          child.stdin.write(`${JSON.stringify({ type: "user", text: "hi remote claude" })}\n`);
+          const exitCode = yield* Effect.promise(() => exited);
+
+          expect(exitCode).toBe(0);
+          expect(effectiveWindow).toBe("750000");
+          expect(confirmedProfile).toBe(
+            claudeSessionAccount({ resolvedAccountId: "default" })!.remoteAccountFingerprint,
+          );
+          // Verify live getter preserved via Object.defineProperties (Fixes P1-06!)
+          expect(child.exitCode).toBe(0);
+          const init = stdoutLines.find((l) => l.type === "system")!;
+          expect(init.cwd).toBe(NodePath.resolve(wsDir));
+          expect(init.hasHttpProxy).toBe(true);
+          expect(init.args as string[]).toContain("--disallowedTools");
+          expect(init.args as string[]).not.toContain("/etc/passwd");
+          const res = stdoutLines.find((l) => l.type === "result")!;
+          expect((res.echo as { text: string }).text).toBe("hi remote claude");
+        } finally {
+          yield* Effect.promise(() => verifiedHost.stop());
+        }
+      }),
+  );
+
+  it.live(
+    "emits a localizable [remote_host_unreachable] reason code with preserved technical detail when host is unreachable (P2-26)",
+    () =>
+      Effect.gen(function* () {
+        const settings = decodeClaudeSettings({
+          enabled: true,
+          binaryPath: "/nonexistent/claude-not-installed",
+          remoteWorkspaceUrl: "http://127.0.0.1:1",
+          remoteDeviceId: "unreachable-device",
+          remotePairingToken: "unreachable-token",
+        });
+        const draft = yield* Effect.scoped(
+          checkClaudeProviderStatus(settings).pipe(Effect.provide(NodeServices.layer)),
+        );
+        expect(draft.status).toBe("error");
+        expect(draft.message).toMatch(/^\[remote_host_unreachable\]\s+\S/);
+        expect(draft.message).not.toContain("Remote Workspace Host unreachable:");
+      }),
+  );
+
+  it("propagates an idle reset without treating a genuine probe failure as a reset", () => {
+    const checkedAt = "2026-12-25T10:00:00.000Z";
+    const resetsAt = "2026-12-25T11:00:00.000Z";
+    const identity = { engine: "claude" as const, accountId: "work", checkedAt };
+    const weekly = {
+      id: "seven_day",
+      kind: "weekly" as const,
+      label: "Weekly",
+      usedPercent: 64,
+      resetsAt: "2026-12-31T10:00:00.000Z",
+    };
+    const published = remoteLimitsFromSnapshot({
+      ...identity,
+      windows: [
+        { id: "five_hour", kind: "session", label: "Session", usedPercent: 100, resetsAt },
+        weekly,
+      ],
+    }).usageLimits;
+    const probe = (unavailableReason: string, unavailableMessage: string) =>
+      resolveUsageLimitsAfterProbe({
+        published,
+        probed: remoteLimitsFromSnapshot({
+          ...identity,
+          windows: [],
+          unavailableReason,
+          unavailableMessage,
+        }).usageLimits,
+        now: Date.parse(resetsAt),
       });
-
-      // Write early line immediately (even before async openClaudeProxy finishes — tests buffering!)
-      child.stdin.write(`${JSON.stringify({ type: "user", text: "hi remote claude" })}\n`);
-      const exitCode = await exited;
-
-      expect(exitCode).toBe(0);
-      // Verify live getter preserved via Object.defineProperties (Fixes P1-06!)
-      expect(child.exitCode).toBe(0);
-      const init = stdoutLines.find((l) => l.type === "system")!;
-      expect(init.cwd).toBe(NodePath.resolve(wsDir));
-      expect(init.hasHttpProxy).toBe(true);
-      expect(init.args as string[]).toContain("--disallowedTools");
-      expect(init.args as string[]).not.toContain("/etc/passwd");
-      const res = stdoutLines.find((l) => l.type === "result")!;
-      expect((res.echo as { text: string }).text).toBe("hi remote claude");
-    } finally {
-      await verifiedHost.stop();
+    for (const reason of ["unavailable", "resetPending"]) {
+      const reset = probe(
+        reason,
+        "Quota window reset while idle; refresh or start a turn to fetch updated limits.",
+      );
+      expect(reset?.unavailable?.reason).toBe("resetPending");
+      expect(reset?.windows).toEqual([weekly]);
     }
-  }, 20_000);
+    const failure = probe("unavailable", "Provider did not supply quota data");
+    expect(failure?.unavailable?.reason).toBe("probeFailed");
+    expect(failure?.windows).toEqual([weekly]);
+  });
+
+  it("turns legacy Host login notices into the same localizable state as unauthenticated", () => {
+    for (const unavailableReason of ["unavailable", "unauthenticated"]) {
+      const { usageLimits } = remoteLimitsFromSnapshot({
+        engine: "agy",
+        accountId: "work",
+        checkedAt: "2026-12-25T10:00:00.000Z",
+        windows: [],
+        unavailableReason,
+        unavailableMessage: "Antigravity account is not signed in on Remote Host.",
+      });
+      expect(usageLimits.unavailable).toEqual({
+        reason: "unsupported",
+        remoteSignInRequired: true,
+      });
+    }
+  });
+
+  it.effect(
+    "routes manual Claude limits through the runtime state directory and reports failures",
+    () =>
+      Effect.gen(function* () {
+        const stateDir = makeTempDir("t3-state-");
+        const calls: Array<[string, string | undefined, boolean | undefined]> = [];
+        const runtime = makeRemoteWorkspaceRuntime(
+          stateDir,
+          undefined,
+          async (_, engine, dir, fresh) => {
+            calls.push([engine, dir, fresh]);
+            if (fresh) throw new Error("remote limits timed out");
+            return {
+              email: "test@example.com",
+              usageLimits: {
+                checkedAt: "2026-12-26T10:00:00.000Z",
+                windows: [{ id: "session", kind: "session", label: "Session", usedPercent: 0 }],
+              },
+            };
+          },
+        );
+        yield* Effect.addFinalizer(() => Effect.promise(runtime.close));
+        const settings = decodeClaudeSettings({ enabled: true });
+        const read = yield* runtime.readLimits(settings, "claude");
+        expect(read.usageLimits.windows).toHaveLength(1);
+        const failed = yield* runtime.readLimits(settings, "claude", { fresh: true });
+        expect(failed.usageLimits.unavailable?.reason).toBe("probeFailed");
+        expect(failed.usageLimits.unavailable?.message).toContain("remote limits timed out");
+        expect(calls).toEqual([
+          ["claude", stateDir, false],
+          ["claude", stateDir, true],
+        ]);
+      }),
+  );
 });

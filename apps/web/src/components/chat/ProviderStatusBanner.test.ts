@@ -37,6 +37,29 @@ function shownAfterDismissing(dismissed: ServerProvider, shown: ServerProvider):
 }
 
 describe("compatibility banners", () => {
+  it.each(["Codex", "Claude", "OpenCode"])(
+    "waits for the initial %s check without hiding real warnings or errors",
+    (name) => {
+      const pending: ServerProvider = {
+        ...provider,
+        installed: false,
+        version: null,
+        status: "warning",
+        auth: { status: "unknown" },
+        message: `${name} provider status has not been checked in this session yet.`,
+      };
+      expect(getProviderStatusBannerKey(pending)).toBeNull();
+      expect(shouldShowProviderStatusBanner(pending, false)).toBe(false);
+      for (const checked of [
+        { ...pending, message: "Remote Host unreachable" },
+        { ...pending, auth: { status: "unauthenticated" as const } },
+        { ...pending, status: "error" as const },
+        { ...pending, installed: true },
+      ])
+        expect(shouldShowProviderStatusBanner(checked, false)).toBe(true);
+    },
+  );
+
   it("shows and dismisses a warning on a healthy provider, then clears it after policy relaxation", () => {
     expect(shouldShowProviderStatusBanner(provider, false)).toBe(true);
     expect(shownAfterDismissing(provider, provider)).toBe(false);

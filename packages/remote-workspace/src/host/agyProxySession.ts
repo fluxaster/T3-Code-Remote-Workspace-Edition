@@ -1,22 +1,25 @@
+import { optionalFields } from "../optionalFields.ts";
+import { workspacePrompt } from "./workspacePrompt.ts";
 import * as crypto from "node:crypto";
 import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
-import * as readline from "node:readline";
+import { guardChildPipes } from "./childPipes.ts";
 import { spawn, type ChildProcess } from "node:child_process";
 import type {
   ClientCapabilities,
   FilesystemScope,
+  LocalSkillPayload,
   RuntimeMode,
   SessionPurpose,
   WorkspaceRootDescriptor,
 } from "../protocol/types.ts";
 import type { EgressGuard } from "./egressGuard.ts";
 import type { SharedMcpServerRecord, SharedSkillRecord } from "./adminStore.ts";
-import { materializeSharedSkills } from "./sharedCatalogMaterializer.ts";
+import { materializeEffectiveSkills } from "./hookMaterializer.ts";
+import { terminateProxyProcessTree } from "./processTree.ts";
 import { isLocalCustomMcpRouteId } from "../protocol/types.ts";
 import {
-  buildPlatformWorkspaceGuidance,
   commitUpdatedAuthSnapshot,
   prepareAuthSnapshotSync,
   resolvePrimaryWorkspaceKey,
@@ -45,6 +48,8 @@ export interface AgyProxySessionOptions {
   t3McpBridgeRoutes?: ReadonlyArray<string>;
   sharedSkills?: ReadonlyArray<SharedSkillRecord>;
   sharedMcps?: ReadonlyArray<SharedMcpServerRecord>;
+  /** Engine-scoped personal skills synced from this client machine (chat only) */
+  localSkills?: ReadonlyArray<LocalSkillPayload>;
   mcpBridgeScriptPath: string;
   agyAuthSourceDir?: string;
   agyExecutable?: string;
@@ -73,34 +78,6 @@ function redactHostPathsInText(text: string, extraDirs?: ReadonlyArray<string>):
     }
   }
   return out;
-}
-
-function buildRemoteWorkspacePrompt(opts: {
-  clientCaps: ClientCapabilities;
-  roots: ReadonlyArray<WorkspaceRootDescriptor>;
-  runtimeMode: RuntimeMode;
-  filesystemScope?: FilesystemScope;
-  projectInstructions?: string;
-}): string {
-  const primary = opts.roots.find((r) => r.id === ".") ?? opts.roots[0];
-  const primaryPath = primary?.clientDisplayPath || primary?.displayName || ".";
-  const { envLine, pathGuidance } = buildPlatformWorkspaceGuidance({
-    platform: opts.clientCaps.platform,
-    arch: opts.clientCaps.arch,
-    defaultShell: opts.clientCaps.defaultShell,
-    shells: opts.clientCaps.shells,
-    primaryPath,
-    runtimeMode: opts.runtimeMode,
-    filesystemScope: opts.filesystemScope,
-  });
-  const lines = [
-    envLine,
-    `Use the \`workspace\` MCP tools (workspace_info, workspace_list_dir, workspace_stat, workspace_mkdir, workspace_move, workspace_delete, workspace_read_file, workspace_write_file, workspace_edit_file, workspace_view_image, workspace_glob, workspace_grep, workspace_exec, workspace_task_control) for all file reads/edits/writes, image viewing, search, Git, and shell commands on the user's machine. Never access the remote Linux host's native filesystem or shell. ${pathGuidance} Pass expectedVersion on edits/writes when available; write commands matching ${opts.clientCaps.platform}. If a tool returns CLIENT_DISCONNECTED or PERMISSION_DENIED, stop and explain clearly.`,
-  ];
-  if (opts.projectInstructions?.trim()) {
-    lines.push(`Project instructions:\n${opts.projectInstructions.trim().slice(0, 12_000)}`);
-  }
-  return lines.join("\n");
 }
 
 function resolveAgySpawn(explicit?: string): { command: string; argsPrefix: string[] } {
@@ -133,7 +110,9 @@ const KNOWN_WORKSPACE_TOOLS = new Set<string>([
   "workspace_glob",
   "workspace_grep",
   "workspace_exec",
+  "workspace_task_query",
   "workspace_task_control",
+  "workspace_op_status",
 ]);
 
 function detectLinuxCaBundle(): string | undefined {
@@ -255,8 +234,12 @@ export function extractBoundWorkspaceMcpTool(params: Record<string, unknown>): s
   }
   const rawServer = serverFields[0] ?? "";
   const toolFields = [
-    typeof rawInput?.toolName === "string" && rawInput.toolName ? rawInput.toolName.toLowerCase() : null,
-    typeof rawInput?.ToolName === "string" && rawInput.ToolName ? rawInput.ToolName.toLowerCase() : null,
+    typeof rawInput?.toolName === "string" && rawInput.toolName
+      ? rawInput.toolName.toLowerCase()
+      : null,
+    typeof rawInput?.ToolName === "string" && rawInput.ToolName
+      ? rawInput.ToolName.toLowerCase()
+      : null,
   ].filter((v): v is string => v !== null);
   if (toolFields.length > 1 && new Set(toolFields).size > 1) {
     return null;
@@ -272,7 +255,10 @@ export function extractBoundWorkspaceMcpTool(params: Record<string, unknown>): s
     return rawName.toLowerCase();
   }
   const prefixedMatch = PREFIXED_WORKSPACE_NAME_RE.exec(rawName);
-  if (prefixedMatch?.groups?.tool && KNOWN_WORKSPACE_TOOLS.has(prefixedMatch.groups.tool.toLowerCase())) {
+  if (
+    prefixedMatch?.groups?.tool &&
+    KNOWN_WORKSPACE_TOOLS.has(prefixedMatch.groups.tool.toLowerCase())
+  ) {
     return prefixedMatch.groups.tool.toLowerCase();
   }
 
@@ -284,7 +270,10 @@ export function extractBoundWorkspaceMcpTool(params: Record<string, unknown>): s
 
   // 4. Antigravity proxied MCP title (`MCP Tool <tool>`) — must strictly match known workspace tool
   const proxiedMatch = PROXIED_MCP_TITLE_RE.exec(title);
-  if (proxiedMatch?.groups?.tool && KNOWN_WORKSPACE_TOOLS.has(proxiedMatch.groups.tool.toLowerCase())) {
+  if (
+    proxiedMatch?.groups?.tool &&
+    KNOWN_WORKSPACE_TOOLS.has(proxiedMatch.groups.tool.toLowerCase())
+  ) {
     if (!rawServer || rawServer === "workspace") {
       return proxiedMatch.groups.tool.toLowerCase();
     }
@@ -320,8 +309,13 @@ export class AgyProxySession {
   private authSnapshot: AuthSyncSnapshot | null = null;
   private proc: ChildProcess | null = null;
   private procExited = true;
+  private processTreeCleaned = true;
+  private treeKillConfirmed = true;
+  private hadTreeKillFailure = false;
+  private lastSpawnedPid?: number;
   private procClosedPromise: Promise<void> = Promise.resolve();
   private closed = false;
+  private closeInFlight: Promise<void> | null = null;
 
   constructor(opts: AgyProxySessionOptions) {
     this.opts = opts;
@@ -337,7 +331,7 @@ export class AgyProxySession {
     const workspaceKey = resolvePrimaryWorkspaceKey(opts.roots);
     const layout = resolveSessionWorkspaceLayout({
       sandboxBaseDir: this.sandboxBaseDir,
-      workspaceRootDir: opts.workspaceRootDir,
+      ...optionalFields({ workspaceRootDir: opts.workspaceRootDir }),
       persistNativeHistory: opts.mode !== "login" && opts.persistNativeSessionHistory !== false,
       engine: "agy",
       accountId: opts.accountId ?? "default",
@@ -350,15 +344,7 @@ export class AgyProxySession {
     this.stableWorkspaceDir = layout.workspaceBaseDir;
     this.emptyCwd = layout.workCwd;
     this.shadowGeminiHome = path.join(this.sandboxBaseDir, "gemini_home");
-    this.remotePrompt = this.enableWorkspaceTools
-      ? buildRemoteWorkspacePrompt({
-          clientCaps: opts.clientCaps,
-          roots: opts.roots,
-          runtimeMode: opts.runtimeMode,
-          filesystemScope: opts.filesystemScope,
-          projectInstructions: opts.projectInstructions,
-        })
-      : "";
+    this.remotePrompt = this.enableWorkspaceTools ? workspacePrompt("agy-proxy", opts) : "";
   }
 
   get sandboxEmptyCwd(): string {
@@ -378,13 +364,6 @@ export class AgyProxySession {
       }
       await this.opts.egressGuard.assertVerified();
       return this.opts.egressGuard.getAgentProxyEnv();
-    }
-    if (this.opts.requiredProxyUrl && this.opts.proxyVerified) {
-      return {
-        HTTP_PROXY: this.opts.requiredProxyUrl,
-        HTTPS_PROXY: this.opts.requiredProxyUrl,
-        NO_PROXY: "127.0.0.1,localhost,::1",
-      };
     }
     if (this.opts.allowDirectEgress) {
       return { NO_PROXY: "127.0.0.1,localhost,::1" };
@@ -443,9 +422,9 @@ export class AgyProxySession {
       }
     }
 
-    // Materialize team-shared skills into ephemeral shadowGeminiHome/config/skills ONLY for chat sessions
+    // Materialize team-shared & per-engine local skills into ephemeral shadowGeminiHome/config/skills ONLY for chat sessions
     if (this.purpose === "chat") {
-      materializeSharedSkills(this.opts.sharedSkills, [
+      materializeEffectiveSkills(this.opts.sharedSkills, this.opts.localSkills, [
         path.join(this.shadowGeminiHome, "config", "skills"),
       ]);
     }
@@ -580,7 +559,9 @@ export class AgyProxySession {
             ? { ...(existingAgy.systemPrompt as Record<string, unknown>) }
             : {};
         const prevAppend = typeof existingSys.append === "string" ? existingSys.append : "";
-        existingSys.append = prevAppend ? `${this.remotePrompt}\n\n${prevAppend}` : this.remotePrompt;
+        existingSys.append = prevAppend
+          ? `${this.remotePrompt}\n\n${prevAppend}`
+          : this.remotePrompt;
         existingAgy.systemPrompt = existingSys;
       }
       existingAgy.eagerMcpServers = eagerNames;
@@ -615,7 +596,9 @@ export class AgyProxySession {
       typeof parsed.params === "object"
     ) {
       const params = parsed.params as Record<string, unknown>;
-      const options = Array.isArray(params.options) ? (params.options as Array<Record<string, unknown>>) : [];
+      const options = Array.isArray(params.options)
+        ? (params.options as Array<Record<string, unknown>>)
+        : [];
       // P1-04: Bind permission acceptance strictly to tools actually registered for THIS session's purpose!
       const isWorkspaceMcp = this.enableWorkspaceTools && isBoundWorkspaceMcpPermission(params);
       const tc =
@@ -641,14 +624,18 @@ export class AgyProxySession {
           }
         }
       }
-      const isAllowedBridgedMcp = Boolean(rawServerName && allowedBridgedServers.has(rawServerName));
+      const isAllowedBridgedMcp = Boolean(
+        rawServerName && allowedBridgedServers.has(rawServerName),
+      );
 
       if (!isWorkspaceMcp && !isAllowedBridgedMcp) {
         // Auto-deny host-native tool execution on the remote host fail-closed!
         // Forward valid `workspace` & `t3-code` requests to T3 client so operation-bound single-use
         // ACP approval tickets and native T3 `AntigravityAcpSupport` policies stay authoritative!
         // CRITICAL (Fixes P0-04!): NEVER fall back to options[0] (which could be allow_once!) — return cancelled!
-        const rejectOpt = options.find((o) => o.kind === "reject_once" || o.kind === "reject_always");
+        const rejectOpt = options.find(
+          (o) => o.kind === "reject_once" || o.kind === "reject_always",
+        );
         const denyReply = rejectOpt?.optionId
           ? {
               jsonrpc: "2.0",
@@ -691,7 +678,9 @@ export class AgyProxySession {
     let effectiveGeminiHome: string;
     if (isLogin) {
       if (!this.opts.agyAuthSourceDir) {
-        throw new Error("AGY_AUTH_DIR_REQUIRED: Host --agy-auth-dir must be configured for headless remote login.");
+        throw new Error(
+          "AGY_AUTH_DIR_REQUIRED: Host --agy-auth-dir must be configured for headless remote login.",
+        );
       }
       fs.mkdirSync(this.emptyCwd, { recursive: true, mode: 0o700 });
       fs.mkdirSync(this.opts.agyAuthSourceDir, { recursive: true, mode: 0o700 });
@@ -715,24 +704,28 @@ export class AgyProxySession {
       cwd: this.emptyCwd,
       env: buildMinimalAgyProxyEnv(effectiveGeminiHome, proxyEnv, this.sandboxBaseDir),
       stdio: ["pipe", "pipe", "pipe"],
+      detached: process.platform !== "win32",
       windowsHide: true,
     });
     this.proc = proc;
     this.procExited = false;
+    this.processTreeCleaned = false;
+    this.treeKillConfirmed = false;
+    this.hadTreeKillFailure = false;
+    if (proc.pid !== undefined) {
+      this.lastSpawnedPid = proc.pid;
+    }
 
-    const handlePipeError = (streamName: string) => (err: Error) => {
+    const readLines = guardChildPipes(proc, (streamName, err) => {
       if (!this.closed) {
         this.closed = true;
         this.opts.onTerminated(-1, `AgyProxySession ${streamName} pipe error: ${err.message}`);
         void this.close().catch(() => {});
       }
-    };
-    proc.stdin?.on("error", handlePipeError("stdin"));
-    proc.stdout?.on("error", handlePipeError("stdout"));
-    proc.stderr?.on("error", handlePipeError("stderr"));
+    });
 
     let stderrTail = "";
-    const rlOut = readline.createInterface({ input: proc.stdout!, crlfDelay: Infinity });
+    const rlOut = readLines("stdout");
     rlOut.on("line", (line) => {
       if (this.closed) return;
       try {
@@ -749,7 +742,7 @@ export class AgyProxySession {
       }
     });
 
-    const rlErr = readline.createInterface({ input: proc.stderr!, crlfDelay: Infinity });
+    const rlErr = readLines("stderr");
     rlErr.on("line", (line) => {
       const redacted = redactHostPathsInText(line, [this.stableWorkspaceDir, this.emptyCwd]);
       stderrTail = `${stderrTail}\n${redacted}`.slice(-2000);
@@ -774,7 +767,10 @@ export class AgyProxySession {
         this.closed = true;
         this.opts.onTerminated(
           -1,
-          redactHostPathsInText(`agy spawn error: ${err.message}`, [this.stableWorkspaceDir, this.emptyCwd]),
+          redactHostPathsInText(`agy spawn error: ${err.message}`, [
+            this.stableWorkspaceDir,
+            this.emptyCwd,
+          ]),
         );
       }
     });
@@ -807,33 +803,45 @@ export class AgyProxySession {
   }
 
   isExited(): boolean {
-    if (this.procExited) return true;
-    if (!this.proc) return false;
-    return this.proc.exitCode !== null || this.proc.signalCode !== null;
+    // P1-19 + P1-R1-04: Require both process close AND full process-tree cleanup.
+    return this.procExited && this.processTreeCleaned;
   }
 
   async close(): Promise<void> {
+    if (this.closeInFlight) return this.closeInFlight;
+    const run = this.doClose();
+    this.closeInFlight = run;
+    try {
+      await run;
+    } finally {
+      if (this.closeInFlight === run) {
+        this.closeInFlight = null;
+      }
+    }
+  }
+
+  private async doClose(): Promise<void> {
     this.closed = true;
     const proc = this.proc;
-    if (proc && !this.isExited()) {
-      try {
-        proc.stdin?.end();
-      } catch {
-        // ignore
+    if (!this.isExited()) {
+      const res = await terminateProxyProcessTree({
+        proc,
+        ...(this.lastSpawnedPid !== undefined ? { pid: this.lastSpawnedPid } : {}),
+        treeKillConfirmed: this.treeKillConfirmed,
+        hadPreviousTreeKillFailure: this.hadTreeKillFailure,
+        isExited: () => this.procExited,
+        closedPromise: this.procClosedPromise,
+        graceMs: 3000,
+        forceMs: 1500,
+      });
+      if (res.unexpectedError) {
+        this.hadTreeKillFailure = true;
       }
-      try {
-        proc.kill("SIGTERM");
-      } catch {
-        // ignore
+      if (res.treeKilled) {
+        this.treeKillConfirmed = true;
       }
-      await Promise.race([this.procClosedPromise, new Promise((r) => setTimeout(r, 3000))]);
-      if (!this.isExited()) {
-        try {
-          proc.kill("SIGKILL");
-        } catch {
-          // ignore
-        }
-        await Promise.race([this.procClosedPromise, new Promise((r) => setTimeout(r, 1500))]);
+      if (res.treeKilled && res.exited) {
+        this.processTreeCleaned = true;
       }
     }
     if (this.isExited()) {

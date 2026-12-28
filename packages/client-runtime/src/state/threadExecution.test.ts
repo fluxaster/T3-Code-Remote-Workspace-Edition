@@ -1,3 +1,4 @@
+import { resolveThreadRecoveryPlan } from "@t3tools/shared/threadRecovery";
 import {
   TurnItemId,
   NodeId,
@@ -33,6 +34,7 @@ import {
   presentRunStop,
   threadRuntimeHasInterruptibleRun,
   deriveThreadPendingBackgroundTasks,
+  summarizeSidebarBackgroundTasks,
 } from "./threadExecution.ts";
 
 const now = DateTime.makeUnsafe("2026-07-28T10:00:00.000Z");
@@ -193,6 +195,128 @@ describe("thread execution presentation", () => {
       ],
     } as unknown as typeof v2Projection;
     expect(deriveResumableRunId(projection, null)).toBe(resumes ? stopped.id : null);
+  });
+
+  it("requires positive non-delivery evidence and a matching model for recovery", () => {
+    const providerThreadId = ProviderThreadId.make("recovery-thread");
+    const providerSessionId = ProviderSessionId.make("recovery-session");
+    const rootNodeId = NodeId.make("recovery-root");
+    const activeAttemptId = RunAttemptId.make("recovery-attempt");
+    const failed = {
+      ...run("failure", 1, "failed"),
+      rootNodeId,
+      activeAttemptId,
+      providerThreadId,
+      completedAt: now,
+    };
+    const failure = {
+      id: TurnItemId.make("stream-error"),
+      threadId: failed.threadId,
+      runId: failed.id,
+      nodeId: rootNodeId,
+      providerThreadId,
+      providerTurnId: null,
+      nativeItemRef: null,
+      parentItemId: null,
+      ordinal: 2,
+      startedAt: now,
+      completedAt: now,
+      updatedAt: now,
+      type: "error" as const,
+      status: "failed" as const,
+      title: null,
+      failure: {
+        class: "unknown" as const,
+        message: "Provider event stream ended unexpectedly.",
+        code: null,
+        retryable: null,
+      },
+    };
+    const instance = { providerInstanceId: failed.providerInstanceId };
+    const fixture = {
+      ...v2Projection,
+      thread: { ...v2Projection.thread, activeProviderThreadId: providerThreadId },
+      runs: [failed],
+      turnItems: [failure],
+      messages: [{ id: failed.userMessageId, role: "user" }],
+      providerThreads: [
+        {
+          ...instance,
+          id: providerThreadId,
+          providerSessionId,
+          nativeThreadRef: { nativeId: "session" },
+        },
+      ],
+      providerSessions: [
+        {
+          ...instance,
+          id: providerSessionId,
+          capabilities: { turns: { supportsNativeResume: true } },
+        },
+      ],
+      attempts: [
+        {
+          ...instance,
+          id: activeAttemptId,
+          runId: failed.id,
+          attemptOrdinal: 1,
+          reason: "initial",
+          rootNodeId,
+          providerThreadId,
+          startedAt: null,
+          providerTurnId: null,
+          status: "failed",
+        },
+      ],
+    } as unknown as typeof v2Projection;
+    const plan = (overrides: Partial<Parameters<typeof resolveThreadRecoveryPlan>[0]>) =>
+      resolveThreadRecoveryPlan({ ...fixture, ...overrides });
+    expect(plan({}).primary).toBe("retry");
+    expect(plan({ attempts: [] }).primary).toBe("reconnect");
+    expect(
+      plan({
+        messages: [
+          ...fixture.messages,
+          {
+            ...fixture.messages[0]!,
+            id: MessageId.make("assistant-output"),
+            runId: failed.id,
+            role: "assistant",
+          },
+        ],
+      }).primary,
+    ).toBe("reconnect");
+    expect(plan({ attempts: [{ ...fixture.attempts[0]!, startedAt: now }] }).primary).toBe(
+      "reconnect",
+    );
+    expect(plan({ runtimeRequests: [request("approval", "pending")] }).blockedReason).toBe("busy");
+    for (const type of ["assistant_message", "command_execution", "dynamic_tool"] as const) {
+      expect(plan({ turnItems: [failure, { type, runId: failed.id }] }).primary).toBe("reconnect");
+    }
+    const turn = {
+      id: ProviderTurnId.make("delivered"),
+      providerThreadId,
+      nodeId: rootNodeId,
+      runAttemptId: activeAttemptId,
+      nativeTurnRef: null,
+      ordinal: 1,
+      status: "failed" as const,
+      startedAt: now,
+      completedAt: now,
+    };
+    expect(plan({ providerTurns: [turn] }).primary).toBe("continue");
+    expect(plan({ providerTurns: [turn], providerSessions: [] }).primary).toBe("reconnect");
+    expect(plan({ providerTurns: [{ ...turn, promptDropped: true }] }).primary).toBe("retry");
+    expect(
+      plan({ turnItems: [{ ...failure, failure: { ...failure.failure, retryable: false } }] })
+        .primary,
+    ).toBeNull();
+    expect(plan({ runs: [failed, run("later", 2, "completed")] }).primary).toBeNull();
+    expect(
+      plan({
+        thread: { ...fixture.thread, modelSelection: { ...failed.modelSelection, model: "other" } },
+      }).blockedReason,
+    ).toBe("changed");
   });
 
   it("keeps a subscription limit visible while later messages stay queued", () => {
@@ -710,4 +834,21 @@ describe("usageLimitNoticeResetAt", () => {
       }),
     ).toBe(expected);
   });
+});
+
+it("counts unique top-level tasks separately from running subagents and preserves action requests", () => {
+  const summary = summarizeSidebarBackgroundTasks(
+    [
+      { taskId: "job", kind: "command" },
+      { taskId: "job", kind: "command", needsUserAction: true },
+      { taskId: "watch", kind: "monitor", parentTaskId: "job" },
+      { taskId: "child", kind: "subagent" },
+    ],
+    2,
+  );
+  expect(summary.count).toBe(2);
+  expect(summary.extraSubagents).toBe(1);
+  expect(summary.items).toHaveLength(3);
+  expect(summary.items[0]?.needsUserAction).toBe(true);
+  expect(summarizeSidebarBackgroundTasks([], 0).count).toBe(0);
 });

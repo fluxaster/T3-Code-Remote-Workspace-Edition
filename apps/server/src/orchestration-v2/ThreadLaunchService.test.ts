@@ -1,13 +1,16 @@
+import * as HostProcess from "@t3tools/shared/HostProcess";
 import { assert, it } from "@effect/vitest";
 import type * as ProviderAdapter from "@t3tools/provider-core/server/ProviderAdapter";
 import {
   CommandId,
   MessageId,
+  OrchestrationV2ThreadLaunchInput,
   ProjectId,
   ProviderDriverKind,
   ProviderInstanceId,
   ThreadId,
 } from "@t3tools/contracts";
+import * as Schema from "effect/Schema";
 import * as Cause from "effect/Cause";
 import * as DateTime from "effect/DateTime";
 import * as Deferred from "effect/Deferred";
@@ -43,6 +46,7 @@ import * as ThreadManagement from "./ThreadManagementService.ts";
 import * as NodeCrypto from "@effect/platform-node/NodeCrypto";
 import * as NodeServices from "@effect/platform-node/NodeServices";
 
+const decodeLaunch = Schema.decodeEffect(OrchestrationV2ThreadLaunchInput);
 const projectId = ProjectId.make("project:launch-test");
 const modelSelection = {
   instanceId: ProviderInstanceId.make("codex"),
@@ -149,13 +153,12 @@ const makeLaunchFixture = (options: LaunchFixtureOptions) => {
   };
 };
 
-const makeGitRepo = Effect.fn("launchTest.makeGitRepo")(function* (prefix: string) {
+const initializeRepository = Effect.fn("launchTest.initializeRepository")(function* (
+  repo: string,
+  git: GitVcsDriver.GitVcsDriver["Service"],
+) {
   const fs = yield* FileSystem.FileSystem;
-  const path = yield* Path.Path;
-  const git = yield* GitVcsDriver.GitVcsDriver;
-  const tmp = yield* fs.realPath(yield* fs.makeTempDirectoryScoped({ prefix }));
-  const repo = path.join(tmp, "repo");
-  yield* fs.makeDirectory(repo);
+  yield* fs.makeDirectory(repo, { recursive: true });
   for (const args of [
     ["init", "-b", "main"],
     ["config", "user.email", "launch@example.test"],
@@ -164,6 +167,15 @@ const makeGitRepo = Effect.fn("launchTest.makeGitRepo")(function* (prefix: strin
   ]) {
     yield* git.execute({ operation: "launch-test", cwd: repo, args });
   }
+});
+
+const makeGitRepo = Effect.fn("launchTest.makeGitRepo")(function* (prefix: string) {
+  const fs = yield* FileSystem.FileSystem;
+  const path = yield* Path.Path;
+  const git = yield* GitVcsDriver.GitVcsDriver;
+  const tmp = yield* fs.realPath(yield* fs.makeTempDirectoryScoped({ prefix }));
+  const repo = path.join(tmp, "repo");
+  yield* initializeRepository(repo, git);
   return { tmp, repo, git };
 });
 
@@ -477,11 +489,14 @@ it.live(
         const fs = yield* FileSystem.FileSystem;
         const path = yield* Path.Path;
         const ran = path.join(tmp, "ran");
+        const windows = (yield* HostProcess.Platform) === "win32";
         yield* fs.writeFileString(
           path.join(repo, "t3.json"),
           JSON.stringify({
             worktreeLayout: {
-              create: `echo create >> "${ran}" && git worktree add -q -b "$T3_WORKTREE_BRANCH" "$T3_WORKTREE_PROJECT_PATH"`,
+              create: windows
+                ? `(echo create)>>"${ran}" && git worktree add -q -b "%T3_WORKTREE_BRANCH%" "%T3_WORKTREE_PROJECT_PATH%"`
+                : `echo create >> "${ran}" && git worktree add -q -b "$T3_WORKTREE_BRANCH" "$T3_WORKTREE_PROJECT_PATH"`,
             },
           }),
         );
@@ -580,7 +595,7 @@ it.live(
             });
             const fullSettled = yield* preparationSettled(full.threadId);
             assert.equal(fullSettled.runs[0]?.status, "starting");
-            assert.equal(yield* readRan, "create\n");
+            assert.equal(yield* readRan, windows ? "create\r\n" : "create\n");
             assert.equal(fixture.setupCalls.length, 1);
           }).pipe(Effect.provide(fixture.layer));
         }).pipe(Effect.provide(layerTaskFolders));
@@ -686,7 +701,8 @@ const launchInExistingTaskFolder = <E>(
 ) =>
   withGitRepo(prefix, ({ repo, git }) =>
     Effect.gen(function* () {
-      yield* git.execute({ operation: "launch-test", cwd: repo, args: ["clone", repo, "api"] });
+      const path = yield* Path.Path;
+      yield* initializeRepository(path.join(repo, "api"), git);
       const fixture = makeLaunchFixture({ workspaceRoot: repo });
       yield* Effect.gen(function* () {
         const folders = yield* TaskFolders.TaskFolders;
@@ -862,15 +878,7 @@ it.live(
           path.join(umbrella, `repo${index + 1}`),
         );
         for (const repository of repositories) {
-          yield* fs.makeDirectory(repository, { recursive: true });
-          for (const args of [
-            ["init", "-b", "main"],
-            ["config", "user.email", "launch@example.test"],
-            ["config", "user.name", "Launch"],
-            ["commit", "--allow-empty", "-m", "initial"],
-          ]) {
-            yield* git.execute({ operation: "launch-test", cwd: repository, args });
-          }
+          yield* initializeRepository(repository, git);
         }
         const state: TaskFoldersTestState = {
           workspaceRoot: umbrella,
@@ -933,15 +941,7 @@ it.live(
           path.join(umbrella, `repo${index + 1}`),
         );
         for (const repository of repositories) {
-          yield* fs.makeDirectory(repository, { recursive: true });
-          for (const args of [
-            ["init", "-b", "main"],
-            ["config", "user.email", "launch@example.test"],
-            ["config", "user.name", "Launch"],
-            ["commit", "--allow-empty", "-m", "initial"],
-          ]) {
-            yield* git.execute({ operation: "launch-test", cwd: repository, args });
-          }
+          yield* initializeRepository(repository, git);
         }
         // Make one auto-discovered nested repository unable to create a worktree.
         yield* fs.writeFileString(path.join(repositories.at(-1)!, ".git", "worktrees"), "");
@@ -996,6 +996,83 @@ it.live(
             assert.lengthOf(createdFolder?.repositories ?? [], count - 1);
           }).pipe(Effect.provide(fixture.layer));
         }).pipe(Effect.provide(layerTaskFolders));
+      }),
+    ),
+);
+
+it.effect("forwards attachedParentThreadId to thread.create when launching a child draft", () =>
+  withGitRepo("t3-launch-attached-parent-", ({ repo }) =>
+    Effect.gen(function* () {
+      const fixture = makeLaunchFixture({ workspaceRoot: repo });
+      yield* Effect.gen(function* () {
+        const launches = yield* ThreadLaunch.ThreadLaunchService;
+        const parent = yield* launches.launch(
+          launchInput({
+            command: "launch:attached-parent",
+            thread: "thread:attached-parent",
+            message: "Parent prompt",
+            workspace: { type: "root" },
+          }),
+        );
+        const child = yield* launches.launch({
+          ...launchInput({
+            command: "launch:attached-child",
+            thread: "thread:attached-child",
+            message: "Child prompt",
+            workspace: { type: "root" },
+          }),
+          attachedParentThreadId: parent.threadId,
+        });
+        assert.equal(child.projection.thread.attachedParentThreadId, parent.threadId);
+      }).pipe(Effect.provide(fixture.layer));
+    }),
+  ),
+);
+
+it.effect(
+  "decodes and forwards initialMessage.senderThreadId to the first dispatched message",
+  () =>
+    withGitRepo("t3-launch-sender-thread-", ({ repo }) =>
+      Effect.gen(function* () {
+        const fixture = makeLaunchFixture({ workspaceRoot: repo });
+        const senderThreadId = ThreadId.make("thread:launch-sender");
+
+        const decoded = yield* decodeLaunch({
+          commandId: CommandId.make("launch:decode-sender"),
+          projectId: ProjectId.make("project:launch-sender"),
+          title: "Sender Launch",
+          modelSelection: {
+            instanceId: ProviderInstanceId.make("codex"),
+            model: "gpt-5.1-codex",
+          },
+          runtimeMode: "full-access",
+          interactionMode: "default",
+          workspaceStrategy: { type: "root" },
+          initialMessage: {
+            senderThreadId,
+            text: "Relayed from parent",
+            attachments: [],
+          },
+        });
+        assert.equal(decoded.initialMessage?.senderThreadId, senderThreadId);
+
+        yield* Effect.gen(function* () {
+          const launches = yield* ThreadLaunch.ThreadLaunchService;
+          const base = launchInput({
+            command: "launch:with-sender",
+            thread: "thread:with-sender",
+            message: "Relayed prompt",
+            workspace: { type: "root" },
+          });
+          const launched = yield* launches.launch({
+            ...base,
+            initialMessage: {
+              ...base.initialMessage!,
+              senderThreadId,
+            },
+          });
+          assert.equal(launched.projection.messages[0]?.senderThreadId, senderThreadId);
+        }).pipe(Effect.provide(fixture.layer));
       }),
     ),
 );

@@ -574,6 +574,8 @@ it.each([{ tier: "cpu", legacy: false }] as const)(
       ...model,
       id: "cpu",
       name: "CPU pick",
+      languages: ["en", "zh"],
+      supportsLanguageDetection: true,
       benchmark: {
         accuracy: { en: { grade: "B+", errorPercent: 6 } },
         secondsPer30s: { cpu: 1, accelerated: 8 },
@@ -608,6 +610,10 @@ it.each([{ tier: "cpu", legacy: false }] as const)(
       return fetch(input, init);
     });
     using notify = vi.spyOn(toastManager, "add").mockReturnValue("test");
+    const previous = getClientSettings();
+    using cleanup = new DisposableStack();
+    cleanup.defer(() => __setClientSettingsForTests(previous));
+    __setClientSettingsForTests({ ...previous, speechLanguage: "zh" });
     // Restored even when an assertion fails, unlike `withImplementation`.
     using _destination = vi.mocked(useVoiceTranscriptionDestination).mockImplementation(() => ({
       environmentId: target.environmentId,
@@ -623,6 +629,13 @@ it.each([{ tier: "cpu", legacy: false }] as const)(
     await vi.waitFor(() => expect(authorizations.length + notify.mock.calls.length).not.toBe(0));
     expect(notify).not.toHaveBeenCalled();
     expect(authorizations).toEqual(["DPoP relay-access-token"]);
+    await expect
+      .element(screen.getByText("CPU pick detects the language automatically."))
+      .toBeVisible();
+    expect(screen.getByText("GPU pick uses one fixed language.").query()).toBeNull();
+    await expect
+      .element(screen.getByRole("combobox", { name: "Transcription language" }))
+      .toHaveTextContent("Chinese");
     await userEvent.click(screen.getByRole("button", { name: "Advanced", exact: true }));
     const region = screen.getByRole("region", { name: "Transcription models" });
     await vi.waitFor(() => expect(region.element().textContent).toContain("CPU pick"));

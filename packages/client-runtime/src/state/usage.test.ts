@@ -11,7 +11,8 @@ import { AsyncResult, Atom, AtomRegistry } from "effect/reactivity";
 import { afterEach, describe, expect, it, vi } from "vite-plus/test";
 
 import type { EnvironmentPresentation } from "../connection/presentation.ts";
-import { refreshUsage, refreshUsageLimits } from "./usage.ts";
+import { usageLimitsRefreshPolicyAtom } from "./usageLimitsRefreshPolicy.ts";
+import { refreshUsage } from "./usage.ts";
 
 const input = {
   sinceDay: UsageDay.make("2026-09-05"),
@@ -141,13 +142,23 @@ describe("manual usage refresh", () => {
 describe("limits refresh cooldown", () => {
   it("runs a manual refresh after an automatic one and shares it with later refreshes", async () => {
     const id = EnvironmentId.make("limits-in-flight");
+    const registry = AtomRegistry.make();
+    const request = (read: () => Promise<string>, automatic = false) =>
+      registry
+        .get(usageLimitsRefreshPolicyAtom)
+        .run(
+          { cooldownKey: id },
+          automatic ? "visit" : "manual",
+          read,
+          (value) => value.length > 0,
+        );
     const oldCheck = Promise.withResolvers<string>();
-    const first = refreshUsageLimits(id, () => oldCheck.promise, true);
+    const first = request(() => oldCheck.promise, true);
     const newCheck = vi.fn(async () => "new limits");
-    const manual = refreshUsageLimits(id, newCheck);
+    const manual = request(newCheck);
     const otherManual = vi.fn(async () => "other limits");
-    const joined = refreshUsageLimits(id, otherManual);
-    expect(await refreshUsageLimits(id, newCheck, true)).toBeUndefined();
+    const joined = request(otherManual);
+    expect(await request(newCheck, true)).toBeUndefined();
     expect(newCheck).not.toHaveBeenCalled();
     oldCheck.resolve("old limits");
     expect(await first).toBe("old limits");

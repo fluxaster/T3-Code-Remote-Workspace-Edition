@@ -5,7 +5,7 @@ import { assistantCitationsToPlainText } from "@t3tools/shared/assistantCitation
 import { replaceComposerContextReferences } from "@t3tools/shared/composerContextReferences";
 import { composerFileLinksToPlainText } from "@t3tools/shared/composerInlineTokens";
 import { T, useGT, useMessages, plural, part } from "gt-react";
-import { SquarePenIcon, XIcon } from "lucide-react";
+import { CornerDownRightIcon, SquarePenIcon, XIcon } from "lucide-react";
 import {
   memo,
   useState,
@@ -20,7 +20,11 @@ import { terminalContextDisplayLabels } from "~/lib/terminalContext";
 import { cn } from "~/lib/utils";
 import { markdownProseDirection, textDirection } from "~/textDirection";
 import { useTerminalLabelsByThreadKey } from "~/state/terminalSessions";
-import { resolveSidebarRowAccessibility, setFileDragActive } from "../Sidebar.logic";
+import {
+  resolveAttachedDepthClassName,
+  resolveSidebarRowAccessibility,
+  setFileDragActive,
+} from "../Sidebar.logic";
 import { usePendingKeyOwners } from "../chat/pendingKeys";
 import { makeWorkspaceFileDropHandlers } from "../chat/workspaceFileDrop";
 import { ProjectFavicon, type ProjectFaviconProject } from "../ProjectFavicon";
@@ -122,6 +126,23 @@ export function draftTerminalLabel(
   terminalLabels: ReadonlyMap<string, string>,
 ): string | null {
   return terminalLabels.get(`${session.environmentId}:${session.threadId}`) ?? null;
+}
+
+export function hasListedSidebarDraft(
+  store: ReturnType<typeof useComposerDraftStore.getState>,
+  scopedProjectKeys: ReadonlySet<string> | null,
+  excludedEnvironmentIds: ReadonlySet<string>,
+  draftTerminalLabels: ReadonlyMap<string, string>,
+): boolean {
+  return Object.entries(store.draftThreadsByThreadKey).some(
+    ([draftKey, session]) =>
+      session.promotedTo == null &&
+      !excludedEnvironmentIds.has(session.environmentId) &&
+      (scopedProjectKeys === null ||
+        scopedProjectKeys.has(`${session.environmentId}:${session.projectId}`)) &&
+      (draftTerminalLabel(session, draftTerminalLabels) !== null ||
+        composerDraftHasUserContent(store.draftsByThreadKey[draftKey])),
+  );
 }
 
 const SidebarDraftRow = memo(function SidebarDraftRow(props: {
@@ -352,6 +373,164 @@ export function useSidebarDrafts(
     }),
   );
   return { draftIds, routeDraftComposer };
+}
+
+export const SidebarAttachedDraftRow = memo(function SidebarAttachedDraftRow(props: {
+  draftId: DraftId;
+  depth: 1 | 2 | 3;
+  inProjectFolderGuide?: boolean;
+  isLastInProjectFolder?: boolean;
+  isActive: boolean;
+  navigationParent?: string;
+  onNavigate: (draftId: DraftId) => void;
+  onDiscard: (draftId: DraftId) => void;
+  onContextMenu: (
+    draftId: DraftId,
+    position: { x: number; y: number },
+    source: ContextMenuSource,
+  ) => void;
+}) {
+  const { draftId, depth, onNavigate, onDiscard, onContextMenu } = props;
+  const gt = useGT();
+  const resolve = useMessages();
+  const composer = useComposerDraftStore((store) => store.draftsByThreadKey[draftId] ?? null);
+  const parts = composer ?? EMPTY_COMPOSER_PARTS;
+  const terminalLabels = terminalContextDisplayLabels(parts.terminalContexts, resolve);
+  const promptPreview =
+    assistantCitationsToPlainText(
+      composerFileLinksToPlainText(
+        replaceComposerContextReferences(
+          parts.prompt,
+          (occurrence) =>
+            (occurrence.kind === "terminal"
+              ? terminalLabels.get(occurrence.contextId)
+              : undefined) ?? occurrence.label,
+        ),
+      ),
+    )
+      .trim()
+      .split("\n", 1)[0] ?? "";
+  const label = promptPreview.length > 0 ? promptPreview : gt`New attached session`;
+  return (
+    <li
+      data-testid="sidebar-attached-draft-row"
+      data-attached-depth={depth}
+      data-folder-last-child={props.isLastInProjectFolder ? "true" : undefined}
+      className={cn(
+        "list-none",
+        props.inProjectFolderGuide && "df-accordion-guide-item",
+        resolveAttachedDepthClassName(depth),
+      )}
+    >
+      <div
+        role="button"
+        tabIndex={0}
+        data-sidebar-row={`draft:${draftId}`}
+        data-sidebar-parent={props.navigationParent}
+        aria-current={props.isActive ? "page" : undefined}
+        onClick={() => onNavigate(draftId)}
+        onContextMenu={(event) => {
+          event.preventDefault();
+          onContextMenu(
+            draftId,
+            { x: event.clientX, y: event.clientY },
+            contextMenuSourceOf(event),
+          );
+        }}
+        onKeyDown={(event) => {
+          if ((event.target as HTMLElement).closest("button")) return;
+          if (event.key === "Enter" || event.key === " ") {
+            event.preventDefault();
+            onNavigate(draftId);
+          }
+        }}
+        className={cn(
+          "df-sidebar-nav-row group/sidebar-row relative flex w-full cursor-pointer items-center gap-1.5 px-2 text-left text-sm outline-none select-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring",
+          props.inProjectFolderGuide && "ps-8",
+          props.isActive
+            ? "bg-sidebar-row-active font-medium text-sidebar-foreground"
+            : cn(draftSurfaceClassName, "text-sidebar-foreground/90 hover:bg-sidebar-row-hover"),
+        )}
+      >
+        <CornerDownRightIcon
+          aria-hidden
+          className="size-3 shrink-0 text-sidebar-muted-foreground/55"
+        />
+        <SquarePenIcon aria-hidden className={draftPenClassName} />
+        <span className="df-fade-mask min-w-0 flex-1" dir={markdownProseDirection(label)}>
+          {label}
+        </span>
+        <SharedTooltipTrigger
+          render={
+            <button
+              type="button"
+              aria-label={gt`Discard draft`}
+              onClick={(event) => {
+                event.preventDefault();
+                event.stopPropagation();
+                onDiscard(draftId);
+              }}
+              className="df-reveal-ctl pointer-events-none inline-flex size-6 shrink-0 cursor-pointer items-center justify-center rounded-md bg-transparent text-muted-foreground opacity-0 hover:text-foreground focus-visible:pointer-events-auto focus-visible:opacity-100 group-hover/sidebar-row:pointer-events-auto group-hover/sidebar-row:opacity-100"
+            >
+              <XIcon className="size-3" />
+            </button>
+          }
+          label={
+            <>
+              <T>Discard draft</T>
+            </>
+          }
+        />
+      </div>
+    </li>
+  );
+});
+
+/**
+ * Drafts attached under a specific parent thread that are currently active or have user content,
+ * grouped by scoped parent thread key (`environmentId:parentThreadId`).
+ */
+export function useAttachedDraftsByParentKey(
+  routeDraftId: string | null,
+  terminalLabels: ReadonlyMap<string, string>,
+  excludedEnvironmentIds?: ReadonlySet<string>,
+): ReadonlyMap<string, readonly DraftId[]> {
+  const pendingOwners = usePendingKeyOwners();
+  const entries = useComposerDraftStore(
+    useShallow((store) => {
+      const grouped: Array<[string, DraftId, string]> = [];
+      for (const [draftKey, session] of Object.entries(store.draftThreadsByThreadKey)) {
+        if (
+          session.promotedTo != null ||
+          !session.attachedParentThreadId ||
+          excludedEnvironmentIds?.has(session.environmentId)
+        ) {
+          continue;
+        }
+        const isListed =
+          draftKey === routeDraftId ||
+          pendingOwners.has(draftKey) ||
+          draftTerminalLabel(session, terminalLabels) !== null ||
+          composerDraftHasUserContent(store.draftsByThreadKey[draftKey]);
+        if (!isListed) continue;
+        const parentKey = `${session.environmentId}:${session.attachedParentThreadId}`;
+        grouped.push([parentKey, DraftId.make(draftKey), session.createdAt]);
+      }
+      grouped.sort((left, right) => right[2].localeCompare(left[2]));
+      return grouped.map(([parentKey, draftId]) => `${parentKey}\u0000${draftId}`);
+    }),
+  );
+  const map = new Map<string, DraftId[]>();
+  for (const encoded of entries) {
+    const sep = encoded.indexOf("\u0000");
+    if (sep === -1) continue;
+    const parentKey = encoded.slice(0, sep);
+    const draftId = DraftId.make(encoded.slice(sep + 1));
+    const list = map.get(parentKey);
+    if (list) list.push(draftId);
+    else map.set(parentKey, [draftId]);
+  }
+  return map;
 }
 
 export const SidebarDraftBlock = memo(function SidebarDraftBlock(props: {

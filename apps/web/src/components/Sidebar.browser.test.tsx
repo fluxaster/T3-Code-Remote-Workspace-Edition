@@ -17,6 +17,9 @@ import * as shelfHooks from "../state/olderSettledShelf";
 import type { EnvironmentThreadShell } from "@t3tools/client-runtime/state/shell";
 import {
   DEFAULT_CLIENT_SETTINGS,
+  DEFAULT_SERVER_SETTINGS,
+  ProviderDriverKind,
+  type ServerProvider,
   EnvironmentId,
   IssueTrackerKind,
   ProjectId,
@@ -58,16 +61,28 @@ import { useThreadSelectionStore } from "../threadSelectionStore";
 import { useUiStateStore } from "../uiStateStore";
 import type { Project } from "../types";
 import Sidebar from "./Sidebar";
-import { THREAD_JUMP_HINT_SHOW_DELAY_MS } from "./Sidebar.logic";
+import { THREAD_JUMP_HINT_SHOW_DELAY_MS, filterVisibleContextDragKeys } from "./Sidebar.logic";
 import { SortableThreadRow } from "./sidebar/SidebarThreadRow";
 import { SharedTooltipProvider } from "./ui/shared-tooltip";
 import { SidebarProvider } from "./ui/sidebar";
+import { SidebarUsageRing } from "./sidebar/SidebarUsageRing";
+import { ThreadDetailsUsage } from "./chat/ThreadDetailsUsage";
+import {
+  isAnyAppWindowFocused,
+  useUsageLimitsRefreshPolicy,
+} from "../state/usageLimitsRefreshPolicy";
+import { UsageLimitsFocusRefreshCoordinator } from "./UsageLimitsFocusRefreshCoordinator";
+import {
+  createUsageLimitsRefreshPolicy,
+  refreshLimitsVisit,
+} from "@t3tools/client-runtime/state/usage-limits-refresh-policy";
 
 vi.mock(import("../state/olderSettledShelf"), async (original) => {
   const actual = await original();
   return { ...actual, useOlderSettledShelf: vi.fn(actual.useOlderSettledShelf) };
 });
 vi.mock("../state/assets", { spy: true });
+vi.mock("../state/usageLimitsRefreshPolicy", { spy: true });
 vi.mock("@t3tools/client-runtime/state/thread-sort", { spy: true });
 vi.mock("../state/entities", { spy: true });
 vi.mock("../state/environments", { spy: true });
@@ -115,7 +130,8 @@ function project(id: string): Project {
 
 describe("sidebar header new thread", () => {
   it.each([
-    { mode: "normal", count: 2, shift: false, picker: true },
+    { mode: "normal", count: 2, shift: false, picker: false },
+    { mode: "normal", count: 2, shift: true, picker: true },
     { mode: "boring", count: 1, shift: false, picker: false },
   ] as const)("$mode sidebar, $count projects, shift=$shift: picker=$picker", async (scenario) => {
     using stack = new DisposableStack();
@@ -393,6 +409,7 @@ describe("sidebar render isolation", () => {
   it("reuses the sorted Settled shelf while only an active thread changes", async () => {
     const activeProject = project("active");
     const active = threadShell(activeProject.id, 0);
+    const siblings = [41, 42, 43, 44].map((index) => threadShell(activeProject.id, index));
     const settled = Array.from({ length: 40 }, (_, index) => ({
       ...threadShell(activeProject.id, index + 1),
       settledOverride: "settled" as const,
@@ -400,7 +417,7 @@ describe("sidebar render isolation", () => {
     }));
     vi.mocked(useNowMinute).mockReturnValue("2026-01-01T00:00");
     vi.mocked(useProjects).mockReturnValue([activeProject]);
-    vi.mocked(useQuietThreadShells).mockReturnValue([active, ...settled]);
+    vi.mocked(useQuietThreadShells).mockReturnValue([active, ...siblings, ...settled]);
     await using _restore = {
       [Symbol.asyncDispose]: async () => {
         vi.mocked(useNowMinute).mockReset();
@@ -416,23 +433,40 @@ describe("sidebar render isolation", () => {
     await using screen = await render(ui());
     await expect.element(screen.getByText("Thread 0").first()).toBeInTheDocument();
 
+    const rowRenders = vi.mocked(SortableThreadRow).mock.calls;
+    for (const sibling of siblings) {
+      expect(rowRenders.some(([props]) => props.thread === sibling)).toBe(true);
+    }
+    const oldRenders = rowRenders.length;
     const sortsBefore = vi.mocked(sortSettledThreads).mock.calls.length;
     const readsBefore = vi.mocked(useQuietThreadShells).mock.calls.length;
-    for (let tick = 1; tick <= 5; tick += 1) {
+    for (let tick = 1; tick <= 100; tick += 1) {
       vi.mocked(useQuietThreadShells).mockReturnValue([
         { ...active, runningSubagentCount: tick },
+        ...siblings,
         ...settled,
       ]);
       await screen.rerender(ui());
     }
-    expect(vi.mocked(useQuietThreadShells).mock.calls.length - readsBefore).toBeGreaterThan(4);
+    expect(vi.mocked(useQuietThreadShells).mock.calls.length - readsBefore).toBeGreaterThanOrEqual(
+      100,
+    );
     expect(
       vi.mocked(sortSettledThreads).mock.calls.length - sortsBefore,
       "redundant settled sorts while only an active thread changed",
     ).toBe(0);
 
+    const updated = rowRenders.slice(oldRenders);
+    expect(updated.length).toBeGreaterThanOrEqual(100);
+    expect(updated.filter(([props]) => props.thread.id !== active.id)).toHaveLength(0);
+
     const resettled = { ...settled[0]!, settledAt: "2026-01-02T00:00:00.000Z" };
-    vi.mocked(useQuietThreadShells).mockReturnValue([active, resettled, ...settled.slice(1)]);
+    vi.mocked(useQuietThreadShells).mockReturnValue([
+      active,
+      ...siblings,
+      resettled,
+      ...settled.slice(1),
+    ]);
     await screen.rerender(ui());
     const resorts = vi.mocked(sortSettledThreads).mock.results.slice(sortsBefore);
     expect(resorts).toHaveLength(1);
@@ -1667,4 +1701,664 @@ describe("sidebar thread project name", () => {
       .element(screen.getByRole("button", { name: "Thread 0, storefront" }))
       .toBeInTheDocument();
   });
+});
+
+it("keeps an empty inbox switchable and offers the project view", async () => {
+  const previous = useUiStateStore.getState();
+  using _restore = { [Symbol.dispose]: () => useUiStateStore.setState(previous, true) };
+  useUiStateStore.setState({ sidebarViewMode: "inbox" });
+  vi.mocked(useProjects).mockReturnValue([]);
+  vi.mocked(useQuietThreadShells).mockReturnValue([]);
+  vi.mocked(useThreadRouteTarget).mockReturnValue(null);
+  await using screen = await render(
+    <SidebarProvider>
+      <Sidebar routeReveal={{ observedKey: null, pendingKey: null }} />
+    </SidebarProvider>,
+  );
+  const toggle = screen.container.querySelector<HTMLButtonElement>('[aria-label="Group & Sort"]');
+  expect(toggle).toBeTruthy();
+  await act(() => toggle!.click());
+  const groupByProject = Array.from(
+    document.querySelectorAll<HTMLElement>('[role="menuitemradio"]'),
+  ).find((row) => row.textContent === "Group by project");
+  expect(groupByProject).toBeTruthy();
+  await act(() => groupByProject!.click());
+  expect(useUiStateStore.getState().sidebarViewMode).toBe("projects");
+});
+
+it("uses the displayed attachment order for jumps and Shift selection after collapse", async () => {
+  using stack = new DisposableStack();
+  const settings = getClientSettings();
+  stack.defer(() => __setClientSettingsForTests(settings));
+  const previous = useUiStateStore.getState();
+  stack.defer(() => useUiStateStore.setState(previous, true));
+  stack.defer(() => useThreadSelectionStore.getState().clearSelection());
+  __setClientSettingsForTests(DEFAULT_CLIENT_SETTINGS);
+  useUiStateStore.setState({ sidebarViewMode: "projects", attachedThreadCollapsedById: {} });
+  const demo = project("order");
+  const entries = Array.from({ length: 9 }, (_, index) => ({
+    ...threadShell(demo.id, index),
+    latestUserMessageAt: new Date(Date.UTC(2026, 0, 1, 12, 10 - index)).toISOString(),
+  }));
+  const root = entries[0]!;
+  const child = {
+    ...entries[8]!,
+    attachedParentThreadId: root.id,
+    pendingBackgroundTasks: [
+      { taskId: "command", kind: "command" as const, description: "Building" },
+    ],
+  };
+  const threadRef = scopeThreadRef(root.environmentId, root.id);
+  vi.mocked(useProjects).mockReturnValue([demo]);
+  vi.mocked(useQuietThreadShells).mockReturnValue([...entries.slice(0, 8), child]);
+  vi.mocked(useThreadRouteTarget).mockReturnValue({ kind: "server", threadRef });
+  vi.mocked(useHandleNewThread).mockReturnValue({
+    activeDraftThread: null,
+    activeThread: null,
+    defaultProjectRef: null,
+    defaultProjectFallbackReady: true,
+    handleNewThread: vi.fn(),
+    routeDraftId: null,
+    routeThreadRef: threadRef,
+  });
+  await using screen = await render(
+    <SidebarProvider>
+      <Sidebar routeReveal={{ observedKey: null, pendingKey: null }} />
+    </SidebarProvider>,
+    { router: "/local/thread-0" },
+  );
+  const navigate = vi.spyOn(screen.router!, "navigate").mockResolvedValue(undefined);
+  const key = (index: number) =>
+    scopedThreadKey(scopeThreadRef(root.environmentId, entries[index]!.id));
+  const keys = new Set(entries.map((_, index) => key(index)));
+  const rows = () =>
+    Array.from(screen.container.querySelectorAll<HTMLElement>("[data-sidebar-row]")).filter(
+      (node) => keys.has(node.dataset.sidebarRow!),
+    );
+  const order = () => rows().map((row) => row.dataset.sidebarRow!);
+  const shiftClick = (position: number) =>
+    act(() => {
+      rows()[position]!.dispatchEvent(
+        new MouseEvent("click", { bubbles: true, shiftKey: true, detail: 1 }),
+      );
+    });
+  const jump = () =>
+    act(() => {
+      const mac = isMacPlatform(navigator.platform);
+      window.dispatchEvent(
+        new KeyboardEvent("keydown", {
+          key: "2",
+          code: "Digit2",
+          ctrlKey: !mac,
+          metaKey: mac,
+          bubbles: true,
+          cancelable: true,
+        }),
+      );
+    });
+  expect(order()).toEqual([0, 8, 1, 2, 3, 4].map(key));
+  const badge = rows()[1]!.querySelector<HTMLButtonElement>("[data-sidebar-background-tasks]");
+  expect(badge).toBeTruthy();
+  expect(badge!.querySelector('[class*="animate-"]')).toBeNull();
+  await jump();
+  expect(navigate).toHaveBeenCalledWith(
+    expect.objectContaining({
+      params: expect.objectContaining({ threadId: child.id }),
+    }),
+  );
+  navigate.mockClear();
+  await shiftClick(2);
+  const selected = useThreadSelectionStore.getState().selectedThreadKeys;
+  expect([...selected]).toEqual([0, 8, 1].map(key));
+  const toggle = rows()[0]!.querySelector<HTMLButtonElement>(
+    '[data-testid="sidebar-attached-toggle"]',
+  );
+  await act(() => toggle!.click());
+  expect(order()).toEqual([0, 1, 2, 3, 4, 5].map(key));
+  expect([...useThreadSelectionStore.getState().selectedThreadKeys]).toEqual([0, 1].map(key));
+  expect(filterVisibleContextDragKeys(key(0), selected, new Set(order()))).toEqual([
+    key(0),
+    key(1),
+  ]);
+  await shiftClick(2);
+  expect([...useThreadSelectionStore.getState().selectedThreadKeys]).toEqual([0, 1, 2].map(key));
+  await jump();
+  expect(navigate).toHaveBeenCalledWith(
+    expect.objectContaining({
+      params: expect.objectContaining({ threadId: entries[1]!.id }),
+    }),
+  );
+});
+
+it("reads the three usage arcs locally for an hour and merges a manual refresh with Usage", async () => {
+  const checkedAt = "2026-09-01T12:00:00.000Z";
+  using _timers = fakeTimers({ now: new Date(checkedAt) });
+  const providers = ["claudeAgent", "codex", "antigravity"].map((name): ServerProvider => ({
+    instanceId: ProviderInstanceId.make(name),
+    driver: ProviderDriverKind.make(name),
+    enabled: true,
+    installed: true,
+    version: null,
+    status: "ready",
+    auth: { status: "authenticated" },
+    checkedAt,
+    models: [],
+    slashCommands: [],
+    skills: [],
+    usageLimits: {
+      checkedAt,
+      windows: [
+        {
+          id: "five_hour",
+          kind: "session",
+          label: "Session",
+          windowDurationMins: 300,
+          resetsAt: "2026-09-01T16:00:00.000Z",
+          usedPercent: 25,
+        },
+      ],
+    },
+  }));
+  const policy = createUsageLimitsRefreshPolicy(() => Date.parse(checkedAt));
+  const env = {
+    environmentId: EnvironmentId.make("local"),
+    settings: DEFAULT_SERVER_SETTINGS,
+    providers,
+    connected: true,
+  };
+  const refreshed =
+    Promise.withResolvers<
+      Awaited<ReturnType<ReturnType<typeof useUsageLimitsRefreshPolicy>["dispatch"]>>
+    >();
+  const dispatch = vi.fn(() => refreshed.promise);
+  const usage = vi.mocked(useUsageLimitsRefreshPolicy);
+  usage.mockReturnValue({ environments: [env], policy, presentations: new Map(), dispatch });
+  using _restore = { [Symbol.dispose]: () => usage.mockRestore() };
+  const openUsage = vi.fn();
+  const ui = () => (
+    <SidebarProvider>
+      <ul>
+        <SidebarUsageRing onOpenUsage={openUsage} />
+      </ul>
+    </SidebarProvider>
+  );
+  await using screen = await render(ui());
+  const trigger = screen.container.querySelector<HTMLButtonElement>(
+    'button[aria-label="Usage overview"]',
+  )!;
+  expect(trigger.querySelectorAll("svg g")).toHaveLength(3);
+  expect(dispatch).not.toHaveBeenCalled();
+  await act(() => {
+    trigger.dispatchEvent(new PointerEvent("pointerenter", { pointerType: "mouse" }));
+    trigger.dispatchEvent(new MouseEvent("mouseover", { bubbles: true }));
+    vi.advanceTimersByTime(600);
+  });
+  await act(() => {
+    trigger.dispatchEvent(new MouseEvent("mouseleave", { bubbles: true }));
+    vi.advanceTimersByTime(600);
+  });
+  for (let index = 0; index < 6; index++) {
+    await act(() => trigger.click());
+  }
+  for (let update = 0; update < 100; update++) await screen.rerender(ui());
+  await act(() => vi.advanceTimersByTime(3_600_000));
+  if (trigger.getAttribute("aria-expanded") !== "true") await act(() => trigger.click());
+  const popup = document.querySelector<HTMLElement>("[data-sidebar-usage]")!;
+  expect(popup.querySelectorAll("section")).toHaveLength(3);
+  expect(popup.textContent).toContain("75%");
+  expect(dispatch).not.toHaveBeenCalled();
+  const refresh = popup.querySelector<HTMLButtonElement>('button[aria-label="Refresh limits"]')!;
+  await act(() => refresh.click());
+  const visit = refreshLimitsVisit(policy, dispatch, env, false);
+  expect(dispatch).toHaveBeenCalledTimes(1);
+  await act(async () => {
+    refreshed.resolve(AsyncResult.success({ providers, failedUsageInstanceIds: [] }));
+    await visit;
+  });
+  expect(refresh.disabled).toBe(false);
+  expect(dispatch).toHaveBeenCalledTimes(1);
+  await act(() =>
+    Array.from(popup.querySelectorAll("button"))
+      .find((button) => button.textContent === "Open usage")!
+      .click(),
+  );
+  expect(openUsage).toHaveBeenCalledOnce();
+  expect(trigger.getAttribute("aria-expanded")).toBe("false");
+});
+
+function projectOnlyUsage() {
+  const checkedAt = "2026-09-01T12:00:00.000Z";
+  const projectId = ProjectId.make("project-usage");
+  const environmentId = EnvironmentId.make("fixture-usage");
+  const instanceId = ProviderInstanceId.make("project-claude");
+  const driver = ProviderDriverKind.make("claudeAgent");
+  const provider: ServerProvider = {
+    driver,
+    instanceId,
+    enabled: true,
+    installed: true,
+    version: "remote",
+    status: "ready",
+    auth: { status: "authenticated" },
+    checkedAt,
+    models: [],
+    slashCommands: [],
+    skills: [],
+    usageLimits: {
+      checkedAt,
+      windows: [
+        {
+          id: "five_hour",
+          kind: "session",
+          label: "Session",
+          usedPercent: 38,
+          resetsAt: "2026-09-01T15:12:00.000Z",
+        },
+        {
+          id: "seven_day",
+          kind: "weekly",
+          label: "Weekly",
+          usedPercent: 21,
+          resetsAt: "2026-09-05T18:00:00.000Z",
+        },
+        { id: "other", kind: "other", label: "Extra", usedPercent: 10 },
+        {
+          id: "old",
+          kind: "other",
+          label: "Expired window",
+          usedPercent: 44,
+          resetsAt: checkedAt,
+        },
+      ],
+    },
+  };
+  const settings = {
+    ...DEFAULT_SERVER_SETTINGS,
+    providerInstances: {
+      [instanceId]: {
+        driver,
+        enabled: false,
+        config: { remoteExecutionMode: "remote", remoteWorkspaceUrl: "wss://test.example/ws" },
+      },
+    },
+    projectSettingsOverrides: {
+      [projectId]: { providerInstances: { [instanceId]: { enabled: true } } },
+    },
+  };
+  const env = { environmentId, projectId, settings, providers: [provider], connected: true };
+  return { env, checkedAt, projectId, environmentId, instanceId, provider };
+}
+
+it("reads a saved binding once while focused and ignores reconnects and background rebuilds", async () => {
+  const { env, checkedAt, environmentId, instanceId, provider } = projectOnlyUsage();
+  using _timers = fakeTimers({ now: new Date(checkedAt) });
+  const policy = createUsageLimitsRefreshPolicy(Date.now);
+  const dispatch = vi.fn(async () => AsyncResult.success({ providers: [] }));
+  const usage = vi.mocked(useUsageLimitsRefreshPolicy);
+  const focus = vi.mocked(isAnyAppWindowFocused).mockReturnValue(true);
+  using _restore = {
+    [Symbol.dispose]() {
+      usage.mockRestore();
+      focus.mockRestore();
+    },
+  };
+  const previous = env.settings.providerInstances[instanceId]!;
+  const submitted = {
+    ...previous,
+    config: { ...previous.config, remoteAccountId: "another" },
+  };
+  const settings = { ...env.settings, providerInstances: { [instanceId]: submitted } };
+  const first = { ...provider, remoteConfigurationId: "original" };
+  const { usageLimits: _cached, ...next } = first;
+  function coordinator(snapshot: ServerProvider, saved: boolean, connected = true) {
+    usage.mockReturnValue({
+      environments: [
+        { ...env, connected, settings: saved ? settings : env.settings, providers: [snapshot] },
+      ],
+      policy,
+      presentations: new Map(),
+      dispatch,
+    });
+    return <UsageLimitsFocusRefreshCoordinator />;
+  }
+  await using screen = await render(coordinator(first, false));
+  await act(() =>
+    policy.bindingSaved({
+      environmentId,
+      instanceId,
+      previous,
+      submitted,
+      confirmed: submitted,
+      previousConfigurationId: first.remoteConfigurationId,
+    }),
+  );
+  await screen.rerender(coordinator(next, true));
+  const ready = { ...next, remoteConfigurationId: "updated" };
+  await screen.rerender(coordinator({ ...ready, installed: false }, true));
+  expect(dispatch).not.toHaveBeenCalled();
+  await screen.rerender(coordinator(ready, true));
+  expect(dispatch).toHaveBeenCalledExactlyOnceWith({
+    environmentId,
+    input: { instanceId, limitsOnly: true, fresh: true },
+  });
+  await screen.rerender(coordinator(ready, true, false));
+  await screen.rerender(coordinator(ready, true));
+  await screen.rerender(coordinator({ ...ready, remoteConfigurationId: "rebuilt" }, true));
+  expect(dispatch).toHaveBeenCalledOnce();
+});
+
+it("keeps the retry row stable through the echo and expands when windows arrive", async () => {
+  const { env, checkedAt, projectId, environmentId, instanceId, provider } = projectOnlyUsage();
+  using _timers = fakeTimers({ now: new Date(checkedAt) });
+  const policy = createUsageLimitsRefreshPolicy(Date.now);
+  const dispatch = vi.fn(async () =>
+    AsyncResult.success({ providers: [], failedUsageInstanceIds: [] as ProviderInstanceId[] }),
+  );
+  dispatch.mockResolvedValueOnce(
+    AsyncResult.success({ providers: [], failedUsageInstanceIds: [instanceId] }),
+  );
+  const usage = vi.mocked(useUsageLimitsRefreshPolicy);
+  const focus = vi.mocked(isAnyAppWindowFocused).mockReturnValue(true);
+  using _restore = {
+    [Symbol.dispose]() {
+      usage.mockRestore();
+      focus.mockRestore();
+    },
+  };
+  const { usageLimits, ...unread } = provider;
+  let current = env;
+  function report(snapshot: ServerProvider) {
+    current = { ...env, providers: [snapshot] };
+    usage.mockReturnValue({
+      environments: [{ ...current, readConfig: () => current }],
+      policy,
+      presentations: new Map(),
+      dispatch,
+    });
+  }
+  function ui() {
+    return (
+      <div className="w-80">
+        <style>{appCss}</style>
+        <UsageLimitsFocusRefreshCoordinator />
+        <ThreadDetailsUsage
+          environmentId={environmentId}
+          projectId={projectId}
+          providerInstanceId={instanceId}
+          model={null}
+          cwd={null}
+          sources={[]}
+          isWorking={false}
+        />
+        <div data-testid="after-limits" />
+      </div>
+    );
+  }
+  report(unread);
+  await using screen = await render(ui());
+  expect(dispatch).toHaveBeenCalledOnce();
+  report({
+    ...provider,
+    usageLimits: {
+      checkedAt,
+      windows: [],
+      unavailable: { reason: "probeFailed", failure: { origin: "host", checkedAt } },
+    },
+  });
+  await screen.rerender(ui());
+  const below = screen.getByTestId("after-limits").element();
+  const top = below.getBoundingClientRect().top;
+  expect(screen.container.textContent).toContain("Retrying…");
+  await act(() => vi.advanceTimersByTime(14_999));
+  expect(screen.container.textContent).toContain("Retrying…");
+  expect(screen.container.textContent).not.toContain("Unavailable");
+  expect(dispatch).toHaveBeenCalledOnce();
+  await act(async () => {
+    await vi.advanceTimersByTimeAsync(1);
+  });
+  expect(dispatch).toHaveBeenCalledTimes(2);
+  expect(dispatch).toHaveBeenLastCalledWith({
+    environmentId,
+    input: { instanceId, limitsOnly: true, fresh: true, recoverFromFailedAt: checkedAt },
+  });
+  await act(() => vi.advanceTimersByTime(640));
+  expect(screen.container.textContent).toContain("Refreshing…");
+  expect(screen.container.textContent).not.toContain("Unavailable");
+  expect(below.getBoundingClientRect().top).toBe(top);
+  report({
+    ...provider,
+    usageLimits: {
+      checkedAt: "2026-09-01T12:00:15.640Z",
+      windows: usageLimits!.windows.slice(0, 2),
+    },
+  });
+  await screen.rerender(ui());
+  expect(screen.container.textContent).not.toContain("Refreshing…");
+  expect(screen.container.textContent).toContain("62%");
+  expect(below.getBoundingClientRect().top).toBeGreaterThan(top);
+  await act(() => vi.advanceTimersByTime(86_400_000));
+  expect(dispatch).toHaveBeenCalledTimes(2);
+});
+
+it.each([
+  ["en", "Usage overview", "Refresh limits", "resets in 3h 11m", "resets in 4d 5h"],
+  ["zh", "额度概览", "刷新限制", "3小时11分后重置", "4天5小时后重置"],
+] as const)(
+  "shows the same resetting windows in both views in %s without a request",
+  async (locale, overview, refresh, session, weekly) => {
+    const { env, checkedAt, projectId, environmentId, instanceId } = projectOnlyUsage();
+    using _timers = fakeTimers({ now: new Date(checkedAt) });
+    const policy = createUsageLimitsRefreshPolicy(Date.now);
+    const dispatch = vi.fn(async () =>
+      AsyncResult.success({ providers: [], failedUsageInstanceIds: [] }),
+    );
+    const usage = vi.mocked(useUsageLimitsRefreshPolicy);
+    usage.mockReturnValue({ environments: [env], policy, presentations: new Map(), dispatch });
+    using _restore = { [Symbol.dispose]: () => usage.mockRestore() };
+    await using screen = await render(
+      <SidebarProvider>
+        <ul>
+          <SidebarUsageRing onOpenUsage={() => {}} />
+        </ul>
+        <div className="w-64" data-testid="usage-details">
+          <ThreadDetailsUsage
+            environmentId={environmentId}
+            projectId={projectId}
+            providerInstanceId={instanceId}
+            model={null}
+            cwd={null}
+            sources={[]}
+            isWorking={false}
+          />
+        </div>
+      </SidebarProvider>,
+      { locale },
+    );
+    const trigger = screen.getByRole("button", { name: overview }).element() as HTMLButtonElement;
+    await act(() => vi.advanceTimersByTime(43_000));
+    await act(() => trigger.click());
+    const popup = document.querySelector<HTMLElement>("[data-sidebar-usage]")!;
+    const times = (root: HTMLElement) =>
+      Array.from(root.querySelectorAll("time"), (node) => node.textContent);
+    for (const root of [screen.container, popup]) {
+      expect(times(root)).toEqual([session, weekly]);
+      expect(root.textContent).not.toContain("Expired window");
+    }
+    await act(() => {
+      vi.setSystemTime(new Date("2026-09-01T15:11:43.000Z"));
+      vi.advanceTimersByTime(17_000);
+    });
+    for (const root of [screen.container, popup]) {
+      expect(times(root)).toHaveLength(1);
+      expect(times(root)).not.toContain(session);
+    }
+    expect(dispatch).not.toHaveBeenCalled();
+    await act(() => trigger.click());
+    const button = screen
+      .getByTestId("usage-details")
+      .getByRole("button", { name: refresh })
+      .element() as HTMLButtonElement;
+    await act(() => button.click());
+    expect(dispatch).toHaveBeenCalledExactlyOnceWith({
+      environmentId,
+      input: { instanceId, limitsOnly: true, fresh: true },
+    });
+  },
+);
+
+it.each([278, 216])(
+  "holds the next row in place throughout an unsuccessful refresh at %ipx",
+  async (width) => {
+    const { env, checkedAt, projectId, environmentId, instanceId, provider } = projectOnlyUsage();
+    const policy = createUsageLimitsRefreshPolicy(Date.now);
+    const reply =
+      Promise.withResolvers<
+        Awaited<ReturnType<ReturnType<typeof useUsageLimitsRefreshPolicy>["dispatch"]>>
+      >();
+    const dispatch = vi.fn(() => reply.promise);
+    const usage = vi.mocked(useUsageLimitsRefreshPolicy);
+    using _restore = { [Symbol.dispose]: () => usage.mockRestore() };
+    usage.mockReturnValue({
+      policy,
+      dispatch,
+      presentations: new Map(),
+      environments: [
+        {
+          ...env,
+          providers: [
+            {
+              ...provider,
+              usageLimits: { checkedAt, windows: [], unavailable: { reason: "probeFailed" } },
+            },
+          ],
+        },
+      ],
+    });
+    await using screen = await render(
+      <div style={{ width }}>
+        <style>{appCss}</style>
+        <ThreadDetailsUsage
+          environmentId={environmentId}
+          projectId={projectId}
+          providerInstanceId={instanceId}
+          model={null}
+          cwd={null}
+          sources={[]}
+          isWorking={false}
+        />
+        <div data-testid="after-refresh" />
+      </div>,
+    );
+    const top = () => screen.getByTestId("after-refresh").element().getBoundingClientRect().top;
+    const before = top();
+    expect(screen.container.textContent).toContain("Unavailable");
+    const refresh = screen
+      .getByRole("button", { name: "Refresh limits" })
+      .element() as HTMLButtonElement;
+    await act(() => refresh.click());
+    expect(dispatch).toHaveBeenCalledOnce();
+    expect(screen.container.textContent).toContain("Refreshing…");
+    expect(top()).toBe(before);
+    await act(async () => {
+      reply.resolve(AsyncResult.success({ providers: [], failedUsageInstanceIds: [instanceId] }));
+      await reply.promise;
+    });
+    expect(screen.container.textContent).toContain("Unavailable");
+    expect(top()).toBe(before);
+  },
+);
+
+it.each([278, 216])("keeps the two usage views in sync in a %ipx panel", async (width) => {
+  const { env, checkedAt, projectId, environmentId, instanceId, provider } = projectOnlyUsage();
+  using _timers = fakeTimers({ now: new Date(checkedAt) });
+  const policy = createUsageLimitsRefreshPolicy(Date.now);
+  const dispatch = vi.fn(async () =>
+    AsyncResult.success({ providers: [], failedUsageInstanceIds: [] }),
+  );
+  const usage = vi.mocked(useUsageLimitsRefreshPolicy);
+  using _restore = { [Symbol.dispose]: () => usage.mockRestore() };
+  const at = (minutes: number) => new Date(Date.parse(checkedAt) + minutes * 60_000).toISOString();
+  const weekly = { ...provider.usageLimits!.windows[1]!, resetsAt: at(9660), usedPercent: 20 };
+  const codex = {
+    ...provider,
+    driver: ProviderDriverKind.make("codex"),
+    instanceId: ProviderInstanceId.make("codex"),
+    usageLimits: { checkedAt, windows: [weekly] },
+  };
+  const ui = (session: number, week: number, failed = false) => {
+    const active = {
+      ...provider,
+      usageLimits: {
+        checkedAt,
+        windows: [
+          { ...provider.usageLimits!.windows[0]!, resetsAt: at(session), usedPercent: 40 },
+          { ...weekly, resetsAt: at(week), usedPercent: 51 },
+        ],
+        ...(failed ? { unavailable: { reason: "probeFailed" as const } } : {}),
+      },
+    };
+    usage.mockReturnValue({
+      environments: [{ ...env, providers: [active, codex] }],
+      policy,
+      presentations: new Map(),
+      dispatch,
+    });
+    return (
+      <SidebarProvider>
+        <style>{appCss}</style>
+        <ul>
+          <SidebarUsageRing onOpenUsage={() => {}} />
+        </ul>
+        <div style={{ width }} className="shrink-0" data-testid="details-panel">
+          <ThreadDetailsUsage
+            environmentId={environmentId}
+            projectId={projectId}
+            providerInstanceId={instanceId}
+            model={null}
+            cwd={null}
+            sources={[]}
+            isWorking={false}
+          />
+        </div>
+      </SidebarProvider>
+    );
+  };
+  await using screen = await render(ui(240, 1150), { locale: "zh" });
+  const details = screen.getByTestId("details-panel").element();
+  const readCard = (element: HTMLElement) => {
+    expect(element.scrollWidth).toBeLessThanOrEqual(element.clientWidth);
+    expect(element.scrollHeight).toBeLessThanOrEqual(element.clientHeight);
+    expect(getComputedStyle(element).textOverflow).not.toBe("ellipsis");
+    expect(element.textContent).not.toContain("…");
+    if (width === 278 && element.closest("a")) expect(element.closest("a")!.clientWidth).toBe(114);
+    return element.textContent;
+  };
+  const read = () => Array.from(details.querySelectorAll("time"), readCard);
+  expect(read()).toEqual(["4小时后重置", "19小时10分后重置", "6天17小时后重置"]);
+  expect(details.querySelector("button[aria-expanded=false] time")?.textContent).toBe(
+    "6天17小时后重置",
+  );
+  await screen.rerender(ui(239, 9660, true));
+  expect(read()).toEqual(["3小时59分后重置", "6天17小时后重置", "6天17小时后重置"]);
+  const trigger = screen.getByRole("button", { name: "额度概览" }).element() as HTMLButtonElement;
+  await act(() => trigger.click());
+  const popup = document.querySelector<HTMLElement>("[data-sidebar-usage]")!;
+  const pair = [details, popup];
+  for (const root of pair) {
+    expect(root.textContent).toContain("数据暂未更新");
+    expect(root.textContent).toContain("60%");
+    expect(root.textContent).toContain("49%");
+  }
+  await act(() => trigger.click());
+  await screen.rerender(ui(0.5, 1150));
+  await act(() => vi.setSystemTime(new Date(at(46 / 60))));
+  await act(() => trigger.click());
+  const reopened = document.querySelector<HTMLElement>("[data-sidebar-usage]")!;
+  for (const root of [details, reopened]) {
+    expect(root.textContent).not.toContain("数据暂未更新");
+    expect(root.textContent).not.toContain("60%");
+    expect(root.querySelectorAll("time")).toHaveLength(2);
+    expect(root.textContent).toContain("19小时9分后重置");
+  }
+  expect(dispatch).not.toHaveBeenCalled();
 });

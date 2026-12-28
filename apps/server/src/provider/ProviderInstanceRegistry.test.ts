@@ -103,11 +103,15 @@ const makeCodexConfig = (overrides: Partial<CodexSettings>): CodexSettings => ({
   homePath: "",
   shadowHomePath: "",
   launchArgs: "",
+  autoCompactWindow: "",
   remoteExecutionMode: "",
   remoteWorkspaceUrl: "",
   remoteDeviceId: "",
   remoteAccountId: "",
   remotePairingToken: "",
+  remoteSyncLocalSkills: true,
+  remoteLocalSkillsPath: "",
+  remoteBridgeLocalHooks: false,
   customModels: [],
   ...overrides,
 });
@@ -120,11 +124,15 @@ const makeClaudeConfig = (overrides: Partial<ClaudeSettings>): ClaudeSettings =>
   launchArgs: "",
   autoCompactWindow: "",
   idleCompaction: "default",
+  idleCompactionMinTokens: "",
   remoteExecutionMode: "",
   remoteWorkspaceUrl: "",
   remoteDeviceId: "",
   remoteAccountId: "",
   remotePairingToken: "",
+  remoteSyncLocalSkills: true,
+  remoteLocalSkillsPath: "",
+  remoteBridgeLocalHooks: false,
   ...overrides,
 });
 
@@ -448,6 +456,56 @@ describe("ProviderInstanceRegistry — multi-instance codex slice", () => {
       else if (reason === "access change") {
         yield* mutator.reconcile({ [instanceId]: { ...next, usageAccess: "allowed" } });
       } else yield* Fiber.interrupt(b);
+      yield* Fiber.join(ended);
+    }).pipe(Effect.provide(layerTest)),
+  );
+
+  it.effect("drains an active Codex session gracefully when autoCompactWindow changes", () =>
+    Effect.gen(function* () {
+      const instanceId = ProviderInstanceId.make("codex");
+      const driver: typeof CodexDriver = {
+        ...CodexDriver,
+        create: (input) =>
+          CodexDriver.create(input).pipe(
+            Effect.map((instance) => ({
+              ...instance,
+              orchestrationAdapter: {
+                ...instance.orchestrationAdapter,
+                openSession: () => Effect.never,
+              },
+            })),
+          ),
+      };
+      const entry = {
+        driver: driver.driverKind,
+        enabled: true,
+        config: makeCodexConfig({}),
+      };
+      const { registry, mutator } = yield* makeProviderInstanceRegistry({
+        drivers: [driver],
+        configMap: {},
+      });
+      yield* mutator.reconcile({ [instanceId]: entry });
+      const first = (yield* registry.getInstance(instanceId))!.orchestrationAdapter;
+      const ended = yield* first.retired!.pipe(Effect.forkChild({ startImmediately: true }));
+      const activeSession = yield* first
+        .openSession({
+          threadId: ThreadId.make("codex-drain-thread"),
+          providerSessionId: ProviderSessionId.make("codex-drain-session"),
+          modelSelection: { instanceId, model: "gpt-5.4" },
+          runtimePolicy: { runtimeMode: "full-access", interactionMode: "default", cwd: null },
+        })
+        .pipe(Effect.scoped, Effect.forkChild({ startImmediately: true }));
+
+      yield* mutator.reconcile({
+        [instanceId]: { ...entry, config: makeCodexConfig({ autoCompactWindow: "350000" }) },
+      });
+      // New sessions get the updated adapter while the active session stays alive until it ends.
+      expect((yield* registry.getInstance(instanceId))!.orchestrationAdapter).not.toBe(first);
+      yield* first.superseded!;
+      expect(ended.pollUnsafe()).toBeUndefined();
+
+      yield* Fiber.interrupt(activeSession);
       yield* Fiber.join(ended);
     }).pipe(Effect.provide(layerTest)),
   );

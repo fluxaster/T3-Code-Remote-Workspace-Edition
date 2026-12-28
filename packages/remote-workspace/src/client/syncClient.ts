@@ -5,11 +5,13 @@ import {
   encodeRemoteAccessKey,
   normalizeRemoteHostWsUrl,
 } from "../protocol/accessKey.ts";
-import type { CloudSyncSnapshotMeta } from "../host/adminStore.ts";
+import type { CloudSyncSnapshotMeta } from "../protocol/cloudSync.ts";
+import { encodeProviderLimitsQuery } from "../protocol/codec.ts";
 export type { CloudSyncSnapshotMeta };
 import type {
   AgentEngineKind,
   RemoteAccountSummary,
+  RemoteProviderLimitsRequest,
   RemoteProviderLimitsSnapshot,
   SharedMcpMeta,
   SharedSkillMeta,
@@ -66,7 +68,9 @@ export interface RemoteQuotaTelemetry {
   globalDailyTokenLimit: number;
   globalMonthlyTokenLimit: number;
   avgTokensPerSec: number;
-  lastTurnTps: number;
+  effectiveTokensPerSec?: number | null;
+  effectiveDurationMs?: number;
+  lastTurnTps: number | null;
   cacheHitRate: number;
   lastTurnCacheHitRate: number;
 }
@@ -164,7 +168,7 @@ export async function fetchRemoteSharedCatalog(
 
 export async function fetchRemoteProviderLimits(
   cfg: RemoteSyncClientConfig,
-  opts?: { engine?: AgentEngineKind; accountId?: string; resolveDefault?: boolean; refresh?: boolean },
+  opts?: RemoteProviderLimitsRequest,
 ): Promise<{
   hostId: string;
   hostName: string;
@@ -172,12 +176,7 @@ export async function fetchRemoteProviderLimits(
   snapshot?: RemoteProviderLimitsSnapshot;
 }> {
   const base = deriveRemoteHostHttpBase(cfg.serverUrl);
-  const qs = new URLSearchParams();
-  if (opts?.engine) qs.set("engine", opts.engine);
-  if (opts?.accountId) qs.set("accountId", opts.accountId);
-  if (opts?.resolveDefault) qs.set("resolveDefault", "1");
-  if (opts?.refresh) qs.set("refresh", "1");
-  const suffix = qs.toString() ? `?${qs.toString()}` : "";
+  const suffix = encodeProviderLimitsQuery(opts);
   const resp = await fetch(`${base}/api/sync/provider-limits${suffix}`, {
     method: "GET",
     headers: buildSyncHeaders(cfg),
@@ -332,7 +331,9 @@ export async function downloadRemoteSyncSnapshot(
   }
   const actualSha = crypto.createHash("sha256").update(buf).digest("hex");
   if (expectedSha !== actualSha) {
-    throw new Error(`Downloaded cloud snapshot failed SHA-256 verification (${actualSha} != ${expectedSha})`);
+    throw new Error(
+      `Downloaded cloud snapshot failed SHA-256 verification (${actualSha} != ${expectedSha})`,
+    );
   }
   const returnedId = (resp.headers.get("x-t3rw-snapshot-id") ?? "").trim();
   // P1-R2-09: Require valid snapshot ID on every download (fail-closed if missing or mismatched!)

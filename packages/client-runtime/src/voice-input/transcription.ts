@@ -1,10 +1,13 @@
 import { msg } from "gt-i18n";
 import { MarkedText, translatableMessage } from "../errors/translatable.ts";
 import * as Schema from "effect/Schema";
+import type { VoiceRecorder } from "./controller.ts";
 
 /** Cancellation is cooperative: settle only after the underlying work has stopped. */
 export type VoiceTranscriptionOptions = {
   readonly signal: AbortSignal;
+  readonly onPreview?: (text: string) => void;
+  readonly onStreamError?: (error: Error) => void;
 };
 
 export type VoiceStreamingSession = {
@@ -12,6 +15,8 @@ export type VoiceStreamingSession = {
 };
 
 export type PreparedVoiceTranscription = {
+  /** A live PCM source on native clients replaces their ordinary recording-file recorder. */
+  readonly capture?: VoiceRecorder & { sample: () => { durationMillis: number; metering: number } };
   readonly locale: string;
   /**
    * Runs alongside capture once recording starts. Resolves with the transcript when it

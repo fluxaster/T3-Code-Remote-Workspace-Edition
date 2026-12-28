@@ -19,7 +19,7 @@ import * as DesktopEnvironment from "../app/DesktopEnvironment.ts";
 import * as DesktopState from "../app/DesktopState.ts";
 import * as DesktopUpdatePolicy from "./DesktopUpdatePolicy.ts";
 import * as DesktopUpdates from "./DesktopUpdates.ts";
-import { flushCallbacks, makeHarness } from "./updatesTestHarness.ts";
+import { enabledTestPolicy, flushCallbacks, makeHarness } from "./updatesTestHarness.ts";
 
 const encodeUpdateState = Schema.encodeEffect(DesktopUpdateStateSchema);
 
@@ -974,9 +974,22 @@ describe("DesktopUpdates under a managed policy", () => {
   const managed = (
     policy: Partial<DesktopUpdatePolicy.UpdatePolicy>,
   ): DesktopUpdatePolicy.UpdatePolicy => ({
-    ...DesktopUpdatePolicy.unmanagedUpdatePolicy,
+    ...enabledTestPolicy,
     message,
     ...policy,
+  });
+
+  it.effect("the distribution policy keeps the updater idle even after a day", () => {
+    const harness = makeHarness({ policy: DesktopUpdatePolicy.unmanagedUpdatePolicy });
+    return Effect.gen(function* () {
+      const updates = yield* DesktopUpdates.DesktopUpdates;
+      yield* updates.configure;
+      yield* TestClock.adjust("1 day");
+      assert.equal((yield* updates.getState).status, "disabled");
+      assert.isFalse((yield* updates.check("menu")).checked);
+      assert.equal(harness.checkCount(), 0);
+      assert.equal(harness.listenerCount(), 0);
+    }).pipe(Effect.provide(harness.layer));
   });
 
   it.effect("never checks when updates are off", () => {

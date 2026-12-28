@@ -365,6 +365,20 @@ describe("orchestrator MCP toolkit", () => {
         const followupStartSequence = yield* orchestrator.getThreadEventSequence(
           localChild(delegated.childThreadId),
         );
+        const recoverFinished = yield* invoke("t3_thread_recover", {
+          threadId: localChild(delegated.childThreadId),
+          runId: delegated.childRunId,
+          action: "retry",
+          clientRequestId: "recover-finished-child",
+        });
+        expect(recoverFinished.structuredContent).toMatchObject({
+          threadId: delegated.childThreadId,
+          sourceRunId: delegated.childRunId,
+          status: "superseded",
+        });
+        expect(
+          yield* orchestrator.getThreadEventSequence(localChild(delegated.childThreadId)),
+        ).toBe(followupStartSequence);
         const runningFollowupCall = yield* invoke("t3_thread_send", {
           threadId: localChild(delegated.childThreadId),
           message: cancellationPrompt,

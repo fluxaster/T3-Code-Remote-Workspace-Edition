@@ -16,7 +16,13 @@ import type { useNavigate } from "@tanstack/react-router";
 import { getClientSettings } from "../hooks/useSettings";
 import { linkedThreadRouteParams } from "../linkedThreadSurface";
 import { isElementOfAnyWindow } from "./ownerWindow";
-import { rightPanelHostRef, useRightPanelStore } from "../rightPanelStore";
+import {
+  rightPanelHostRef,
+  selectThreadRightPanelState,
+  useRightPanelStore,
+  type ThreadRightPanelState,
+  type ThreadSurface,
+} from "../rightPanelStore";
 import { isThreadPoppedOut } from "../threadPopoutStore";
 
 /** Whether an event started in the side chat pane (`data-side-chat-pane`), which the main chat ignores. */
@@ -73,6 +79,62 @@ function canOpenThreadInPanel(
     host.threadId !== threadRef.threadId &&
     !isThreadPoppedOut(host)
   );
+}
+
+export function resolveSideChatTab(
+  parent: ScopedThreadRef | null,
+  panel: ThreadRightPanelState,
+  children: ReadonlyArray<{
+    readonly id: ScopedThreadRef["threadId"];
+    readonly environmentId: ScopedThreadRef["environmentId"];
+    readonly lineage: OrchestrationV2ThreadShell["lineage"];
+    readonly archivedAt: string | null;
+    readonly deletedAt: string | null;
+  }>,
+) {
+  if (!parent || !panel.surfaces.length) return null;
+  const own = new Set(
+    children
+      .filter(
+        (child) =>
+          child.environmentId === parent.environmentId &&
+          child.lineage.sideChat === true &&
+          child.lineage.parentThreadId === parent.threadId &&
+          !child.archivedAt &&
+          !child.deletedAt,
+      )
+      .map((child) => child.id),
+  );
+  const tabs = panel.surfaces.filter(
+    (surface): surface is ThreadSurface => surface.kind === "thread" && own.has(surface.threadId),
+  );
+  return tabs.find((tab) => tab.id === panel.activeSurfaceId) ?? tabs.at(-1) ?? null;
+}
+
+export function toggleExistingSideChat(parent: ScopedThreadRef, tab: ThreadSurface) {
+  const store = useRightPanelStore.getState();
+  const panel = selectThreadRightPanelState(store.byThreadKey, parent);
+  if (panel.isOpen && panel.activeSurfaceId === tab.id) store.close(parent);
+  else store.activateSurface(parent, tab.id);
+}
+
+export function openThreadInPanelOnly(input: {
+  readonly threadRef: ScopedThreadRef;
+  readonly panelRef: ScopedThreadRef | null;
+}) {
+  const { panelRef, threadRef } = input;
+  if (!canOpenThreadInPanel(threadRef, panelRef) || isThreadPoppedOut(threadRef)) return false;
+  useRightPanelStore.getState().openThread(panelRef, threadRef.threadId);
+  return true;
+}
+
+export function releaseDraftParentTab(host: ScopedThreadRef, parent: ScopedThreadRef["threadId"]) {
+  const store = useRightPanelStore.getState();
+  const panel = selectThreadRightPanelState(store.byThreadKey, host);
+  const tab = panel.surfaces.find(
+    (surface) => surface.kind === "thread" && surface.threadId === parent,
+  );
+  if (tab) store.closeSurface(host, tab.id);
 }
 
 /**

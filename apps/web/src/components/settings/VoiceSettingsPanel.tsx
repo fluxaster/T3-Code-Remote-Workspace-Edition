@@ -1,5 +1,9 @@
-import { speechLanguageLabel } from "@t3tools/client-runtime/speech-model-search";
+import {
+  resolveSpeechSettingsModel,
+  speechLanguageLabel,
+} from "@t3tools/client-runtime/speech-model-search";
 import { ReadAloudSettingsSection } from "./ReadAloudSettingsSection";
+import { DoubaoCredentialsDialog } from "./DoubaoCredentialsDialog";
 import { thrownErrorMessage } from "@t3tools/client-runtime/errors";
 
 import {
@@ -12,6 +16,8 @@ import {
   removeEnvironmentSpeechModel,
   selectEnvironmentSpeechModel,
   speechModelDownloadErrorDetail,
+  speechProviderLabel,
+  doubaoRecognitionModes,
   unloadEnvironmentSpeechModel,
   updateEnvironmentSpeechAcceleration,
   updateEnvironmentSpeechModelUnloadTimeout,
@@ -20,7 +26,6 @@ import type { PreparedConnection } from "@t3tools/client-runtime/connection";
 import {
   AuthFilesystemReadScope,
   AuthSettingsWriteScope,
-  CLOUD_SPEECH_LABELS,
   CloudSpeechProvider,
   DEFAULT_OPENROUTER_TRANSCRIPTION_MODEL,
   DEFAULT_SPEECH_POST_PROCESSING_PROMPT,
@@ -39,7 +44,6 @@ import { createModelSelection, pickModelSelection } from "@t3tools/shared/model"
 import { resolveSpeechPostProcessingModelSelection } from "@t3tools/shared/serverSettings";
 import {
   cloudSpeechLanguages,
-  chooseSetupSpeechModel,
   recommendSpeechModels,
   speechModelDownloadPercent,
   type SpeechRecommendationRole,
@@ -1003,19 +1007,25 @@ function SpeechEngineRows({
 /** One line on the model the destination uses, so the default view never needs the browser. */
 function SpeechModelSummaryRow({
   prepared,
-  language,
-  catalog: { status, models, run, controlsDisabled, requestedDownload },
+  model,
+  catalog: { status, loading, run, controlsDisabled, requestedDownload },
 }: {
   prepared: PreparedConnection;
-  /** The person's dictation language setting, which picks the model offered before any is chosen. */
-  language: string;
+  model: ReturnType<typeof resolveSpeechSettingsModel>;
   catalog: VoiceModels;
 }) {
   const formatSize = useSpeechModelSizeFormatter();
   const gt = useGT();
-  const [preferred] = useState(preferredSpeechLanguages);
-  if (!status) return null;
   const title = gt({ context: "speech-to-text model setting" })`Model`;
+  if (loading)
+    return (
+      <SettingsRow
+        title={title}
+        description={<Skeleton shape="card" className="h-4 w-44" />}
+        control={<Skeleton shape="card" className="h-8 w-24 sm:h-7" />}
+      />
+    );
+  if (!status) return null;
   if (!status.supported)
     return (
       <SettingsRow
@@ -1023,38 +1033,17 @@ function SpeechModelSummaryRow({
         description={gt`This environment can’t transcribe audio: ${{ reason: status.reason }}.`}
       />
     );
-  // With nothing installed, offer what first-use setup would: a model that hears their language.
-  const setupChoice =
-    status.state === "missing-model"
-      ? chooseSetupSpeechModel(models, {
-          selectedModelId: status.modelId,
-          intent: language,
-          preferred,
-          benchmarkTier: status.benchmarkTier,
-        })
-      : null;
-  const listed =
-    models.find((model) => model.active) ??
-    setupChoice?.model ??
-    models.find((model) => model.id === status.modelId);
-  const model = {
-    id: listed?.id ?? status.modelId,
-    name: listed?.name ?? status.model,
-    size: listed?.size ?? status.size,
-    downloaded: listed?.downloaded ?? 0,
-    state:
-      listed?.id === requestedDownload && listed?.state === "downloadable"
-        ? "downloading"
-        : (listed?.state ?? (status.state === "missing-model" ? "downloadable" : "installed")),
-  };
+  if (!model) return null;
+  const state =
+    model.id === requestedDownload && model.state === "downloadable" ? "downloading" : model.state;
   // The offered model can already be on disk while the environment still points at a missing one.
-  const needsSelection = model.state === "installed" && listed !== undefined && !listed.active;
+  const needsSelection = state === "installed" && !model.active;
   const stateLabel =
-    model.state === "verifying"
+    state === "verifying"
       ? gt`Verifying download…`
-      : model.state === "downloading"
-        ? gt`${{ percent: speechModelDownloadPercent(model.downloaded, model.size) }}% downloaded`
-        : model.state === "downloadable"
+      : state === "downloading"
+        ? gt`${{ percent: speechModelDownloadPercent(model.downloaded ?? 0, model.size) }}% downloaded`
+        : state === "downloadable"
           ? gt`Not downloaded`
           : needsSelection
             ? null
@@ -1074,7 +1063,7 @@ function SpeechModelSummaryRow({
         </span>
       }
       control={
-        model.state === "downloadable" ? (
+        state === "downloadable" ? (
           <Button
             size="sm"
             variant="outline"
@@ -1535,7 +1524,10 @@ export function VoiceSettingsPanel() {
   const localDefaultEnvironment = environments.find(
     (environment) => environment.environmentId === destination.localDefaultEnvironmentId,
   );
-  const model = prepared && modelStatus?.supported ? modelStatus : null;
+  const [preferred] = useState(preferredSpeechLanguages);
+  const model = prepared
+    ? resolveSpeechSettingsModel(modelStatus, catalog.models, settings.speechLanguage, preferred)
+    : null;
   const advancedTargetIds = [
     "voice-input",
     "voice-microphone",
@@ -1565,7 +1557,7 @@ export function VoiceSettingsPanel() {
         "speech-streaming": prepared && model ? undefined : "voice-transcription-destination",
         "transcription-test": !prepared
           ? "voice-transcription-destination"
-          : !model || model.state === "missing-model"
+          : !modelStatus?.supported || modelStatus.state === "missing-model"
             ? "speech-models"
             : undefined,
         "speech-post-processing-model":
@@ -1632,7 +1624,7 @@ export function VoiceSettingsPanel() {
                           appleSpeechLabel
                         ) : destination.cloudProvider ? (
                           <T>
-                            <Var>{CLOUD_SPEECH_LABELS[destination.cloudProvider]}</Var>
+                            <Var>{speechProviderLabel(destination.cloudProvider, messages)}</Var>
                             <span className="text-muted-foreground">
                               {" "}
                               via{" "}
@@ -1698,11 +1690,11 @@ export function VoiceSettingsPanel() {
                         <SelectItem
                           key={value}
                           value={value}
-                          aria-label={gt`${{ provider: CLOUD_SPEECH_LABELS[provider] }} via ${{ environment: environment.label }}`}
+                          aria-label={gt`${{ provider: speechProviderLabel(provider, messages) }} via ${{ environment: environment.label }}`}
                         >
                           <span className="flex items-center gap-2">
                             <CloudSpeechLogo provider={provider} />
-                            {CLOUD_SPEECH_LABELS[provider]}
+                            {speechProviderLabel(provider, messages)}
                           </span>
                         </SelectItem>
                       ))}
@@ -1743,7 +1735,42 @@ export function VoiceSettingsPanel() {
             </div>
           }
         />
-        {pendingCloud && cloudEnvironment && (
+        {pendingCloud?.provider === "doubao" && cloudEnvironment && (
+          <DoubaoCredentialsDialog
+            key={pendingCloud.environmentId}
+            environment={cloudEnvironment}
+            active={
+              destination.environmentId === pendingCloud.environmentId &&
+              destination.cloudProvider === "doubao"
+            }
+            close={() => setPendingCloud(null)}
+          />
+        )}
+        {destination.doubao && chosenEnvironment && (
+          <SettingsRow
+            title={gt`Recognition mode`}
+            devicePreference
+            control={
+              <Button
+                variant="outline"
+                size="sm"
+                onClick={() =>
+                  setPendingCloud({
+                    provider: "doubao",
+                    environmentId: chosenEnvironment.environmentId,
+                  })
+                }
+              >
+                {
+                  doubaoRecognitionModes(messages).find(
+                    (entry) => entry.id === (destination.doubao?.mode ?? "flash"),
+                  )?.label
+                }
+              </Button>
+            }
+          />
+        )}
+        {pendingCloud && pendingCloud.provider !== "doubao" && cloudEnvironment && (
           <CloudVoiceConfiguration
             key={JSON.stringify(pendingCloud)}
             provider={pendingCloud.provider}
@@ -1771,11 +1798,7 @@ export function VoiceSettingsPanel() {
           />
         )}
         {prepared ? (
-          <SpeechModelSummaryRow
-            prepared={prepared}
-            language={settings.speechLanguage}
-            catalog={catalog}
-          />
+          <SpeechModelSummaryRow prepared={prepared} model={model} catalog={catalog} />
         ) : null}
         {!destination.cloudProvider && !destination.device && catalog.loading ? (
           <SettingsRow
@@ -1795,9 +1818,9 @@ export function VoiceSettingsPanel() {
                 : destination.cloudProvider
                   ? gt`The provider detects your language automatically.`
                   : model?.supportsLanguageDetection
-                    ? gt`${{ model: model.model }} detects the language automatically.`
+                    ? gt`${{ model: model.name }} detects the language automatically.`
                     : model
-                      ? gt`${{ model: model.model }} uses one fixed language.`
+                      ? gt`${{ model: model.name }} uses one fixed language.`
                       : gt`This model uses one fixed language.`
             }
             control={

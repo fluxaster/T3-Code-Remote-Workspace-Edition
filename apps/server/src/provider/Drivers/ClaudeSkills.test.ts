@@ -4,6 +4,7 @@ import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
 import * as Path from "effect/Path";
 import * as HostProcess from "@t3tools/shared/HostProcess";
+import { linkTestDirectory } from "@t3tools/shared/testing/symlinks";
 
 import { discoverClaudeSkills as discoverSkills } from "./ClaudeSkills.ts";
 
@@ -199,7 +200,7 @@ it.layer(NodeServices.layer)("discoverClaudeSkills", (it) => {
       const managedInstall = path.join(configDir, "plugins", "managed");
       yield* fs.makeDirectory(path.join(workspace, ".git"), { recursive: true });
       yield* fs.makeDirectory(nestedWorkspace, { recursive: true });
-      yield* fs.symlink(workspace, aliasedWorkspace);
+      yield* linkTestDirectory(fs, workspace, aliasedWorkspace);
       for (const install of [userInstall, projectInstall, localInstall, managedInstall]) {
         yield* writeSkill(path.join(install, "skills"), "review", "# Review");
       }
@@ -309,7 +310,7 @@ it.layer(NodeServices.layer)("discoverClaudeSkills", (it) => {
         localSettings,
       );
       const linkedWorktree = path.join(tempDir, "linked-worktree");
-      yield* fs.symlink(worktree, linkedWorktree);
+      yield* linkTestDirectory(fs, worktree, linkedWorktree);
       assert.deepEqual(
         yield* discoverClaudeSkills({ homePath: configDir }, linkedWorktree),
         localSettings,

@@ -135,6 +135,29 @@ export const withQueuedAttachmentsOnSignOutText = Effect.fn(
   return { ...command, attachments };
 });
 
+export const dispatchClientCommand = Effect.fn("ThreadMessageIntake.dispatchClientCommand")(
+  function* (command: OrchestrationV2Command, managesProviders: boolean) {
+    if (command.type === "prepared-run.retry") {
+      const launch = yield* ThreadLaunch.ThreadLaunchService;
+      return yield* launch.retryPreparation(command);
+    }
+    return yield* dispatchClientInput(command, managesProviders);
+  },
+);
+
+export const dispatchClientInput = Effect.fn("ThreadMessageIntake.dispatchClientInput")(function* (
+  command: Exclude<OrchestrationV2Command, { type: "prepared-run.retry" }>,
+  managesProviders: boolean,
+) {
+  return yield* dispatchCommand(
+    ThreadManagement.withCreationProvenance(command, {
+      createdBy: "user",
+      creationSource: ("creationSource" in command ? command.creationSource : undefined) ?? "web",
+    }),
+    { managesProviders },
+  );
+});
+
 /**
  * `sender.managesProviders` is whether the caller holds `providers:manage`. RPC authorization
  * has already checked every command whose payload shows a provider sign-out; a queued edit
@@ -344,7 +367,7 @@ export const makeAttachmentSender = Effect.gen(function* () {
         const threads = yield* ThreadManagement.ThreadManagementService;
         if (!(yield* threads.hasAcceptedReceipt(input.commandId)))
           return yield* sendToThread(input);
-        const { runs } = yield* threads.getProjectThreadRecords(input, ["runs"], {
+        const { runs } = yield* threads.getThreadRecords(input.threadId, ["runs"], {
           runForMessageId: input.messageId,
         });
         const run = runs[0];

@@ -6,7 +6,7 @@ import { Button } from "../../components/ui/Button";
 import { ProjectFavicon } from "../../components/ProjectFavicon";
 import * as Dialog from "../../components/ui/Dialog";
 import { AuthOrchestrationOperateScope } from "@t3tools/contracts";
-import { planProjectRemoval } from "@t3tools/client-runtime/state/projects";
+import { planProjectRemoval, removalDraftSummary } from "@t3tools/client-runtime/state/projects";
 import {
   isAtomCommandInterrupted,
   squashAtomCommandFailure,
@@ -28,12 +28,8 @@ import { projectEnvironment } from "../../state/projects";
 import { appAtomRegistry } from "../../state/atom-registry";
 import { environmentShell } from "../../state/shell";
 import { environmentThreadShells } from "../../state/threads";
-import {
-  clearComposerDraft,
-  composerDraftsAtom,
-  findNewTaskDraftKeys,
-  waitForComposerDraftsLoaded,
-} from "../../state/use-composer-drafts";
+import { snapshotMobileProjectDrafts } from "../../state/projectDraftRemoval";
+import { waitForComposerDraftsLoaded } from "../../state/use-composer-drafts";
 import {
   readEnvironmentScope,
   useEnvironmentScope,
@@ -163,6 +159,7 @@ function ProjectOverviewContent(props: {
   const canRemoveGroup = props.members.every((member) =>
     removableEnvironments.has(member.environmentId),
   );
+  const openScratch = useAtomCommand(projectEnvironment.openScratch, { reportFailure: false });
   const deleteProject = useAtomCommand(projectEnvironment.delete, { reportFailure: false });
   const updateProject = useAtomCommand(projectEnvironment.update, {
     label: "project name update",
@@ -236,8 +233,18 @@ function ProjectOverviewContent(props: {
     return false;
   };
 
-  const removeMembers = (members: readonly EnvironmentProject[]) => {
+  const removeMembers = async (members: readonly EnvironmentProject[]) => {
     if (!checkRemovalAccess(members) || !startRemoval()) return;
+    try {
+      await waitForComposerDraftsLoaded();
+    } catch (error) {
+      finishRemoval();
+      Dialog.alert(
+        gt`Failed to remove project`,
+        error instanceof Error ? error.message : gt`Saved drafts could not be loaded. Try again.`,
+      );
+      return;
+    }
     const projectKey = props.projectKey;
     const threads = appAtomRegistry.get(environmentThreadShells.threadShellsAtom);
     const plan = planProjectRemoval(
@@ -260,9 +267,25 @@ function ProjectOverviewContent(props: {
       },
       m,
     );
+    const removals = members.map((member) => {
+      const drafts = snapshotMobileProjectDrafts(member, plan.projectThreads);
+      const environment = props.environments.find(
+        (entry) => entry.environmentId === member.environmentId,
+      );
+      const migrate =
+        !member.isScratch &&
+        drafts.movable > 0 &&
+        !!environment?.serverConfig?.scratchWorkspaceRoot;
+      return { member, drafts, migrate };
+    });
+    const message = removals.reduce(
+      (current, { drafts, migrate }) =>
+        removalDraftSummary(current, gt`Save draft`, drafts, migrate ? gt`No project` : undefined),
+      plan.confirmationMessage,
+    );
     Dialog.confirm({
       title: plan.targetKind === "checkout" ? gt`Remove checkout` : gt`Remove project`,
-      message: plan.confirmationMessage,
+      message,
       confirmText: plan.targetKind === "checkout" ? gt`Remove checkout` : gt`Remove project`,
       destructive: true,
       onCancel: finishRemoval,
@@ -270,7 +293,20 @@ function ProjectOverviewContent(props: {
         void (async () => {
           setIsRemoving(true);
           if (!checkRemovalAccess(members)) return;
-          for (const member of members) {
+          for (const { member, drafts, migrate } of removals) {
+            if (!checkRemovalAccess([member])) return;
+            const destination = migrate
+              ? await openScratch({ environmentId: member.environmentId, input: {} })
+              : null;
+            if (destination?._tag === "Failure") {
+              if (!isAtomCommandInterrupted(destination)) {
+                Dialog.alert(
+                  gt`Failed to remove project`,
+                  String(squashAtomCommandFailure(destination)),
+                );
+              }
+              return;
+            }
             if (!checkRemovalAccess([member])) return;
             const result = await deleteProject({
               environmentId: member.environmentId,
@@ -292,21 +328,7 @@ function ProjectOverviewContent(props: {
               }
               return;
             }
-            await waitForComposerDraftsLoaded()
-              .then(() => {
-                for (const draftKey of findNewTaskDraftKeys(
-                  appAtomRegistry.get(composerDraftsAtom),
-                  {
-                    environmentId: member.environmentId,
-                    projectId: member.id,
-                  },
-                )) {
-                  clearComposerDraft(draftKey);
-                }
-              })
-              .catch((error) => {
-                console.warn("[project-removal] could not clear composer drafts", error);
-              });
+            drafts.finish(destination?.value.id);
           }
           // Nothing is left to show once the whole project is gone.
           if (plan.targetKind === "project") props.onProjectRemoved(projectKey);
@@ -445,7 +467,7 @@ function ProjectOverviewContent(props: {
                 <RemoveCheckoutAction
                   member={member}
                   disabled={isRemoving}
-                  onPress={() => removeMembers([member])}
+                  onPress={() => void removeMembers([member])}
                 />
               ) : null}
             </View>
@@ -493,7 +515,7 @@ function ProjectOverviewContent(props: {
           tone="danger"
           disabled={!canRemoveGroup || isRemoving}
           loading={isRemoving}
-          onPress={() => removeMembers(props.members)}
+          onPress={() => void removeMembers(props.members)}
         />
       </SettingsSection>
     </>

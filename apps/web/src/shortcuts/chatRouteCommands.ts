@@ -9,14 +9,12 @@ import { useComposerDraftStore } from "../composerDraftStore";
 import { dispatchPreviewAction, type PreviewAction } from "../components/preview/previewActionBus";
 import { isAppModalPage } from "../components/sidebar/mainAppLocation";
 import { isBrowserSurfaceFocused, isPanelFindAvailable } from "../lib/previewFocus";
-import {
-  resolveScopedNewThreadProjectRef,
-  shouldCreateNewThreadInCurrentProject,
-} from "../components/Sidebar.logic";
+import { resolveScopedNewThreadProjectRef } from "../components/Sidebar.logic";
 import {
   createNewThreadHandler,
   readLastUsedProjectKey,
   resolveDefaultProjectRef,
+  resolveRecentCommunicatedProjectRef,
 } from "../hooks/useHandleNewThread";
 import { createScratchProjectActions } from "../hooks/useScratchProject";
 import { getClientSettings } from "../hooks/useSettings";
@@ -31,7 +29,7 @@ import {
   buildSidebarProjectSnapshots,
   resolveSidebarProjectScopeKeys,
 } from "../sidebarProjectGrouping";
-import { readProjects, readThreadShell } from "../state/entities";
+import { readProjects, readThreadShell, readThreadShells } from "../state/entities";
 import { defaultProjectFallbackReadyAtom } from "../state/projects";
 import { environmentPresentations } from "../state/presentation";
 import { primaryEnvironmentIdAtom } from "../state/primaryEnvironment";
@@ -183,15 +181,24 @@ export function installChatRouteCommands(router: AnyRouter, m: M = mSource): () 
           void handleNewThread(scopedProjectRef);
           return;
         }
-        if (
-          !shouldCreateNewThreadInCurrentProject(
-            hasEnvironmentFilter,
-            visibleGroups.length,
-            groups.length,
-          )
-        ) {
+        const visibleProjects = readProjects().filter(
+          (project) => !excludedEnvironmentIds.has(project.environmentId),
+        );
+        const recentProjectRef = resolveRecentCommunicatedProjectRef(
+          readThreadShells(),
+          visibleProjects,
+        );
+        if (recentProjectRef) {
           claim(event);
-          openCommandPalette({ open: "new-thread-in" });
+          void handleNewThread(recentProjectRef);
+          return;
+        }
+        const scratchEnvironmentId = scratch.scratchEnvironmentId(
+          activeThread?.environmentId ?? activeDraftThread?.environmentId ?? null,
+        );
+        if (scratchEnvironmentId !== null) {
+          claim(event);
+          void scratch.startScratchThread(scratchEnvironmentId);
           return;
         }
         startNewLocal(event);

@@ -4,6 +4,9 @@ import { resolveWebLocaleSelection } from "./locales";
 
 describe("resolveWebLocaleSelection", () => {
   it.each([
+    ["system", ["zh-CN"], "zh", undefined],
+    ["en", ["zh-CN"], "en", "en"],
+    ["zh", ["en-US"], "zh", "zh"],
     ["system", ["zh-TW", "en-GB"], "en", undefined],
     ["de", ["en-US"], "de", "de"],
   ] as const)("%s with browser languages %j", (language, browserLocales, catalog, formatting) => {

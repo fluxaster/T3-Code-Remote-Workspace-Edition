@@ -27,6 +27,16 @@ export interface ClientCapabilities {
   hasPython: boolean;
   caseInsensitiveFs: boolean;
   supportsCompression: boolean;
+  /** Client supports chunked ws.media.transfer / ws.media.ack binary media delivery (Fixes P2-04) */
+  supportsMediaTransfer?: boolean;
+  /** Client supports zero-RCE reverse local hook execution (ws.hook.exec / ws.hook.res) */
+  supportsHookBridge?: boolean;
+  /** Client enforces silentIfApprovalRequired on read-only rehydrate RPCs (never prompts user) */
+  supportsSilentRehydrate?: boolean;
+  /** Client enforces silentIfApprovalRequired on read-only workspace_task_control (list/status/tail) RPCs */
+  supportsSilentTaskQuery?: boolean;
+  /** Supports waitMs for task status and cursor-based output/tail reads. */
+  supportsTaskQueryWait?: boolean;
 }
 
 export interface HostCapabilities {
@@ -48,6 +58,8 @@ export interface HostCapabilities {
   supportsT3McpStreaming?: boolean;
   /** Host enforces `purpose` & `allowWorkspaceTools` isolation on proxy open requests */
   supportsSessionPurpose?: boolean;
+  /** Host has compiled hookBridge.js available and supports reverse local hook execution */
+  supportsHookBridge?: boolean;
 }
 
 // ---------- Handshake, Multi-Lease Resume & Auth ----------
@@ -104,6 +116,20 @@ export interface RemoteProviderLimitWindow {
   usedPercent: number;
   resetsAt?: string;
   windowDurationMins?: number;
+}
+
+export interface ProviderLimitsRefresh {
+  fresh?: boolean;
+  /** Echo the exact checkedAt of the probeFailed snapshot for one bounded retry. */
+  recoverFromFailedAt?: string;
+}
+
+export interface RemoteProviderLimitsRequest extends ProviderLimitsRefresh {
+  engine?: AgentEngineKind;
+  accountId?: string;
+  resolveDefault?: boolean;
+  /** Original sync client spelling of fresh. Both use refresh=1 on the wire. */
+  refresh?: boolean;
 }
 
 export interface RemoteProviderLimitsSnapshot {
@@ -311,11 +337,24 @@ export type AgentEventPayload =
       turnId: string;
       status: "completed" | "interrupted" | "failed";
       errorMessage?: string;
-      usage?: {
+      diagnostics?: ClaudeFailureDiagnostics;
+      endReason?: TurnEndReason;
+      usage?: TurnUsageMetadata & {
+        model?: string;
         inputTokens?: number;
         outputTokens?: number;
         cachedInputTokens?: number;
         cacheWriteTokens?: number;
+        cacheWrite1hTokens?: number;
+        modelUsageBreakdown?: ReadonlyArray<{
+          model: string;
+          inputTokens: number;
+          outputTokens: number;
+          cachedTokens: number;
+          cacheWriteTokens?: number;
+          cacheWrite1hTokens?: number;
+          contextTokens?: number;
+        }>;
       };
       subagentThreadId?: string;
     }
@@ -360,7 +399,122 @@ export interface WorkspaceRpcCancelMessage {
   reason?: string;
 }
 
+export interface WorkspaceMediaTransferMessage {
+  type: "ws.media.transfer";
+  transferId: string;
+  phase: "start" | "chunk" | "commit" | "abort";
+  opId?: string;
+  resourceFingerprint?: string;
+  threadId?: string;
+  leaseId?: string;
+  leaseGeneration?: number;
+  workspaceId?: string;
+  path?: string;
+  expectedBytes?: number;
+  mimeType?: string;
+  overwrite?: boolean;
+  seq?: number;
+  dataBase64?: string;
+  sha256?: string;
+  reason?: string;
+}
+
+export interface WorkspaceMediaAckMessage {
+  type: "ws.media.ack";
+  transferId: string;
+  seq?: number;
+  ok: boolean;
+  replayed?: boolean;
+  path?: string;
+  clientPath?: string;
+  bytes?: number;
+  sha256?: string;
+  errorCode?: WorkspaceRpcResponse["errorCode"];
+  errorMessage?: string;
+}
+
+export const MAX_LOCAL_SKILLS_PER_LEASE = 64;
+export const MAX_LOCAL_SKILL_BYTES = 128 * 1024;
+export const MAX_LOCAL_SKILLS_TOTAL_BYTES = 2 * 1024 * 1024;
+export const MAX_LOCAL_HOOKS_PER_LEASE = 128;
+
+export interface LocalSkillPayload {
+  /** Safe directory slug matching /^[a-z0-9][a-z0-9._-]{0,63}$/i */
+  slug: string;
+  name: string;
+  description?: string;
+  /** Full SKILL.md markdown text */
+  content: string;
+  /** Original client-side skill directory path (for agent reference via workspace tools) */
+  clientDir?: string;
+  /** Discovery scope on the client machine (project vs user) */
+  scope?: "project" | "user";
+}
+
+export type RemoteHookEventName =
+  | "SessionStart"
+  | "UserPromptSubmit"
+  | "PreToolUse"
+  | "PostToolUse"
+  | "SubagentStart"
+  | "Stop";
+
+export interface LocalHookDescriptor {
+  /** Opaque client-scoped identifier mapped strictly in client memory (NEVER contains shell command!) */
+  hookId: string;
+  event: RemoteHookEventName;
+  matcher?: string;
+  /** Timeout in seconds (1..600) */
+  timeoutSec?: number;
+  /** Optional Codex hook additionalContextLimit */
+  additionalContextLimit?: number;
+}
+
+export interface WorkspaceHookExecMessage {
+  type: "ws.hook.exec";
+  reqId: string;
+  threadId: string;
+  leaseId: string;
+  leaseGeneration: number;
+  hookId: string;
+  event: RemoteHookEventName;
+  engine: AgentEngineKind;
+  payloadJson: string;
+  timeoutMs: number;
+}
+
+export interface WorkspaceHookResMessage {
+  type: "ws.hook.res";
+  reqId: string;
+  ok: boolean;
+  exitCode: number;
+  stdout: string;
+  stderr: string;
+  errorMessage?: string;
+}
+
+export interface WorkspaceHookCancelMessage {
+  type: "ws.hook.cancel";
+  reqId: string;
+  leaseId: string;
+  leaseGeneration: number;
+  reason?: string;
+}
+
 // ---------- Constrained Codex JSON-RPC Tunnel (Native T3 RemoteCodexAppServerClientFactory) ----------
+
+export const CODEX_AUTO_COMPACT_WINDOW_MIN = 100_000;
+export const CODEX_AUTO_COMPACT_WINDOW_MAX = 1_000_000;
+
+export function normalizeCodexAutoCompactWindow(raw: unknown): number | undefined {
+  if (typeof raw !== "number" || !Number.isFinite(raw) || !Number.isInteger(raw)) {
+    return undefined;
+  }
+  if (raw < CODEX_AUTO_COMPACT_WINDOW_MIN || raw > CODEX_AUTO_COMPACT_WINDOW_MAX) {
+    return undefined;
+  }
+  return raw;
+}
 
 export interface CodexProxyOpenRequest {
   type: "codex.proxy.open";
@@ -376,8 +530,14 @@ export interface CodexProxyOpenRequest {
   purpose?: SessionPurpose;
   /** When purpose is "text-generation", allow read-only workspace tools (e.g. investigate checkout) */
   allowWorkspaceTools?: boolean;
+  /** Strictly validated Codex auto-compact token limit (100,000..1,000,000 integer) injected as `-c model_auto_compact_token_limit=<n>` */
+  autoCompactWindow?: number;
   /** Client-registered MCP reverse-tunnel route IDs (e.g. ["t3-code", "local-postgres"]) */
   t3McpBridgeRoutes?: ReadonlyArray<string>;
+  /** Engine-scoped personal skills synced from this client machine */
+  localSkills?: ReadonlyArray<LocalSkillPayload>;
+  /** Engine-scoped local hook descriptors (opaque IDs only — commands stay strictly on the client!) */
+  localHooks?: ReadonlyArray<LocalHookDescriptor>;
 }
 
 export interface CodexProxyOpenAck {
@@ -488,8 +648,18 @@ export interface ClaudeProxyOpenRequest {
   purpose?: SessionPurpose;
   allowWorkspaceTools?: boolean;
   requestedArgs?: ReadonlyArray<string>;
+  /** Strictly validated Claude Code auto-compact window (100,000..1,000,000 tokens, accepts e.g. "200k"/"1M") forwarded as CLAUDE_CODE_AUTO_COMPACT_WINDOW */
+  autoCompactWindow?: string;
+  /** Optional allowlisted prompt cache TTL ("5m" | "1h") forwarded as CLAUDE_CODE_PROMPT_CACHE_TTL (P2-18) */
+  promptCacheTtl?: "5m" | "1h";
+  /** Optional allowlisted MCP startup wait mode ("0" | "1") forwarded as MCP_CONNECTION_NONBLOCKING (P2-18) */
+  mcpConnectionNonblocking?: "0" | "1";
   /** Local loopback T3 MCP route IDs (e.g. ["t3-code"]) registered on the client to bridge over WS */
   t3McpBridgeRoutes?: ReadonlyArray<string>;
+  /** Engine-scoped personal skills synced from this client machine */
+  localSkills?: ReadonlyArray<LocalSkillPayload>;
+  /** Engine-scoped local hook descriptors (opaque IDs only — commands stay strictly on the client!) */
+  localHooks?: ReadonlyArray<LocalHookDescriptor>;
 }
 
 export interface ClaudeProxyOpenAck {
@@ -500,7 +670,10 @@ export interface ClaudeProxyOpenAck {
   leaseGeneration: number;
   hostPlatform: PlatformKind;
   accountId?: string;
+  accountEmail?: string;
   claudeVersion?: string;
+  /** Effective auto-compact window actually applied to the remote Claude CLI env, if any (P1-07) */
+  effectiveAutoCompactWindow?: string;
 }
 
 export interface ClaudeProxyCloseRequest {
@@ -529,7 +702,53 @@ export interface ClaudeStdioOutMessage {
   line: string;
 }
 
+export type TurnEndReason =
+  | "completed"
+  | "user_interrupt"
+  | "superseded"
+  | "provider_error"
+  | "process_exit"
+  | "disconnect_timeout"
+  | "host_shutdown"
+  | "unreconciled"
+  | "unknown";
+export type TimingQuality = "observed" | "partial" | "unavailable" | "legacy";
+export type AgentScope = "main" | "subagent";
+
+export interface ModelStep {
+  agent: AgentScope;
+  model: string;
+  outputTokens: number;
+  durationMs: number;
+}
+
+export interface TurnUsageMetadata {
+  endReason?: TurnEndReason;
+  timingQuality?: TimingQuality;
+  unfinishedRpcCount?: number;
+  stepSamples?: ModelStep[];
+  usageScope?: "tree_delta" | "observed" | "history_unconfirmed" | "local";
+  mainUsage?: {
+    inputTokens: number;
+    outputTokens: number;
+    cachedTokens: number;
+    cacheWriteTokens: number;
+    cacheWrite1hTokens: number;
+    totalTokens: number;
+  };
+}
+
+export interface ClaudeFailureDiagnostics {
+  stage: "process_creation" | "spawn_confirmation" | "protocol_init" | "first_response" | "runtime";
+  startup_failure_reason?: string;
+  terminal_reason?: string;
+  errors?: string[];
+  api_error_status?: number;
+  stderrTail?: string;
+}
+
 export interface ClaudeProxyTerminatedMessage {
+  diagnostics?: ClaudeFailureDiagnostics;
   type: "claude.proxy.terminated";
   seq: number;
   leaseId: string;
@@ -557,6 +776,10 @@ export interface AgyProxyOpenRequest {
   mode?: "acp" | "login";
   /** Client-registered MCP reverse-tunnel route IDs (e.g. ["t3-code", "local-postgres"]) */
   t3McpBridgeRoutes?: ReadonlyArray<string>;
+  /** Engine-scoped personal skills synced from this client machine */
+  localSkills?: ReadonlyArray<LocalSkillPayload>;
+  /** Engine-scoped local hook descriptors (opaque IDs only — commands stay strictly on the client!) */
+  localHooks?: ReadonlyArray<LocalHookDescriptor>;
 }
 
 export interface AgyProxyOpenAck {
@@ -618,6 +841,7 @@ export type WorkspaceToolName =
   | "workspace_write_file"
   | "workspace_edit_file"
   | "workspace_view_image"
+  | "workspace_save_media"
   | "workspace_glob"
   | "workspace_grep"
   | "workspace_exec"
@@ -635,6 +859,8 @@ export interface WorkspaceRpcRequest {
   subagentThreadId?: string;
   tool: WorkspaceToolName;
   args: Record<string, unknown>;
+  /** When true (read-only background rehydration), client MUST reject silently instead of prompting for approval */
+  silentIfApprovalRequired?: boolean;
 }
 
 export interface WorkspaceRpcResponse {
@@ -664,6 +890,7 @@ export interface WorkspaceRpcResponse {
     | "LEASE_STALE"
     | "EXEC_TIMEOUT"
     | "EXEC_CANCELLED"
+    | "CAPACITY_EXCEEDED"
     | "CLIENT_DISCONNECTED"
     | "INTERNAL_ERROR";
   errorMessage?: string;
@@ -674,6 +901,8 @@ export interface WorkspaceRpcResponse {
   };
   durationMs?: number;
   replayed?: boolean;
+  /** P1-04: True when a side-effecting file RPC timed out, was cancelled, or disconnected after dispatch to client without a confirmed commit ACK */
+  outcomeUnconfirmed?: boolean;
 }
 
 // ---------- Reverse T3-Code Loopback MCP HTTP Tunnel (Host S -> Client A -> Host S) ----------
@@ -822,6 +1051,11 @@ export type WireMessage =
   | WorkspaceRpcRequest
   | WorkspaceRpcResponse
   | WorkspaceRpcCancelMessage
+  | WorkspaceMediaTransferMessage
+  | WorkspaceMediaAckMessage
+  | WorkspaceHookExecMessage
+  | WorkspaceHookResMessage
+  | WorkspaceHookCancelMessage
   | T3McpHttpRequestMessage
   | T3McpHttpResponseMessage
   | T3McpHttpHeadMessage

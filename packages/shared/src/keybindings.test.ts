@@ -363,3 +363,36 @@ describe("extractKeybindingOverrides", () => {
     expect(mergeWithDefaultKeybindings(compactSidebarOverride)).toEqual(standardSidebarOverride);
   });
 });
+
+it("maps the side chat semicolon per platform and honors overrides", () => {
+  const command = "chat.toggleSideChat";
+  const binding = DEFAULT_RESOLVED_KEYBINDINGS.find((rule) => rule.command === command)!;
+  expect(DEFAULT_KEYBINDINGS.find((rule) => rule.command === command)?.when).toBe(
+    "!terminalFocus && !previewFocus",
+  );
+  const event = {
+    key: ";",
+    code: "Semicolon",
+    metaKey: false,
+    ctrlKey: true,
+    shiftKey: false,
+    altKey: false,
+  };
+  expect(matchesKeybindingShortcut(event, binding.shortcut, "Win32")).toBe(true);
+  expect(matchesKeybindingShortcut({ ...event, key: "；" }, binding.shortcut, "Win32")).toBe(true);
+  expect(matchesKeybindingShortcut(event, binding.shortcut, "MacIntel")).toBe(false);
+  expect(
+    matchesKeybindingShortcut(
+      { ...event, metaKey: true, ctrlKey: false },
+      binding.shortcut,
+      "MacIntel",
+    ),
+  ).toBe(true);
+  expect(matchesKeybindingShortcut({ ...event, shiftKey: true }, binding.shortcut, "Win32")).toBe(
+    false,
+  );
+  const custom = compileResolvedKeybindingsConfig([{ key: "mod+shift+y", command }]);
+  expect(mergeWithDefaultKeybindings(custom).filter((rule) => rule.command === command)).toEqual(
+    custom,
+  );
+});

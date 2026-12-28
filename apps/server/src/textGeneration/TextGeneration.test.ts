@@ -98,6 +98,10 @@ const PREFLIGHT_PRIMARY_STATES = [
   "ready",
   "pending",
   "exhausted",
+  "unreachable remote",
+  "exhausted remote",
+  "exhausted remote with another host",
+  "exhausted remote with same host",
   "not installed",
   "disabled",
   "disabled, thread default model cannot generate text",
@@ -119,6 +123,8 @@ it.effect.each(PREFLIGHT_PRIMARY_STATES)("text generation preflight: %s", (prima
       model: "z-ai/glm-5.3-flash",
       options: [{ id: "thinking", value: false }],
     };
+    const remotePrimary = primaryState.includes("remote");
+    const remoteFallback = primaryState.startsWith("exhausted remote with");
     const calls: ModelSelection[] = [];
     const instances: ProviderInstance[] = [primary, fallback].map((instanceId) => {
       const driver = ProviderDriverKind.make(instanceId === primary ? "codex" : "claudeAgent");
@@ -136,6 +142,9 @@ it.effect.each(PREFLIGHT_PRIMARY_STATES)("text generation preflight: %s", (prima
         skills: [],
         ...(primaryState === "pending" && instanceId === primary
           ? { installed: false, status: "warning", auth: { status: "unknown" } }
+          : {}),
+        ...(primaryState === "unreachable remote" && instanceId === primary
+          ? { status: "error", auth: { status: "unknown" } }
           : {}),
         ...(primaryState === "not installed" && instanceId === primary
           ? { installed: false, status: "error", auth: { status: "unknown" } }
@@ -157,7 +166,7 @@ it.effect.each(PREFLIGHT_PRIMARY_STATES)("text generation preflight: %s", (prima
         ...(primaryState.startsWith("disabled") && instanceId === primary
           ? { enabled: false, status: "disabled" }
           : {}),
-        ...(primaryState === "exhausted" && instanceId === primary
+        ...(primaryState.startsWith("exhausted") && instanceId === primary
           ? {
               usageLimits: {
                 checkedAt: "1970-01-01T00:00:00Z",
@@ -169,6 +178,7 @@ it.effect.each(PREFLIGHT_PRIMARY_STATES)("text generation preflight: %s", (prima
       return {
         instanceId,
         driverKind: driver,
+        isRemote: instanceId === primary ? remotePrimary : remoteFallback,
         continuationIdentity: { driverKind: driver, continuationKey: instanceId },
         displayName: undefined,
         enabled: true,
@@ -182,9 +192,29 @@ it.effect.each(PREFLIGHT_PRIMARY_STATES)("text generation preflight: %s", (prima
     });
     const settingsLayer = ServerSettings.layerTest({
       providerInstances: {
+        ...(remotePrimary
+          ? {
+              [primary]: {
+                driver: ProviderDriverKind.make("codex"),
+                config: {
+                  remoteExecutionMode: "remote",
+                  remoteWorkspaceUrl: "wss://primary.example/ws",
+                },
+              },
+            }
+          : {}),
         [fallback]: {
           driver: ProviderDriverKind.make("claudeAgent"),
-          config: { customModels: [threadDefault.model] },
+          config: {
+            customModels: [threadDefault.model],
+            ...(remoteFallback
+              ? {
+                  remoteWorkspaceUrl: primaryState.endsWith("same host")
+                    ? "https://primary.example"
+                    : "https://other.example",
+                }
+              : {}),
+          },
         },
       },
       defaultModelSelection: threadDefault,
@@ -227,6 +257,47 @@ it.effect.each(PREFLIGHT_PRIMARY_STATES)("text generation preflight: %s", (prima
         projectId,
       })
       .pipe(Effect.exit);
+    if (remotePrimary && !primaryState.endsWith("same host")) {
+      expect(Exit.isFailure(generated)).toBe(true);
+      const source = { cwd: ".", projectId, modelSelection: selection };
+      const denied = yield* Effect.all([
+        Effect.flip(service.generateBranchName({ ...source, message: "branch" })),
+        Effect.flip(
+          service.generateCommitMessage({
+            ...source,
+            branch: null,
+            stagedSummary: "commit",
+            stagedPatch: "patch",
+          }),
+        ),
+        Effect.flip(
+          service.generatePrContent({
+            ...source,
+            baseBranch: "base",
+            headBranch: "head",
+            commitSummary: "summary",
+            diffSummary: "diff",
+            diffPatch: "patch",
+          }),
+        ),
+        Effect.flip(
+          service.generateReviewGuide({
+            ...source,
+            projectCwd: ".",
+            number: 1,
+            title: "review",
+            description: "change",
+            baseBranch: "base",
+            baseCommit: "commit",
+            settledReview: "",
+          }),
+        ),
+        Effect.flip(service.generateTranscriptionPostProcessing({ ...source, prompt: "speech" })),
+      ]);
+      for (const error of denied) expect(error.detail).toContain("No eligible remote provider");
+      expect(calls).toEqual([]);
+      return;
+    }
     if (primaryState === "disabled, fallback disabled for project") {
       expect(Exit.isFailure(generated)).toBe(true);
       expect(calls).toEqual([]);

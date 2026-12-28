@@ -2,6 +2,7 @@ import { graphemePrefix, graphemeSegmenter } from "../utils/graphemePrefix.ts";
 
 import {
   CommandId,
+  dispatchTargetSnapshot,
   ProviderDriverKind,
   type RunId,
   idleCompactionOf,
@@ -51,6 +52,8 @@ import {
   type OrchestratorMcpThreadReadInput,
   type OrchestratorMcpThreadReadResult,
   type OrchestratorMcpThreadRun,
+  type OrchestratorMcpThreadRecoverInput,
+  type OrchestratorMcpThreadRecoverResult,
   type OrchestratorMcpThreadSendInput,
   type OrchestratorMcpThreadSendResult,
   type OrchestratorMcpThreadTimelineItem,
@@ -68,6 +71,7 @@ import {
   type ServerProvider,
   type ServerProviderModel,
   ThreadId,
+  isListedThreadLineage,
   isOrchestrationV2WorkActive,
   latestProviderTurnForAttempt,
   orchestratorMcpThreadReadOnly,
@@ -131,6 +135,7 @@ import { firstLineTitle } from "./firstLineTitle.ts";
 import * as ThreadLaunchService from "../orchestration-v2/ThreadLaunchService.ts";
 import * as GitVcsDriver from "../vcs/GitVcsDriver.ts";
 import { isSnoozed } from "../orchestration-v2/ThreadSettlementService.ts";
+import { recoverFailedRun } from "../orchestration-v2/ThreadRecoveryService.ts";
 import { userFacingDispatchErrorMessage } from "../orchestration-v2/UserFacingErrors.ts";
 import * as ProjectService from "../project/ProjectService.ts";
 import * as ProviderInstanceRegistry from "../provider/ProviderInstanceRegistry.ts";
@@ -270,6 +275,10 @@ export interface OrchestratorMcpServiceShape {
     scope: McpInvocationScope,
     input: OrchestratorMcpThreadSendInput,
   ) => Effect.Effect<OrchestratorMcpThreadSendResult, OrchestratorMcpFailure>;
+  readonly recoverThread: (
+    scope: McpInvocationScope,
+    input: OrchestratorMcpThreadRecoverInput,
+  ) => Effect.Effect<OrchestratorMcpThreadRecoverResult, OrchestratorMcpFailure>;
   readonly waitForThread: (
     scope: McpInvocationScope,
     input: OrchestratorMcpThreadWaitInput,
@@ -1151,6 +1160,9 @@ function listItemFromShell(
     waitingForInput: shell.pendingRuntimeRequest !== null,
     parentThreadId: shell.lineage.parentThreadId,
     relationshipToParent: shell.lineage.relationshipToParent,
+    ...(isListedThreadLineage(shell.lineage) && shell.attachedParentThreadId != null
+      ? { attachedParentThreadId: shell.attachedParentThreadId }
+      : {}),
     ...orchestratorMcpThreadReadOnly(shell),
     ...(shell.delegatedFrom == null ? {} : { delegatedFrom: shell.delegatedFrom }),
     ...(shell.archivedAt == null ? {} : { archivedAt: DateTime.formatIso(shell.archivedAt) }),
@@ -1197,6 +1209,7 @@ function threadDetail(
   shell: OrchestrationV2ThreadShell,
   nowMs: number,
   firstPage: boolean,
+  attachedChildren?: OrchestratorMcpThreadDetail["attachedChildren"],
 ): OrchestratorMcpThreadDetail {
   const pendingQuestionRequestIds = liveQuestionRequestIds(projection);
   const backgroundWork = threadBackgroundWork(shell);
@@ -1237,6 +1250,10 @@ function threadDetail(
     worktreePath: projection.thread.worktreePath,
     parentThreadId: projection.thread.lineage.parentThreadId,
     relationshipToParent: projection.thread.lineage.relationshipToParent,
+    ...(isListedThreadLineage(projection.thread.lineage) && shell.attachedParentThreadId != null
+      ? { attachedParentThreadId: shell.attachedParentThreadId }
+      : {}),
+    ...(attachedChildren !== undefined && attachedChildren.length > 0 ? { attachedChildren } : {}),
     ...orchestratorMcpThreadReadOnly(projection.thread),
     ...(projection.thread.delegatedFrom == null
       ? {}
@@ -4051,6 +4068,12 @@ const make = Effect.gen(function* () {
       const candidates = projectThreads
         .filter(
           (thread) =>
+            input.attachedParentThreadId === undefined ||
+            (isListedThreadLineage(thread.lineage) &&
+              thread.attachedParentThreadId === input.attachedParentThreadId),
+        )
+        .filter(
+          (thread) =>
             input.settled === undefined || threadSettlement(thread).settled === input.settled,
         )
         .filter(
@@ -4166,6 +4189,46 @@ const make = Effect.gen(function* () {
         input.afterPosition === undefined &&
         input.itemId === undefined &&
         (input.beforePosition === undefined || input.beforePosition >= timeline.totalItems);
+      const attachedChildEntries = isListedThreadLineage(target.thread.lineage)
+        ? (yield* threadManagement
+            .listProjectThreads({
+              includeSubagents: false,
+              archived: false,
+            })
+            .pipe(Effect.mapError(threadManagementFailure))).filter(
+            (entry) =>
+              isListedThreadLineage(entry.lineage) &&
+              entry.attachedParentThreadId === target.thread.id,
+          )
+        : [];
+      const attachedChildShellsById =
+        attachedChildEntries.length === 0
+          ? new Map<ThreadId, OrchestrationV2ThreadShell>()
+          : yield* threadManagement
+              .getShellSnapshot({
+                location: "active",
+                threadIds: attachedChildEntries.map((entry) => entry.id),
+              })
+              .pipe(
+                Effect.map(
+                  (snapshot) =>
+                    new Map(snapshot.threads.map((childShell) => [childShell.id, childShell])),
+                ),
+                Effect.mapError(threadManagementFailure),
+              );
+      const attachedChildren = attachedChildEntries.flatMap((entry) => {
+        const childShell = attachedChildShellsById.get(entry.id);
+        if (childShell === undefined || childShell.deletedAt !== null) return [];
+        return [
+          {
+            threadId: childShell.id,
+            title: childShell.title,
+            status: threadStatus(childShell),
+            providerInstanceId: childShell.modelSelection.instanceId,
+            model: childShell.modelSelection.model,
+          },
+        ];
+      });
       const thread = threadDetail(
         scope,
         target,
@@ -4174,6 +4237,7 @@ const make = Effect.gen(function* () {
         shell,
         yield* Clock.currentTimeMillis,
         firstPage,
+        attachedChildren,
       );
       const effectiveRunLimit = input.runLimit ?? (firstPage ? DEFAULT_THREAD_RUN_LIMIT : 0);
       const recentRuns =
@@ -4267,7 +4331,7 @@ const make = Effect.gen(function* () {
     sendToThread: Effect.fn("OrchestratorMcpService.sendToThread")(function* (scope, input) {
       const { parent, limits, target } = yield* loadScopedThread(scope, input.threadId, ["runs"]);
       yield* assertLiveCallerForOtherThread(scope, parent, target);
-      yield* assertTargetWithinLimits(limits, target.thread, scope.client);
+      yield* assertTargetWithinLimits(limits, target.thread, scope.client, parent?.thread);
       yield* assertSendableThread(target.thread, parent?.thread.id);
 
       const mode = input.mode ?? "auto";
@@ -4280,6 +4344,7 @@ const make = Effect.gen(function* () {
       const result = yield* threadManagement
         .sendToThread({
           projectId: target.thread.projectId,
+          ...dispatchTargetSnapshot(target.thread, parent?.thread),
           commandId: stableCommandId({
             scope,
             requestKey: key,
@@ -4323,6 +4388,25 @@ const make = Effect.gen(function* () {
         delivery: result.delivery,
         ...(result.read === undefined ? {} : { read: result.read }),
       } satisfies OrchestratorMcpThreadSendResult;
+    }),
+    recoverThread: Effect.fn("OrchestratorMcpService.recoverThread")(function* (scope, input) {
+      const { parent, limits, target } = yield* loadScopedThread(scope, input.threadId, ["runs"]);
+      yield* assertLiveCallerForOtherThread(scope, parent, target);
+      yield* assertTargetWithinLimits(limits, target.thread, scope.client, parent?.thread);
+      yield* assertSendableThread(target.thread, parent?.thread.id);
+      const key = yield* requestKey(input.clientRequestId);
+      const operation = { scope, requestKey: key, operation: "thread-recover" };
+      const result = yield* recoverFailedRun(threadManagement, {
+        thread: target.thread,
+        runId: input.runId,
+        action: input.action,
+        commandId: stableCommandId(operation),
+        messageId: stableOperationMessageId(operation),
+      }).pipe(
+        Effect.provideService(DispatchModeLimit, limits),
+        Effect.mapError(() => failure("orchestration_error", "Thread recovery was not confirmed.")),
+      );
+      return { threadId: input.threadId, sourceRunId: input.runId, ...result };
     }),
     waitForThread: Effect.fn("OrchestratorMcpService.waitForThread")(function* (scope, input) {
       const { parent, target } = yield* loadScopedThread(scope, input.threadId, []);
@@ -4393,7 +4477,7 @@ const make = Effect.gen(function* () {
     interruptThread: Effect.fn("OrchestratorMcpService.interruptThread")(function* (scope, input) {
       const { parent, limits, target } = yield* loadScopedThread(scope, input.threadId, ["runs"]);
       yield* assertLiveCallerForOtherThread(scope, parent, target);
-      yield* assertTargetWithinLimits(limits, target.thread, scope.client);
+      yield* assertTargetWithinLimits(limits, target.thread, scope.client, parent?.thread);
       const key = yield* requestKey(input.clientRequestId);
       // A peer from before `stop` drops it when decoding, so it interrupts
       // the run instead, as this call did then.

@@ -82,18 +82,20 @@ async function main(): Promise<void> {
   const hello = await client.connect();
   console.error(`[connected] host=${hello.hostName} device=${hello.deviceId}`);
 
+  const modelOptions = {
+    ...(model !== undefined ? { model } : {}),
+    reasoningEffort: effort,
+  };
   const session = await client.openThread({
     primaryDir: dir,
     engine,
     runtimeMode,
-    model,
-    reasoningEffort: effort,
+    ...modelOptions,
   });
   console.error(`[thread] id=${session.threadId} lease=${session.leaseId}`);
 
   const result = await client.runTurnToCompletion(session.threadId, prompt, {
-    model,
-    reasoningEffort: effort,
+    ...modelOptions,
     onEvent: (msg) => {
       const ev = msg.event;
       if (ev.kind === "tool.started") {

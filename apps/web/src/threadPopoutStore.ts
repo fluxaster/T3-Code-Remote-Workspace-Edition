@@ -6,6 +6,7 @@ import { create } from "zustand";
 import { isElectron } from "./env";
 import { readAppliedThemeCss, subscribeThemeCss } from "./themeCss";
 import { trackPenPresses } from "./lib/pressPointer";
+import type { LoadThreadPopoutChat, ThreadPopoutChat } from "./threadPopoutTypes";
 
 export interface ThreadPopout {
   readonly key: string;
@@ -18,7 +19,7 @@ export interface ThreadPopout {
   /** Where the chat's menus, popovers, tooltips and dialogs mount. */
   readonly popups: HTMLElement;
   /** The chat, which `openThreadPopout` loads before it lists the window. */
-  readonly ChatView: typeof import("./components/ChatView").default;
+  readonly ChatView: ThreadPopoutChat["ChatView"];
   readonly stopMirroringStyles: () => void;
 }
 
@@ -265,7 +266,7 @@ export async function openThreadPopout(
   threadRef: ScopedThreadRef,
   // The caller imports the chat. The EPUB preview page bundles this store too, and an import()
   // here makes Rolldown move the main page's modules into extra eagerly loaded chunks.
-  loadChat: () => Promise<typeof import("./components/threadPopoutChat")>,
+  loadChat: LoadThreadPopoutChat,
 ): Promise<boolean> {
   if (revealThreadPopout(threadRef)) return true;
   const key = scopedThreadKey(threadRef);

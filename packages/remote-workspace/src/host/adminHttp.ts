@@ -1,3 +1,4 @@
+import { optionalFields } from "../optionalFields.ts";
 import type * as http from "node:http";
 import * as zlib from "node:zlib";
 import {
@@ -7,18 +8,25 @@ import {
   type AdminStore,
   type EngineAccountProfile,
 } from "./adminStore.ts";
-import type { EngineLoginManager } from "./engineLoginManager.ts";
+import type { EngineLoginManager, HeadlessLoginMode } from "./engineLoginManager.ts";
 import { renderAdminWebHtml } from "./adminUi.ts";
 import type { AgentEngineKind, RemoteProviderLimitsSnapshot } from "../protocol/types.ts";
 import { withAccountMutationLock } from "./accountAuthSync.ts";
+import type { AccountAuthMode, TokenRefreshOutcome } from "./oauthRefreshManager.ts";
 
 export interface EngineAccountAdminView extends EngineAccountProfile {
   authDir: string;
+  authMode: AccountAuthMode;
   authenticated: boolean;
+  hasRefreshToken: boolean;
+  expiresAt: string | null;
+  lastRefreshedAt: string | null;
+  tokenPreview?: string;
   detail: string;
   updatedAt: string | null;
   email?: string;
   limits: RemoteProviderLimitsSnapshot | null;
+  refreshStatus: TokenRefreshOutcome | null;
 }
 
 export interface ActiveConnectionView {
@@ -62,13 +70,23 @@ export interface AdminHostBridge {
     heapUsedMb?: number;
     egressActiveSockets?: number;
     egress: Record<string, unknown>;
-    engines: ReadonlyArray<{ kind: AgentEngineKind; available: boolean; version?: string; proxyEnforced?: boolean; reason?: string }>;
+    engines: ReadonlyArray<{
+      kind: AgentEngineKind;
+      available: boolean;
+      version?: string;
+      proxyEnforced?: boolean;
+      reason?: string;
+    }>;
     connections: ActiveConnectionView[];
     leases: ActiveLeaseView[];
     leakedClosingLeases?: number;
   };
-  forceDisconnectKey(keyId: string): Promise<{ closedConnections: number; closedLeases: number; failedLeases: number }>;
-  forceDisconnectOwner(ownerId: string): Promise<{ closedConnections: number; closedLeases: number; failedLeases: number }>;
+  forceDisconnectKey(
+    keyId: string,
+  ): Promise<{ closedConnections: number; closedLeases: number; failedLeases: number }>;
+  forceDisconnectOwner(
+    ownerId: string,
+  ): Promise<{ closedConnections: number; closedLeases: number; failedLeases: number }>;
   forceTerminateLease(leaseId: string): Promise<{ ok: boolean; error?: string }>;
   enforcePolicyOnActiveConnections(): Promise<number>;
   enforceAccountPolicyOnLeases(): Promise<number>;
@@ -94,7 +112,26 @@ export interface AdminHostBridge {
     accountId: string,
     rawJson: string,
     actorIp: string,
-  ): { accountId: string; email?: string; updatedAt: string };
+  ): Promise<{ accountId: string; email?: string; updatedAt: string }>;
+  setClaudeSetupToken(
+    accountId: string,
+    token: string,
+    actorIp: string,
+  ): Promise<{ accountId: string; tokenPreview: string; expiresAt: string; updatedAt: string }>;
+  clearClaudeSetupToken(
+    accountId: string,
+    actorIp: string,
+  ): Promise<{ accountId: string; removed: boolean }>;
+  refreshEngineAccountToken(
+    engine: AgentEngineKind,
+    accountId: string,
+    actorIp: string,
+  ): Promise<TokenRefreshOutcome>;
+  startRefreshEngineAccountToken?(
+    engine: AgentEngineKind,
+    accountId: string,
+    actorIp: string,
+  ): { promise: Promise<TokenRefreshOutcome> };
   deleteAccountAuthDir(engine: AgentEngineKind, accountId: string): Promise<void>;
   getAuthStatusInput(): {
     codexAuthDir?: string;
@@ -134,14 +171,19 @@ function resolveRequestIp(req: http.IncomingMessage): string {
   return resolveHttpClientIp(req);
 }
 
-async function readJsonBody(req: http.IncomingMessage, maxBytes = 64 * 1024): Promise<Record<string, unknown>> {
+async function readJsonBody(
+  req: http.IncomingMessage,
+  maxBytes = 64 * 1024,
+): Promise<Record<string, unknown>> {
   const chunks: Buffer[] = [];
   let total = 0;
   for await (const chunk of req) {
     const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk as Uint8Array);
     total += buf.length;
     if (total > maxBytes) {
-      const err = new Error(`BODY_TOO_LARGE: Request body exceeds ${Math.round(maxBytes / 1024)} KiB limit`);
+      const err = new Error(
+        `BODY_TOO_LARGE: Request body exceeds ${Math.round(maxBytes / 1024)} KiB limit`,
+      );
       (err as Error & { statusCode?: number }).statusCode = 413;
       throw err;
     }
@@ -170,7 +212,7 @@ function getCachedAdminHtml(hostName: string): { raw: Buffer; gzip: Buffer } {
 
 function acceptsGzip(req: http.IncomingMessage): boolean {
   const ae = req.headers["accept-encoding"];
-  const raw = Array.isArray(ae) ? ae.join(",") : ae ?? "";
+  const raw = Array.isArray(ae) ? ae.join(",") : (ae ?? "");
   return /\bgzip\b/i.test(raw);
 }
 
@@ -213,7 +255,14 @@ export async function handleAdminWebHttp(
   const directLoopback = isDirectLoopbackRequest(req);
   const ipCheck = bridge.store.checkGlobalIpAllowed(clientIp, directLoopback);
   if (!ipCheck.allowed) {
-    bridge.store.safeRecordAudit("ip", "admin.ip_blocked", "warn", "admin", clientIp, ipCheck.reason);
+    bridge.store.safeRecordAudit(
+      "ip",
+      "admin.ip_blocked",
+      "warn",
+      "admin",
+      clientIp,
+      ipCheck.reason,
+    );
     sendJson(res, 403, { ok: false, error: ipCheck.reason });
     return true;
   }
@@ -280,7 +329,9 @@ export async function handleAdminWebHttp(
         res,
         200,
         { ok: true },
-        { "set-cookie": `${SESSION_COOKIE_NAME}=; HttpOnly; Path=/admin; SameSite=Strict; Max-Age=0` },
+        {
+          "set-cookie": `${SESSION_COOKIE_NAME}=; HttpOnly; Path=/admin; SameSite=Strict; Max-Age=0`,
+        },
       );
       return true;
     }
@@ -326,13 +377,15 @@ export async function handleAdminWebHttp(
         res,
         200,
         { ok: true },
-        { "set-cookie": `${SESSION_COOKIE_NAME}=; HttpOnly; Path=/admin; SameSite=Strict; Max-Age=0` },
+        {
+          "set-cookie": `${SESSION_COOKIE_NAME}=; HttpOnly; Path=/admin; SameSite=Strict; Max-Age=0`,
+        },
       );
       return true;
     }
 
     const parseUsageRangeParams = () => {
-      const range = parsedUrl.searchParams.get("range") || undefined;
+      const selected = parsedUrl.searchParams.get("range") || undefined;
       const daysRaw = parsedUrl.searchParams.get("days");
       const days = daysRaw ? Math.max(1, Math.min(365, Number(daysRaw) || 14)) : undefined;
       const fromRaw = parsedUrl.searchParams.get("from");
@@ -341,7 +394,8 @@ export async function handleAdminWebHttp(
       const from = fromRaw && Number.isFinite(Number(fromRaw)) ? Number(fromRaw) : undefined;
       const to = toRaw && Number.isFinite(Number(toRaw)) ? Number(toRaw) : undefined;
       const tzOffsetMin = tzRaw !== null && Number.isFinite(Number(tzRaw)) ? Number(tzRaw) : 0;
-      return { range, days, from, to, tzOffsetMin };
+      const range = selected ?? (from !== undefined && to !== undefined ? "custom" : undefined);
+      return { ...optionalFields({ range, days, from, to }), tzOffsetMin };
     };
 
     // 4. Overview
@@ -360,6 +414,7 @@ export async function handleAdminWebHttp(
         ipPolicy: bridge.store.getIpPolicy(),
         globalQuota: bridge.store.getGlobalQuota(),
         usageSummary: usage.summary,
+        rpcLatency: usage.rpcLatency,
         cacheOverview: usage.cacheOverview,
         tariffs: usage.tariffs,
         dailySeries: usage.dailySeries,
@@ -404,19 +459,35 @@ export async function handleAdminWebHttp(
         {
           name: String(body.name ?? ""),
           note: typeof body.note === "string" ? body.note : "",
-          expiresAt: typeof body.expiresAt === "string" && body.expiresAt.trim() ? body.expiresAt : null,
-          allowedEngines: Array.isArray(body.allowedEngines)
-            ? (body.allowedEngines.filter((e) => e === "codex" || e === "claude" || e === "agy") as AgentEngineKind[])
-            : undefined,
-          allowedAccounts: body.allowedAccounts as Partial<Record<AgentEngineKind, string[]>> | undefined,
-          defaultAccounts: body.defaultAccounts as Partial<Record<AgentEngineKind, string>> | undefined,
-          ...(typeof body.allowSharedSkills === "boolean" ? { allowSharedSkills: body.allowSharedSkills } : {}),
-          ...(typeof body.allowSharedMcps === "boolean" ? { allowSharedMcps: body.allowSharedMcps } : {}),
-          ...(typeof body.allowLocalMcpBridge === "boolean" ? { allowLocalMcpBridge: body.allowLocalMcpBridge } : {}),
+          expiresAt:
+            typeof body.expiresAt === "string" && body.expiresAt.trim() ? body.expiresAt : null,
+          ...optionalFields({
+            allowedEngines: Array.isArray(body.allowedEngines)
+              ? (body.allowedEngines.filter(
+                  (e) => e === "codex" || e === "claude" || e === "agy",
+                ) as AgentEngineKind[])
+              : undefined,
+            allowedAccounts: body.allowedAccounts as
+              | Partial<Record<AgentEngineKind, string[]>>
+              | undefined,
+            defaultAccounts: body.defaultAccounts as
+              | Partial<Record<AgentEngineKind, string>>
+              | undefined,
+          }),
+          ...(typeof body.allowSharedSkills === "boolean"
+            ? { allowSharedSkills: body.allowSharedSkills }
+            : {}),
+          ...(typeof body.allowSharedMcps === "boolean"
+            ? { allowSharedMcps: body.allowSharedMcps }
+            : {}),
+          ...(typeof body.allowLocalMcpBridge === "boolean"
+            ? { allowLocalMcpBridge: body.allowLocalMcpBridge }
+            : {}),
           maxConcurrentSessions:
             typeof body.maxConcurrentSessions === "number" ? body.maxConcurrentSessions : 4,
           dailyTokenLimit: typeof body.dailyTokenLimit === "number" ? body.dailyTokenLimit : 0,
-          monthlyTokenLimit: typeof body.monthlyTokenLimit === "number" ? body.monthlyTokenLimit : 0,
+          monthlyTokenLimit:
+            typeof body.monthlyTokenLimit === "number" ? body.monthlyTokenLimit : 0,
           allowedIps: Array.isArray(body.allowedIps) ? body.allowedIps.map(String) : [],
         },
         clientIp,
@@ -436,7 +507,12 @@ export async function handleAdminWebHttp(
           ...(typeof body.note === "string" ? { note: body.note } : {}),
           ...(typeof body.enabled === "boolean" ? { enabled: body.enabled } : {}),
           ...(body.expiresAt !== undefined
-            ? { expiresAt: typeof body.expiresAt === "string" && body.expiresAt.trim() ? body.expiresAt : null }
+            ? {
+                expiresAt:
+                  typeof body.expiresAt === "string" && body.expiresAt.trim()
+                    ? body.expiresAt
+                    : null,
+              }
             : {}),
           ...(Array.isArray(body.allowedEngines)
             ? {
@@ -455,14 +531,24 @@ export async function handleAdminWebHttp(
                 defaultAccounts: body.defaultAccounts as Partial<Record<AgentEngineKind, string>>,
               }
             : {}),
-          ...(typeof body.allowSharedSkills === "boolean" ? { allowSharedSkills: body.allowSharedSkills } : {}),
-          ...(typeof body.allowSharedMcps === "boolean" ? { allowSharedMcps: body.allowSharedMcps } : {}),
-          ...(typeof body.allowLocalMcpBridge === "boolean" ? { allowLocalMcpBridge: body.allowLocalMcpBridge } : {}),
+          ...(typeof body.allowSharedSkills === "boolean"
+            ? { allowSharedSkills: body.allowSharedSkills }
+            : {}),
+          ...(typeof body.allowSharedMcps === "boolean"
+            ? { allowSharedMcps: body.allowSharedMcps }
+            : {}),
+          ...(typeof body.allowLocalMcpBridge === "boolean"
+            ? { allowLocalMcpBridge: body.allowLocalMcpBridge }
+            : {}),
           ...(typeof body.maxConcurrentSessions === "number"
             ? { maxConcurrentSessions: body.maxConcurrentSessions }
             : {}),
-          ...(typeof body.dailyTokenLimit === "number" ? { dailyTokenLimit: body.dailyTokenLimit } : {}),
-          ...(typeof body.monthlyTokenLimit === "number" ? { monthlyTokenLimit: body.monthlyTokenLimit } : {}),
+          ...(typeof body.dailyTokenLimit === "number"
+            ? { dailyTokenLimit: body.dailyTokenLimit }
+            : {}),
+          ...(typeof body.monthlyTokenLimit === "number"
+            ? { monthlyTokenLimit: body.monthlyTokenLimit }
+            : {}),
           ...(Array.isArray(body.allowedIps) ? { allowedIps: body.allowedIps.map(String) } : {}),
         },
         clientIp,
@@ -507,10 +593,7 @@ export async function handleAdminWebHttp(
       const page = Number(parsedUrl.searchParams.get("page") ?? 1) || 1;
       const pageSize = Number(parsedUrl.searchParams.get("pageSize") ?? 30) || 30;
       const paged = bridge.store.querySessionHistory({
-        keyId,
-        engine,
-        status,
-        q,
+        ...optionalFields({ keyId, engine, status, q }),
         page,
         pageSize,
         summarize: true,
@@ -593,12 +676,23 @@ export async function handleAdminWebHttp(
           clientIp,
           termRes.ok ? body.leaseId : `${body.leaseId} (${termRes.error ?? "close failed"})`,
         );
-        sendJson(res, termRes.ok ? 200 : 500, { ok: termRes.ok, closed: termRes.ok, ...(termRes.error ? { error: termRes.error } : {}) });
+        sendJson(res, termRes.ok ? 200 : 500, {
+          ok: termRes.ok,
+          closed: termRes.ok,
+          ...(termRes.error ? { error: termRes.error } : {}),
+        });
         return true;
       }
       if (typeof body.ownerId === "string" && body.ownerId) {
         const resKick = await bridge.forceDisconnectOwner(body.ownerId);
-        bridge.store.recordAudit("session", "client.force_disconnected", "warn", "admin", clientIp, body.ownerId);
+        bridge.store.recordAudit(
+          "session",
+          "client.force_disconnected",
+          "warn",
+          "admin",
+          clientIp,
+          body.ownerId,
+        );
         sendJson(res, 200, { ok: true, ...resKick });
         return true;
       }
@@ -613,6 +707,16 @@ export async function handleAdminWebHttp(
       return true;
     }
 
+    if (pathname === "/admin/api/rpc-latency" && method === "GET") {
+      const rq = parseUsageRangeParams();
+      sendJson(res, 200, {
+        ok: true,
+        days: rq.days ?? 14,
+        ...bridge.store.getRpcLatencyAnalytics(rq),
+      });
+      return true;
+    }
+
     if (pathname === "/admin/api/usage/records" && method === "GET") {
       const rq = parseUsageRangeParams();
       const engine = parsedUrl.searchParams.get("engine") || undefined;
@@ -624,7 +728,12 @@ export async function handleAdminWebHttp(
       const pageSize = Number(parsedUrl.searchParams.get("pageSize") ?? 25) || 25;
       sendJson(res, 200, {
         ok: true,
-        ...bridge.store.queryUsageRecords({ ...rq, engine, model, keyId, status, q, page, pageSize }),
+        ...bridge.store.queryUsageRecords({
+          ...rq,
+          ...optionalFields({ engine, model, keyId, status, q }),
+          page,
+          pageSize,
+        }),
       });
       return true;
     }
@@ -638,7 +747,8 @@ export async function handleAdminWebHttp(
       const q = parsedUrl.searchParams.get("q") || undefined;
       const csvEsc = (v: unknown) => `"${String(v ?? "").replace(/"/g, '""')}"`;
       const header =
-        "timestamp,engine,accountId,model,keyName,deviceName,clientIp,status,inputTokens,cachedTokens,cacheWriteTokens,outputTokens,totalTokens,contextTokens,durationMs,costUsd,savedCostUsd";
+        "timestamp,engine,accountId,model,keyName,deviceName,clientIp,status,inputTokens,cachedTokens,cacheWriteTokens,cacheWrite1hTokens,outputTokens,totalTokens,contextTokens,durationMs,costUsd,savedCostUsd," +
+        "toolRpcWallMs,rpcCount,unfinishedRpcCount,endReason,timingQuality,pricingSource,rateVersion,usageScope";
 
       res.writeHead(200, {
         "x-frame-options": "DENY",
@@ -670,11 +780,7 @@ export async function handleAdminWebHttp(
         await bridge.store.streamUsageRecordsForExport(
           {
             ...rq,
-            engine,
-            model,
-            keyId,
-            status,
-            q,
+            ...optionalFields({ engine, model, keyId, status, q }),
             isAborted: () => res.destroyed || res.writableEnded,
           },
           async (u) => {
@@ -690,12 +796,21 @@ export async function handleAdminWebHttp(
               u.inputTokens,
               u.cachedTokens,
               u.cacheWriteTokens ?? 0,
+              u.cacheWrite1hTokens ?? 0,
               u.outputTokens,
               u.totalTokens,
-              u.contextTokens ?? u.inputTokens,
+              u.contextTokens,
               u.durationMs,
               u.costUsd,
               u.savedCostUsd,
+              u.toolRpcWallMs,
+              u.toolRpcCount,
+              u.unfinishedRpcCount,
+              u.endReason,
+              u.timingQuality,
+              u.pricingSource,
+              u.rateVersion,
+              u.usageScope,
             ]
               .map(csvEsc)
               .join(",");
@@ -717,7 +832,9 @@ export async function handleAdminWebHttp(
       const recovered = bridge.store.acknowledgeUnreconciledInflight(clientIp);
       sendJson(res, recovered ? 200 : 500, {
         ok: recovered,
-        ...(recovered ? {} : { error: "Failed to persist recovered quota ledger; check host storage" }),
+        ...(recovered
+          ? {}
+          : { error: "Failed to persist recovered quota ledger; check host storage" }),
       });
       return true;
     }
@@ -735,8 +852,17 @@ export async function handleAdminWebHttp(
       const ipPageNum = Number(parsedUrl.searchParams.get("ipPage") ?? 1) || 1;
       const ipPageSize = Number(parsedUrl.searchParams.get("ipPageSize") ?? 20) || 20;
 
-      const auditPage = bridge.store.queryAuditLogs({ category, severity, ip, q, page, pageSize });
-      const ipPage = bridge.store.queryObservedIps({ q: ipQ, status: ipStatus, page: ipPageNum, pageSize: ipPageSize });
+      const auditPage = bridge.store.queryAuditLogs({
+        ...optionalFields({ category, severity, ip, q }),
+        page,
+        pageSize,
+      });
+      const ipPage = bridge.store.queryObservedIps({
+        ...optionalFields({ q: ipQ }),
+        status: ipStatus,
+        page: ipPageNum,
+        pageSize: ipPageSize,
+      });
       sendJson(res, 200, {
         ok: true,
         enforceIpPolicy: bridge.store.getSwitches().enforceIpPolicy,
@@ -758,7 +884,11 @@ export async function handleAdminWebHttp(
       const pageSize = Number(parsedUrl.searchParams.get("pageSize") ?? 50) || 50;
       sendJson(res, 200, {
         ok: true,
-        ...bridge.store.queryAuditLogs({ category, severity, ip, q, page, pageSize }),
+        ...bridge.store.queryAuditLogs({
+          ...optionalFields({ category, severity, ip, q }),
+          page,
+          pageSize,
+        }),
       });
       return true;
     }
@@ -775,13 +905,20 @@ export async function handleAdminWebHttp(
     if (pathname === "/admin/api/ip-policy/rules" && method === "POST") {
       const body = await readJsonBody(req);
       const list = body.list === "whitelist" ? "whitelist" : "blacklist";
-      const rule = bridge.store.addIpRule(list, String(body.cidr ?? ""), String(body.note ?? ""), clientIp);
+      const rule = bridge.store.addIpRule(
+        list,
+        String(body.cidr ?? ""),
+        String(body.note ?? ""),
+        clientIp,
+      );
       await bridge.enforcePolicyOnActiveConnections();
       sendJson(res, 201, { ok: true, rule, ipPolicy: bridge.store.getIpPolicy() });
       return true;
     }
 
-    const ipRuleMatch = /^\/admin\/api\/ip-policy\/rules\/(blacklist|whitelist)\/([^/]+)$/.exec(pathname);
+    const ipRuleMatch = /^\/admin\/api\/ip-policy\/rules\/(blacklist|whitelist)\/([^/]+)$/.exec(
+      pathname,
+    );
     if (ipRuleMatch && method === "DELETE") {
       const list = ipRuleMatch[1] as "blacklist" | "whitelist";
       const ruleId = decodeURIComponent(ipRuleMatch[2]!);
@@ -797,6 +934,7 @@ export async function handleAdminWebHttp(
     // 9. Engines, Multi-Account Profiles & Headless Login Management
     if (pathname === "/admin/api/engines" && method === "GET") {
       const snap = bridge.getOverviewSnapshot();
+      const sw = bridge.store.getSwitches();
       sendJson(res, 200, {
         ok: true,
         engines: snap.engines,
@@ -804,7 +942,8 @@ export async function handleAdminWebHttp(
         authStatus: bridge.loginManager.inspectAuthStatus(bridge.getAuthStatusInput()),
         accounts: bridge.listEngineAccountViews(),
         loginJobs: bridge.loginManager.listJobs(),
-        enginesEnabled: bridge.store.getSwitches().enginesEnabled,
+        enginesEnabled: sw.enginesEnabled,
+        autoRefreshOAuthTokens: sw.autoRefreshOAuthTokens !== false,
       });
       return true;
     }
@@ -828,13 +967,15 @@ export async function handleAdminWebHttp(
       const rawLabel = typeof body.label === "string" ? body.label : undefined;
       const rawNote = typeof body.note === "string" ? body.note : undefined;
       const explicitClean = rawAccountId.trim().toLowerCase();
-      const isExplicit = Boolean(explicitClean && explicitClean !== "default" && isValidAccountId(explicitClean));
+      const isExplicit = Boolean(
+        explicitClean && explicitClean !== "default" && isValidAccountId(explicitClean),
+      );
       let account!: EngineAccountProfile;
       for (;;) {
         const candidateId = bridge.store.resolveAccountIdForCreate({
           engine,
           accountId: rawAccountId,
-          label: rawLabel,
+          ...optionalFields({ label: rawLabel }),
         });
         const created = await withAccountMutationLock(engine, candidateId, async () => {
           if (!isExplicit && bridge.store.getAccount(engine, candidateId)) {
@@ -845,7 +986,7 @@ export async function handleAdminWebHttp(
               engine,
               accountId: candidateId,
               label: rawLabel?.trim() || rawAccountId.trim() || candidateId,
-              note: rawNote,
+              ...optionalFields({ note: rawNote }),
             },
             clientIp,
           );
@@ -859,14 +1000,16 @@ export async function handleAdminWebHttp(
       return true;
     }
 
-    const acctImportMatch = /^\/admin\/api\/engines\/accounts\/(codex|claude|agy)\/([^/]+)\/import-auth$/.exec(
-      pathname,
-    );
+    const acctImportMatch =
+      /^\/admin\/api\/engines\/accounts\/(codex|claude|agy)\/([^/]+)\/import-auth$/.exec(pathname);
     if (acctImportMatch && method === "POST") {
       const engine = acctImportMatch[1] as AgentEngineKind;
       const accountId = decodeURIComponent(acctImportMatch[2]!);
       if (engine !== "codex") {
-        sendJson(res, 400, { ok: false, error: "JSON credential import is currently supported for codex only" });
+        sendJson(res, 400, {
+          ok: false,
+          error: "JSON credential import is currently supported for codex only",
+        });
         return true;
       }
       const body = await readJsonBody(req, 256 * 1024);
@@ -887,7 +1030,76 @@ export async function handleAdminWebHttp(
       return true;
     }
 
-    const acctMatch = /^\/admin\/api\/engines\/accounts\/(codex|claude|agy)\/([^/]+)$/.exec(pathname);
+    const claudeSetupTokenMatch =
+      /^\/admin\/api\/engines\/accounts\/claude\/([^/]+)\/setup-token$/.exec(pathname);
+    if (claudeSetupTokenMatch && (method === "POST" || method === "DELETE")) {
+      const rawAccountId = decodeURIComponent(claudeSetupTokenMatch[1]!);
+      if (!rawAccountId.trim() || !isValidAccountId(rawAccountId.trim().toLowerCase())) {
+        sendJson(res, 400, { ok: false, error: "Invalid accountId format" });
+        return true;
+      }
+      const accountId = rawAccountId.trim().toLowerCase();
+      if (method === "DELETE") {
+        const cleared = await withAccountMutationLock("claude", accountId, async () =>
+          bridge.clearClaudeSetupToken(accountId, clientIp),
+        );
+        sendJson(res, 200, { ok: true, ...cleared, accounts: bridge.listEngineAccountViews() });
+        return true;
+      }
+      const body = await readJsonBody(req, 32 * 1024);
+      if (body.clear === true) {
+        const cleared = await withAccountMutationLock("claude", accountId, async () =>
+          bridge.clearClaudeSetupToken(accountId, clientIp),
+        );
+        sendJson(res, 200, { ok: true, ...cleared, accounts: bridge.listEngineAccountViews() });
+        return true;
+      }
+      const token = typeof body.token === "string" ? body.token.trim() : "";
+      if (!token) {
+        sendJson(res, 400, { ok: false, error: "token is required (expected sk-ant-oat01-...)" });
+        return true;
+      }
+      const saved = await withAccountMutationLock("claude", accountId, async () =>
+        bridge.setClaudeSetupToken(accountId, token, clientIp),
+      );
+      sendJson(res, 200, { ok: true, saved, accounts: bridge.listEngineAccountViews() });
+      return true;
+    }
+
+    const acctRefreshTokenMatch =
+      /^\/admin\/api\/engines\/accounts\/(codex|claude|agy)\/([^/]+)\/refresh-token$/.exec(
+        pathname,
+      );
+    if (acctRefreshTokenMatch && method === "POST") {
+      const engine = acctRefreshTokenMatch[1] as AgentEngineKind;
+      const rawAccountId = decodeURIComponent(acctRefreshTokenMatch[2]!);
+      if (!rawAccountId.trim() || !isValidAccountId(rawAccountId.trim().toLowerCase())) {
+        sendJson(res, 400, { ok: false, error: "Invalid accountId format" });
+        return true;
+      }
+      const accountId = rawAccountId.trim().toLowerCase();
+      // P1-R2-04: Hold mutation lock ONLY while validating & registering the single-flight Promise in a
+      // non-thenable wrapper `{ promise }`, then await OUTSIDE the lock so concurrent HTTP calls coalesce!
+      const handle = await withAccountMutationLock(engine, accountId, async () => {
+        if (bridge.startRefreshEngineAccountToken) {
+          return bridge.startRefreshEngineAccountToken(engine, accountId, clientIp);
+        }
+        return { promise: bridge.refreshEngineAccountToken(engine, accountId, clientIp) };
+      });
+      const outcome = await handle.promise;
+      const ok = outcome.status !== "failed";
+      sendJson(res, ok ? 200 : 502, {
+        ok,
+        ...(ok ? {} : { error: outcome.detail }),
+        outcome,
+        accounts: bridge.listEngineAccountViews(),
+      });
+      return true;
+    }
+
+    const acctMatch = /^\/admin\/api\/engines\/accounts\/(codex|claude|agy)\/([^/]+)$/.exec(
+      pathname,
+    );
     if (acctMatch && method === "PATCH") {
       const engine = acctMatch[1] as AgentEngineKind;
       const accountId = decodeURIComponent(acctMatch[2]!);
@@ -947,9 +1159,12 @@ export async function handleAdminWebHttp(
     if (pathname === "/admin/api/engines/limits" && (method === "GET" || method === "POST")) {
       const body = method === "POST" ? await readJsonBody(req) : {};
       const engineParam =
-        (typeof body.engine === "string" ? body.engine : parsedUrl.searchParams.get("engine")) ?? "";
+        (typeof body.engine === "string" ? body.engine : parsedUrl.searchParams.get("engine")) ??
+        "";
       const accountParam =
-        (typeof body.accountId === "string" ? body.accountId : parsedUrl.searchParams.get("accountId")) ?? "";
+        (typeof body.accountId === "string"
+          ? body.accountId
+          : parsedUrl.searchParams.get("accountId")) ?? "";
       const forceRefresh =
         method === "POST" || parsedUrl.searchParams.get("refresh") === "1" || body.refresh === true;
 
@@ -982,25 +1197,57 @@ export async function handleAdminWebHttp(
         sendJson(res, 400, { ok: false, error: 'engine must be "codex", "claude", or "agy"' });
         return true;
       }
-      const requestedAccountId = typeof body.accountId === "string" ? body.accountId.trim() : "default";
-      const target = await withAccountMutationLock(engine, requestedAccountId || "default", async () =>
-        bridge.getEngineLoginTarget(engine, requestedAccountId || "default"),
-      );
-      const job = await bridge.loginManager.startHeadlessLogin({
+      let requestedAccountId = "default";
+      if (body.accountId !== undefined) {
+        if (typeof body.accountId !== "string" || !body.accountId.trim()) {
+          sendJson(res, 400, {
+            ok: false,
+            error: "accountId must be a non-empty string when provided",
+          });
+          return true;
+        }
+        requestedAccountId = body.accountId.trim().toLowerCase();
+        if (!isValidAccountId(requestedAccountId)) {
+          sendJson(res, 400, { ok: false, error: "Invalid accountId format" });
+          return true;
+        }
+      }
+      let requestedMode: HeadlessLoginMode = "oauth";
+      if (body.mode !== undefined) {
+        if (body.mode !== "oauth" && body.mode !== "setup-token") {
+          sendJson(res, 400, { ok: false, error: 'mode must be "oauth" or "setup-token"' });
+          return true;
+        }
+        requestedMode = body.mode;
+      }
+      if (requestedMode === "setup-token" && engine !== "claude") {
+        sendJson(res, 400, { ok: false, error: "setup-token mode is only supported for claude" });
+        return true;
+      }
+      const { target, job } = await withAccountMutationLock(
         engine,
-        accountId: target.accountId,
-        executable: target.executable,
-        authDir: target.authDir,
-        egressGuard: bridge.getEgressGuard(),
-        allowDirectEgress: bridge.allowDirectEgress(),
-      });
+        requestedAccountId,
+        async () => {
+          const resolved = bridge.getEngineLoginTarget(engine, requestedAccountId);
+          const started = await bridge.loginManager.startHeadlessLogin({
+            engine,
+            accountId: resolved.accountId,
+            mode: requestedMode,
+            executable: resolved.executable,
+            authDir: resolved.authDir,
+            egressGuard: bridge.getEgressGuard(),
+            allowDirectEgress: bridge.allowDirectEgress(),
+          });
+          return { target: resolved, job: started };
+        },
+      );
       bridge.store.recordAudit(
         "engine",
         `engine.login_started`,
         "info",
         "admin",
         clientIp,
-        `Started headless login for ${engine}/${target.accountId} (${job.jobId})`,
+        `Started headless ${requestedMode} login for ${engine}/${target.accountId} (${job.jobId})`,
       );
       sendJson(res, 200, { ok: true, job });
       return true;
@@ -1015,7 +1262,14 @@ export async function handleAdminWebHttp(
         return true;
       }
       const job = bridge.loginManager.submitLoginCode(jobId, code);
-      bridge.store.recordAudit("engine", "engine.login_code_submitted", "info", "admin", clientIp, `Submitted OAuth code for ${jobId}`);
+      bridge.store.recordAudit(
+        "engine",
+        "engine.login_code_submitted",
+        "info",
+        "admin",
+        clientIp,
+        `Submitted OAuth code for ${jobId}`,
+      );
       sendJson(res, 200, { ok: true, job });
       return true;
     }
@@ -1047,7 +1301,7 @@ export async function handleAdminWebHttp(
           description: typeof body.description === "string" ? body.description : "",
           content: String(body.content ?? ""),
           enabled: typeof body.enabled === "boolean" ? body.enabled : true,
-          engines: Array.isArray(body.engines) ? (body.engines as AgentEngineKind[]) : undefined,
+          ...(Array.isArray(body.engines) ? { engines: body.engines as AgentEngineKind[] } : {}),
         },
         clientIp,
       );
@@ -1094,12 +1348,11 @@ export async function handleAdminWebHttp(
           slug: String(body.slug ?? ""),
           name: String(body.name ?? ""),
           url: String(body.url ?? ""),
-          headers:
-            body.headers && typeof body.headers === "object" && !Array.isArray(body.headers)
-              ? (body.headers as Record<string, string>)
-              : undefined,
+          ...(body.headers && typeof body.headers === "object" && !Array.isArray(body.headers)
+            ? { headers: body.headers as Record<string, string> }
+            : {}),
           enabled: typeof body.enabled === "boolean" ? body.enabled : true,
-          engines: Array.isArray(body.engines) ? (body.engines as AgentEngineKind[]) : undefined,
+          ...(Array.isArray(body.engines) ? { engines: body.engines as AgentEngineKind[] } : {}),
         },
         clientIp,
       );
@@ -1203,17 +1456,28 @@ export async function handleAdminWebHttp(
     if (pathname === "/admin/api/records/clear" && method === "POST") {
       const body = await readJsonBody(req);
       const scope =
-        body.scope === "usage" || body.scope === "sessions" || body.scope === "audit" || body.scope === "all"
+        body.scope === "usage" ||
+        body.scope === "sessions" ||
+        body.scope === "audit" ||
+        body.scope === "all"
           ? body.scope
           : null;
       if (!scope) {
         sendJson(res, 400, { ok: false, error: "scope must be usage, sessions, audit, or all" });
         return true;
       }
+      const cleared = bridge.store.clearRecords(scope, clientIp);
+      if (cleared.error) {
+        sendJson(res, 503, {
+          ok: false,
+          ...cleared,
+          ledgerHealth: bridge.store.getQuotaLedgerHealth(),
+        });
+        return true;
+      }
       if (scope === "sessions" || scope === "all") {
         bridge.purgeActiveTurnTranscripts();
       }
-      const cleared = bridge.store.clearRecords(scope, clientIp);
       let nativeCleanup: { removed: number; failed: number; deferred: number } | undefined;
       if ((scope === "sessions" || scope === "all") && bridge.purgeNativeWorkspaces) {
         try {
@@ -1237,6 +1501,10 @@ export async function handleAdminWebHttp(
     }
 
     if (pathname === "/admin/api/records/export" && method === "GET") {
+      const range = parseUsageRangeParams();
+      const usage = bridge.store.getUsageAnalytics(
+        range.range || range.days ? range : { range: "all" },
+      );
       sendJson(
         res,
         200,
@@ -1247,9 +1515,8 @@ export async function handleAdminWebHttp(
           ipPolicy: bridge.store.getIpPolicy(),
           globalQuota: bridge.store.getGlobalQuota(),
           keys: bridge.store.listApiKeys(),
-          usage: bridge.store.getUsageAnalytics(90),
-          sessions: bridge.store.listSessionHistory({ limit: 500 }),
-          auditLogs: bridge.store.listAuditLogs({ limit: 500 }),
+          usage,
+          ...bridge.store.exportHistory(usage.range),
         },
         {
           "content-disposition": `attachment; filename="t3-remote-host-export-${new Date().toISOString().slice(0, 10)}.json"`,
@@ -1265,7 +1532,10 @@ export async function handleAdminWebHttp(
       typeof (err as { statusCode?: unknown })?.statusCode === "number"
         ? (err as { statusCode: number }).statusCode
         : 400;
-    sendJson(res, statusCode, { ok: false, error: err instanceof Error ? err.message : String(err) });
+    sendJson(res, statusCode, {
+      ok: false,
+      error: err instanceof Error ? err.message : String(err),
+    });
     return true;
   }
 }

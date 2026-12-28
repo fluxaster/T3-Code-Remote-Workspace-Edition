@@ -248,19 +248,23 @@ export const assertTargetWithinLimits = (
   limits: CallerLimits,
   target: Pick<OrchestrationV2ThreadShell, "id" | "runtimeMode" | "interactionMode">,
   client?: McpInvocationContext.McpClientCaller,
+  caller?: Pick<OrchestrationV2ThreadShell, "attachedParentThreadId">,
 ) =>
   resolveRuntimeMode(limits.runtimeMode, target.runtimeMode).pipe(
     Effect.andThen(resolveInteractionMode(limits.interactionMode, target.interactionMode)),
     Effect.asVoid,
-    Effect.mapError(
-      (error) =>
-        new OrchestratorMcpFailure({
-          code: error.code,
-          message: refusedByLinkAccess(client, target)
-            ? `Thread "${target.id}" runs in ${target.runtimeMode}/${target.interactionMode}, above the environment link's approved ${limits.runtimeMode} access, not the caller's own mode. Link the environments again with broader access to allow this. This call does not create an approval request. Have the user act directly in the target thread through an authorized client.`
-            : `Thread "${target.id}" runs in ${target.runtimeMode}/${target.interactionMode}, above this caller's ${limits.runtimeMode}/${limits.interactionMode} limit. For linked calls, this limit is also capped by the link's approved access. This call does not create an approval request. Have the user act directly in the target thread through an authorized client.`,
-        }),
-    ),
+    Effect.mapError((error) => {
+      const attachedParentGuidance =
+        caller?.attachedParentThreadId === target.id
+          ? ` Because this session is attached to parent thread "${target.id}", ask the user to click "Send to parent" (回传主会话) in the top bar, or have the parent session read this thread with t3_thread_read.`
+          : "";
+      return new OrchestratorMcpFailure({
+        code: error.code,
+        message: refusedByLinkAccess(client, target)
+          ? `Thread "${target.id}" runs in ${target.runtimeMode}/${target.interactionMode}, above the environment link's approved ${limits.runtimeMode} access, not the caller's own mode. Link the environments again with broader access to allow this. This call does not create an approval request. Have the user act directly in the target thread through an authorized client.${attachedParentGuidance}`
+          : `Thread "${target.id}" runs in ${target.runtimeMode}/${target.interactionMode}, above this caller's ${limits.runtimeMode}/${limits.interactionMode} limit. For linked calls, this limit is also capped by the link's approved access. This call does not create an approval request. Have the user act directly in the target thread through an authorized client.${attachedParentGuidance}`,
+      });
+    }),
   );
 
 /** Sends refuse provider-run subagents before any dispatch or claim, so the refusal can name the parent. */

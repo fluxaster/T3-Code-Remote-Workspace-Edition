@@ -1,3 +1,6 @@
+// oxlint-disable-next-line effecttsgo/node-builtin-import -- FileSystem.symlink does not support Windows directory junctions.
+import * as NodeFSP from "node:fs/promises";
+import * as HostProcess from "@t3tools/shared/HostProcess";
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import { it } from "@effect/vitest";
 import * as Cause from "effect/Cause";
@@ -60,6 +63,8 @@ function makeFakeCodexBinary(dir: string, input: FakeCodexInput) {
     return writeFakeCli({
       directory: path.join(dir, "bin"),
       name: "codex",
+      // The process reporting its PID must own the handle being interrupted.
+      windowsEntryPoint: input.lifecyclePort === undefined ? "cmd" : "node",
       source: [
         'import * as NodeFS from "node:fs";',
         `const check = ${check};`,
@@ -143,12 +148,12 @@ function makeFakeCodexBinary(dir: string, input: FakeCodexInput) {
   });
 }
 
-function setTempDirectory(directory: string): () => void {
-  const previous = process.env.TMPDIR;
-  process.env.TMPDIR = directory;
+function setTempDirectory(directory: string, variable: "TEMP" | "TMPDIR"): () => void {
+  const previous = process.env[variable];
+  process.env[variable] = directory;
   return () => {
-    if (previous === undefined) delete process.env.TMPDIR;
-    else process.env.TMPDIR = previous;
+    if (previous === undefined) delete process.env[variable];
+    else process.env[variable] = previous;
   };
 }
 
@@ -423,8 +428,10 @@ it.layer(layerCodexTextGenerationTest)("CodexTextGeneration", (it) => {
       const realTemp = yield* fs.makeTempDirectoryScoped({ prefix: "t3code-codex-real-" });
       const linkParent = yield* fs.makeTempDirectoryScoped({ prefix: "t3code-codex-link-" });
       const linkedTemp = path.join(linkParent, "tmp");
-      yield* fs.symlink(realTemp, linkedTemp);
-      const restoreTempDirectory = setTempDirectory(linkedTemp);
+      const windows = (yield* HostProcess.Platform) === "win32";
+      if (windows) yield* Effect.promise(() => NodeFSP.symlink(realTemp, linkedTemp, "junction"));
+      else yield* fs.symlink(realTemp, linkedTemp);
+      const restoreTempDirectory = setTempDirectory(linkedTemp, windows ? "TEMP" : "TMPDIR");
       yield* Effect.addFinalizer(() => Effect.sync(restoreTempDirectory));
       yield* withFakeCodexEnv(
         {

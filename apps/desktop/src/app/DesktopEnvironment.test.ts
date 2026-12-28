@@ -72,4 +72,20 @@ describe("DesktopEnvironment", () => {
       assert.equal(production.stateDir, "/Users/alice/.t3/userdata");
     }),
   );
+
+  it("brands desktop window titles as T3 Code · Remote Workspace across channels", () => {
+    const devBranding = DesktopEnvironment.resolveDesktopAppBranding({
+      isDevelopment: true,
+      appVersion: "0.1.17",
+    });
+    const betaBranding = DesktopEnvironment.resolveDesktopAppBranding({
+      isDevelopment: false,
+      appVersion: "0.1.17",
+    });
+
+    assert.equal(devBranding.baseName, "T3 Code · Remote Workspace");
+    assert.equal(devBranding.displayName, "T3 Code · Remote Workspace (Dev)");
+    assert.equal(betaBranding.baseName, "T3 Code · Remote Workspace");
+    assert.equal(betaBranding.displayName, "T3 Code · Remote Workspace (Beta)");
+  });
 });

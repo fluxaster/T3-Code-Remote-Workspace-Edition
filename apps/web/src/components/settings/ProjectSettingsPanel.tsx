@@ -19,8 +19,7 @@ import { InfoIcon, Trash2Icon } from "lucide-react";
 import { lazy, Suspense, useRef, useState, type ReactNode } from "react";
 import { T, useGT, useMessages, plural, part } from "gt-react";
 
-import { DraftId, useComposerDraftStore } from "../../composerDraftStore";
-import { releaseProjectDraftUploads } from "../../lib/composerDraftUploads";
+import { planWebDraftRemoval } from "../../lib/projectDraftRemoval";
 import { persistClientSettingsUpdate, useClientSettings } from "../../hooks/useSettings";
 import { readLocalApi } from "../../localApi";
 import { derivePhysicalProjectKey } from "@t3tools/client-runtime/state/project-grouping";
@@ -381,13 +380,6 @@ function ProjectDetail({
         },
         resolveMessage,
       );
-    const confirmed = await settlePromise(() =>
-      api.dialogs.confirm(confirmationMessage, { variant: "destructive" }),
-    );
-    if (confirmed._tag === "Failure" || !confirmed.value) return;
-    if (checkProjectAccess(members, gt`Failed to remove project`, resolveMessage)) return;
-
-    const draftStore = useComposerDraftStore.getState();
     const remainingMember = allMembers.find(
       (candidate) =>
         !members.some(
@@ -395,11 +387,35 @@ function ProjectDetail({
             member.environmentId === candidate.environmentId && member.id === candidate.id,
         ),
     );
-    for (const member of members) {
-      if (checkProjectAccess([member], gt`Failed to remove project`, resolveMessage)) return;
-      const memberThreads = projectThreads.filter(
-        (thread) => thread.environmentId === member.environmentId && thread.projectId === member.id,
-      );
+    const plans = members.map((member) => ({
+      member,
+      drafts: planWebDraftRemoval(
+        scopeProjectRef(member.environmentId, member.id),
+        projectThreads
+          .filter(
+            (thread) =>
+              thread.environmentId === member.environmentId && thread.projectId === member.id,
+          )
+          .map((thread) => scopeThreadRef(thread.environmentId, thread.id)),
+        { draft: gt`Unsent draft`, scratch: gt`No project` },
+        remainingMember,
+        member.isScratch,
+      ),
+    }));
+    const message = plans.reduce((text, { drafts }) => drafts.summarize(text), confirmationMessage);
+    const confirmed = await settlePromise(() =>
+      api.dialogs.confirm(message, { variant: "destructive" }),
+    );
+    if (confirmed._tag === "Failure" || !confirmed.value) return;
+    if (checkProjectAccess(members, gt`Failed to remove project`, resolveMessage)) return;
+
+    for (const { member, drafts } of plans) {
+      const finishDrafts = await drafts.prepare();
+      if (
+        !finishDrafts ||
+        checkProjectAccess([member], gt`Failed to remove project`, resolveMessage)
+      )
+        return;
       const result = mapAtomCommandResult(
         await deleteProject({
           environmentId: member.environmentId,
@@ -419,28 +435,8 @@ function ProjectDetail({
         );
         return;
       }
-      const projectRef = scopeProjectRef(member.environmentId, member.id);
-      await waitForProjectRemoval(projectRef);
-      releaseProjectDraftUploads(
-        projectRef,
-        memberThreads.map((thread) => scopeThreadRef(thread.environmentId, thread.id)),
-      );
-      // A checkout holds its ordinary draft plus one draft per thread group; move them all.
-      if (remainingMember) {
-        const drafts = Object.entries(useComposerDraftStore.getState().draftThreadsByThreadKey);
-        for (const [draftId, draft] of drafts) {
-          if (draft.environmentId !== member.environmentId || draft.projectId !== member.id) {
-            continue;
-          }
-          if (draft.promotedTo) continue;
-          draftStore.setDraftThreadContext(DraftId.make(draftId), {
-            projectRef: scopeProjectRef(remainingMember.environmentId, remainingMember.id),
-            environmentSelection: "manual",
-            loadBalancedEnvironmentId: null,
-          });
-        }
-      }
-      draftStore.clearProjectDraftThreadId(projectRef);
+      await waitForProjectRemoval(drafts.project);
+      finishDrafts();
     }
 
     if (isWholeGroup && !hasOtherMembers) {

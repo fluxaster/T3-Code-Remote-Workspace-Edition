@@ -1,6 +1,11 @@
 import { expect, it, vi } from "vite-plus/test";
 import { DEFAULT_READ_ALOUD_SETTINGS, EnvironmentId } from "@t3tools/contracts";
-import { readAloudTapAtShown } from "@t3tools/shared/read-aloud";
+import {
+  readAloudTapAtShown,
+  readAloudPosition,
+  readAloudSpeech,
+  readAloudShownText,
+} from "@t3tools/shared/read-aloud";
 import {
   createReadAloudController,
   createReadAloudWarmup,
@@ -17,6 +22,56 @@ function deferred<A>() {
   });
   return { promise, resolve };
 }
+
+it("keeps Chinese taps and timed highlights on the same character after Markdown formatting", () => {
+  const markdown = "今天**重新**开始，明天重新练习。";
+  const shown = "今天重新开始，明天重新练习。";
+  const speech = readAloudSpeech(markdown, true);
+  const from = readAloudTapAtShown(markdown, shown, shown.lastIndexOf("新"));
+  expect(from).toEqual({ from: markdown.lastIndexOf("新"), word: true });
+  const index = speech.text.lastIndexOf("新");
+  const position = readAloudPosition(speech, index, index + 1)!;
+  expect(position.word).toMatchObject({ start: from?.from, cue: { text: "新", occurrence: 1 } });
+  expect(readAloudShownText(markdown, shown)(position).word).toEqual({
+    start: shown.lastIndexOf("新"),
+    end: shown.lastIndexOf("新") + 1,
+  });
+});
+
+it("advances a Doubao prefetch only as the playing clock crosses a segment", async () => {
+  const clock = { seconds: 0, playing: false, rate: 1 };
+  const advanced: number[] = [];
+  const timed = createTimedWords({
+    text: "甲乙丙",
+    clock: () => clock,
+    load: async () => ({
+      words: [0, 1, 2].map((segment) => ({
+        start: segment,
+        end: segment + 1,
+        startSeconds: segment,
+        endSeconds: segment + 1,
+        segment,
+      })),
+      done: true,
+    }),
+    advance: (segment) => advanced.push(segment),
+  });
+  try {
+    await vi.waitFor(() => expect(timed.secondsAt(1)).toBe(1));
+    clock.seconds = 1.1;
+    timed.refresh();
+    expect(advanced).toEqual([]);
+    clock.playing = true;
+    timed.refresh();
+    timed.refresh();
+    expect(advanced).toEqual([1]);
+    clock.seconds = 2.2;
+    timed.refresh();
+    expect(advanced).toEqual([1, 2]);
+  } finally {
+    timed.stop();
+  }
+});
 
 it("stops obsolete requests before they can play and owns only the newest message", async () => {
   const old = deferred<SpeechPlayback>();
@@ -712,4 +767,40 @@ it("keeps reading for the reply's host when a reading jumps to another place", a
   await playing();
   expect(spoken).toEqual(["Intro.\nOpen C:\\work\\a.ts:3 now.", "Open C:\\work\\a.ts:3 now."]);
   controller.stop();
+});
+
+it("repeats the current or previous Chinese sentence without preparing a second player", async () => {
+  const text = "第一句。第二句！第三句。";
+  const ready = deferred<void>();
+  const finished = deferred<void>();
+  const seeks: number[] = [];
+  const prepare = vi.fn(async (): Promise<SpeechPlayback> => ({
+    play: async () => ready.resolve(),
+    pause: () => {},
+    stop: () => finished.resolve(),
+    finished: finished.promise,
+    words: (listener) => {
+      listener({ start: text.indexOf("三"), end: text.indexOf("三") + 1 });
+      return () => {};
+    },
+    seek: (at) => {
+      seeks.push(at);
+      return true;
+    },
+  }));
+  const controller = createReadAloudController(prepare);
+  const reading = controller.start("script", text, {
+    ...DEFAULT_READ_ALOUD_SETTINGS,
+    provider: "doubao",
+  });
+  await ready.promise;
+  try {
+    expect(controller.replaySentence()).toBe(true);
+    expect(controller.replaySentence(true)).toBe(true);
+    expect(seeks).toEqual([text.indexOf("第三"), text.indexOf("第二")]);
+    expect(prepare).toHaveBeenCalledOnce();
+  } finally {
+    controller.stop();
+    await reading;
+  }
 });

@@ -154,6 +154,20 @@ function ReadAloudBarControls(props: {
             </Text>
           )}
         </View>
+        {settings.provider === "doubao" && status !== "loading" ? (
+          <>
+            <BarButton
+              label={gt`Previous sentence`}
+              icon="chevron.left"
+              onPress={() => readAloudController.replaySentence(true)}
+            />
+            <BarButton
+              label={gt`Repeat sentence`}
+              icon="arrow.uturn.backward"
+              onPress={() => readAloudController.replaySentence()}
+            />
+          </>
+        ) : null}
         <ReadAloudWaveform levels={status === "playing" ? levels : silent} />
         <Menu
           accessible

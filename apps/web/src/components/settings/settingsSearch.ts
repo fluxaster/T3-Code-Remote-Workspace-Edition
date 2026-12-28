@@ -705,6 +705,8 @@ const SETTINGS_SEARCH_ITEMS = [
       msg(
         "send microphone audio dictation destination speech voice stt transcription environment machine consent privacy cloud OpenAI Grok OpenRouter",
       ),
+      msg("Doubao Speech"),
+      msg("Real-time transcription"),
     ],
   },
   {
@@ -713,6 +715,9 @@ const SETTINGS_SEARCH_ITEMS = [
     to: "/settings/voice",
     searchTerms: [
       msg("tts text to speech speak read aloud Grok OpenRouter ElevenLabs voice playback"),
+      msg("Doubao Speech"),
+      msg("Speaking style instructions"),
+      msg("Pronunciation dictionary"),
     ],
   },
   {
@@ -844,6 +849,13 @@ const SETTINGS_SEARCH_ITEMS = [
     to: "/settings/providers",
     scope: "environment-defaults",
     searchTerms: [msg("claude context compaction idle cache tokens usage summary resume")],
+  },
+  {
+    id: "idle-compaction-min-tokens",
+    title: msg("Idle compaction threshold"),
+    to: "/settings/providers",
+    scope: "environment-defaults",
+    searchTerms: [msg("claude context compaction idle threshold minimum tokens 600000")],
   },
   {
     id: "auto-settle-merged-threads",

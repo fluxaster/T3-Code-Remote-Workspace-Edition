@@ -1,5 +1,10 @@
 import * as zlib from "node:zlib";
-import type { TrafficStatsSnapshot, WireMessage } from "./types.ts";
+import {
+  normalizeCodexAutoCompactWindow,
+  type RemoteProviderLimitsRequest,
+  type TrafficStatsSnapshot,
+  type WireMessage,
+} from "./types.ts";
 
 /**
  * Binary envelope:
@@ -31,6 +36,11 @@ const KNOWN_MESSAGE_TYPES = new Set<string>([
   "ws.rpc.req",
   "ws.rpc.res",
   "ws.rpc.cancel",
+  "ws.media.transfer",
+  "ws.media.ack",
+  "ws.hook.exec",
+  "ws.hook.res",
+  "ws.hook.cancel",
   "t3mcp.http.req",
   "t3mcp.http.res",
   "t3mcp.http.head",
@@ -101,6 +111,19 @@ export class TrafficMeter {
   }
 }
 
+/** Provider limits use the sync HTTP endpoint, including on older hosts. */
+export function encodeProviderLimitsQuery(opts: RemoteProviderLimitsRequest = {}): string {
+  const query = new URLSearchParams();
+  if (opts.engine) query.set("engine", opts.engine);
+  if (opts.accountId) query.set("accountId", opts.accountId);
+  if (opts.resolveDefault) query.set("resolveDefault", "1");
+  if (opts.fresh ?? opts.refresh) {
+    query.set("refresh", "1");
+    if (opts.recoverFromFailedAt) query.set("recoverFromFailedAt", opts.recoverFromFailedAt);
+  }
+  return query.size ? `?${query}` : "";
+}
+
 export function encodeWireMessage(
   msg: WireMessage,
   opts?: { compress?: boolean; meter?: TrafficMeter },
@@ -114,8 +137,7 @@ export function encodeWireMessage(
   const allowCompress = opts?.compress !== false && jsonBuf.length >= COMPRESS_THRESHOLD_BYTES;
 
   if (allowCompress) {
-    const level =
-      jsonBuf.length >= HIGH_COMPRESS_THRESHOLD_BYTES ? 4 : zlib.constants.Z_BEST_SPEED;
+    const level = jsonBuf.length >= HIGH_COMPRESS_THRESHOLD_BYTES ? 4 : zlib.constants.Z_BEST_SPEED;
     const deflated = zlib.deflateRawSync(jsonBuf, { level });
     if (deflated.length + 1 < jsonBuf.length) {
       const frame = Buffer.allocUnsafe(deflated.length + 1);
@@ -230,7 +252,11 @@ function validateWireObject(raw: unknown): WireMessage {
       reqPosInt(obj, "protocolVersion", type);
       reqStr(obj, "deviceId", type);
       reqStr(obj, "token", type);
-      if (!obj.capabilities || typeof obj.capabilities !== "object" || Array.isArray(obj.capabilities)) {
+      if (
+        !obj.capabilities ||
+        typeof obj.capabilities !== "object" ||
+        Array.isArray(obj.capabilities)
+      ) {
         throw new Error('Wire message "hello" missing capabilities object');
       }
       if (obj.resume !== undefined) {
@@ -260,7 +286,9 @@ function validateWireObject(raw: unknown): WireMessage {
       reqStr(obj, "workspaceId", type);
       reqStr(obj, "runtimeMode", type);
       if (!VALID_RUNTIME_MODES.has(String(obj.runtimeMode))) {
-        throw new Error(`Wire message "thread.open" invalid runtimeMode: ${String(obj.runtimeMode)}`);
+        throw new Error(
+          `Wire message "thread.open" invalid runtimeMode: ${String(obj.runtimeMode)}`,
+        );
       }
       if (!Array.isArray(obj.roots)) {
         throw new Error('Wire message "thread.open" missing roots array');
@@ -312,7 +340,10 @@ function validateWireObject(raw: unknown): WireMessage {
       reqPosInt(obj, "leaseGeneration", type);
       reqStr(obj, "workspaceId", type);
       reqStr(obj, "tool", type);
-      if (obj.args !== undefined && (typeof obj.args !== "object" || obj.args === null || Array.isArray(obj.args))) {
+      if (
+        obj.args !== undefined &&
+        (typeof obj.args !== "object" || obj.args === null || Array.isArray(obj.args))
+      ) {
         throw new Error('Wire message "ws.rpc.req" args must be an object');
       }
       break;
@@ -360,7 +391,12 @@ function validateWireObject(raw: unknown): WireMessage {
           throw new Error('Wire message "t3mcp.http.head" invalid headers');
         }
         for (const [hk, hv] of Object.entries(obj.headers as Record<string, unknown>)) {
-          if (typeof hk !== "string" || typeof hv !== "string" || /[\r\n]/.test(hk) || /[\r\n]/.test(hv)) {
+          if (
+            typeof hk !== "string" ||
+            typeof hv !== "string" ||
+            /[\r\n]/.test(hk) ||
+            /[\r\n]/.test(hv)
+          ) {
             throw new Error('Wire message "t3mcp.http.head" contains invalid header entry');
           }
         }
@@ -379,16 +415,139 @@ function validateWireObject(raw: unknown): WireMessage {
     case "t3mcp.http.abort":
       reqStr(obj, "reqId", type);
       break;
+    case "ws.media.transfer":
+      reqStr(obj, "transferId", type);
+      if (
+        obj.phase !== "start" &&
+        obj.phase !== "chunk" &&
+        obj.phase !== "commit" &&
+        obj.phase !== "abort"
+      ) {
+        throw new Error('Wire message "ws.media.transfer" invalid phase');
+      }
+      if (obj.phase === "start") {
+        reqStr(obj, "threadId", type);
+        reqStr(obj, "leaseId", type);
+        reqPosInt(obj, "leaseGeneration", type);
+        reqStr(obj, "workspaceId", type);
+        reqStr(obj, "path", type);
+        if (obj.opId !== undefined && (typeof obj.opId !== "string" || obj.opId.length === 0)) {
+          throw new Error('Wire message "ws.media.transfer" start invalid opId');
+        }
+        if (
+          obj.resourceFingerprint !== undefined &&
+          (typeof obj.resourceFingerprint !== "string" ||
+            obj.resourceFingerprint.length === 0 ||
+            obj.resourceFingerprint.length > 128)
+        ) {
+          throw new Error('Wire message "ws.media.transfer" start invalid resourceFingerprint');
+        }
+        if (obj.overwrite !== undefined && typeof obj.overwrite !== "boolean") {
+          throw new Error('Wire message "ws.media.transfer" start overwrite must be boolean');
+        }
+        if (obj.mimeType !== undefined && typeof obj.mimeType !== "string") {
+          throw new Error('Wire message "ws.media.transfer" start mimeType must be string');
+        }
+        if (
+          typeof obj.expectedBytes !== "number" ||
+          !Number.isInteger(obj.expectedBytes) ||
+          obj.expectedBytes <= 0 ||
+          obj.expectedBytes > 120 * 1024 * 1024
+        ) {
+          throw new Error(
+            'Wire message "ws.media.transfer" start requires valid expectedBytes > 0',
+          );
+        }
+      } else if (obj.phase === "chunk") {
+        reqStr(obj, "dataBase64", type);
+        if (
+          typeof obj.seq !== "number" ||
+          !Number.isInteger(obj.seq) ||
+          obj.seq < 0 ||
+          !/^[A-Za-z0-9+/]*={0,2}$/.test(String(obj.dataBase64)) ||
+          String(obj.dataBase64).length % 4 !== 0
+        ) {
+          throw new Error('Wire message "ws.media.transfer" chunk missing valid seq or base64');
+        }
+      } else if (obj.phase === "commit") {
+        if (
+          typeof obj.expectedBytes !== "number" ||
+          !Number.isInteger(obj.expectedBytes) ||
+          obj.expectedBytes <= 0 ||
+          obj.expectedBytes > 120 * 1024 * 1024
+        ) {
+          throw new Error(
+            'Wire message "ws.media.transfer" commit requires valid expectedBytes > 0',
+          );
+        }
+        if (typeof obj.sha256 !== "string" || !/^[0-9a-f]{64}$/.test(obj.sha256)) {
+          throw new Error('Wire message "ws.media.transfer" commit requires valid 64-hex sha256');
+        }
+      } else if (obj.phase === "abort") {
+        if (obj.reason !== undefined && typeof obj.reason !== "string") {
+          throw new Error('Wire message "ws.media.transfer" abort reason must be string');
+        }
+      }
+      break;
+    case "ws.media.ack":
+      reqStr(obj, "transferId", type);
+      if (typeof obj.ok !== "boolean") {
+        throw new Error('Wire message "ws.media.ack" missing boolean ok');
+      }
+      if (obj.replayed !== undefined && typeof obj.replayed !== "boolean") {
+        throw new Error('Wire message "ws.media.ack" invalid replayed flag');
+      }
+      break;
+    case "ws.hook.exec":
+      reqStr(obj, "reqId", type);
+      reqStr(obj, "threadId", type);
+      reqStr(obj, "leaseId", type);
+      reqPosInt(obj, "leaseGeneration", type);
+      reqStr(obj, "hookId", type);
+      reqStr(obj, "event", type);
+      reqStr(obj, "engine", type);
+      if (typeof obj.payloadJson !== "string") {
+        throw new Error('Wire message "ws.hook.exec" missing string payloadJson');
+      }
+      reqPosInt(obj, "timeoutMs", type);
+      break;
+    case "ws.hook.res":
+      reqStr(obj, "reqId", type);
+      if (typeof obj.ok !== "boolean") {
+        throw new Error('Wire message "ws.hook.res" missing boolean ok');
+      }
+      if (typeof obj.exitCode !== "number" || !Number.isInteger(obj.exitCode)) {
+        throw new Error('Wire message "ws.hook.res" missing integer exitCode');
+      }
+      if (typeof obj.stdout !== "string" || typeof obj.stderr !== "string") {
+        throw new Error('Wire message "ws.hook.res" missing string stdout/stderr');
+      }
+      break;
+    case "ws.hook.cancel":
+      reqStr(obj, "reqId", type);
+      reqStr(obj, "leaseId", type);
+      reqPosInt(obj, "leaseGeneration", type);
+      break;
     case "codex.proxy.open":
       reqStr(obj, "requestId", type);
       reqStr(obj, "threadId", type);
       reqStr(obj, "workspaceId", type);
       reqStr(obj, "runtimeMode", type);
       if (!VALID_RUNTIME_MODES.has(String(obj.runtimeMode))) {
-        throw new Error(`Wire message "codex.proxy.open" invalid runtimeMode: ${String(obj.runtimeMode)}`);
+        throw new Error(
+          `Wire message "codex.proxy.open" invalid runtimeMode: ${String(obj.runtimeMode)}`,
+        );
       }
       if (!Array.isArray(obj.roots)) {
         throw new Error('Wire message "codex.proxy.open" missing roots array');
+      }
+      if (
+        obj.autoCompactWindow !== undefined &&
+        normalizeCodexAutoCompactWindow(obj.autoCompactWindow) === undefined
+      ) {
+        throw new Error(
+          'Wire message "codex.proxy.open" invalid autoCompactWindow (expected integer 100000..1000000)',
+        );
       }
       break;
     case "codex.rpc.request":
@@ -452,6 +611,8 @@ function validateWireObject(raw: unknown): WireMessage {
       reqStr(obj, "threadId", type);
       reqStr(obj, "leaseId", type);
       reqPosInt(obj, "leaseGeneration", type);
+      if (obj.accountId !== undefined) reqStr(obj, "accountId", type);
+      if (obj.accountEmail !== undefined) reqStr(obj, "accountEmail", type);
       break;
     case "claude.proxy.close":
       reqStr(obj, "requestId", type);
@@ -579,6 +740,15 @@ export class SequenceReplayBuffer<T extends { seq: number }> {
       }
     }
     return true;
+  }
+
+  /** Capacity eviction must preserve the gap marker, unlike a confirmed ACK. */
+  evictBefore(seq: number): void {
+    while (this.items.length && this.items[0]!.item.seq < seq) {
+      const removed = this.items.shift()!;
+      this.currentBytes -= removed.approxBytes;
+      this.highestEvictedSeq = Math.max(this.highestEvictedSeq, removed.item.seq);
+    }
   }
 
   ackUpTo(seq: number): void {

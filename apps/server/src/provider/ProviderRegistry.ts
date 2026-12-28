@@ -1,3 +1,4 @@
+import { allowsUsageRead } from "../remote/remoteExecutionPolicy.ts";
 import {
   defaultInstanceIdForDriver,
   isProviderWorkspaceSnapshotCurrent,
@@ -60,8 +61,13 @@ import {
   latestProviderVersionCacheKeys,
 } from "@t3tools/provider-core/server/maintenanceResolver";
 import type { ProviderSnapshotSource } from "./builtInProviderCatalog.ts";
+import type { UsageRefreshOptions } from "@t3tools/provider-core/server/snapshot";
 
 export type ProviderMaintenanceActionKind = "update";
+
+type RegistryUsageOptions = UsageRefreshOptions & {
+  readonly excludeInstanceIds?: ReadonlyArray<ProviderInstanceId>;
+};
 
 export class ProviderRegistry extends Context.Service<
   ProviderRegistry,
@@ -152,8 +158,8 @@ export class ProviderRegistry extends Context.Service<
      */
     readonly refreshUsageLimits: (
       instanceId?: ProviderInstanceId,
-      options?: { readonly fresh?: boolean },
-    ) => Effect.Effect<void>;
+      options?: RegistryUsageOptions,
+    ) => Effect.Effect<ReadonlyArray<ProviderInstanceId>>;
 
     readonly getProviderMaintenanceCapabilitiesForInstance: (
       instanceId: ProviderInstanceId,
@@ -439,6 +445,7 @@ export const mergeProviderSnapshot = (
 ): ServerProvider => {
   if (
     !previousProvider ||
+    previousProvider.remoteConfigurationId !== nextProvider.remoteConfigurationId ||
     previousProvider.auth.subscriptionSharing !== nextProvider.auth.subscriptionSharing
   ) {
     return nextProvider;
@@ -617,10 +624,14 @@ export const layer = Layer.effect(
           const placeholder = awaitingBootInstances.has(bootInstances[index]!)
             ? fallbackProvider
             : undefined;
+          if (fallbackProvider.remoteConfigurationId !== undefined) return placeholder;
           return yield* readProviderStatusCache(filePath).pipe(
             Effect.provideService(FileSystem.FileSystem, fileSystem),
             Effect.flatMap((cachedProvider) => {
-              if (cachedProvider === undefined) {
+              if (
+                cachedProvider === undefined ||
+                cachedProvider.remoteConfigurationId !== fallbackProvider.remoteConfigurationId
+              ) {
                 return Effect.succeed(placeholder);
               }
               const correlation = {
@@ -683,6 +694,8 @@ export const layer = Layer.effect(
     const persistProvider = Effect.fn("ProviderRegistry.persistProvider")(function* (
       provider: ServerProvider,
     ) {
+      // A remote configuration id lasts one instance. Its driver persists only account-bound usage.
+      if (provider.remoteConfigurationId !== undefined) return;
       const key = snapshotInstanceKey(provider);
       const filePath = yield* resolveProviderStatusCachePath({
         cacheDir: config.providerStatusCacheDir,
@@ -1648,13 +1661,25 @@ export const layer = Layer.effect(
     const refreshOneUsage = Effect.fn("refreshOneUsage")(function* (
       instance: ProviderInstance,
       fresh: boolean,
+      targeted = false,
+      recoverFromFailedAt?: string,
     ) {
-      if (!instance.enabled || !instance.snapshot.refreshUsage) return;
+      if (
+        !instance.enabled ||
+        !instance.snapshot.refreshUsage ||
+        !allowsUsageRead(instance, targeted, fresh)
+      )
+        return [];
       const providerSource = buildSnapshotSource(instance);
       const result = yield* instance.snapshot
-        .refreshUsage({ fresh })
+        .refreshUsage({
+          fresh,
+          ...(instance.isRemote && targeted && fresh && recoverFromFailedAt
+            ? { recoverFromFailedAt }
+            : {}),
+        })
         .pipe(Effect.andThen(providerSource.getSnapshot), Effect.exit);
-      if (!(yield* isCurrentInstance(instance))) return;
+      if (!(yield* isCurrentInstance(instance))) return [instance.instanceId];
       if (Exit.isFailure(result)) {
         if (Cause.hasInterruptsOnly(result.cause)) return yield* Effect.interrupt;
         yield* Effect.logWarning("provider usage limits refresh failed", result.cause).pipe(
@@ -1663,14 +1688,22 @@ export const layer = Layer.effect(
             failure: Cause.hasDies(result.cause) ? "defect" : "error",
           }),
         );
-        return;
+        return [instance.instanceId];
       }
       yield* correlateSnapshotWithSource(providerSource, result.value).pipe(
         Effect.flatMap(syncProvider),
       );
+      const limits = result.value.usageLimits;
+      const failed =
+        result.value.auth.status !== "unauthenticated" &&
+        !limits?.needsUsageAccess &&
+        (limits?.unavailable?.reason === "probeFailed" ||
+          (instance.isRemote && !limits?.unavailable && !limits?.windows.length));
+      return failed ? [instance.instanceId] : [];
     });
 
-    const refreshUsageLimitsInFlightRef = yield* Ref.make<Option.Option<Deferred.Deferred<void>>>(
+    type UsageCompletion = Deferred.Deferred<ReadonlyArray<ProviderInstanceId>>;
+    const refreshUsageLimitsInFlightRef = yield* Ref.make<Option.Option<UsageCompletion>>(
       Option.none(),
     );
 
@@ -1679,8 +1712,7 @@ export const layer = Layer.effect(
       Effect.flatMap((instances) =>
         Effect.forEach(instances.values(), (instance) => refreshOneUsage(instance, false), {
           concurrency: "unbounded",
-          discard: true,
-        }),
+        }).pipe(Effect.map((failures) => failures.flat())),
       ),
     );
 
@@ -1691,13 +1723,13 @@ export const layer = Layer.effect(
         (
           inFlight,
         ): readonly [
-          { readonly owner: boolean; readonly completion: Deferred.Deferred<void> },
-          Option.Option<Deferred.Deferred<void>>,
+          { readonly owner: boolean; readonly completion: UsageCompletion },
+          Option.Option<UsageCompletion>,
         ] => {
           if (Option.isSome(inFlight)) {
             return [{ owner: false, completion: inFlight.value }, inFlight];
           }
-          const completion = Deferred.makeUnsafe<void>();
+          const completion = Deferred.makeUnsafe<ReadonlyArray<ProviderInstanceId>>();
           return [{ owner: true, completion }, Option.some(completion)];
         },
       ).pipe(
@@ -1709,7 +1741,7 @@ export const layer = Layer.effect(
                     Effect.andThen(Deferred.done(claimed.completion, exit)),
                   ),
                 ),
-                Effect.forkDetach,
+                Effect.forkIn(serviceScope),
               )
             : Effect.void,
         ),
@@ -1718,30 +1750,42 @@ export const layer = Layer.effect(
 
     const refreshAllUsageLimits = Effect.fn("refreshAllUsageLimits")(function* () {
       const claimed = yield* claimUsageLimitsRefresh;
-      yield* Deferred.await(claimed.completion);
+      return yield* Deferred.await(claimed.completion);
     });
 
     const refreshUsageLimits = Effect.fn("ProviderRegistry.refreshUsageLimits")(function* (
       instanceId?: ProviderInstanceId,
-      options?: { readonly fresh?: boolean },
+      options?: RegistryUsageOptions,
     ) {
       const fresh = options?.fresh === true;
+      const excluded =
+        options?.excludeInstanceIds && options.excludeInstanceIds.length > 0
+          ? new Set(options.excludeInstanceIds)
+          : null;
+      if (instanceId !== undefined && excluded?.has(instanceId)) return [];
       // A user's refresh does not join an automatic one, which may skip a recent read.
-      if (instanceId === undefined && !fresh) {
-        yield* refreshAllUsageLimits();
-        return;
+      if (instanceId === undefined && !fresh && excluded === null) {
+        return yield* refreshAllUsageLimits();
       }
       yield* syncLiveSourcesAndContinue;
       const live = yield* Ref.get(liveSubsRef);
       if (instanceId === undefined) {
-        yield* Effect.forEach(live.values(), (instance) => refreshOneUsage(instance, true), {
-          concurrency: "unbounded",
-          discard: true,
-        });
-        return;
+        const failures = yield* Effect.forEach(
+          live.values(),
+          (instance) =>
+            excluded?.has(instance.instanceId)
+              ? Effect.succeed([])
+              : refreshOneUsage(instance, fresh),
+          {
+            concurrency: "unbounded",
+          },
+        );
+        return failures.flat();
       }
       const instance = live.get(instanceId);
-      if (instance) yield* refreshOneUsage(instance, fresh);
+      return instance
+        ? yield* refreshOneUsage(instance, fresh, true, options?.recoverFromFailedAt)
+        : [instanceId];
     });
 
     return {
@@ -1769,11 +1813,7 @@ export const layer = Layer.effect(
         Effect.catchCause(recoverRefreshFailure),
         Effect.asVoid,
       ),
-      refreshUsageLimits: (instanceId, options) =>
-        refreshUsageLimits(instanceId, options).pipe(
-          Effect.catchCause(recoverRefreshFailure),
-          Effect.asVoid,
-        ),
+      refreshUsageLimits,
       getProviderMaintenanceCapabilitiesForInstance,
       setProviderMaintenanceActionState,
       get streamChanges() {
@@ -1806,7 +1846,7 @@ export const layerEmpty: Layer.Layer<ProviderRegistry> = Layer.succeed(
     runtimeModeLimits: Effect.fn("ProviderRegistry.runtimeModeLimits")(() => Effect.succeed([])),
     invalidateModelCaches: Effect.fn("ProviderRegistry.invalidateModelCaches")(() => Effect.void),
     refreshModelCatalog: Effect.void,
-    refreshUsageLimits: Effect.fn("ProviderRegistry.refreshUsageLimits")(() => Effect.void),
+    refreshUsageLimits: Effect.fn("ProviderRegistry.refreshUsageLimits")(() => Effect.succeed([])),
     getProviderMaintenanceCapabilitiesForInstance: Effect.fn(
       "ProviderRegistry.getProviderMaintenanceCapabilitiesForInstance",
     )(() => Effect.die("ProviderRegistry.layerEmpty: maintenance capabilities unavailable")),

@@ -1,3 +1,4 @@
+import { isRemoteSelection } from "./remoteWorkspace.ts";
 import type { ModelPreferences } from "@t3tools/contracts/settings";
 import {
   codexMcpToolApprovalKey,
@@ -5,6 +6,8 @@ import {
   DEFAULT_TEXT_GENERATION_MODEL,
   DEFAULT_TEXT_GENERATION_MODEL_BY_PROVIDER,
   defaultInstanceIdForDriver,
+  doubaoBaseUrl,
+  doubaoBindingId,
   globalIdleCompaction,
   type IdleCompactionMode,
   isProviderAvailable,
@@ -133,6 +136,7 @@ export function resolveSourceControlWriterModelSelection(
   projectId: ProjectId | null,
 ): ModelSelection {
   const selection = settings.sourceControlWriterModelSelection;
+  if (selection && isRemoteSelection(settings, selection)) return selection;
   return selection &&
     resolveTextGenerationSelectionEnabled(settings, projectId, selection.instanceId) &&
     isTextGenerationTargetUsable(settings, providers, selection.instanceId)
@@ -158,6 +162,7 @@ export function resolveReviewGuideModelSelection(
   projectId: ProjectId | null,
 ): ModelSelection {
   const selection = settings.reviewGuideModelSelection;
+  if (selection && isRemoteSelection(settings, selection)) return selection;
   // Text generators and non-investigating agents cannot investigate a checkout read-only.
   return selection &&
     textGeneratorForSelection(settings, selection.instanceId) === undefined &&
@@ -173,6 +178,7 @@ export function resolveSpeechPostProcessingModelSelection(
   providers?: ReadonlyArray<ServerProvider>,
 ): ModelSelection {
   const selection = settings.speechPostProcessingModelSelection;
+  if (selection && isRemoteSelection(settings, selection)) return selection;
   return selection &&
     isModelSelectionProviderEnabled(settings, selection) &&
     isTextGenerationTargetUsable(settings, providers, selection.instanceId)
@@ -299,6 +305,38 @@ function mergeProjectSettingsOverridesPatch(
   return Object.fromEntries(next);
 }
 
+// Instance-level incremental merge so rapid sibling toggles in one project never clobber each other (R24-P1-01).
+function mergeProjectProviderInstanceOverridesPatch(
+  current: Readonly<Record<string, ProjectSettingsOverrides>>,
+  patch: Readonly<
+    Record<string, Readonly<Record<string, { readonly enabled?: boolean | undefined } | null>>>
+  >,
+): Record<string, ProjectSettingsOverrides> {
+  const next = new Map(Object.entries(current));
+  for (const [projectId, instanceChanges] of Object.entries(patch)) {
+    const existingEntry = next.get(projectId);
+    const mergedInstances: Record<string, { readonly enabled?: boolean }> = {
+      ...existingEntry?.providerInstances,
+    };
+    for (const [instanceId, delta] of Object.entries(instanceChanges)) {
+      if (delta === null || delta.enabled === undefined) {
+        delete mergedInstances[instanceId];
+      } else {
+        mergedInstances[instanceId] = { enabled: delta.enabled };
+      }
+    }
+    const { providerInstances: _omit, ...rest } = existingEntry ?? {};
+    if (Object.keys(mergedInstances).length > 0) {
+      next.set(projectId, { ...rest, providerInstances: mergedInstances });
+    } else if (Object.keys(rest).length > 0) {
+      next.set(projectId, rest);
+    } else {
+      next.delete(projectId);
+    }
+  }
+  return Object.fromEntries(next);
+}
+
 export function deriveLegacyProjectOverrides(
   settings: Pick<ServerSettings, "projectSettingsOverrides">,
 ): Pick<
@@ -411,6 +449,20 @@ export function setProjectMcpServer(
   };
 }
 
+export function doubaoSpeechConfig(
+  settings: Pick<ServerSettings, "cloudSpeechCredentials" | "doubaoSpeech">,
+) {
+  const credentials = settings.cloudSpeechCredentials;
+  return {
+    apiKey: credentials.doubao,
+    appId: credentials.doubaoAppId,
+    accessToken: credentials.doubaoAccessToken,
+    bindingId: doubaoBindingId(settings.doubaoSpeech),
+    ttsBaseUrl: doubaoBaseUrl(settings.doubaoSpeech.ttsBaseUrl),
+    asrBaseUrl: doubaoBaseUrl(settings.doubaoSpeech.asrBaseUrl),
+  };
+}
+
 export function applyServerSettingsPatch(
   current: ServerSettings,
   rawPatch: ServerSettingsPatch,
@@ -442,6 +494,7 @@ export function applyServerSettingsPatch(
     setAgentMcpServerOff,
     // Entry replacement: deepMerge would keep keys the client meant to clear.
     projectSettingsOverrides: projectSettingsOverridesPatch,
+    projectProviderInstanceOverrides: projectProviderInstanceOverridesPatch,
     projectAgentBrowserAccessOverrides: _legacyBrowserAccess,
     projectAutoPullOverrides: _legacyAutoPull,
     projectScriptOverrides: _legacyScripts,
@@ -646,14 +699,25 @@ export function applyServerSettingsPatch(
           },
         }
       : {}),
-    ...(projectSettingsOverridesPatch !== undefined
+    ...(projectSettingsOverridesPatch !== undefined ||
+    projectProviderInstanceOverridesPatch !== undefined
       ? {
           projectSettingsOverrides: Object.fromEntries(
             Object.entries(
-              mergeProjectSettingsOverridesPatch(
-                current.projectSettingsOverrides,
-                projectSettingsOverridesPatch,
-              ),
+              projectProviderInstanceOverridesPatch !== undefined
+                ? mergeProjectProviderInstanceOverridesPatch(
+                    projectSettingsOverridesPatch !== undefined
+                      ? mergeProjectSettingsOverridesPatch(
+                          current.projectSettingsOverrides,
+                          projectSettingsOverridesPatch,
+                        )
+                      : current.projectSettingsOverrides,
+                    projectProviderInstanceOverridesPatch,
+                  )
+                : mergeProjectSettingsOverridesPatch(
+                    current.projectSettingsOverrides,
+                    projectSettingsOverridesPatch!,
+                  ),
             ).filter(([, entry]) => Object.keys(entry).length > 0),
           ),
         }
@@ -736,6 +800,14 @@ export function applyServerSettingsPatch(
   );
   const updated = {
     ...withIdleCompaction(nextWithReplacementsBase, patchedIdleCompaction(current, patch)),
+    ...(patch.doubaoSpeech
+      ? {
+          doubaoSpeech: {
+            ttsBaseUrl: doubaoBaseUrl(nextWithReplacementsBase.doubaoSpeech.ttsBaseUrl),
+            asrBaseUrl: doubaoBaseUrl(nextWithReplacementsBase.doubaoSpeech.asrBaseUrl),
+          },
+        }
+      : {}),
     codexMcpToolApprovals,
     ...deriveLegacyProjectOverrides(nextWithReplacementsBase),
     backgroundActivity: normalizedBackgroundActivity,

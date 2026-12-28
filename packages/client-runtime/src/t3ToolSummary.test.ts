@@ -7,6 +7,15 @@ function completed(input: unknown, output?: unknown): T3ToolSummaryCall {
 }
 
 describe("summarizeT3ToolCalls", () => {
+  it("only reports a reconnected session with a confirmed connection", () => {
+    const summary = (status: string) =>
+      summarizeT3ToolCalls("thread-recover", [completed({ action: "reconnect" }, { status })])
+        .label;
+    expect(summary("connected")).toBe("Session reconnected.");
+    expect(summary("deferred")).toBe("The session will reconnect on your next message.");
+    expect(summary("superseded")).toBe("Reconnect session");
+  });
+
   it("excludes failed and unfinished sends even if the provider reports completed", () => {
     const calls: T3ToolSummaryCall[] = [
       completed({ threadId: "success" }, { messageId: "ok", threadId: "success" }),

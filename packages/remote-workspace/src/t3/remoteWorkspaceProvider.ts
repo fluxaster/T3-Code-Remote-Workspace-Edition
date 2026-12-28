@@ -1,3 +1,4 @@
+import { optionalFields } from "../optionalFields.ts";
 import * as path from "node:path";
 import { RemoteWorkspaceClient, type RemoteThreadSession } from "../client/remoteClient.ts";
 import type {
@@ -122,9 +123,8 @@ export function mapHostEventToT3(
           itemId: ev.itemId,
           role: "assistant",
           text: ev.delta,
-          phase: ev.phase,
           final: false,
-          subagentThreadId: ev.subagentThreadId,
+          ...optionalFields({ phase: ev.phase, subagentThreadId: ev.subagentThreadId }),
         },
       ];
     case "message.completed":
@@ -137,9 +137,8 @@ export function mapHostEventToT3(
           itemId: ev.itemId,
           role: "assistant",
           text: ev.text,
-          phase: ev.phase,
           final: true,
-          subagentThreadId: ev.subagentThreadId,
+          ...optionalFields({ phase: ev.phase, subagentThreadId: ev.subagentThreadId }),
         },
       ];
     case "tool.started":
@@ -153,8 +152,10 @@ export function mapHostEventToT3(
           toolName: ev.toolName,
           status: "running",
           arguments: ev.arguments,
-          clientPath: msg.clientDisplayPath ?? ev.workspacePath,
-          subagentThreadId: ev.subagentThreadId,
+          ...optionalFields({
+            clientPath: msg.clientDisplayPath ?? ev.workspacePath,
+            subagentThreadId: ev.subagentThreadId,
+          }),
         },
       ];
     case "tool.completed":
@@ -167,9 +168,11 @@ export function mapHostEventToT3(
           itemId: ev.itemId,
           toolName: ev.toolName,
           status: ev.status,
-          output: ev.output,
-          clientPath: msg.clientDisplayPath ?? ev.workspacePath,
-          subagentThreadId: ev.subagentThreadId,
+          ...optionalFields({
+            output: ev.output,
+            clientPath: msg.clientDisplayPath ?? ev.workspacePath,
+            subagentThreadId: ev.subagentThreadId,
+          }),
         },
       ];
     case "subagent.updated":
@@ -180,7 +183,7 @@ export function mapHostEventToT3(
           threadId: msg.threadId,
           turnId: ev.turnId,
           subagentThreadId: ev.subagentThreadId,
-          agentPath: ev.agentPath,
+          ...optionalFields({ agentPath: ev.agentPath }),
           status: ev.status,
         },
       ];
@@ -194,9 +197,11 @@ export function mapHostEventToT3(
           requestId: ev.approvalId,
           toolName: ev.toolName,
           arguments: ev.arguments,
-          clientPath: msg.clientDisplayPath ?? ev.workspacePath,
-          reason: ev.reason,
-          subagentThreadId: ev.subagentThreadId,
+          ...optionalFields({
+            clientPath: msg.clientDisplayPath ?? ev.workspacePath,
+            reason: ev.reason,
+            subagentThreadId: ev.subagentThreadId,
+          }),
         },
       ];
     case "turn.completed":
@@ -208,7 +213,7 @@ export function mapHostEventToT3(
           threadId: msg.threadId,
           turnId: ev.turnId,
           status: ev.status,
-          errorMessage: ev.errorMessage,
+          ...optionalFields({ errorMessage: ev.errorMessage }),
         },
         {
           type: "turn.terminal",
@@ -217,7 +222,7 @@ export function mapHostEventToT3(
           providerThreadId,
           turnId: ev.turnId,
           status: ev.status,
-          errorMessage: ev.errorMessage,
+          ...optionalFields({ errorMessage: ev.errorMessage }),
           threadDisposition: "keep",
         },
       ];
@@ -242,9 +247,9 @@ export class T3RemoteWorkspaceAdapter {
     this.client = new RemoteWorkspaceClient({
       serverUrl: settings.serverUrl,
       deviceId: settings.deviceId,
-      deviceName: settings.deviceName,
+      ...optionalFields({ deviceName: settings.deviceName }),
       token: settings.pairingToken,
-      onApprovalRequired: settings.onApprovalRequired,
+      ...optionalFields({ onApprovalRequired: settings.onApprovalRequired }),
       autoReconnect: true,
     });
     this.client.on("event", (msg: HostEventMessage & { clientDisplayPath?: string }) => {
@@ -319,12 +324,14 @@ export class T3RemoteWorkspaceAdapter {
     const session = await this.client.openThread({
       threadId: input.threadId,
       primaryDir: resolvedCwd,
-      extraRoots: mergedRoots,
+      ...optionalFields({ extraRoots: mergedRoots }),
       engine: this.settings.engine,
       runtimeMode: input.runtimeMode,
-      model: input.model ?? this.settings.defaultModel,
-      reasoningEffort: input.reasoningEffort ?? this.settings.defaultReasoningEffort,
-      projectInstructions: input.projectInstructions,
+      ...optionalFields({
+        model: input.model ?? this.settings.defaultModel,
+        reasoningEffort: input.reasoningEffort ?? this.settings.defaultReasoningEffort,
+        projectInstructions: input.projectInstructions,
+      }),
     });
     this.threads.set(input.threadId, session);
     return session;
@@ -338,9 +345,11 @@ export class T3RemoteWorkspaceAdapter {
     reasoningEffort?: string;
   }): Promise<string> {
     return this.client.sendTurn(input.threadId, input.text, {
-      turnId: input.turnId,
-      model: input.model,
-      reasoningEffort: input.reasoningEffort,
+      ...optionalFields({
+        turnId: input.turnId,
+        model: input.model,
+        reasoningEffort: input.reasoningEffort,
+      }),
     });
   }
 
@@ -354,8 +363,10 @@ export class T3RemoteWorkspaceAdapter {
     subagentThreadId?: string;
   }): Promise<{ localCancelled: number }> {
     return this.client.interruptTurn(input.threadId, {
-      turnId: input.turnId,
-      subagentThreadId: input.subagentThreadId,
+      ...optionalFields({
+        turnId: input.turnId,
+        subagentThreadId: input.subagentThreadId,
+      }),
     });
   }
 

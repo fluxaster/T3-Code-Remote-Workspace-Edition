@@ -33,6 +33,7 @@ import { readEnvironmentThreadsWithFamily, readThreadTurnItems } from "../../sta
 import { useV2ItemSupport } from "../../state/v2ItemSupport";
 import { TimelineRowCtx, TimelineRowActivityCtx, type TimelineRow } from "./timelineRowContext";
 import { MESSAGE_HEADING_LEVEL, MessageAuthorHeading } from "./TimelineRowParts";
+import { SendToThreadPopover } from "./SendToThreadPopover";
 import { SharedTooltipTrigger } from "../ui/shared-tooltip";
 
 export function AssistantTimelineRow({ row }: { row: Extract<TimelineRow, { kind: "message" }> }) {
@@ -273,12 +274,13 @@ function AssistantMessageMeta({
 }) {
   const ctx = use(TimelineRowCtx);
   const m = useMessages();
+  const [sendPopoverOpen, setSendPopoverOpen] = useState(false);
 
   return (
     <div
       className={cn(
         "flex items-center gap-2 text-xs tabular-nums transition-opacity duration-200",
-        alwaysVisible
+        alwaysVisible || sendPopoverOpen
           ? "opacity-100"
           : "opacity-0 pointer-coarse:opacity-100 focus-within:opacity-100 group-hover/assistant:opacity-100",
         className,
@@ -297,6 +299,19 @@ function AssistantMessageMeta({
       ) : null}
       {!message.streaming && projectedItem ? (
         <AssistantReplyButton message={message} itemId={projectedItem.sourceItemId} />
+      ) : null}
+      {!message.streaming &&
+      ctx.threadRef !== null &&
+      ctx.onReplyToResponse !== undefined &&
+      message.text.trim().length > 0 ? (
+        <SendToThreadPopover
+          threadRef={ctx.threadRef}
+          message={message}
+          itemId={projectedItem?.sourceItemId}
+          canOperateThread={ctx.canOperateThread}
+          onOpenThread={ctx.onOpenThread}
+          onOpenChange={setSendPopoverOpen}
+        />
       ) : null}
       {!copyStreaming && message.text?.trim() && (
         <ReadAloudButton

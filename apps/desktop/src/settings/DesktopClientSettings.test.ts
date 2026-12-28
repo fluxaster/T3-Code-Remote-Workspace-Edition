@@ -110,6 +110,21 @@ const withClientSettings = <A, E, R>(
   }).pipe(Effect.provide(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer)));
 
 describe("DesktopClientSettings", () => {
+  it.effect(
+    "uses the system language without creating a settings file until a choice is saved",
+    () =>
+      withClientSettings(
+        Effect.gen(function* () {
+          const settings = yield* DesktopClientSettings.DesktopClientSettings;
+          const absent = yield* settings.get;
+          assert.isTrue(Option.isNone(absent));
+          assert.equal(DesktopClientSettings.initialLanguage(absent), "system");
+          yield* settings.set({ ...clientSettings, language: "de" });
+          assert.equal(DesktopClientSettings.initialLanguage(yield* settings.get), "de");
+        }),
+      ),
+  );
+
   it.effect.each([{ label: "permission", reason: "PermissionDenied" }] as const)(
     "preserves saved preferences across $label read failures and retries",
     (failure) =>

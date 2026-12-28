@@ -204,7 +204,12 @@ export function ThreadDetailsPanel(props: ThreadDetailsPanelProps) {
         // Section flags follow the rows that will render, so no empty section steals the divider rule.
         const show = {
           environment: density === "full" && visible.environment,
-          workspace: density === "full" && visible.workspace,
+          workspace:
+            density === "full" &&
+            visible.workspace &&
+            project !== null &&
+            scratchWorkspaceRoot !== undefined &&
+            props.offersWorkspaceModes,
           openIn: density !== "essential" && visible.openIn && props.showOpenInPicker,
           scripts: visible.scripts && props.activeProjectScripts !== undefined,
           branch: offersGit && folderIsRepo && visible.branch,
@@ -346,6 +351,7 @@ export function ThreadDetailsPanel(props: ThreadDetailsPanelProps) {
             <ThreadDetailsUsage
               {...props.usage}
               environmentId={props.environmentId}
+              projectId={props.projectId}
               cwd={props.gitCwd}
             />
           ) : null,

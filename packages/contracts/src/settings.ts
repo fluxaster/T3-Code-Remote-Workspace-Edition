@@ -1,4 +1,11 @@
 import { ReadAloudPreference } from "./readAloud.ts";
+import {
+  DEFAULT_DOUBAO_ENDPOINTS,
+  DoubaoBaseUrl,
+  DoubaoBindingId,
+  DoubaoRecognitionMode,
+  DoubaoSpeechEndpoints,
+} from "./doubaoSpeech.ts";
 import { EasDeviceHostConfigs, SimlockDeviceHostConfigs, SshDeviceHostConfigs } from "./device.ts";
 import {
   AuthOrchestrationOperateScope,
@@ -426,6 +433,13 @@ export const VoiceTranscriptionDestination = Schema.Union([
   Schema.Struct({
     kind: Schema.Literal("cloud"),
     environmentId: EnvironmentId,
+    provider: Schema.Literal("doubao"),
+    mode: Schema.optionalKey(DoubaoRecognitionMode),
+    bindingId: Schema.optionalKey(DoubaoBindingId),
+  }),
+  Schema.Struct({
+    kind: Schema.Literal("cloud"),
+    environmentId: EnvironmentId,
     provider: Schema.Literal("openrouter"),
     model: CloudSpeechModelId,
   }),
@@ -649,7 +663,7 @@ export const ClientSettingsSchema = Schema.Struct({
   ),
   speechCorrectionWord: SpeechCorrectionCue.pipe(Schema.withDecodingDefault(Effect.succeed(""))),
   // A locale code or "system". Open string so new locales and downgrades need no migration.
-  language: Schema.String.pipe(Schema.withDecodingDefault(Effect.succeed("en"))),
+  language: Schema.String.pipe(Schema.withDecodingDefault(Effect.succeed("system"))),
   snapShotEnabled: Schema.Boolean.pipe(Schema.withDecodingDefault(Effect.succeed(false))),
   snapShotIncludeAccessibility: Schema.Boolean.pipe(
     Schema.withDecodingDefault(Effect.succeed(true)),
@@ -838,6 +852,42 @@ const remoteExecutionFieldVisibility = {
   values: ["remote"],
 } satisfies ProviderSettingsFormAnnotation["visibleWhen"];
 
+const localExecutionFieldVisibility = {
+  field: "remoteExecutionMode",
+  values: ["local"],
+} satisfies ProviderSettingsFormAnnotation["visibleWhen"];
+
+export const AUTO_COMPACT_WINDOW_MIN = 100_000;
+export const AUTO_COMPACT_WINDOW_MAX = 1_000_000;
+export const AUTO_COMPACT_WINDOW_PATTERN = /^(?:|[1-9]\d{5}|1000000)$/;
+
+export function parseAutoCompactWindow(raw: string | null | undefined): number | null {
+  if (typeof raw !== "string") return null;
+  const trimmed = raw.trim();
+  if (trimmed.length === 0 || !AUTO_COMPACT_WINDOW_PATTERN.test(trimmed)) return null;
+  const parsed = Number.parseInt(trimmed, 10);
+  return Number.isFinite(parsed) &&
+    parsed >= AUTO_COMPACT_WINDOW_MIN &&
+    parsed <= AUTO_COMPACT_WINDOW_MAX
+    ? parsed
+    : null;
+}
+
+const AutoCompactWindowField = TrimmedString.check(
+  Schema.isPattern(AUTO_COMPACT_WINDOW_PATTERN),
+).pipe(
+  Schema.withDecodingDefault(Effect.succeed("")),
+  Schema.annotateKey({
+    title: "Auto-compact after",
+    description:
+      "Compact after 100,000 to 1,000,000 tokens. Leave empty to use the provider's default.",
+    providerSettingsForm: {
+      placeholder: "e.g. 300000",
+      clearWhenEmpty: "omit",
+    },
+  }),
+);
+
 const RemoteExecutionModeField = Schema.Literals(["", "local", "remote"]).pipe(
   Schema.withDecodingDefault(Effect.succeed("" as const)),
   Schema.annotateKey({
@@ -910,6 +960,48 @@ const RemoteAccessKeyField = SettingsSecretValue.pipe(
   }),
 );
 
+const RemoteSyncLocalSkillsField = Schema.Boolean.pipe(
+  Schema.withDecodingDefault(Effect.succeed(true)),
+  Schema.annotateKey({
+    title: "Sync local skills",
+    description:
+      "Sync this engine's own local skills directory from your machine into the remote session sandbox. Strictly isolated per engine and never mixed across Claude, Codex, and Antigravity.",
+    providerSettingsForm: {
+      control: "switch",
+      clearWhenEmpty: "persist",
+      visibleWhen: remoteExecutionFieldVisibility,
+    },
+  }),
+);
+
+const RemoteLocalSkillsPathField = TrimmedString.pipe(
+  Schema.withDecodingDefault(Effect.succeed("")),
+  Schema.annotateKey({
+    title: "Custom local skills path",
+    description:
+      "Optional local directory override for syncing this engine's skills. Leave empty to use this engine's native default skills directory.",
+    providerSettingsForm: {
+      placeholder: "Default engine skills directory",
+      clearWhenEmpty: "omit",
+      visibleWhen: remoteExecutionFieldVisibility,
+    },
+  }),
+);
+
+const RemoteBridgeLocalHooksField = Schema.Boolean.pipe(
+  Schema.withDecodingDefault(Effect.succeed(false)),
+  Schema.annotateKey({
+    title: "Bridge local hooks",
+    description:
+      "Forward this engine's remote lifecycle hook events back to your computer to run locally configured hooks. Hook commands remain strictly on your machine and are never sent to the remote host.",
+    providerSettingsForm: {
+      control: "switch",
+      clearWhenEmpty: "persist",
+      visibleWhen: remoteExecutionFieldVisibility,
+    },
+  }),
+);
+
 export const CodexSettings = makeProviderSettingsSchema(
   {
     setupMode: Schema.optionalKey(Schema.Literals(["managed", "existing"])).pipe(
@@ -923,7 +1015,11 @@ export const CodexSettings = makeProviderSettingsSchema(
       Schema.annotateKey({
         title: "Binary path",
         description: "Path to the Codex binary used by this instance.",
-        providerSettingsForm: { placeholder: "codex", clearWhenEmpty: "omit" },
+        providerSettingsForm: {
+          placeholder: "codex",
+          clearWhenEmpty: "omit",
+          visibleWhen: localExecutionFieldVisibility,
+        },
       }),
     ),
     homePath: TrimmedString.pipe(
@@ -934,6 +1030,7 @@ export const CodexSettings = makeProviderSettingsSchema(
         providerSettingsForm: {
           placeholder: "~/.codex",
           clearWhenEmpty: "omit",
+          visibleWhen: localExecutionFieldVisibility,
         },
       }),
     ),
@@ -946,6 +1043,7 @@ export const CodexSettings = makeProviderSettingsSchema(
         providerSettingsForm: {
           placeholder: "~/.codex-t3/personal",
           clearWhenEmpty: "omit",
+          visibleWhen: localExecutionFieldVisibility,
         },
       }),
     ),
@@ -954,13 +1052,20 @@ export const CodexSettings = makeProviderSettingsSchema(
       Schema.annotateKey({
         title: "Launch arguments",
         description: "Additional CLI arguments passed to codex app-server on session start.",
+        providerSettingsForm: {
+          visibleWhen: localExecutionFieldVisibility,
+        },
       }),
     ),
+    autoCompactWindow: AutoCompactWindowField,
     remoteExecutionMode: RemoteExecutionModeField,
     remoteWorkspaceUrl: RemoteHostUrlField,
     remotePairingToken: RemoteAccessKeyField,
     remoteDeviceId: RemoteDeviceIdField,
     remoteAccountId: RemoteAccountIdField,
+    remoteSyncLocalSkills: RemoteSyncLocalSkillsField,
+    remoteLocalSkillsPath: RemoteLocalSkillsPathField,
+    remoteBridgeLocalHooks: RemoteBridgeLocalHooksField,
     customModels: Schema.Array(CustomModelSetting).pipe(
       Schema.withDecodingDefault(Effect.succeed([])),
       Schema.annotateKey({ providerSettingsForm: { hidden: true } }),
@@ -968,21 +1073,23 @@ export const CodexSettings = makeProviderSettingsSchema(
   },
   {
     order: [
-      "binaryPath",
-      "homePath",
-      "shadowHomePath",
-      "launchArgs",
       "remoteExecutionMode",
       "remoteWorkspaceUrl",
       "remotePairingToken",
       "remoteDeviceId",
       "remoteAccountId",
+      "binaryPath",
+      "homePath",
+      "shadowHomePath",
+      "launchArgs",
+      "autoCompactWindow",
+      "remoteSyncLocalSkills",
+      "remoteLocalSkillsPath",
+      "remoteBridgeLocalHooks",
     ],
   },
 );
 export type CodexSettings = typeof CodexSettings.Type;
-
-const CLAUDE_AUTO_COMPACT_WINDOW_PATTERN = /^(?:|[1-9]\d{5}|1000000)$/;
 
 export const IDLE_COMPACTION_MODES = [
   { value: "onReturn", label: "When you return" },
@@ -1014,7 +1121,11 @@ export const ClaudeSettings = makeProviderSettingsSchema(
       Schema.annotateKey({
         title: "Binary path",
         description: "Path to the Claude binary used by this instance.",
-        providerSettingsForm: { placeholder: "claude", clearWhenEmpty: "omit" },
+        providerSettingsForm: {
+          placeholder: "claude",
+          clearWhenEmpty: "omit",
+          visibleWhen: localExecutionFieldVisibility,
+        },
       }),
     ),
     homePath: TrimmedString.pipe(
@@ -1023,7 +1134,11 @@ export const ClaudeSettings = makeProviderSettingsSchema(
         title: "CLAUDE_CONFIG_DIR path",
         description:
           "Custom Claude home and config directory. Keeps .claude.json and .claude separate.",
-        providerSettingsForm: { placeholder: "~/.claude", clearWhenEmpty: "omit" },
+        providerSettingsForm: {
+          placeholder: "~/.claude",
+          clearWhenEmpty: "omit",
+          visibleWhen: localExecutionFieldVisibility,
+        },
       }),
     ),
     customModels: Schema.Array(CustomModelSetting).pipe(
@@ -1038,32 +1153,34 @@ export const ClaudeSettings = makeProviderSettingsSchema(
         providerSettingsForm: {
           placeholder: "e.g. --chrome",
           clearWhenEmpty: "omit",
+          visibleWhen: localExecutionFieldVisibility,
         },
       }),
     ),
-    autoCompactWindow: TrimmedString.check(
-      Schema.isPattern(CLAUDE_AUTO_COMPACT_WINDOW_PATTERN),
-    ).pipe(
-      Schema.withDecodingDefault(Effect.succeed("")),
-      Schema.annotateKey({
-        title: "Auto-compact after",
-        description:
-          "Compact after 100,000 to 1,000,000 tokens. Leave empty to use Claude's default.",
-        providerSettingsForm: {
-          placeholder: "e.g. 300000",
-          clearWhenEmpty: "omit",
-        },
-      }),
-    ),
+    autoCompactWindow: AutoCompactWindowField,
     idleCompaction: InstanceIdleCompaction.pipe(
       Schema.withDecodingDefault(Effect.succeed("default" as const)),
       Schema.annotateKey({
         title: "Compact idle threads",
         description:
-          "When to compact an idle thread over 200,000 tokens: after you return, just before its prompt cache expires, or never. Overrides the default in Providers > Advanced.",
+          "When to compact an idle thread over the idle compaction threshold (default 600,000 tokens): after you return, just before its prompt cache expires, or never. Overrides the default in Providers > Advanced.",
         providerSettingsForm: {
           control: "select",
           options: INSTANCE_IDLE_COMPACTION_MODES,
+          clearWhenEmpty: "omit",
+        },
+      }),
+    ),
+    idleCompactionMinTokens: TrimmedString.check(
+      Schema.isPattern(AUTO_COMPACT_WINDOW_PATTERN),
+    ).pipe(
+      Schema.withDecodingDefault(Effect.succeed("")),
+      Schema.annotateKey({
+        title: "Idle compaction threshold",
+        description:
+          "Minimum context tokens before compacting an idle thread (100,000 to 1,000,000). Leave empty to inherit the default in Providers > Advanced (default 600,000).",
+        providerSettingsForm: {
+          placeholder: "600000",
           clearWhenEmpty: "omit",
         },
       }),
@@ -1073,19 +1190,26 @@ export const ClaudeSettings = makeProviderSettingsSchema(
     remotePairingToken: RemoteAccessKeyField,
     remoteDeviceId: RemoteDeviceIdField,
     remoteAccountId: RemoteAccountIdField,
+    remoteSyncLocalSkills: RemoteSyncLocalSkillsField,
+    remoteLocalSkillsPath: RemoteLocalSkillsPathField,
+    remoteBridgeLocalHooks: RemoteBridgeLocalHooksField,
   },
   {
     order: [
-      "binaryPath",
-      "homePath",
-      "autoCompactWindow",
-      "idleCompaction",
-      "launchArgs",
       "remoteExecutionMode",
       "remoteWorkspaceUrl",
       "remotePairingToken",
       "remoteDeviceId",
       "remoteAccountId",
+      "binaryPath",
+      "homePath",
+      "launchArgs",
+      "autoCompactWindow",
+      "idleCompaction",
+      "idleCompactionMinTokens",
+      "remoteSyncLocalSkills",
+      "remoteLocalSkillsPath",
+      "remoteBridgeLocalHooks",
     ],
   },
 );
@@ -1122,6 +1246,7 @@ export const AntigravitySettings = makeProviderSettingsSchema(
           control: "select",
           options: ANTIGRAVITY_AUTH_METHODS,
           clearWhenEmpty: "omit",
+          visibleWhen: localExecutionFieldVisibility,
         },
       }),
     ),
@@ -1169,7 +1294,11 @@ export const AntigravitySettings = makeProviderSettingsSchema(
       Schema.annotateKey({
         title: "Binary path",
         description: "Custom ACP executable. Leave empty to select automatically.",
-        providerSettingsForm: { placeholder: "Automatic", clearWhenEmpty: "persist" },
+        providerSettingsForm: {
+          placeholder: "Automatic",
+          clearWhenEmpty: "persist",
+          visibleWhen: localExecutionFieldVisibility,
+        },
       }),
     ),
     remoteExecutionMode: RemoteExecutionModeField,
@@ -1177,6 +1306,8 @@ export const AntigravitySettings = makeProviderSettingsSchema(
     remotePairingToken: RemoteAccessKeyField,
     remoteDeviceId: RemoteDeviceIdField,
     remoteAccountId: RemoteAccountIdField,
+    remoteSyncLocalSkills: RemoteSyncLocalSkillsField,
+    remoteLocalSkillsPath: RemoteLocalSkillsPathField,
     customModels: Schema.Array(CustomModelSetting).pipe(
       Schema.withDecodingDefault(Effect.succeed([])),
       Schema.annotateKey({ providerSettingsForm: { hidden: true } }),
@@ -1184,16 +1315,18 @@ export const AntigravitySettings = makeProviderSettingsSchema(
   },
   {
     order: [
-      "authMethod",
-      "apiKey",
-      "gcpProject",
-      "gcpLocation",
-      "binaryPath",
       "remoteExecutionMode",
       "remoteWorkspaceUrl",
       "remotePairingToken",
       "remoteDeviceId",
       "remoteAccountId",
+      "authMethod",
+      "apiKey",
+      "gcpProject",
+      "gcpLocation",
+      "binaryPath",
+      "remoteSyncLocalSkills",
+      "remoteLocalSkillsPath",
     ],
   },
 );
@@ -1649,6 +1782,9 @@ export const CloudSpeechCredentials = Schema.Struct({
   xai: CloudSpeechCredential,
   openrouter: CloudSpeechCredential,
   elevenlabs: CloudSpeechCredential,
+  doubao: Schema.optionalKey(SettingsSecretValue),
+  doubaoAppId: Schema.optionalKey(SettingsSecretValue),
+  doubaoAccessToken: Schema.optionalKey(SettingsSecretValue),
 });
 
 export const CodexMcpToolApproval = Schema.Struct({
@@ -1685,11 +1821,11 @@ export const ServerSettings = Schema.Struct({
     Schema.withDecodingDefault(Effect.succeed("paragraph" as const)),
   ),
   agentFeedback: Schema.Struct({
-    mode: AgentFeedbackMode.pipe(
-      Schema.withDecodingDefaultKey(Effect.succeed("off" as const)),
-    ),
+    mode: AgentFeedbackMode.pipe(Schema.withDecodingDefaultKey(Effect.succeed("off" as const))),
   }).pipe(Schema.withDecodingDefault(Effect.succeed({}))),
-  enableProviderUpdateChecks: Schema.Boolean.pipe(Schema.withDecodingDefault(Effect.succeed(false))),
+  enableProviderUpdateChecks: Schema.Boolean.pipe(
+    Schema.withDecodingDefault(Effect.succeed(false)),
+  ),
   autoUpdateProviders: Schema.Boolean.pipe(Schema.withDecodingDefault(Effect.succeed(false))),
   continueThreadsAfterServerUpdate: Schema.Boolean.pipe(
     Schema.withDecodingDefault(Effect.succeed(true)),
@@ -1722,12 +1858,23 @@ export const ServerSettings = Schema.Struct({
   remoteCloudAutoBackupKeepCount: Schema.Int.check(
     Schema.isBetween({ minimum: 1, maximum: 30 }),
   ).pipe(Schema.withDecodingDefault(Effect.succeed(10))),
+  /** Bound provider instance ID for automatic cloud backups (prevents cross-host misrouting, R24-P0-01). */
+  remoteCloudAutoBackupTargetInstanceId: Schema.String.pipe(
+    Schema.withDecodingDefault(Effect.succeed("")),
+  ),
+  /** Bound normalized Remote Workspace Host WS URL for automatic cloud backups (R24-P0-01). */
+  remoteCloudAutoBackupTargetHostUrl: Schema.String.pipe(
+    Schema.withDecodingDefault(Effect.succeed("")),
+  ),
   /** Lets clients reach this machine's loopback ports over `/api/preview/tunnel`. */
   enablePreviewTunnel: Schema.Boolean.pipe(Schema.withDecodingDefault(Effect.succeed(true))),
   cloudSpeechCredentials: CloudSpeechCredentials.pipe(
     Schema.withDecodingDefault(
       Effect.succeed({ openai: "", xai: "", openrouter: "", elevenlabs: "" }),
     ),
+  ),
+  doubaoSpeech: DoubaoSpeechEndpoints.pipe(
+    Schema.withDecodingDefault(Effect.succeed(DEFAULT_DOUBAO_ENDPOINTS)),
   ),
   speechModelId: Schema.String.pipe(
     Schema.withDecodingDefault(Effect.succeed("handy-computer/parakeet-unified-en-0.6b-gguf")),
@@ -1793,6 +1940,9 @@ export const ServerSettings = Schema.Struct({
     Schema.withDecodingDefault(Effect.succeed(false)),
   ),
   idleCompaction: Schema.optionalKey(IdleCompactionMode),
+  idleCompactionMinTokens: TrimmedString.check(Schema.isPattern(AUTO_COMPACT_WINDOW_PATTERN)).pipe(
+    Schema.withDecodingDefault(Effect.succeed("")),
+  ),
   snoozeLimitedThreads: Schema.Boolean.pipe(Schema.withDecodingDefault(Effect.succeed(false))),
   autoResumeLimitedThreads: Schema.Boolean.pipe(Schema.withDecodingDefault(Effect.succeed(false))),
   snoozePresets: SnoozePresetSettings.pipe(
@@ -2355,6 +2505,7 @@ export const resolveTextGenerationSelectionEnabled = (
   resolveProjectProviderInstanceEnabled(settings, projectId, instanceId);
 
 const decodeClaudeSettings = Schema.decodeUnknownOption(ClaudeSettings);
+const decodeCodexSettings = Schema.decodeUnknownOption(CodexSettings);
 
 type IdleCompactionSettings = Pick<ServerSettings, "compactIdleThreads" | "idleCompaction">;
 
@@ -2388,6 +2539,60 @@ export const idleCompactionPatch = (settings: IdleCompactionSettings, mode: Idle
     : readsIdleCompactionModes(settings)
       ? { compactIdleThreads: mode }
       : { compactIdleThreads: mode === "beforeCacheExpires" };
+
+export const DEFAULT_IDLE_COMPACTION_MIN_TOKENS = 600_000;
+
+export const globalIdleCompactionMinTokens = (settings: {
+  readonly idleCompactionMinTokens?: string | undefined;
+}): number =>
+  parseAutoCompactWindow(settings.idleCompactionMinTokens) ?? DEFAULT_IDLE_COMPACTION_MIN_TOKENS;
+
+export const resolveIdleCompactionMinTokens = (
+  settings: Pick<ServerSettings, "providerInstances"> & {
+    readonly idleCompactionMinTokens?: string | undefined;
+  },
+  instanceId: ProviderInstanceId,
+): number => {
+  const instance = Object.hasOwn(settings.providerInstances, instanceId)
+    ? settings.providerInstances[instanceId]
+    : undefined;
+  const raw = decodeClaudeSettings(instance?.config ?? {}).pipe(
+    Option.map((config) => config.idleCompactionMinTokens),
+    Option.getOrElse(() => ""),
+  );
+  const instanceTokens = parseAutoCompactWindow(raw);
+  if (instanceTokens !== null) return instanceTokens;
+  return globalIdleCompactionMinTokens(settings);
+};
+
+export function resolveClaudeCompactWindow(
+  settings: Pick<ServerSettings, "providerInstances">,
+  instanceId: ProviderInstanceId,
+): string | null {
+  const instance = settings.providerInstances[instanceId];
+  if (instance?.driver !== "claudeAgent") return null;
+  return decodeClaudeSettings(instance.config ?? {}).pipe(
+    Option.map((config) => config.autoCompactWindow),
+    Option.getOrNull,
+  );
+}
+
+export const resolveCodexAutoCompactThreshold = (
+  settings: Pick<ServerSettings, "providerInstances">,
+  instanceId: ProviderInstanceId | null | undefined,
+  maxTokens: number | null,
+): number | null => {
+  if (!instanceId || !Object.hasOwn(settings.providerInstances, instanceId)) return null;
+  const instance = settings.providerInstances[instanceId];
+  if (!instance || instance.driver !== "codex") return null;
+  const raw = decodeCodexSettings(instance.config ?? {}).pipe(
+    Option.map((config) => config.autoCompactWindow),
+    Option.getOrElse(() => ""),
+  );
+  const limit = parseAutoCompactWindow(raw);
+  if (limit === null) return null;
+  return maxTokens === null || limit < maxTokens ? limit : null;
+};
 
 export const resolveIdleCompaction = (
   settings: Pick<ServerSettings, "providerInstances" | "compactIdleThreads" | "idleCompaction">,
@@ -2543,6 +2748,8 @@ export const ServerSettingsPatch = Schema.Struct({
   remoteCloudAutoBackupKeepCount: Schema.optionalKey(
     Schema.Int.check(Schema.isBetween({ minimum: 1, maximum: 30 })),
   ),
+  remoteCloudAutoBackupTargetInstanceId: Schema.optionalKey(Schema.String),
+  remoteCloudAutoBackupTargetHostUrl: Schema.optionalKey(Schema.String),
   enablePreviewTunnel: Schema.optionalKey(Schema.Boolean),
   cloudSpeechCredentials: Schema.optionalKey(
     Schema.Struct({
@@ -2550,6 +2757,15 @@ export const ServerSettingsPatch = Schema.Struct({
       xai: Schema.optionalKey(SettingsSecretValue),
       openrouter: Schema.optionalKey(SettingsSecretValue),
       elevenlabs: Schema.optionalKey(SettingsSecretValue),
+      doubao: Schema.optionalKey(SettingsSecretValue),
+      doubaoAppId: Schema.optionalKey(SettingsSecretValue),
+      doubaoAccessToken: Schema.optionalKey(SettingsSecretValue),
+    }),
+  ),
+  doubaoSpeech: Schema.optionalKey(
+    Schema.Struct({
+      ttsBaseUrl: Schema.optionalKey(DoubaoBaseUrl),
+      asrBaseUrl: Schema.optionalKey(DoubaoBaseUrl),
     }),
   ),
   speechModelId: Schema.optionalKey(Schema.String),
@@ -2585,6 +2801,16 @@ export const ServerSettingsPatch = Schema.Struct({
       ),
     ),
   ),
+  /** Instance-level incremental patch for project provider enable overrides; null clears that instance while preserving siblings (R24-P1-01). */
+  projectProviderInstanceOverrides: Schema.optionalKey(
+    Schema.Record(
+      ProjectId,
+      Schema.Record(
+        ProviderInstanceId,
+        Schema.NullOr(Schema.Struct({ enabled: Schema.optionalKey(Schema.Boolean) })),
+      ),
+    ),
+  ),
   enableAgentDeviceAccess: Schema.optionalKey(Schema.Boolean),
   enableDeviceSupport: Schema.optionalKey(Schema.Boolean),
   deviceOnboardingCompleted: Schema.optionalKey(Schema.Boolean),
@@ -2596,6 +2822,9 @@ export const ServerSettingsPatch = Schema.Struct({
   sidebarAutoSettleAfterDays: Schema.optionalKey(Schema.NullOr(SidebarAutoSettleAfterDays)),
   compactIdleThreads: Schema.optionalKey(LegacyCompactIdleThreads),
   idleCompaction: Schema.optionalKey(IdleCompactionMode),
+  idleCompactionMinTokens: Schema.optionalKey(
+    TrimmedString.check(Schema.isPattern(AUTO_COMPACT_WINDOW_PATTERN)),
+  ),
   sidebarAutoSettleKeepPullRequests: Schema.optionalKey(Schema.Boolean),
   sidebarAutoSettleOnMerge: Schema.optionalKey(Schema.Boolean),
   autoResumeLimitedThreads: Schema.optionalKey(Schema.Boolean),
@@ -2758,7 +2987,7 @@ export function requiredScopesForServerSettingsPatch(
     }
   }
   // A reference can name any secret the store holds; choosing where one goes is provider authority.
-  if (containsSecretReference(patch)) changesProviders = true;
+  if (containsSecretReference(patch) || patch.doubaoSpeech !== undefined) changesProviders = true;
   // Removing a secret provider also clears the settings fields that read from it.
   if (Object.values(patch.secretProviders ?? {}).some((entry) => entry === null)) {
     changesSettings = true;

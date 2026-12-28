@@ -152,7 +152,7 @@ jobs:
               --module NodeNext --moduleResolution NodeNext --target ES2022 \
               --outDir dist --rootDir src \
               --esModuleInterop --skipLibCheck --rewriteRelativeImportExtensions \
-              src/index.ts src/host/cli.ts src/mcp/stdioBridge.ts
+              src/index.ts src/host/cli.ts src/client/cli.ts src/mcp/stdioBridge.ts src/mcp/hookBridge.ts
           )
           cat > host-bundle/package.json <<EOF
           {

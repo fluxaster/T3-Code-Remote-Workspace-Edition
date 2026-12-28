@@ -60,10 +60,12 @@ import {
   readClaudeSettingsEnv,
 } from "./Drivers/ClaudeSkills.ts";
 import { readClaudeLaunchArgSettings } from "../orchestration-v2/Adapters/ClaudeAdapterSupport.ts";
+import { isRemoteExecution } from "../remote/remoteExecutionPolicy.ts";
 import {
-  isRemoteClaudeSettings,
-  probeRemoteClaudeHost,
-} from "../orchestration-v2/Adapters/RemoteClaudeProcess.ts";
+  makeScopedRemoteWorkspaceRuntime,
+  probeRemoteEngineHost,
+  type RemoteWorkspaceRuntime,
+} from "../remote/remoteWorkspaceRuntime.ts";
 import type { ProviderWorkspaceSnapshot } from "@t3tools/provider-core/server/driver";
 import { makeUnavailableUsageLimits } from "@t3tools/provider-core/server/usageLimits";
 import {
@@ -778,6 +780,8 @@ export const checkClaudeProviderStatus = Effect.fn("checkClaudeProviderStatus")(
   /** Shared with the adapter so turn events reuse the scoped-bucket names this probe saw. */
   scopedLimitNames?: Ref.Ref<ClaudeScopedLimitNames>,
   resolveResetCredits?: (version: string) => Effect.Effect<ServerProviderResetCredits | undefined>,
+  remoteWorkspace?: RemoteWorkspaceRuntime,
+  usageAccess: Effect.Effect<boolean> = Effect.succeed(true),
 ): Effect.fn.Return<
   ServerProviderDraft,
   never,
@@ -808,17 +812,15 @@ export const checkClaudeProviderStatus = Effect.fn("checkClaudeProviderStatus")(
 
   // Remote Workspace Host path: probe Claude availability & verified egress gate on Remote Host
   // WITHOUT requiring a local `claude` CLI binary on Client B!
-  if (isRemoteClaudeSettings(claudeSettings)) {
+  if (isRemoteExecution(claudeSettings)) {
+    const runtime = remoteWorkspace ?? (yield* makeScopedRemoteWorkspaceRuntime(undefined));
     const remoteProbe = yield* Effect.tryPromise({
-      try: () => probeRemoteClaudeHost(claudeSettings),
-      catch: (cause) => cause,
+      try: (signal) => probeRemoteEngineHost(claudeSettings, "claude", runtime, signal),
+      catch: (cause) => (cause instanceof Error ? cause.message : String(cause)),
     }).pipe(Effect.result);
 
     if (Result.isFailure(remoteProbe)) {
-      const msg =
-        remoteProbe.failure instanceof Error
-          ? remoteProbe.failure.message
-          : String(remoteProbe.failure);
+      const msg = remoteProbe.failure.trim();
       return buildServerProvider({
         presentation: CLAUDE_PRESENTATION,
         enabled: claudeSettings.enabled,
@@ -829,13 +831,16 @@ export const checkClaudeProviderStatus = Effect.fn("checkClaudeProviderStatus")(
           version: null,
           status: "error",
           auth: { status: "unknown" },
-          message: `Remote Workspace Host unreachable: ${msg}`,
+          message: msg ? `[remote_host_unreachable] ${msg}` : "[remote_host_unreachable]",
         },
       });
     }
 
     const info = remoteProbe.success;
-    if (!info.available || !info.proxyEnforced) {
+    // P2-25: Trust Host's authoritative `available` flag (Host already sets available=false when strict egress is unverified;
+    // explicit direct-egress hosts report available=true, proxyEnforced=false and must not be mislabeled as locked offline).
+    if (!info.available) {
+      const reason = info.reason?.trim();
       return buildServerProvider({
         presentation: CLAUDE_PRESENTATION,
         enabled: claudeSettings.enabled,
@@ -846,22 +851,27 @@ export const checkClaudeProviderStatus = Effect.fn("checkClaudeProviderStatus")(
           version: "remote",
           status: "warning",
           auth: { status: "unknown" },
-          message:
-            info.reason ??
-            `Remote Claude on ${info.hostName} is locked offline until the remote egress proxy is verified.`,
+          message: reason
+            ? `[remote_claude_unavailable:${info.hostName}] ${reason}`
+            : `[remote_claude_unavailable:${info.hostName}]`,
         },
       });
     }
 
     const remoteAccountTag = claudeSettings.remoteAccountId?.trim();
-    const hostLabel = remoteAccountTag && remoteAccountTag !== "default"
-      ? `Remote Host (${info.hostName} · ${remoteAccountTag})`
-      : `Remote Host (${info.hostName})`;
+    const account = (yield* usageAccess)
+      ? yield* runtime.accountIdentity(claudeSettings, "claude")
+      : undefined;
+    const hostLabel =
+      remoteAccountTag && remoteAccountTag !== "default"
+        ? `Remote Host (${info.hostName} · ${remoteAccountTag})`
+        : `Remote Host (${info.hostName})`;
     return buildServerProvider({
       presentation: CLAUDE_PRESENTATION,
       enabled: claudeSettings.enabled,
       checkedAt,
       models: allModels,
+      slashCommands: dedupeSlashCommands([COMPACT_SLASH_COMMAND, ...info.slashCommands]),
       probe: {
         installed: true,
         version: "remote",
@@ -869,6 +879,7 @@ export const checkClaudeProviderStatus = Effect.fn("checkClaudeProviderStatus")(
         auth: {
           status: "authenticated",
           label: hostLabel,
+          ...account,
         },
       },
     });

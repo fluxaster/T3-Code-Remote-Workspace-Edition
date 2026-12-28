@@ -94,6 +94,12 @@ import * as EffectOutbox from "./EffectOutbox.ts";
 import * as EventSink from "./EventSink.ts";
 import * as ProviderRuntimeRecoveryService from "./ProviderRuntimeRecoveryService.ts";
 import * as EventStore from "./EventStore.ts";
+import {
+  SCRATCH_ROOT,
+  SCRATCH_PROJECT_ID,
+  setupScratchFolder,
+  prepareMembershipChanges,
+} from "../../testkit/ThreadWorkspaceFixtures.ts";
 import * as ProjectionReplay from "../../testkit/ProjectionReplay.ts";
 import * as ProjectionStore from "./ProjectionStore.ts";
 import { resolveAutoSettlementAt } from "./ThreadSettlementService.ts";
@@ -570,7 +576,7 @@ it.layer(layerProjectDeletionTest)("project deletion during thread commands", (i
       }),
   );
 
-  it.effect.each(["thread"] as const)(
+  it.effect.each(["thread", "project"] as const)(
     "deleting a %s removes its thread-bound automations through the effect worker",
     (deletion) =>
       Effect.gen(function* () {
@@ -942,20 +948,12 @@ it.layer(layerProjectDeletionTest)("project deletion during thread commands", (i
         title: "Concurrent deletion",
         workspaceRoot: "/work/concurrent-deletion",
       });
-      yield* orchestrator.dispatch({
-        type: "thread.create",
-        commandId: CommandId.make("runtime-thread-delete-concurrent-create"),
-        createdBy: "user",
-        creationSource: "web",
-        threadId,
+      const race = yield* prepareMembershipChanges(
         projectId,
-        title: "Original title",
+        "/work/concurrent-deletion",
         modelSelection,
-        runtimeMode: "full-access",
-        interactionMode: "default",
-        branch: null,
-        worktreePath: null,
-      });
+      );
+      yield* race.create(threadId);
 
       const updateReady = yield* Deferred.make<void>();
       const releaseUpdate = yield* Deferred.make<void>();
@@ -1011,6 +1009,8 @@ it.layer(layerProjectDeletionTest)("project deletion during thread commands", (i
             Effect.andThen(Effect.die("Project deletion bypassed the in-flight thread command.")),
           ),
         );
+        const arrivals = yield* race.start;
+        const allQueued = arrivals.every((pending) => pending.pollUnsafe() === undefined);
         yield* Deferred.succeed(releaseUpdate, undefined);
         yield* Fiber.join(updateFiber);
         const deletedProject = yield* Fiber.join(deleteFiber);
@@ -1018,6 +1018,11 @@ it.layer(layerProjectDeletionTest)("project deletion during thread commands", (i
         assert.isNotNull(deletedProject.deletedAt);
         assert.isNotNull(projection.thread.deletedAt);
         assert.equal(projection.thread.title, "Updated before deletion");
+        const outcomes = yield* Effect.forEach(arrivals, Fiber.join);
+        assert.isTrue(allQueued);
+        assert.isTrue(outcomes.every(Result.isFailure));
+        const original = [SCRATCH_PROJECT_ID, SCRATCH_PROJECT_ID];
+        assert.deepEqual(yield* race.read, { created: null, threads: original, tasks: original });
       }).pipe(
         Effect.ensuring(
           Effect.sync(() => {
@@ -4988,8 +4993,6 @@ it.layer(layerSharedApplicationDataPlaneTest)("run output after a stop", (it) =>
   );
 });
 
-const SCRATCH_ROOT = "/tmp/runtime-layer-promotion-scratch";
-const SCRATCH_PROJECT_ID = ProjectId.make("runtime-layer-promotion-scratch");
 const layerScratchPromotionTest = ThreadWorkspaceService.layer.pipe(
   Layer.provide(
     Layer.succeed(ManagedProjectFolders.ManagedProjectFolders, {
@@ -5007,37 +5010,7 @@ const layerScratchPromotionTest = ThreadWorkspaceService.layer.pipe(
 );
 
 it.layer(layerScratchPromotionTest)("turning a No project thread into a project", (it) => {
-  const setup = Effect.fn(function* (name: string) {
-    const projects = yield* ProjectService.ProjectService;
-    const orchestrator = yield* Orchestrator.OrchestratorV2;
-    const folder = `${SCRATCH_ROOT}/2026-01-01-${name}`;
-    if (Option.isNone(yield* projects.getById(SCRATCH_PROJECT_ID))) {
-      yield* projects.create({
-        commandId: CommandId.make("promotion-scratch-create"),
-        projectId: SCRATCH_PROJECT_ID,
-        title: "No project",
-        workspaceRoot: SCRATCH_ROOT,
-      });
-    }
-    const createThread = (suffix: string, worktreePath: string) =>
-      orchestrator
-        .dispatch({
-          type: "thread.create",
-          createdBy: "user",
-          creationSource: "web",
-          commandId: CommandId.make(`promotion-${name}-${suffix}-create`),
-          threadId: ThreadId.make(`promotion-${name}-${suffix}`),
-          projectId: SCRATCH_PROJECT_ID,
-          title: `${name} ${suffix}`,
-          modelSelection,
-          runtimeMode: "full-access",
-          interactionMode: "default",
-          branch: null,
-          worktreePath,
-        })
-        .pipe(Effect.as(ThreadId.make(`promotion-${name}-${suffix}`)));
-    return { folder, createThread };
-  });
+  const setup = (name: string) => setupScratchFolder(name, modelSelection);
   const shellOf = (threadId: ThreadId) =>
     Orchestrator.OrchestratorV2.pipe(
       Effect.flatMap((orchestrator) => orchestrator.getThreadShell(threadId)),
@@ -5049,25 +5022,11 @@ it.layer(layerScratchPromotionTest)("turning a No project thread into a project"
       const projects = yield* ProjectService.ProjectService;
       const orchestrator = yield* Orchestrator.OrchestratorV2;
       const tasks = yield* ScheduledTaskService.ScheduledTaskService;
-      const { folder, createThread } = yield* setup("moves");
+      const { folder, createThread, bindTask } = yield* setup("moves");
       const threadId = yield* createThread("main", folder);
       const siblingId = yield* createThread("sibling", folder);
       const otherId = yield* createThread("other", `${SCRATCH_ROOT}/2026-01-01-elsewhere`);
-      const { task } = yield* tasks.upsert({
-        id: ScheduledTaskId.make("promotion-moves-bound"),
-        title: "Bound",
-        prompt: "Check in",
-        enabled: true,
-        schedule: { type: "interval", everyMs: 60_000 },
-        projectId: SCRATCH_PROJECT_ID,
-        threadId: siblingId,
-        workspaceStrategy: { type: "root" },
-        modelSelection,
-        runtimeMode: "full-access",
-        interactionMode: "default",
-        createdBy: "user",
-        creationSource: "web",
-      });
+      const { task } = yield* bindTask(siblingId);
       yield* orchestrator.dispatch({
         type: "thread.archive",
         commandId: CommandId.make("promotion-moves-sibling-archive"),
@@ -5091,6 +5050,48 @@ it.layer(layerScratchPromotionTest)("turning a No project thread into a project"
     }),
   );
 
+  it.effect("keeps each task with its thread when a sibling starts work during promotion", () =>
+    Effect.gen(function* () {
+      const promotion = yield* ThreadWorkspaceService.ThreadWorkspaceService;
+      const projects = yield* ProjectService.ProjectService;
+      const orchestrator = yield* Orchestrator.OrchestratorV2;
+      const tasks = yield* ScheduledTaskService.ScheduledTaskService;
+      const { folder, createThread, bindTask } = yield* setup("partial");
+      const first = yield* createThread("first", folder);
+      const sibling = yield* createThread("second", folder);
+      const bound = yield* bindTask(first);
+      const busy = yield* bindTask(sibling);
+      const start = orchestrator.dispatch({
+        type: "message.dispatch",
+        commandId: CommandId.make("promotion-sibling-work"),
+        threadId: sibling,
+        messageId: MessageId.make("promotion-sibling-work"),
+        text: "New work",
+        attachments: [],
+        modelSelection,
+        dispatchMode: { type: "start_immediately" },
+        createdBy: "user",
+        creationSource: "web",
+      });
+      const bootstrap = projects.bootstrap;
+      const intercept = vi
+        .spyOn(projects, "bootstrap")
+        .mockImplementationOnce((input) =>
+          bootstrap(input).pipe(Effect.tap(() => start.pipe(Effect.orDie))),
+        );
+      yield* Effect.addFinalizer(() => Effect.sync(() => intercept.mockRestore()));
+      const refusal = yield* promotion.promote({ threadId: first }).pipe(Effect.flip);
+      assert.include(refusal.message, "partial second");
+      const moved = (yield* shellOf(first))?.projectId;
+      assert.isDefined(moved);
+      assert.notEqual(moved, SCRATCH_PROJECT_ID);
+      assert.equal((yield* shellOf(sibling))?.projectId, SCRATCH_PROJECT_ID);
+      const saved = (yield* tasks.list()).tasks;
+      assert.equal(saved.find((task) => task.id === bound.task.id)?.projectId, moved);
+      assert.equal(saved.find((task) => task.id === busy.task.id)?.projectId, SCRATCH_PROJECT_ID);
+    }),
+  );
+
   it.effect("moves a thread and its schedule and starts the next run in the destination", () =>
     Effect.gen(function* () {
       const workspace = yield* ThreadWorkspaceService.ThreadWorkspaceService;
@@ -5106,23 +5107,9 @@ it.layer(layerScratchPromotionTest)("turning a No project thread into a project"
         title: "Destination",
         workspaceRoot: destination,
       });
-      const { folder, createThread } = yield* setup("workspace-move");
+      const { folder, createThread, bindTask } = yield* setup("workspace-move");
       const threadId = yield* createThread("main", folder);
-      const { task } = yield* tasks.upsert({
-        id: ScheduledTaskId.make("move-thread-bound"),
-        title: "Bound",
-        prompt: "Check in",
-        enabled: true,
-        schedule: { type: "interval", everyMs: 60_000 },
-        projectId: SCRATCH_PROJECT_ID,
-        threadId,
-        workspaceStrategy: { type: "root" },
-        modelSelection,
-        runtimeMode: "full-access",
-        interactionMode: "default",
-        createdBy: "user",
-        creationSource: "web",
-      });
+      const { task } = yield* bindTask(threadId);
       const target = { type: "project", projectId: newProjectId } as const;
       const sideId = ThreadId.make("workspace-move-side");
       yield* orchestrator.dispatch({

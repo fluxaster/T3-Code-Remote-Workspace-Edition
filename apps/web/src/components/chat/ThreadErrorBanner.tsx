@@ -4,9 +4,10 @@ import {
   CHATGPT_WORKSPACE_ADMIN_REQUEST,
   CHATGPT_WORKSPACE_USAGE_LIMIT_CODE,
 } from "@t3tools/shared/usageLimits";
-import { getMessages, msg, T, useGT } from "gt-react";
+import { getMessages, msg, T, useGT, useMessages } from "gt-react";
 import { memo } from "react";
-import { writeTextToClipboard } from "../../hooks/useCopyToClipboard";
+import type { ThreadRecoveryController } from "./useThreadRecovery";
+import { useCopyToClipboard, writeTextToClipboard } from "../../hooks/useCopyToClipboard";
 import { Alert, AlertAction, AlertDescription } from "../ui/alert";
 import { Button } from "../ui/button";
 import { toastManager } from "../ui/toast";
@@ -89,11 +90,15 @@ export const ThreadErrorBanner = memo(function ThreadErrorBanner({
   onDismiss,
   errorClass,
   errorCode,
+  recovery,
+  onOpenSetup,
 }: {
   error: string | null;
   errorClass?: OrchestrationV2ProviderFailureClass | null;
   errorCode?: string | null;
   onDismiss?: () => void;
+  recovery?: ThreadRecoveryController | null;
+  onOpenSetup?: () => void;
 }) {
   const gt = useGT();
   if (!error) return null;
@@ -120,6 +125,8 @@ export const ThreadErrorBanner = memo(function ThreadErrorBanner({
                 </p>
               ) : null}
             </div>
+          ) : recovery ? (
+            <RecoveryDetails controller={recovery} error={error} openSetup={onOpenSetup} />
           ) : (
             <ExpandableText text={error} collapsedText={getThreadErrorBannerMessage(error)} />
           )}
@@ -149,3 +156,76 @@ export const ThreadErrorBanner = memo(function ThreadErrorBanner({
     </div>
   );
 });
+
+const recoveryLabels = {
+  retry: msg("Retry turn"),
+  continue: msg("Continue turn"),
+  reconnect: msg("Reconnect session"),
+};
+
+function RecoveryDetails({
+  controller,
+  error,
+  openSetup,
+}: {
+  controller: ThreadRecoveryController;
+  error: string;
+  openSetup: (() => void) | undefined;
+}) {
+  const gt = useGT();
+  const m = useMessages();
+  const { copyToClipboard, isCopied } = useCopyToClipboard({
+    target: {
+      target: "error-message",
+      unavailableMessage: msg("Clipboard API is unavailable while copying error-message."),
+      failureMessage: msg("Failed to copy error-message to the clipboard."),
+    },
+  });
+  const { primary, secondary, pending, disabledReason, plan, run } = controller;
+  const disabled = pending !== null || disabledReason !== null;
+  return (
+    <div className="flex min-w-0 flex-col gap-1.5" aria-busy={pending !== null}>
+      <p className="font-medium wrap-anywhere">
+        {plan.kind === "startup"
+          ? gt`The provider failed to start.`
+          : plan.kind === "connection"
+            ? gt`The provider connection was lost.`
+            : getThreadErrorBannerMessage(error)}
+      </p>
+      <div className="flex flex-wrap items-center gap-1.5">
+        {primary ? (
+          <Button size="xs" variant="default" disabled={disabled} onClick={() => void run(primary)}>
+            {controller.offline ? gt`Reconnect` : m(recoveryLabels[primary])}
+          </Button>
+        ) : null}
+        {secondary ? (
+          <Button
+            size="xs"
+            variant="outline"
+            disabled={disabled}
+            onClick={() => void run("reconnect")}
+          >
+            {m(recoveryLabels.reconnect)}
+          </Button>
+        ) : null}
+        {(plan.kind === "setup" || plan.failure?.failure.retryable === false) && openSetup ? (
+          <Button size="xs" variant="outline" onClick={openSetup}>
+            <T>Provider settings</T>
+          </Button>
+        ) : null}
+        {primary && disabledReason ? <span className="text-xs">{disabledReason}</span> : null}
+      </div>
+      <details>
+        <summary className="cursor-pointer text-xs underline-offset-2 hover:underline">
+          {gt`Server error details`}
+        </summary>
+        <pre className="my-2 max-h-[min(12rem,32vh)] overflow-auto text-xs whitespace-pre-wrap wrap-anywhere">
+          {controller.details}
+        </pre>
+        <Button size="xs" variant="outline" onClick={() => copyToClipboard(controller.details)}>
+          {isCopied ? gt`Copied` : gt`Copy error`}
+        </Button>
+      </details>
+    </div>
+  );
+}

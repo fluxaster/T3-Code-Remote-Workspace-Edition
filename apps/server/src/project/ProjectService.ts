@@ -40,7 +40,7 @@ import {
 } from "../orchestration-v2/ProjectCommands.ts";
 import * as ProjectStore from "../orchestration-v2/ProjectStore.ts";
 import * as ThreadCommandExecutor from "../orchestration-v2/ThreadCommandExecutor.ts";
-import { planThreadDeletion } from "../orchestration-v2/ThreadDeletion.ts";
+import { createThreadDeletionCoordinator } from "../orchestration-v2/ThreadDeletionCoordinator.ts";
 import * as ServerSettings from "../serverSettings.ts";
 import { deletedProjectOverridePatch } from "../provider/ProjectSettingsOverrideSweep.ts";
 import { makeIsManagedWorktreePath } from "../worktreesDirectory.ts";
@@ -825,60 +825,41 @@ export const make = Effect.gen(function* () {
     },
   );
 
+  const deletions = createThreadDeletionCoordinator(threadProjections, threadCommands, idAllocator);
+
   const deleteChildThread = Effect.fn("ProjectService.deleteChildThread")(function* (
     input: ProjectDeleteInput,
     threadId: ThreadId,
   ) {
     yield* legacyImporter.ensureTranscript(threadId);
-    const projection = yield* threadProjections.getThreadRecords(
-      threadId,
-      [
-        "runs",
-        "attempts",
-        "nodes",
-        "providerTurns",
-        "runtimeRequests",
-        "subagents",
-        "providerSessions",
-      ],
-      // The plan cancels only active runs' work, so finished runs' history stays unread.
-      { recentCommandRuns: { keepRunIds: [] }, runtimeRequestStatuses: ["pending"] },
+    yield* deletions.withParticipants(threadId, true, (cascade, attached) =>
+      Effect.gen(function* () {
+        const thread = yield* threadProjections.findThread(threadId);
+        if (!thread || thread.deletedAt !== null || thread.projectId !== input.projectId) return;
+        const command = {
+          type: "thread.delete" as const,
+          commandId: CommandId.make(`${input.commandId}:delete-thread:${threadId}`),
+          threadId,
+        };
+        const now = yield* DateTime.now;
+        const plan = yield* deletions.plan(command, cascade, attached, now);
+        const { receipt } = yield* eventSink.commitCommand({
+          commandId: command.commandId,
+          commandType: command.type,
+          threadId,
+          acceptedAt: now,
+          ...plan,
+        });
+        if (receipt.threadId !== command.threadId || receipt.commandType !== command.type) {
+          return yield* Effect.fail(
+            "The thread deletion command ID belongs to a different command.",
+          );
+        }
+        if (receipt.status === "rejected") {
+          return yield* Effect.fail(receipt.error ?? "Thread deletion was previously rejected.");
+        }
+      }),
     );
-    if (projection.thread.deletedAt !== null || projection.thread.projectId !== input.projectId) {
-      return;
-    }
-    const command = {
-      type: "thread.delete" as const,
-      commandId: CommandId.make(`${input.commandId}:delete-thread:${threadId}`),
-      threadId,
-    };
-    const now = yield* DateTime.now;
-    const plan = yield* planThreadDeletion({
-      command,
-      projection,
-      attachmentIds: yield* threadProjections.getThreadAttachmentIds(threadId),
-      now,
-      idAllocator,
-    });
-    const committed = yield* eventSink.commitCommand({
-      commandId: command.commandId,
-      commandType: command.type,
-      threadId,
-      acceptedAt: now,
-      events: plan.events,
-      effects: plan.effects,
-    });
-    if (
-      committed.receipt.threadId !== command.threadId ||
-      committed.receipt.commandType !== command.type
-    ) {
-      return yield* Effect.fail("The thread deletion command ID belongs to a different command.");
-    }
-    if (committed.receipt.status === "rejected") {
-      return yield* Effect.fail(
-        committed.receipt.error ?? "Thread deletion was previously rejected.",
-      );
-    }
   });
 
   const deleteChildThreads = Effect.fn("ProjectService.deleteChildThreads")(function* (
@@ -925,14 +906,11 @@ export const make = Effect.gen(function* () {
     yield* Effect.forEach(
       projectThreads,
       (thread) =>
-        threadCommands
-          .withDeletionLock(threadCommands.withLock(thread.id, deleteChildThread(input, thread.id)))
-          .pipe(
-            Effect.mapError(
-              (cause) =>
-                new ProjectOperationError({ operation: "delete-thread", projectId, cause }),
-            ),
+        deleteChildThread(input, thread.id).pipe(
+          Effect.mapError(
+            (cause) => new ProjectOperationError({ operation: "delete-thread", projectId, cause }),
           ),
+        ),
       { concurrency: 1, discard: true },
     );
   });
@@ -959,21 +937,20 @@ export const make = Effect.gen(function* () {
   const deleteProject: ProjectService["Service"]["delete"] = Effect.fn("ProjectService.delete")(
     function* (input) {
       const { projectId } = input;
-      // Read deleted rows so retries replay receipts and other command ids fail as not found.
-      const existing = yield* readRow(projectId, { includeDeleted: true });
-      if (Option.isNone(existing)) {
-        return yield* new ProjectNotFoundError({ projectId });
-      }
-
-      const isFirstDelete = existing.value.deletedAt === null;
-      if (isFirstDelete) {
-        yield* deleteChildThreads(input);
-      }
-      yield* commit({ type: "project.delete", commandId: input.commandId, projectId });
+      const existing = yield* threadCommands.withDeletionLock(
+        Effect.gen(function* () {
+          const row = yield* readRow(projectId, { includeDeleted: true });
+          if (Option.isNone(row)) return yield* new ProjectNotFoundError({ projectId });
+          if (row.value.deletedAt === null) yield* deleteChildThreads(input);
+          yield* commit({ type: "project.delete", commandId: input.commandId, projectId });
+          return row.value;
+        }),
+      );
+      const isFirstDelete = existing.deletedAt === null;
       if (isFirstDelete) {
         yield* clearProjectSettingsOverrides(projectId);
       }
-      yield* projectEnrichment.invalidate([existing.value.workspaceRoot]);
+      yield* projectEnrichment.invalidate([existing.workspaceRoot]);
       return yield* readCommitted(projectId);
     },
   );

@@ -3,7 +3,7 @@ import { Link } from "@tanstack/react-router";
 import { T, useGT } from "gt-react";
 import { FolderOpenIcon, FolderPlusIcon, LayersIcon } from "lucide-react";
 
-import { openCommandPalette } from "../../commandPaletteBus";
+import { usePickAndAddProject } from "../../hooks/usePickAndAddProject";
 import { PageEmptyState } from "../PageEmptyState";
 import { Button } from "../ui/button";
 import { ProjectActionsSettings } from "./ProjectActionsSettings";
@@ -20,6 +20,7 @@ import { textDirection } from "~/textDirection";
 
 export function ProjectsSettings() {
   const gt = useGT();
+  const pickAndAddProject = usePickAndAddProject();
   const { search: value, scope, selectScope, groups } = useSettingsScope();
   const unavailable =
     scope.kind === "unavailable" ? (
@@ -65,11 +66,7 @@ export function ProjectsSettings() {
               title={gt`Choose a project`}
               description={gt`Choose a project to manage its name, icon, checkouts and actions.`}
             >
-              <Button
-                size="sm"
-                variant="outline"
-                onClick={() => openCommandPalette({ open: "add-project" })}
-              >
+              <Button size="sm" variant="outline" onClick={() => void pickAndAddProject()}>
                 <FolderPlusIcon />
                 <T>Add project</T>
               </Button>

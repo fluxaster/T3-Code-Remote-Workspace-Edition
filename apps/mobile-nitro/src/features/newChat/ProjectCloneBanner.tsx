@@ -17,7 +17,11 @@ import { sourceControlEnvironment } from "../../state/sourceControl.ts";
 import { ActivityIndicator } from "../../ui/ActivityIndicator.tsx";
 import { Button } from "../../ui/Button.tsx";
 import { useTheme } from "../../ui/theme.ts";
-import { alert } from "../../ui/uikit.ts";
+import { removalDraftSummary } from "@t3tools/client-runtime/state/projects";
+import { newChatDraftAtom } from "../../state/newChat.ts";
+import { snapshotNitroProjectDrafts } from "../../state/projectDraftRemoval.ts";
+import { waitForComposerDraftsLoaded } from "../../state/composerDrafts.ts";
+import { alert, confirmAlert } from "../../ui/uikit.ts";
 
 async function runCloneAction(
   title: string,
@@ -61,12 +65,33 @@ export function ProjectCloneBanner(props: {
         reportFailure: false,
       }),
     );
-  const remove = () =>
-    void runCloneAction(m(msg("Failed to remove project")), () =>
+  const remove = async () => {
+    await waitForComposerDraftsLoaded();
+    const active = appAtomRegistry.get(newChatDraftAtom);
+    const drafts = snapshotNitroProjectDrafts(project);
+    if (
+      drafts.count &&
+      !(await confirmAlert({
+        title: m(msg("Remove project")),
+        confirmTitle: m(msg("Remove project")),
+        message: removalDraftSummary(m(msg("Remove project")), m(msg("Draft")), drafts),
+        destructive: true,
+      }))
+    )
+      return;
+    const removed = await runCloneAction(m(msg("Failed to remove project")), () =>
       runAtomCommand(appAtomRegistry, projectEnvironment.delete, ref, { reportFailure: false }),
-    ).then((removed) => {
-      if (removed) props.onRemoved();
-    });
+    );
+    if (!removed) return;
+    drafts.finish();
+    if (
+      active?.environmentId === project.environmentId &&
+      active.projectId === project.id &&
+      active === appAtomRegistry.get(newChatDraftAtom)
+    ) {
+      props.onRemoved();
+    }
+  };
 
   if (clone.phase === "running") {
     return (
@@ -125,7 +150,7 @@ export function ProjectCloneBanner(props: {
         </Text>
       ) : null}
       <View layout={{ flexDirection: "row", justifyContent: "flex-end", gap: 8, paddingTop: 4 }}>
-        <Button label={m(msg("Remove project"))} compact onPress={remove} />
+        <Button label={m(msg("Remove project"))} compact onPress={() => void remove()} />
         <Button label={m(msg("Retry"))} compact onPress={retry} />
       </View>
     </View>

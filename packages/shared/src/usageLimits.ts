@@ -69,9 +69,7 @@ export function exhaustedUsageWindow(
       (model == null ||
         window.providerIds === undefined ||
         window.providerIds.includes(model.split("/")[0] ?? "")) &&
-      (!window.resetsAt ||
-        !Number.isFinite(Date.parse(window.resetsAt)) ||
-        Date.parse(window.resetsAt) > now),
+      !usageWindowExpired(window, now),
   );
   if (model === undefined) return exhausted[0];
   // A null model asks when the first usable pool reopens for the account.
@@ -504,7 +502,7 @@ export function collectLimitAccounts(presentations: LimitPresentations): readonl
   for (const [environmentId, presentation] of presentations) {
     const label = presentation.entry.target.label;
     for (const provider of providersWithLimits(presentation.serverConfig?.providers ?? [])) {
-      if (!provider.usageLimits || limitsNotice(provider.usageLimits) !== null) continue;
+      if (!provider.usageLimits || !hasUsageWindows(provider.usageLimits)) continue;
       merge(nativeRowKey(resolveKey, environmentId, provider), {
         key: `${environmentId}:${provider.instanceId}`,
         driver: provider.driver,
@@ -526,7 +524,7 @@ export function collectLimitAccounts(presentations: LimitPresentations): readonl
         ? `${presentation.entry.target.label} · ${source.label}`
         : source.label;
       for (const account of source.accounts) {
-        if (limitsNotice(account.usageLimits) !== null) continue;
+        if (!hasUsageWindows(account.usageLimits)) continue;
         const resolved = resolveKey(account);
         // A resolved account already has an identity; its public key must stay distinct from others'.
         const hub = resolved ? `${environmentId}:${source.id}` : hubIdentity(environmentId, source);
@@ -566,13 +564,13 @@ export function unshownFailedHubAccounts(
   const shownRows = new Set<string>();
   for (const [environmentId, presentation] of presentations) {
     for (const provider of providersWithLimits(presentation.serverConfig?.providers ?? [])) {
-      if (provider.usageLimits && limitsNotice(provider.usageLimits) === null) {
+      if (provider.usageLimits && hasUsageWindows(provider.usageLimits)) {
         shownRows.add(nativeRowKey(resolveKey, environmentId, provider));
       }
     }
     for (const source of presentation.serverConfig?.usageLimitSources ?? []) {
       for (const account of source.accounts) {
-        if (limitsNotice(account.usageLimits) === null) {
+        if (hasUsageWindows(account.usageLimits)) {
           shownRows.add(hubRowKey(resolveKey, environmentId, source, account));
         }
       }
@@ -731,7 +729,10 @@ export function collectLimitPools(
   now: number,
 ): readonly LimitPool[] {
   const byDriver = new Map<ServerProvider["driver"], LimitAccount[]>();
-  for (const account of accounts) {
+  for (const raw of accounts) {
+    const limits = usageLimitsAt(raw.limits, now);
+    if (!hasUsageWindows(limits)) continue;
+    const account = limits === raw.limits ? raw : { ...raw, limits };
     const list = byDriver.get(account.driver);
     if (list) list.push(account);
     else byDriver.set(account.driver, [account]);
@@ -925,14 +926,29 @@ function poolWindows(accounts: readonly LimitAccount[], now: number): readonly L
   return pools.sort((left, right) => compareUsageWindows(driver, left, right));
 }
 
-function limitsNotice(limits: ServerProviderUsageLimits): string | null {
-  if (limits.unavailable?.reason === "unsupported") {
-    return limits.unavailable.message ?? "This account has no subscription limits.";
-  }
-  if (limits.unavailable?.reason === "probeFailed") {
-    return limits.unavailable.message ?? "Could not read limits.";
-  }
-  return limits.windows.length === 0 ? "No limits reported." : null;
+export function hasUsageWindows(limits: ServerProviderUsageLimits): boolean {
+  return (
+    !limits.needsUsageAccess &&
+    limits.unavailable?.reason !== "unsupported" &&
+    limits.windows.length > 0
+  );
+}
+
+export function usageLimitsAt(
+  limits: ServerProviderUsageLimits,
+  now: number,
+): ServerProviderUsageLimits {
+  if (!limits.windows.some((window) => usageWindowExpired(window, now))) return limits;
+  return {
+    ...limits,
+    windows: limits.windows.filter((window) => !usageWindowExpired(window, now)),
+    unavailable: limits.unavailable ?? { reason: "resetPending" },
+  };
+}
+
+export function usageWindowExpired(window: ServerProviderUsageWindow, now: number): boolean {
+  const reset = resetMillis(window);
+  return reset !== null && reset <= now;
 }
 
 export function remainingPercent(window: ServerProviderUsageWindow): number {
@@ -943,7 +959,7 @@ export function usageLimitDisplayPercent(remaining: number, showUsed: boolean): 
   return showUsed ? 100 - remaining : remaining;
 }
 
-function resetMillis(window: ServerProviderUsageWindow): number | null {
+function resetMillis(window: Pick<ServerProviderUsageWindow, "resetsAt">): number | null {
   if (window.resetsAt === undefined) return null;
   const at = Date.parse(window.resetsAt);
   return Number.isFinite(at) ? at : null;
@@ -996,7 +1012,7 @@ export type ResetCountdown =
   | { readonly kind: "in"; readonly ms: number };
 
 export function resetCountdown(
-  window: ServerProviderUsageWindow,
+  window: Pick<ServerProviderUsageWindow, "resetsAt">,
   now: number,
 ): ResetCountdown | null {
   const resetsAt = resetMillis(window);
@@ -1156,11 +1172,11 @@ export function collectProviderUsageLimits(
     if (!drivers.has(provider.driver) || !provider.usageLimits) continue;
     const accountKey = resolveKey(nativeReport(provider));
     if (routedKeys && (accountKey === null || !routedKeys.has(accountKey))) continue;
-    const snapshot = { provider, limits: provider.usageLimits };
+    const snapshot = { provider, limits: usageLimitsAt(provider.usageLimits, now) };
     const key = accountKey ?? `instance:${provider.instanceId}`;
     const previous = nativeByAccount.get(key);
-    const previousUsable = previous ? limitsNotice(previous.usage.limits) === null : false;
-    const usable = limitsNotice(snapshot.limits) === null;
+    const previousUsable = previous ? hasUsageWindows(previous.usage.limits) : false;
+    const usable = hasUsageWindows(snapshot.limits);
     const providerWins =
       !previous ||
       (usable && !previousUsable) ||
@@ -1200,7 +1216,7 @@ export function collectProviderUsageLimits(
           key !== null &&
           resolveKey(account) === key &&
           account.usageLimits.resetCredits &&
-          !limitsNotice(account.usageLimits),
+          hasUsageWindows(account.usageLimits),
       )
       .sort(
         (a, b) =>
@@ -1257,7 +1273,7 @@ export function collectProviderUsageLimits(
           : {}),
         ...(account.plan ? { plan: account.plan } : {}),
         ...(account.email ? { email: account.email } : {}),
-        limits: withOrderedWindows(account.driver, account.usageLimits),
+        limits: withOrderedWindows(account.driver, usageLimitsAt(account.usageLimits, now)),
       });
     }
     if (source.error && (matching.length > 0 || source.accounts.length === 0)) {

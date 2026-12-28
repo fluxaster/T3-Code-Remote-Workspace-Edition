@@ -11,9 +11,15 @@ import {
 import {
   ClientSettingsSchema,
   ClaudeSettings,
+  CodexSettings,
+  DEFAULT_IDLE_COMPACTION_MIN_TOKENS,
   DEFAULT_SERVER_SETTINGS,
+  globalIdleCompactionMinTokens,
+  parseAutoCompactWindow,
   requiredScopesForProjectMutation,
+  resolveCodexAutoCompactThreshold,
   resolveIdleCompaction,
+  resolveIdleCompactionMinTokens,
   resolveProjectProviderInstanceEnabled,
   resolveProviderInstanceEnabled,
   resolveReportedProviderEnabled,
@@ -159,6 +165,61 @@ describe("resolveIdleCompaction", () => {
     expect(resolveIdleCompaction(settings, ProviderInstanceId.make("claudeAgent"))).toBe("off");
   });
 
+  it("resolves idleCompactionMinTokens with priority per-instance > global > 600K default", () => {
+    const settings = decodeServerSettings({
+      idleCompactionMinTokens: "450000",
+      providerInstances: {
+        claude_work: { driver: "claudeAgent", config: { idleCompactionMinTokens: "250000" } },
+        claude_personal: { driver: "claudeAgent" },
+      },
+    });
+    expect(DEFAULT_IDLE_COMPACTION_MIN_TOKENS).toBe(600_000);
+    expect(globalIdleCompactionMinTokens(settings)).toBe(450_000);
+    expect(resolveIdleCompactionMinTokens(settings, ProviderInstanceId.make("claude_work"))).toBe(
+      250_000,
+    );
+    expect(
+      resolveIdleCompactionMinTokens(settings, ProviderInstanceId.make("claude_personal")),
+    ).toBe(450_000);
+    expect(resolveIdleCompactionMinTokens(settings, ProviderInstanceId.make("claudeAgent"))).toBe(
+      450_000,
+    );
+
+    const defaultsOnly = decodeServerSettings({});
+    expect(globalIdleCompactionMinTokens(defaultsOnly)).toBe(600_000);
+    expect(
+      resolveIdleCompactionMinTokens(defaultsOnly, ProviderInstanceId.make("claudeAgent")),
+    ).toBe(600_000);
+  });
+
+  it("supports autoCompactWindow on CodexSettings with 100K-1M validation and threshold resolution", () => {
+    const decodeCodex = Schema.decodeUnknownSync(CodexSettings);
+    expect(decodeCodex({}).autoCompactWindow).toBe("");
+    expect(decodeCodex({ autoCompactWindow: "300000" }).autoCompactWindow).toBe("300000");
+    expect(decodeCodex({ autoCompactWindow: "1000000" }).autoCompactWindow).toBe("1000000");
+    expect(() => decodeCodex({ autoCompactWindow: "50000" })).toThrow();
+    expect(() => decodeCodex({ autoCompactWindow: "1500000" })).toThrow();
+    expect(parseAutoCompactWindow("300000")).toBe(300_000);
+    expect(parseAutoCompactWindow("50000")).toBeNull();
+    expect(parseAutoCompactWindow("")).toBeNull();
+
+    const settings = decodeServerSettings({
+      providerInstances: {
+        codex: { driver: "codex", config: { autoCompactWindow: "350000" } },
+        claudeAgent: { driver: "claudeAgent", config: { autoCompactWindow: "300000" } },
+      },
+    });
+    expect(
+      resolveCodexAutoCompactThreshold(settings, ProviderInstanceId.make("codex"), 1_000_000),
+    ).toBe(350_000);
+    expect(
+      resolveCodexAutoCompactThreshold(settings, ProviderInstanceId.make("codex"), 300_000),
+    ).toBeNull();
+    expect(
+      resolveCodexAutoCompactThreshold(settings, ProviderInstanceId.make("claudeAgent"), 1_000_000),
+    ).toBeNull();
+  });
+
   it("keeps the legacy switch a boolean, as shipped clients decode it", () => {
     const encode = Schema.encodeSync(Schema.toCodecJson(ServerSettings));
     for (const mode of ["onReturn", "beforeCacheExpires", "off"] as const) {
@@ -170,6 +231,13 @@ describe("resolveIdleCompaction", () => {
       expect(encoded.idleCompaction).toBe(mode);
     }
   });
+});
+
+it("follows the system language only when no client language was saved", () => {
+  expect(decodeClientSettings({}).language).toBe("system");
+  for (const language of ["zh", "en", "de"]) {
+    expect(encodeClientSettings(decodeClientSettings({ language })).language).toBe(language);
+  }
 });
 
 describe("ClientSettings quit confirmation", () => {

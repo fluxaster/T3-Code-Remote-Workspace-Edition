@@ -33,7 +33,7 @@ for (const app of APPS) {
   const gt = NodeChildProcess.spawnSync(
     process.execPath,
     ["node_modules/gt/bin/main.js", "generate", "--check"],
-    { cwd, encoding: "utf8" },
+    { cwd, stdio: "inherit" },
   );
   if (gt.status !== 0) {
     failed = true;
@@ -42,7 +42,7 @@ for (const app of APPS) {
       continue;
     }
     drifted = true;
-    console.error(`${app}: catalog check failed\n${gt.stdout}${gt.stderr}`);
+    console.error(`${app}: catalog check failed (exit ${gt.status}).`);
   }
 }
 

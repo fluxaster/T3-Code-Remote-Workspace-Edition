@@ -1142,12 +1142,15 @@ describe("v2 thread shell lists", () => {
       itemCount: 1,
       visibleItemCount: 1,
     };
-    const idle = { ...v2ThreadShell, id: ThreadId.make("idle-thread") };
+    const idle = Array.from({ length: 1_599 }, (_, index) => ({
+      ...v2ThreadShell,
+      id: ThreadId.make(`idle-thread-${index}`),
+    }));
     const setThreads = (thread: OrchestrationV2ThreadShell, sequence: number) =>
       harness.registry.set(harness.snapshotAtom(environmentId), {
         ...v2ShellSnapshot,
         snapshotSequence: sequence,
-        threads: [idle, thread],
+        threads: [...idle, thread],
       });
     const at = (seconds: number) => DateTime.add(v2Now, { seconds });
     setThreads(running, 1);
@@ -1155,18 +1158,28 @@ describe("v2 thread shell lists", () => {
     const dispose = harness.registry.mount(listAtom);
     try {
       const first = harness.registry.get(listAtom);
-      expect(first).toHaveLength(2);
-      setThreads({ ...running, updatedAt: at(1), itemCount: 4, visibleItemCount: 3 }, 2);
-      expect(harness.registry.get(listAtom)).toBe(first);
+      expect(first).toHaveLength(1_600);
+      for (let tick = 1; tick <= 100; tick += 1) {
+        setThreads(
+          {
+            ...running,
+            updatedAt: at(tick),
+            itemCount: tick + 1,
+            visibleItemCount: tick + 1,
+          },
+          tick + 1,
+        );
+        expect(harness.registry.get(listAtom)).toBe(first);
+      }
 
-      setThreads({ ...running, updatedAt: at(2), title: "Renamed" }, 3);
+      setThreads({ ...running, updatedAt: at(101), title: "Renamed" }, 102);
       const renamed = harness.registry.get(listAtom);
       expect(renamed).not.toBe(first);
-      expect(renamed[0]).toBe(first[0]);
-      expect(renamed[1]?.title).toBe("Renamed");
+      expect(idle.every((_, index) => renamed[index] === first[index])).toBe(true);
+      expect(renamed.at(-1)?.title).toBe("Renamed");
 
-      setThreads({ ...running, activeRunId: null, status: "completed", updatedAt: at(3) }, 4);
-      expect(harness.registry.get(listAtom)[1]?.updatedAt).toBe(DateTime.formatIso(at(3)));
+      setThreads({ ...running, activeRunId: null, status: "completed", updatedAt: at(102) }, 103);
+      expect(harness.registry.get(listAtom).at(-1)?.updatedAt).toBe(DateTime.formatIso(at(102)));
     } finally {
       dispose();
       harness.registry.dispose();

@@ -48,6 +48,8 @@ export interface ProviderInstance {
   readonly displayName: string | undefined;
   readonly accentColor?: string | undefined;
   readonly enabled: boolean;
+  /** True when backed by a Remote Workspace Host rather than a local CLI. */
+  readonly isRemote?: boolean;
   readonly snapshot: ManagedServerProvider;
   readonly snapshotForCwd?: (
     cwd: string,
@@ -75,6 +77,11 @@ export interface ProviderInstance {
   readonly consumeResetCredit?: (
     creditId: string | undefined,
   ) => Effect.Effect<ProviderConsumeResetCreditOutcome, ProviderDriverError>;
+  /** Optional activity-driven post-turn hook (e.g. remote Claude usage refresh without idle polling). */
+  readonly onTurnCompleted?: (input: {
+    readonly status: "completed" | "failed" | "interrupted" | "cancelled";
+    readonly isUsageLimit?: boolean;
+  }) => Effect.Effect<void>;
   readonly orchestrationAdapter: ProviderAdapter.ProviderAdapter["Service"];
   readonly textGeneration: ProviderTextGeneration;
   /** Its text generation can investigate a checkout read-only, which review guides need. */

@@ -1,3 +1,4 @@
+import { resolveMessageDelivery } from "./MessageDelivery.ts";
 import type {
   OrchestrationV2SearchThreadInput,
   OrchestrationV2SearchThreadResult,
@@ -27,6 +28,8 @@ import {
   type ModelSelection,
   type OrchestrationV2Actor,
   type OrchestrationV2Command,
+  type OrchestrationV2DispatchExpectations,
+  type MessageDeliveryReceipt,
   type OrchestrationV2GetTurnItemResult,
   type OrchestrationV2ServerCommand,
   type OrchestrationV2ConversationMessage,
@@ -169,7 +172,10 @@ export type ThreadManagementTerminalRunStatus = Extract<
   "completed" | "failed" | "cancelled" | "interrupted" | "rolled_back"
 >;
 
-export interface ThreadManagementSendInput {
+export interface ThreadManagementSendInput extends Pick<
+  OrchestrationV2DispatchExpectations,
+  "expectedWorktreePath" | "expectedAttachedParent"
+> {
   readonly projectId: ProjectId;
   readonly commandId: CommandId;
   readonly threadId: ThreadId;
@@ -189,14 +195,11 @@ export interface ThreadManagementSendInput {
   readonly creationSource: OrchestrationV2CreationSource;
 }
 
-export interface ThreadManagementSendResult {
+export interface ThreadManagementSendResult extends MessageDeliveryReceipt {
   readonly dispatch: Orchestrator.OrchestratorV2DispatchResult;
   readonly message: OrchestrationV2ConversationMessage;
   readonly run: OrchestrationV2Run;
   readonly turnItem: Extract<OrchestrationV2TurnItem, { readonly type: "user_message" }> | null;
-  readonly delivery: "started" | "queued" | "steered" | "restarted";
-  /** With `steered`: whether the provider has read the message yet. */
-  readonly read?: boolean;
 }
 
 export interface ThreadManagementWaitInput {
@@ -595,6 +598,7 @@ export interface ThreadManagementServiceShape {
   readonly stopWorkflow: (
     input: OrchestrationV2StopWorkflowInput,
   ) => Effect.Effect<void, OrchestrationV2StopWorkflowError>;
+  readonly reconnectThreadSession: Orchestrator.OrchestratorV2["Service"]["reconnectThreadSession"];
   /**
    * Kills the thread's agent for a provider that no longer responds, then ends
    * its turn as interrupted. Never kills a process other working threads share.
@@ -922,11 +926,49 @@ const make = Effect.gen(function* () {
     }
   };
 
+  const withMessageReceipt = Effect.fn("ThreadManagementService.withMessageReceipt")(function* (
+    command: Extract<OrchestrationV2Command, { type: "message.dispatch" }>,
+    dispatch: Orchestrator.OrchestratorV2DispatchResult,
+  ) {
+    const receipt = resolveMessageDelivery(command, dispatch.storedEvents);
+    if (receipt) return { ...dispatch, ...receipt };
+    if (command.senderThreadId === undefined && command.manualContinuationOfRunId === undefined)
+      return dispatch;
+    // An accepted command can outlive its event window. Never infer a delivery from live thread status.
+    if (dispatch.replayed && dispatch.storedEvents.length === 0) {
+      const { runs, turnItems, messages } = yield* orchestrator.getThreadRecords(
+        command.threadId,
+        ["runs", "turnItems", "messages"],
+        {
+          messageIds: [command.messageId],
+          runForMessageId: command.messageId,
+          firstUserMessageItemForMessageId: command.messageId,
+        },
+      );
+      const message = messages.find((entry) => entry.id === command.messageId);
+      const run = runs.find((entry) => entry.id === message?.runId);
+      const item = turnItems.find(
+        (entry) => entry.type === "user_message" && entry.messageId === command.messageId,
+      );
+      if (run) {
+        const replay = resolveMessageDelivery(command, [], {
+          run,
+          turnItem: item?.type === "user_message" ? item : null,
+        });
+        if (replay) return { ...dispatch, ...replay };
+      }
+    }
+    return { ...dispatch, deliveryUnconfirmed: true as const };
+  });
+
   const dispatch: ThreadManagementServiceShape["dispatch"] = (command) => {
     const result = ensureCommandTranscripts(command).pipe(
       Effect.andThen(assertDispatchTargetEnabled(command)),
       Effect.andThen(orchestrator.dispatch(command)),
     );
+    if (command.type === "message.dispatch") {
+      return result.pipe(Effect.flatMap((dispatch) => withMessageReceipt(command, dispatch)));
+    }
     if (!observe || command.type !== "thread.visit" || !command.opened) return result;
     return result.pipe(
       Effect.map((response) => {
@@ -995,14 +1037,16 @@ const make = Effect.gen(function* () {
     const startsNewTurn = input.freshContext === true || input.outputSchema !== undefined;
     const mode =
       startsNewTurn && (input.mode === "steer" || input.mode === "restart") ? "queue" : input.mode;
-    const target =
-      mode === "queue"
+    const replay = yield* hasReceipt(input.commandId);
+    const target = replay
+      ? undefined
+      : mode === "queue"
         ? { ...(yield* getProjectThreadRecords(input, [])), runs: [], providerTurns: [] }
         : yield* getProjectThreadRecords(input, ["runs", "providerTurns"], {
             runStatuses: ["running"],
             runningProviderTurnsOnly: true,
           });
-    if (target.thread.archivedAt !== null) {
+    if (target && target.thread.archivedAt !== null) {
       return yield* new ThreadManagementThreadArchivedError({
         threadId: input.threadId,
       });
@@ -1015,11 +1059,11 @@ const make = Effect.gen(function* () {
         problem: schemaProblem,
       });
     }
-    const steerableRun = mode === "queue" ? undefined : latestSteerableRun(target);
+    const steerableRun = !target || mode === "queue" ? undefined : latestSteerableRun(target);
     const explicitSteer = mode === "steer" || mode === "restart";
     const missingSteeringTarget = explicitSteer && steerableRun === undefined;
     // A command receipt outlives its target turn. Dispatch validates and replays it.
-    if (missingSteeringTarget && !(yield* hasReceipt(input.commandId))) {
+    if (missingSteeringTarget && !replay) {
       return yield* new ThreadManagementNoSteerableRunError({
         threadId: input.threadId,
         mode,
@@ -1047,6 +1091,7 @@ const make = Effect.gen(function* () {
     // Turn start would fail on its own after the send reported success; a replay keeps its answer.
     // A live steer, a receipt replay without a target turn and a compaction need no workspace.
     if (
+      target &&
       !missingSteeringTarget &&
       dispatchMode.type !== "steer_active" &&
       !isCompactionCommandMessage({
@@ -1072,8 +1117,17 @@ const make = Effect.gen(function* () {
         );
     }
 
-    const dispatched = yield* dispatch({
+    const expectedWorktreePath =
+      input.expectedWorktreePath === undefined
+        ? target?.thread.worktreePath
+        : input.expectedWorktreePath;
+    const dispatched = yield* (replay ? orchestrator.dispatch : dispatch)({
       type: "message.dispatch",
+      expectedProjectId: input.projectId,
+      ...(expectedWorktreePath === undefined ? {} : { expectedWorktreePath }),
+      ...(input.expectedAttachedParent
+        ? { expectedAttachedParent: input.expectedAttachedParent }
+        : {}),
       commandId: input.commandId,
       threadId: input.threadId,
       messageId: input.messageId,
@@ -1091,11 +1145,16 @@ const make = Effect.gen(function* () {
       createdBy: input.createdBy,
       creationSource: input.creationSource,
     });
-    const projection = yield* getProjectThreadRecords(input, ["runs", "messages", "turnItems"], {
-      messageIds: [input.messageId],
-      runForMessageId: input.messageId,
-      firstUserMessageItemForMessageId: input.messageId,
-    });
+    // The command already committed. A later move cannot change which message it accepted.
+    const projection = yield* orchestrator.getThreadRecords(
+      input.threadId,
+      ["runs", "messages", "turnItems"],
+      {
+        messageIds: [input.messageId],
+        runForMessageId: input.messageId,
+        firstUserMessageItemForMessageId: input.messageId,
+      },
+    );
     const message = projection.messages.find((candidate) => candidate.id === input.messageId);
     const run =
       message?.runId === null || message?.runId === undefined
@@ -1118,41 +1177,14 @@ const make = Effect.gen(function* () {
         messageId: input.messageId,
       });
     }
-    // A provider without interrupt-and-restart stops the turn and runs the
-    // restart as the next turn. Read from this command's own events, so a replay agrees.
-    const restartedAsNextTurn =
-      mode === "restart" &&
-      dispatched.storedEvents.some(
-        ({ event }) =>
-          event.type === "turn-item.updated" &&
-          event.payload.type === "run_interrupt_request" &&
-          event.payload.runId !== run.id,
-      );
-    const delivery: ThreadManagementSendResult["delivery"] = restartedAsNextTurn
-      ? "restarted"
-      : turnItem === null || turnItem.inputIntent === "queued_turn"
-        ? "queued"
-        : turnItem.inputIntent === "turn_start"
-          ? "started"
-          : mode === "restart"
-            ? "restarted"
-            : "steered";
-    // Dispatch writes a steer as completed at once; only a provider's later completion is a read.
-    const read =
-      delivery !== "steered" || turnItem === null
-        ? undefined
-        : turnItem.status === "completed" &&
-          turnItem.startedAt !== null &&
-          turnItem.completedAt !== null &&
-          DateTime.toEpochMillis(turnItem.completedAt) > DateTime.toEpochMillis(turnItem.startedAt);
-    return {
-      dispatch: dispatched,
-      message,
-      run,
-      turnItem,
-      delivery,
-      ...(read === undefined ? {} : { read }),
-    };
+    const receipt = resolveMessageDelivery(input, dispatched.storedEvents, { run, turnItem });
+    if (!receipt) {
+      return yield* new ThreadManagementDurableRunProjectionError({
+        threadId: input.threadId,
+        messageId: input.messageId,
+      });
+    }
+    return { dispatch: dispatched, message, run, turnItem, ...receipt };
   });
 
   const steerQueuedRun: ThreadManagementServiceShape["steerQueuedRun"] = Effect.fn(
@@ -2433,6 +2465,7 @@ const make = Effect.gen(function* () {
     stopDelegatedTasks,
     stopWorkflow,
     forceStopThread,
+    reconnectThreadSession: orchestrator.reconnectThreadSession,
     awaitBackgroundTasks,
     getThreadEventSequence: orchestrator.getThreadEventSequence,
     recoverDelegatedTask: orchestrator.recoverDelegatedTask,

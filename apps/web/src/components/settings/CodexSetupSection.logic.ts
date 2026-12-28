@@ -11,10 +11,7 @@ export function readCodexSetupMode(config: unknown): "managed" | "existing" {
     typeof config === "object" &&
     resolveProviderRemoteExecutionMode(
       config as { remoteExecutionMode?: string; remoteWorkspaceUrl?: string },
-    ) === "remote" &&
-    "remoteWorkspaceUrl" in config &&
-    typeof config.remoteWorkspaceUrl === "string" &&
-    config.remoteWorkspaceUrl.trim().length > 0
+    ) === "remote"
   ) {
     return "existing";
   }

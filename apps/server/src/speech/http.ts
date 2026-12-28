@@ -32,6 +32,7 @@ import {
 } from "../auth/http.ts";
 import * as SpeechPostProcessing from "./postProcessing.ts";
 import * as CloudSpeech from "./CloudSpeech.ts";
+import { configurationPatch } from "./DoubaoSpeech.ts";
 import * as OpenRouterSignIn from "./OpenRouterSignIn.ts";
 import * as ServerEnvironment from "../environment/ServerEnvironment.ts";
 import * as LocalSpeechSynthesis from "./LocalSpeechSynthesis.ts";
@@ -219,16 +220,27 @@ export const speechHttpApiLayer = HttpApiBuilder.group(
         "startSynthesis",
         Effect.fn("environment.voice.startSynthesis")(function* (args) {
           yield* guard(args.endpoint.identifier);
-          const token = yield* synthesisStreams.start(args.params.provider, args.payload).pipe(
-            Effect.catchTags({
-              SpeechSynthesisError: (error) =>
-                Effect.fail(
-                  new SpeechSynthesisError({ provider: error.provider, reason: error.reason }),
-                ),
-              ServerSettingsError: (error) => failEnvironmentInternal("internal_error", error),
-            }),
-          );
+          const { sessionId } = yield* EnvironmentAuthenticatedPrincipal;
+          const token = yield* synthesisStreams
+            .start(args.params.provider, args.payload, sessionId)
+            .pipe(
+              Effect.catchTags({
+                SpeechSynthesisError: (error) =>
+                  Effect.fail(
+                    new SpeechSynthesisError({ provider: error.provider, reason: error.reason }),
+                  ),
+                ServerSettingsError: (error) => failEnvironmentInternal("internal_error", error),
+              }),
+            );
           return { token };
+        }),
+      )
+      .handle(
+        "synthesisPlayback",
+        Effect.fn("environment.voice.synthesisPlayback")(function* (args) {
+          yield* guard(args.endpoint.identifier);
+          const { sessionId } = yield* EnvironmentAuthenticatedPrincipal;
+          yield* synthesisStreams.playback(args.payload, sessionId);
         }),
       )
       .handle(
@@ -309,6 +321,21 @@ export const speechHttpApiLayer = HttpApiBuilder.group(
           return yield* cloud
             .configured(args.query.warm)
             .pipe(Effect.catch((error) => failEnvironmentInternal("internal_error", error)));
+        }),
+      )
+      .handle(
+        "configureDoubao",
+        Effect.fn("environment.voice.configureDoubao")(function* (args) {
+          yield* guard(args.endpoint.identifier, AuthSettingsWriteScope);
+          for (const scope of requiredScopesForServerSettingsPatch(
+            configurationPatch(args.payload),
+          ))
+            yield* requireEnvironmentScope(scope);
+          yield* cloud.configureDoubao(args.payload).pipe(
+            Effect.catchTags({
+              ServerSettingsError: (error) => failEnvironmentInternal("internal_error", error),
+            }),
+          );
         }),
       )
       .handle(

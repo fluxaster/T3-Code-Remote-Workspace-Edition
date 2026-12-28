@@ -8,7 +8,8 @@ import {
   type SpeechSynthesisTimings,
   type SpeechSynthesisWord,
 } from "@t3tools/contracts";
-import type * as Effect from "effect/Effect";
+import * as Effect from "effect/Effect";
+import * as SecureRandom from "effect/crypto/SecureRandom";
 import type { HttpClient } from "effect/http";
 import type { PreparedConnection } from "./connection/model.ts";
 import {
@@ -16,6 +17,7 @@ import {
   getSpeechSynthesisTimings,
   prepareSpeechSynthesis,
   startSpeechSynthesis,
+  updateSpeechPlayback,
 } from "./voice-input/index.ts";
 import {
   READ_ALOUD_LEVEL_INTERVAL_MS,
@@ -32,6 +34,7 @@ import {
   type SpeakMath,
 } from "@t3tools/shared/read-aloud";
 import { prepareReadAloudEmoji } from "./readAloudEmoji.ts";
+import { errorDisplayMessage } from "./errors/translatable.ts";
 import { mSource, msg, type M } from "gt-i18n";
 
 const WARM_INTERVAL_MS = 4 * 60_000;
@@ -153,6 +156,8 @@ export function createTimedWords(input: {
     signal: AbortSignal,
   ) => Promise<SpeechSynthesisTimings>;
   readonly clock: () => PlaybackClock;
+  readonly advance?: (segment: number) => void;
+  readonly onError?: (error: unknown) => void;
   readonly levels?: boolean;
 }) {
   const loading = new AbortController();
@@ -161,6 +166,7 @@ export function createTimedWords(input: {
   const levels: SpeechSynthesisLevel[] = [];
   let estimated = false;
   let current = -1;
+  const segments: { word: number; segment: number }[] = [];
   let timer: ReturnType<typeof setTimeout> | undefined;
   const refresh = () => {
     clearTimeout(timer);
@@ -168,6 +174,11 @@ export function createTimedWords(input: {
     if (loading.signal.aborted) return;
     const clock = input.clock();
     const index = wordIndexAt(words, clock.seconds);
+    if (clock.playing && input.advance) {
+      let reached: number | undefined;
+      while (segments[0] && segments[0].word <= index) reached = segments.shift()!.segment;
+      if (reached !== undefined && reached > 0) input.advance(reached);
+    }
     if (index !== current) {
       current = index;
       const word = words[index];
@@ -195,6 +206,11 @@ export function createTimedWords(input: {
         input.levels ? levels.length : undefined,
         loading.signal,
       );
+      if (input.advance) {
+        for (const [position, word] of timings.words.entries())
+          if (word.segment !== undefined)
+            segments.push({ word: position + received.length, segment: word.segment });
+      }
       received.push(...timings.words);
       levels.push(...(timings.levels ?? []));
       words = received;
@@ -207,7 +223,9 @@ export function createTimedWords(input: {
     }
   };
   // Highlighting is best effort; the audio plays on without it.
-  void load().catch(() => {});
+  void load().catch((error) => {
+    if (!loading.signal.aborted) input.onError?.(error);
+  });
   return {
     subscribe: (listener: (word: SpokenWord | null) => void) => {
       listeners.add(listener);
@@ -271,6 +289,14 @@ export function createEnvironmentReadAloud(options: {
 }) {
   // A reply read in chunks asks for the catalog once, keyed by the reading's signal.
   const catalogs = new WeakMap<AbortSignal, Promise<SpeechSynthesisCatalog>>();
+  const doubaoSessions = new WeakMap<AbortSignal, string>();
+  const doubaoSession = (signal: AbortSignal) => {
+    const existing = doubaoSessions.get(signal);
+    if (existing) return existing;
+    const session = SecureRandom.uuidV4Unsafe();
+    doubaoSessions.set(signal, session);
+    return session;
+  };
   const connected = (environmentId: EnvironmentId | null) => {
     const prepared = environmentId ? options.connection(environmentId) : null;
     if (!prepared)
@@ -310,15 +336,43 @@ export function createEnvironmentReadAloud(options: {
           voice: settings.voice,
           speed: settings.speed,
           language: settings.language,
+          ...(provider === "doubao"
+            ? {
+                paced: true,
+                doubaoSessionId: doubaoSession(signal),
+                ...(settings.doubao ? { doubao: settings.doubao } : {}),
+              }
+            : {}),
           ...(from === undefined ? {} : { from }),
         }),
         signal,
       );
+      const failure = Promise.withResolvers<never>();
+      // The abort can win between receiving the token and installing a player.
+      const cancel = () => {
+        void options.run(
+          updateSpeechPlayback(prepared, { token, action: "cancel" }).pipe(
+            Effect.catch(() =>
+              Effect.logWarning("Could not cancel the speech stream on the environment."),
+            ),
+          ),
+        );
+      };
+      if (provider === "doubao") {
+        if (signal.aborted) cancel();
+        else signal.addEventListener("abort", cancel, { once: true });
+      }
       signal.throwIfAborted();
       // Audio a provider already sped up plays at 1×; later speed changes are relative to it.
       const synthesizedSpeed = speechSpeedAppliedByProvider(catalog, model) ? settings.speed : 1;
       return {
         url,
+        monitor: (finished: Promise<void>) =>
+          provider === "doubao"
+            ? Promise.race([finished, failure.promise]).then(() =>
+                signal.removeEventListener("abort", cancel),
+              )
+            : finished,
         rate: (speed: number) => speed / synthesizedSpeed,
         /** The audio from `seconds` on, for players that cannot seek a stream of unknown length. */
         urlAt: (seconds: number) => {
@@ -334,6 +388,20 @@ export function createEnvironmentReadAloud(options: {
               options.run(getSpeechSynthesisTimings(prepared, token, after, levelsAfter), loading),
             clock,
             levels,
+            ...(provider === "doubao"
+              ? {
+                  advance: (segment: number) => {
+                    if (!signal.aborted)
+                      void options
+                        .run(
+                          updateSpeechPlayback(prepared, { token, action: "advance", segment }),
+                          signal,
+                        )
+                        .catch(failure.reject);
+                  },
+                  onError: failure.reject,
+                }
+              : {}),
           }),
       };
     },
@@ -581,10 +649,9 @@ export function createReadAloudController(
       if (active === owner) release();
     } catch (error) {
       if (active !== owner) return;
+      const resolve = await getMessages();
       const message =
-        error instanceof Error
-          ? error.message
-          : (await getMessages())(msg("Could not read this response."));
+        errorDisplayMessage(error, resolve) ?? resolve(msg("Could not read this response."));
       if (active !== owner) return;
       release();
       publish({ id, status: "error", error: message });
@@ -660,6 +727,23 @@ export function createReadAloudController(
     },
     /** Whether message `id` is being read, paused, or made into speech. */
     isReading,
+    replaySentence(previous = false) {
+      if (!reading || !playback) return false;
+      const speech = readAloudSpeech(
+        reading.markdown,
+        reading.settings.skipCodeBlocks,
+        reading.words,
+      );
+      const current = readAloudSentenceStart(speech.text, spokenAt);
+      const priorEnd = speech.text.slice(0, current).trimEnd().length - 1;
+      const at =
+        previous && priorEnd >= 0 ? readAloudSentenceStart(speech.text, priorEnd) : current;
+      if (at >= chunkFrom && at < chunkEnd && playback.seek?.(at - chunkStart)) return true;
+      const source = speech.sources[at];
+      if (source === undefined) return false;
+      void start(reading.id, reading.markdown, reading.settings, source, true, at, reading.words);
+      return true;
+    },
     /**
      * While message `id` is being read, reads it again from markdown offset `from` with the same
      * settings; null when it is not being read.

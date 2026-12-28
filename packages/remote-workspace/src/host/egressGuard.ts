@@ -19,12 +19,18 @@ export interface EgressGuardOptions {
   verifyTimeoutMs?: number;
   /** Bidirectional idle timeout for bridge tunnels in milliseconds (default 30 min) */
   socketIdleTimeoutMs?: number;
-  /** Override probe endpoints (default ipify + icanhazip) */
+  /** Override probe endpoints (default ipify + icanhazip + AWS checkip + ifconfig.me) */
   checkEndpoints?: ReadonlyArray<{ host: string; port: number; path: string }>;
   /** Optional custom verifier for deterministic unit tests */
   customVerifier?: (httpProxyUrl: string) => Promise<string>;
-  /** Callback invoked when background monitoring detects exit IP drift or proxy failure (Fixes P0-01!) */
+  /** Callback invoked when background monitoring detects exit IP drift or sustained proxy failure (Fixes P0-01!) */
   onEgressViolation?: (reason: string) => void;
+  /** Callback invoked when a transient unreachable probe occurs below the violation threshold */
+  onEgressWarning?: (reason: string) => void;
+  /** Consecutive unreachable/timeout probes required before firing onEgressViolation (default 3; IP drift ALWAYS fires immediately) */
+  maxConsecutiveUnreachableProbes?: number;
+  /** Delay before quick re-probe after a transient unreachable probe in background monitor (default 5000ms) */
+  unreachableRetryDelayMs?: number;
 }
 
 export interface EgressStatus {
@@ -36,6 +42,10 @@ export interface EgressStatus {
   verified: boolean;
   /** True when a previously verified proxy has aged past verifyTtlMs and awaits re-check */
   stale: boolean;
+  /** True when recent transient unreachable probe(s) occurred below the violation threshold */
+  degraded: boolean;
+  /** Number of consecutive unreachable/timeout probes since last verified response */
+  consecutiveUnreachable: number;
   lastVerifiedIp: string | null;
   lastVerifiedAtMs: number | null;
   lastError?: string | null;
@@ -54,6 +64,8 @@ interface ParsedProxy {
 const DEFAULT_CHECK_ENDPOINTS: ReadonlyArray<{ host: string; port: number; path: string }> = [
   { host: "api.ipify.org", port: 443, path: "/" },
   { host: "icanhazip.com", port: 443, path: "/" },
+  { host: "checkip.amazonaws.com", port: 443, path: "/" },
+  { host: "ifconfig.me", port: 443, path: "/ip" },
 ];
 
 const STRICT_PORT_RE = /^\d{1,5}$/;
@@ -164,7 +176,10 @@ function encodeSocks5Address(targetHost: string): Buffer {
     let addr = clean;
     const lastColon = addr.lastIndexOf(":");
     if (lastColon >= 0 && addr.slice(lastColon + 1).includes(".")) {
-      const v4 = addr.slice(lastColon + 1).split(".").map((p) => Number.parseInt(p, 10));
+      const v4 = addr
+        .slice(lastColon + 1)
+        .split(".")
+        .map((p) => Number.parseInt(p, 10));
       const hi = ((v4[0]! << 8) | v4[1]!).toString(16);
       const lo = ((v4[2]! << 8) | v4[3]!).toString(16);
       addr = `${addr.slice(0, lastColon)}:${hi}:${lo}`;
@@ -189,20 +204,134 @@ function encodeSocks5Address(targetHost: string): Buffer {
   return Buffer.concat([Buffer.from([0x03, hostBuf.length]), hostBuf]);
 }
 
-function decodeChunkedBody(raw: string): string {
-  let out = "";
+export function normalizeIpAddress(raw: string): string | null {
+  const trimmed = raw.trim();
+  if (!trimmed) return null;
+  const kind = net.isIP(trimmed);
+  if (kind === 4) {
+    return trimmed;
+  }
+  if (kind === 6) {
+    let addr = trimmed.toLowerCase();
+    const lastColon = addr.lastIndexOf(":");
+    if (lastColon >= 0 && addr.slice(lastColon + 1).includes(".")) {
+      const v4 = addr
+        .slice(lastColon + 1)
+        .split(".")
+        .map((p) => Number.parseInt(p, 10));
+      if (v4.length !== 4 || v4.some((n) => !Number.isInteger(n) || n < 0 || n > 255)) return null;
+      const hi = ((v4[0]! << 8) | v4[1]!).toString(16);
+      const lo = ((v4[2]! << 8) | v4[3]!).toString(16);
+      addr = `${addr.slice(0, lastColon)}:${hi}:${lo}`;
+    }
+    const halves = addr.split("::");
+    if (halves.length > 2) return null;
+    const left = halves[0] ? halves[0].split(":").filter(Boolean) : [];
+    const right = halves.length === 2 && halves[1] ? halves[1].split(":").filter(Boolean) : [];
+    const missing = 8 - (left.length + right.length);
+    if (missing < 0 || (halves.length === 1 && missing !== 0)) return null;
+    const groups = [...left, ...Array<string>(missing).fill("0"), ...right];
+    if (groups.length !== 8) return null;
+    const expanded: string[] = [];
+    for (const g of groups) {
+      if (!/^[0-9a-f]{1,4}$/.test(g)) return null;
+      expanded.push(Number.parseInt(g, 16).toString(16).padStart(4, "0"));
+    }
+    return expanded.join(":");
+  }
+  return null;
+}
+
+function decodeChunkedBodyStrict(raw: Buffer): Buffer {
+  const parts: Buffer[] = [];
   let pos = 0;
   while (pos < raw.length) {
     const crlf = raw.indexOf("\r\n", pos);
-    if (crlf < 0) break;
-    const sizeHex = raw.slice(pos, crlf).split(";")[0]!.trim();
+    if (crlf < 0) {
+      throw new Error("Truncated chunked HTTP response (missing chunk size CRLF)");
+    }
+    const sizeHex = raw.subarray(pos, crlf).toString("ascii").split(";")[0]!.trim();
+    if (!/^[0-9a-fA-F]+$/.test(sizeHex)) {
+      throw new Error("Malformed chunked HTTP response size");
+    }
     const size = Number.parseInt(sizeHex, 16);
-    if (!Number.isFinite(size) || size <= 0) break;
-    const start = crlf + 2;
-    out += raw.slice(start, start + size);
-    pos = start + size + 2;
+    if (!Number.isSafeInteger(size) || size < 0) {
+      throw new Error("Invalid chunked HTTP response size");
+    }
+    const dataStart = crlf + 2;
+    if (size === 0) {
+      // Fixes P2-R3-01: Parse trailer lines strictly; stop at first empty CRLF and forbid trailing garbage!
+      let cursor = dataStart;
+      while (cursor < raw.length) {
+        const lineEnd = raw.indexOf("\r\n", cursor);
+        if (lineEnd < 0) {
+          throw new Error("Truncated chunked HTTP response trailer");
+        }
+        if (lineEnd === cursor) {
+          if (lineEnd + 2 !== raw.length) {
+            throw new Error("Malformed chunked HTTP response: trailing data after terminal CRLF");
+          }
+          return Buffer.concat(parts);
+        }
+        const trailerLine = raw.subarray(cursor, lineEnd).toString("latin1");
+        if (!/^[!#$%&'*+\-.^_`|~0-9A-Za-z]+:[^\r\n]*$/.test(trailerLine)) {
+          throw new Error("Malformed chunked HTTP response trailer field");
+        }
+        cursor = lineEnd + 2;
+      }
+      throw new Error("Truncated chunked HTTP response (missing terminal CRLF)");
+    }
+    const dataEnd = dataStart + size;
+    if (dataEnd + 2 > raw.length || raw[dataEnd] !== 0x0d || raw[dataEnd + 1] !== 0x0a) {
+      throw new Error("Truncated chunked HTTP response (incomplete chunk payload)");
+    }
+    parts.push(raw.subarray(dataStart, dataEnd));
+    pos = dataEnd + 2;
   }
-  return out;
+  throw new Error("Truncated chunked HTTP response (missing 0-byte terminal chunk)");
+}
+
+export function parseHttpProbeBodyStrict(rawResp: Buffer, targetHost: string): string {
+  const sep = rawResp.indexOf("\r\n\r\n");
+  if (sep < 0) {
+    throw new Error(`Malformed HTTP response from ${targetHost}`);
+  }
+  const rawHeaders = rawResp.subarray(0, sep).toString("latin1");
+  const firstCrlf = rawHeaders.indexOf("\r\n");
+  const statusLine = firstCrlf >= 0 ? rawHeaders.slice(0, firstCrlf) : rawHeaders;
+  if (!/^HTTP\/1\.[01]\s+200\b/.test(statusLine)) {
+    throw new Error(`Unexpected probe HTTP status from ${targetHost}: ${statusLine}`);
+  }
+  let bodyBuf = rawResp.subarray(sep + 4);
+  if (/^transfer-encoding:\s*chunked\b/im.test(rawHeaders)) {
+    bodyBuf = decodeChunkedBodyStrict(bodyBuf);
+  } else {
+    // Fixes P1-R2-02: Reject conflicting duplicate Content-Length headers and require EXACT body length match (no silent slicing!)
+    const clMatches = [...rawHeaders.matchAll(/^content-length:\s*([^\r\n]+)$/gim)];
+    if (clMatches.length > 0) {
+      let expectedLen: number | null = null;
+      for (const m of clMatches) {
+        const valStr = m[1]!.trim();
+        if (!/^\d+$/.test(valStr)) {
+          throw new Error(`Invalid Content-Length header from ${targetHost}: ${valStr}`);
+        }
+        const parsedLen = Number.parseInt(valStr, 10);
+        if (!Number.isSafeInteger(parsedLen) || parsedLen < 0) {
+          throw new Error(`Out-of-range Content-Length header from ${targetHost}: ${valStr}`);
+        }
+        if (expectedLen !== null && expectedLen !== parsedLen) {
+          throw new Error(`Conflicting Content-Length headers from ${targetHost}`);
+        }
+        expectedLen = parsedLen;
+      }
+      if (expectedLen !== null && bodyBuf.length !== expectedLen) {
+        throw new Error(
+          `Mismatched HTTP response length from ${targetHost} (Content-Length=${expectedLen}, actual=${bodyBuf.length})`,
+        );
+      }
+    }
+  }
+  return bodyBuf.toString("utf8").trim();
 }
 
 /**
@@ -334,7 +463,9 @@ export async function connectViaSocks5(
     const reader = new SocketByteReader(socket);
     try {
       const hasAuth = Boolean(proxy.username !== undefined && proxy.password !== undefined);
-      const greeting = hasAuth ? Buffer.from([0x05, 0x02, 0x00, 0x02]) : Buffer.from([0x05, 0x01, 0x00]);
+      const greeting = hasAuth
+        ? Buffer.from([0x05, 0x02, 0x00, 0x02])
+        : Buffer.from([0x05, 0x01, 0x00]);
       socket.write(greeting);
 
       const methodReply = await reader.readExact(2, deadlineMs);
@@ -377,7 +508,9 @@ export async function connectViaSocks5(
         throw new Error(`Invalid SOCKS5 connect reply version: ${hdr[0]}`);
       }
       if (hdr[1] !== 0x00) {
-        throw new Error(`SOCKS5 CONNECT rejected (REP=0x${hdr[1]!.toString(16)}) for ${targetHost}:${targetPort}`);
+        throw new Error(
+          `SOCKS5 CONNECT rejected (REP=0x${hdr[1]!.toString(16)}) for ${targetHost}:${targetPort}`,
+        );
       }
       const atyp = hdr[3];
       if (atyp === 0x01) {
@@ -406,24 +539,110 @@ export async function connectViaSocks5(
 /**
  * Fetches an HTTPS URL directly through an upstream SOCKS5 proxy without consuming bridge capacity.
  */
-async function fetchHttpsTextViaSocks5(
+async function connectViaHttpProxy(
+  proxy: ParsedProxy,
+  targetHost: string,
+  targetPort: number,
+  timeoutMs: number,
+  signal?: AbortSignal,
+): Promise<{ socket: net.Socket; extraBytes: Buffer }> {
+  return new Promise<{ socket: net.Socket; extraBytes: Buffer }>((resolve, reject) => {
+    if (signal?.aborted) {
+      reject(new Error("HTTP CONNECT aborted"));
+      return;
+    }
+    let settled = false;
+    const headers: Record<string, string> = {
+      Host: `${formatHostForUrl(targetHost)}:${targetPort}`,
+    };
+    if (proxy.username !== undefined || proxy.password !== undefined) {
+      const creds = Buffer.from(`${proxy.username ?? ""}:${proxy.password ?? ""}`, "utf8").toString(
+        "base64",
+      );
+      headers["Proxy-Authorization"] = `Basic ${creds}`;
+    }
+    const connectReq = http.request({
+      host: proxy.host,
+      port: proxy.port,
+      method: "CONNECT",
+      path: `${formatHostForUrl(targetHost)}:${targetPort}`,
+      headers,
+    });
+    const finish = (err: Error | null, res?: { socket: net.Socket; extraBytes: Buffer }) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      if (signal) signal.removeEventListener("abort", onAbort);
+      if (err) {
+        try {
+          connectReq.destroy();
+        } catch {
+          // ignore
+        }
+        reject(err);
+      } else {
+        resolve(res!);
+      }
+    };
+    const onAbort = () => finish(new Error("HTTP CONNECT aborted"));
+    if (signal) signal.addEventListener("abort", onAbort, { once: true });
+    const timer = setTimeout(
+      () => {
+        finish(new Error(`HTTP CONNECT timed out (${targetHost}:${targetPort})`));
+      },
+      Math.max(1, timeoutMs),
+    );
+    connectReq.on("connect", (res, rawSocket, head) => {
+      if (settled) {
+        rawSocket.destroy();
+        return;
+      }
+      if (res.statusCode !== 200) {
+        rawSocket.destroy();
+        finish(new Error(`HTTP CONNECT proxy returned status ${res.statusCode ?? 0}`));
+        return;
+      }
+      finish(null, { socket: rawSocket, extraBytes: head });
+    });
+    connectReq.on("error", (err) => finish(err));
+    connectReq.end();
+  });
+}
+
+async function fetchHttpsTextOverProxy(
   proxy: ParsedProxy,
   target: { host: string; port: number; path: string },
   timeoutMs: number,
   signal?: AbortSignal,
 ): Promise<string> {
-  const startedAt = Date.now();
-  const { socket: rawSocket, extraBytes } = await connectViaSocks5(
-    proxy,
-    target.host,
-    target.port,
-    timeoutMs,
-    signal ? { signal } : undefined,
-  );
+  const deadlineMs = Date.now() + Math.max(1, timeoutMs);
+  if (signal?.aborted) {
+    throw new Error(`Egress IP probe aborted (${target.host})`);
+  }
+  const connectRemaining = deadlineMs - Date.now();
+  if (connectRemaining <= 0) {
+    throw new Error(`Egress IP probe timed out (${target.host})`);
+  }
+  const { socket: rawSocket, extraBytes } =
+    proxy.protocol === "socks5"
+      ? await connectViaSocks5(
+          proxy,
+          target.host,
+          target.port,
+          connectRemaining,
+          signal ? { signal } : undefined,
+        )
+      : await connectViaHttpProxy(proxy, target.host, target.port, connectRemaining, signal);
+
   if (extraBytes.length > 0) {
     rawSocket.unshift(extraBytes);
   }
-  const remainingMs = Math.max(500, timeoutMs - (Date.now() - startedAt));
+  const remainingMs = deadlineMs - Date.now();
+  if (remainingMs <= 0) {
+    rawSocket.destroy();
+    throw new Error(`Egress IP probe timed out (${target.host})`);
+  }
+
   return new Promise<string>((resolve, reject) => {
     let settled = false;
     let tlsSocket: tls.TLSSocket | null = null;
@@ -443,10 +662,19 @@ async function fetchHttpsTextViaSocks5(
       if (settled) return;
       settled = true;
       clearTimeout(timer);
+      if (signal) signal.removeEventListener("abort", onAbort);
       cleanup();
       if (err) reject(err);
       else resolve(val ?? "");
     };
+    const onAbort = () => finish(new Error(`Egress IP probe aborted (${target.host})`));
+    if (signal) {
+      if (signal.aborted) {
+        onAbort();
+        return;
+      }
+      signal.addEventListener("abort", onAbort, { once: true });
+    }
     const timer = setTimeout(() => {
       finish(new Error(`Egress IP probe timed out (${target.host})`));
     }, remainingMs);
@@ -456,34 +684,28 @@ async function fetchHttpsTextViaSocks5(
       servername: target.host,
       rejectUnauthorized: true,
     });
-    let responseData = "";
+    const chunks: Buffer[] = [];
+    let totalLen = 0;
     tlsSocket.on("secureConnect", () => {
       tlsSocket!.write(
         `GET ${target.path} HTTP/1.1\r\nHost: ${target.host}\r\nUser-Agent: t3-remote-egress-guard/1.0\r\nConnection: close\r\n\r\n`,
       );
     });
     tlsSocket.on("data", (chunk: Buffer) => {
-      if (responseData.length < 32_768) {
-        responseData += chunk.toString("utf8");
+      if (totalLen + chunk.length <= 32_768) {
+        chunks.push(chunk);
+        totalLen += chunk.length;
+      } else {
+        finish(new Error(`Probe response from ${target.host} exceeded 32 KiB limit`));
       }
     });
     tlsSocket.on("end", () => {
-      const sep = responseData.indexOf("\r\n\r\n");
-      if (sep < 0) {
-        finish(new Error(`Malformed HTTP response from ${target.host}`));
-        return;
+      try {
+        const body = parseHttpProbeBodyStrict(Buffer.concat(chunks, totalLen), target.host);
+        finish(null, body);
+      } catch (err) {
+        finish(err instanceof Error ? err : new Error(String(err)));
       }
-      const rawHeaders = responseData.slice(0, sep);
-      const statusLine = rawHeaders.slice(0, rawHeaders.indexOf("\r\n"));
-      if (!statusLine.includes(" 200 ")) {
-        finish(new Error(`Unexpected probe HTTP status from ${target.host}: ${statusLine}`));
-        return;
-      }
-      let body = responseData.slice(sep + 4);
-      if (/^transfer-encoding:\s*chunked\b/im.test(rawHeaders)) {
-        body = decodeChunkedBody(body);
-      }
-      finish(null, body.trim());
     });
     tlsSocket.on("error", (err) => finish(err));
     tlsSocket.on("close", () => {
@@ -491,143 +713,6 @@ async function fetchHttpsTextViaSocks5(
         finish(new Error(`TLS connection closed before completing response from ${target.host}`));
       }
     });
-  });
-}
-
-/**
- * Fetches an HTTPS URL through an HTTP CONNECT proxy and returns trimmed body text.
- * Properly destroys BOTH rawSocket and tlsSocket on timeout and decodes chunked responses (Fixes P1-02!).
- */
-async function fetchHttpsTextViaHttpProxy(
-  httpProxyUrl: string,
-  target: { host: string; port: number; path: string },
-  timeoutMs: number,
-): Promise<string> {
-  const proxyParsed = new URL(httpProxyUrl);
-  const proxyHost = stripIpv6Brackets(proxyParsed.hostname);
-  const proxyPort = proxyParsed.port ? Number.parseInt(proxyParsed.port, 10) : 80;
-
-  return new Promise<string>((resolve, reject) => {
-    let settled = false;
-    let activeRawSocket: net.Socket | null = null;
-    let activeTlsSocket: tls.TLSSocket | null = null;
-
-    const cleanupSockets = () => {
-      try {
-        activeTlsSocket?.destroy();
-      } catch {
-        // ignore
-      }
-      try {
-        activeRawSocket?.destroy();
-      } catch {
-        // ignore
-      }
-      try {
-        connectReq.destroy();
-      } catch {
-        // ignore
-      }
-    };
-
-    const finish = (err: Error | null, val?: string) => {
-      if (settled) return;
-      settled = true;
-      clearTimeout(timer);
-      // Always tear down TLS + raw proxy sockets on both success and failure to prevent FD leaks!
-      cleanupSockets();
-      if (err) {
-        reject(err);
-      } else {
-        resolve(val ?? "");
-      }
-    };
-
-    const timer = setTimeout(() => {
-      finish(new Error(`Egress IP probe timed out (${target.host})`));
-    }, timeoutMs);
-
-    const headers: Record<string, string> = {
-      Host: `${target.host}:${target.port}`,
-    };
-    if (proxyParsed.username || proxyParsed.password) {
-      const creds = Buffer.from(
-        `${decodeURIComponent(proxyParsed.username)}:${decodeURIComponent(proxyParsed.password)}`,
-      ).toString("base64");
-      headers["Proxy-Authorization"] = `Basic ${creds}`;
-    }
-
-    const connectReq = http.request({
-      host: proxyHost,
-      port: proxyPort,
-      method: "CONNECT",
-      path: `${target.host}:${target.port}`,
-      headers,
-    });
-
-    connectReq.on("connect", (res, rawSocket, head) => {
-      activeRawSocket = rawSocket;
-      if (settled) {
-        cleanupSockets();
-        return;
-      }
-      if (res.statusCode !== 200) {
-        finish(new Error(`HTTP CONNECT proxy returned status ${res.statusCode}`));
-        return;
-      }
-      if (head.length > 0) {
-        rawSocket.unshift(head);
-      }
-      const tlsSocket = tls.connect({
-        socket: rawSocket,
-        servername: target.host,
-        rejectUnauthorized: true,
-      });
-      activeTlsSocket = tlsSocket;
-
-      let responseData = "";
-      tlsSocket.on("secureConnect", () => {
-        tlsSocket.write(
-          `GET ${target.path} HTTP/1.1\r\nHost: ${target.host}\r\nUser-Agent: t3-remote-egress-guard/1.0\r\nConnection: close\r\n\r\n`,
-        );
-      });
-      tlsSocket.on("data", (chunk: Buffer) => {
-        if (responseData.length < 32_768) {
-          responseData += chunk.toString("utf8");
-        }
-      });
-      tlsSocket.on("end", () => {
-        const sep = responseData.indexOf("\r\n\r\n");
-        if (sep < 0) {
-          finish(new Error(`Malformed HTTP response from ${target.host}`));
-          return;
-        }
-        const rawHeaders = responseData.slice(0, sep);
-        const statusLine = rawHeaders.slice(0, rawHeaders.indexOf("\r\n"));
-        if (!statusLine.includes(" 200 ")) {
-          finish(new Error(`Unexpected probe HTTP status from ${target.host}: ${statusLine}`));
-          return;
-        }
-        let body = responseData.slice(sep + 4);
-        if (/^transfer-encoding:\s*chunked\b/im.test(rawHeaders)) {
-          body = decodeChunkedBody(body);
-        }
-        finish(null, body.trim());
-      });
-      tlsSocket.on("error", (err) => {
-        finish(err);
-      });
-      tlsSocket.on("close", () => {
-        if (!settled) {
-          finish(new Error(`TLS connection closed before completing response from ${target.host}`));
-        }
-      });
-    });
-
-    connectReq.on("error", (err) => {
-      finish(err);
-    });
-    connectReq.end();
   });
 }
 
@@ -702,6 +787,7 @@ function wireBidirectionalTunnel(
 export class EgressGuard {
   private readonly parsedProxy: ParsedProxy | null;
   private readonly requireExitIp: string | null;
+  private readonly requireExitIpNormalized: string | null;
   private readonly verifyTtlMs: number;
   private readonly backgroundCheckIntervalMs: number;
   private readonly verifyTimeoutMs: number;
@@ -709,6 +795,9 @@ export class EgressGuard {
   private readonly checkEndpoints: ReadonlyArray<{ host: string; port: number; path: string }>;
   private readonly customVerifier: ((httpProxyUrl: string) => Promise<string>) | undefined;
   private readonly onEgressViolation: ((reason: string) => void) | undefined;
+  private readonly onEgressWarning: ((reason: string) => void) | undefined;
+  private readonly maxConsecutiveUnreachableProbes: number;
+  private readonly unreachableRetryDelayMs: number;
 
   private bridgeServer: http.Server | null = null;
   private readonly activeSockets = new Set<net.Socket>();
@@ -719,10 +808,21 @@ export class EgressGuard {
   private lastVerifiedAtMs: number | null = null;
   private lastError: string | null = null;
   private verifyInFlight: Promise<string> | null = null;
+  private startInFlight: Promise<void> | null = null;
+  private stopInFlight: Promise<void> | null = null;
+  private running = false;
   private backgroundTimer: NodeJS.Timeout | null = null;
+  private retryTimer: NodeJS.Timeout | null = null;
+  private consecutiveUnreachable = 0;
+  private unreachableViolationTriggered = false;
+  private lifecycleEpoch = 0;
+  private stopAbortController: AbortController | null = null;
 
   constructor(opts: EgressGuardOptions = {}) {
     this.requireExitIp = opts.requireExitIp?.trim() || null;
+    this.requireExitIpNormalized = this.requireExitIp
+      ? normalizeIpAddress(this.requireExitIp)
+      : null;
     this.parsedProxy = opts.proxyUrl?.trim() ? parseProxyUrl(opts.proxyUrl) : null;
     if (this.requireExitIp && !this.parsedProxy) {
       throw new Error(
@@ -738,6 +838,21 @@ export class EgressGuard {
     this.checkEndpoints = opts.checkEndpoints ?? DEFAULT_CHECK_ENDPOINTS;
     this.customVerifier = opts.customVerifier;
     this.onEgressViolation = opts.onEgressViolation;
+    this.onEgressWarning = opts.onEgressWarning;
+    this.maxConsecutiveUnreachableProbes = Math.max(
+      1,
+      Math.floor(opts.maxConsecutiveUnreachableProbes ?? 3),
+    );
+    this.unreachableRetryDelayMs = Math.max(25, Math.floor(opts.unreachableRetryDelayMs ?? 5_000));
+  }
+
+  private matchesRequiredExitIp(ip: string): boolean {
+    if (this.requireExitIp === null) return true;
+    const norm = normalizeIpAddress(ip);
+    if (this.requireExitIpNormalized && norm) {
+      return norm === this.requireExitIpNormalized;
+    }
+    return ip === this.requireExitIp;
   }
 
   get isEnabled(): boolean {
@@ -750,12 +865,16 @@ export class EgressGuard {
 
   getStatus(): EgressStatus {
     const ipMatches =
-      this.lastVerifiedIp !== null &&
-      (this.requireExitIp === null || this.lastVerifiedIp === this.requireExitIp);
+      this.lastVerifiedIp !== null && this.matchesRequiredExitIp(this.lastVerifiedIp);
     const ageOk =
       this.lastVerifiedAtMs !== null && Date.now() - this.lastVerifiedAtMs <= this.verifyTtlMs;
-    const fresh = ipMatches && ageOk;
-    const stale = ipMatches && !ageOk;
+    const degraded =
+      this.parsedProxy !== null &&
+      ipMatches &&
+      this.consecutiveUnreachable > 0 &&
+      this.consecutiveUnreachable < this.maxConsecutiveUnreachableProbes;
+    const healthy = ipMatches && ageOk && this.consecutiveUnreachable === 0;
+    const stale = ipMatches && !ageOk && this.consecutiveUnreachable === 0;
     return {
       enabled: this.parsedProxy !== null,
       proxyUrl: this.parsedProxy?.redactedUrl ?? null,
@@ -763,8 +882,10 @@ export class EgressGuard {
       httpBridgeUrl:
         this.parsedProxy?.protocol === "http" ? this.parsedProxy.redactedUrl : this.httpBridgeUrl,
       requireExitIp: this.requireExitIp,
-      verified: this.parsedProxy !== null ? fresh : false,
+      verified: this.parsedProxy !== null ? healthy : false,
       stale: this.parsedProxy !== null ? stale : false,
+      degraded,
+      consecutiveUnreachable: this.consecutiveUnreachable,
       lastVerifiedIp: this.lastVerifiedIp,
       lastVerifiedAtMs: this.lastVerifiedAtMs,
       ...(this.lastError ? { lastError: this.lastError } : {}),
@@ -773,220 +894,281 @@ export class EgressGuard {
 
   async start(): Promise<void> {
     if (!this.parsedProxy) return;
+    // Fixes P1-R3-02: Serialize start() after any pending stop() so bridge teardown never races new startup!
+    if (this.stopInFlight) {
+      await this.stopInFlight;
+    }
+    if (this.startInFlight) {
+      return this.startInFlight;
+    }
 
-    if (this.parsedProxy.protocol === "http") {
-      this.httpBridgeUrl = this.parsedProxy.rawUrl;
-    } else if (!this.bridgeServer) {
-      const upstreamProxy = this.parsedProxy;
-      const server = http.createServer((req, res) => {
-        const clientSock = req.socket;
-        const onEarlyClientError = () => {
-          if (!clientSock.destroyed) clientSock.destroy();
-        };
-        clientSock.on("error", onEarlyClientError);
+    if (!this.running || !this.stopAbortController || this.stopAbortController.signal.aborted) {
+      this.lifecycleEpoch += 1;
+      this.stopAbortController = new AbortController();
+      this.running = true;
+      this.consecutiveUnreachable = 0;
+      this.unreachableViolationTriggered = false;
+    }
+    const epoch = this.lifecycleEpoch;
+    const stopSignal = this.stopAbortController.signal;
 
-        this.pruneDestroyedSockets();
-        if (this.activeSockets.size + this.reservedSocketSlots + 2 > MAX_BRIDGE_SOCKETS) {
-          res.writeHead(503);
-          res.end("Egress bridge socket limit reached");
-          return;
-        }
-        if (!req.url) {
-          res.writeHead(400);
-          res.end("Bad Request");
-          return;
-        }
-        let target: URL;
-        try {
-          target = new URL(req.url);
-        } catch {
-          res.writeHead(400);
-          res.end("Invalid proxy URL");
-          return;
-        }
-        const port = target.port ? Number.parseInt(target.port, 10) : 80;
-        const ac = new AbortController();
-        this.pendingHandshakes.add(ac);
-        this.reservedSocketSlots += 2;
-        let releasedReservation = false;
-        const releaseReservation = () => {
-          if (!releasedReservation) {
-            releasedReservation = true;
-            this.reservedSocketSlots = Math.max(0, this.reservedSocketSlots - 2);
+    const runStart = (async () => {
+      let createdServer: http.Server | null = null;
+      if (this.parsedProxy!.protocol === "http") {
+        this.httpBridgeUrl = this.parsedProxy!.rawUrl;
+      } else if (!this.bridgeServer) {
+        const upstreamProxy = this.parsedProxy!;
+        const server = http.createServer((req, res) => {
+          const clientSock = req.socket;
+          const onEarlyClientError = () => {
+            if (!clientSock.destroyed) clientSock.destroy();
+          };
+          clientSock.on("error", onEarlyClientError);
+
+          this.pruneDestroyedSockets();
+          if (this.activeSockets.size + this.reservedSocketSlots + 2 > MAX_BRIDGE_SOCKETS) {
+            res.writeHead(503);
+            res.end("Egress bridge socket limit reached");
+            return;
           }
-          this.pendingHandshakes.delete(ac);
-        };
-        const onClientClose = () => ac.abort();
-        clientSock.once("close", onClientClose);
-        this.trackSocket(clientSock);
-
-        connectViaSocks5(upstreamProxy, target.hostname, port, 10_000, {
-          signal: ac.signal,
-          onSocketCreated: (s) => this.trackSocket(s),
-        })
-          .then(({ socket: upstream, extraBytes }) => {
-            clientSock.off("close", onClientClose);
-            releaseReservation();
-            if (clientSock.destroyed || clientSock.closed) {
-              upstream.destroy();
-              return;
-            }
-            if (extraBytes.length > 0) upstream.unshift(extraBytes);
-            upstream.setTimeout(this.socketIdleTimeoutMs, () => upstream.destroy());
-
-            // Forward via standard Node http.request over the SOCKS5 socket so chunked/content-length framing stays RFC-compliant (fixes P1-02).
-            const forwardHeaders: http.OutgoingHttpHeaders = {};
-            for (const [k, v] of Object.entries(req.headers)) {
-              const lower = k.toLowerCase();
-              if (
-                lower === "proxy-connection" ||
-                lower === "proxy-authorization" ||
-                lower === "connection" ||
-                lower === "keep-alive" ||
-                lower === "host"
-              ) {
-                continue;
-              }
-              if (v !== undefined) forwardHeaders[k] = v;
-            }
-            forwardHeaders.host = target.host;
-            forwardHeaders.connection = "close";
-
-            const proxyReq = http.request(
-              {
-                method: req.method ?? "GET",
-                path: `${target.pathname}${target.search}`,
-                headers: forwardHeaders,
-                createConnection: () => upstream,
-              },
-              (proxyRes) => {
-                const resHeaders: http.OutgoingHttpHeaders = { ...proxyRes.headers };
-                delete resHeaders["proxy-connection"];
-                resHeaders.connection = "close";
-                res.writeHead(proxyRes.statusCode ?? 502, proxyRes.statusMessage, resHeaders);
-                proxyRes.pipe(res);
-                proxyRes.on("error", () => {
-                  if (!res.writableEnded) res.destroy();
-                });
-              },
-            );
-            proxyReq.on("error", (err) => {
-              if (!res.headersSent) {
-                res.writeHead(502);
-                res.end(`Upstream HTTP error: ${err.message}`);
-              } else if (!res.writableEnded) {
-                res.destroy();
-              }
-              if (!upstream.destroyed) upstream.destroy();
-            });
-            req.on("aborted", () => {
-              proxyReq.destroy();
-              if (!upstream.destroyed) upstream.destroy();
-            });
-            req.pipe(proxyReq);
-          })
-          .catch((err) => {
-            clientSock.off("close", onClientClose);
-            releaseReservation();
-            if (!res.headersSent && !clientSock.destroyed) {
-              res.writeHead(502);
-              res.end(`SOCKS5 upstream error: ${err instanceof Error ? err.message : String(err)}`);
-            }
-          });
-      });
-
-      server.on("connect", (req, clientSocket, head) => {
-        const clientSock = clientSocket as net.Socket;
-        // Register error listener immediately so RST/errors during handshake can NEVER crash Host (fixes P0-02).
-        const onEarlyClientError = () => {
-          if (!clientSock.destroyed) clientSock.destroy();
-        };
-        clientSock.on("error", onEarlyClientError);
-
-        this.pruneDestroyedSockets();
-        if (this.activeSockets.size + this.reservedSocketSlots + 2 > MAX_BRIDGE_SOCKETS) {
-          clientSock.write("HTTP/1.1 503 Service Unavailable\r\n\r\n");
-          clientSock.destroy();
-          return;
-        }
-        const parsedTarget = parseConnectAuthority(req.url ?? "");
-        if (!parsedTarget) {
-          clientSock.write("HTTP/1.1 400 Bad Request\r\n\r\n");
-          clientSock.destroy();
-          return;
-        }
-        const ac = new AbortController();
-        this.pendingHandshakes.add(ac);
-        this.reservedSocketSlots += 2;
-        let releasedReservation = false;
-        const releaseReservation = () => {
-          if (!releasedReservation) {
-            releasedReservation = true;
-            this.reservedSocketSlots = Math.max(0, this.reservedSocketSlots - 2);
+          if (!req.url) {
+            res.writeHead(400);
+            res.end("Bad Request");
+            return;
           }
-          this.pendingHandshakes.delete(ac);
-        };
-        const onClientClose = () => ac.abort();
-        clientSock.once("close", onClientClose);
-        this.trackSocket(clientSock);
-
-        connectViaSocks5(upstreamProxy, parsedTarget.host, parsedTarget.port, 10_000, {
-          signal: ac.signal,
-          onSocketCreated: (s) => this.trackSocket(s),
-        })
-          .then(({ socket: upstream, extraBytes }) => {
-            clientSock.off("close", onClientClose);
-            releaseReservation();
-            if (clientSock.destroyed || clientSock.closed) {
-              upstream.destroy();
-              return;
+          let target: URL;
+          try {
+            target = new URL(req.url);
+          } catch {
+            res.writeHead(400);
+            res.end("Invalid proxy URL");
+            return;
+          }
+          const port = target.port ? Number.parseInt(target.port, 10) : 80;
+          const ac = new AbortController();
+          this.pendingHandshakes.add(ac);
+          this.reservedSocketSlots += 2;
+          let releasedReservation = false;
+          const releaseReservation = () => {
+            if (!releasedReservation) {
+              releasedReservation = true;
+              this.reservedSocketSlots = Math.max(0, this.reservedSocketSlots - 2);
             }
-            clientSock.off("error", onEarlyClientError);
-            clientSock.write("HTTP/1.1 200 Connection Established\r\n\r\n");
-            if (head && head.length > 0) upstream.write(head);
-            if (extraBytes.length > 0) clientSock.write(extraBytes);
-            upstream.pipe(clientSock);
-            clientSock.pipe(upstream);
-            wireBidirectionalTunnel(clientSock, upstream, this.socketIdleTimeoutMs);
+            this.pendingHandshakes.delete(ac);
+          };
+          const onClientClose = () => ac.abort();
+          clientSock.once("close", onClientClose);
+          this.trackSocket(clientSock);
+
+          connectViaSocks5(upstreamProxy, target.hostname, port, 10_000, {
+            signal: ac.signal,
+            onSocketCreated: (s) => this.trackSocket(s),
           })
-          .catch((err) => {
-            clientSock.off("close", onClientClose);
-            releaseReservation();
-            if (!clientSock.destroyed) {
-              clientSock.write(
-                `HTTP/1.1 502 Bad Gateway\r\nContent-Type: text/plain\r\n\r\n${err instanceof Error ? err.message : String(err)}`,
+            .then(({ socket: upstream, extraBytes }) => {
+              clientSock.off("close", onClientClose);
+              releaseReservation();
+              if (clientSock.destroyed || clientSock.closed) {
+                upstream.destroy();
+                return;
+              }
+              if (extraBytes.length > 0) upstream.unshift(extraBytes);
+              upstream.setTimeout(this.socketIdleTimeoutMs, () => upstream.destroy());
+
+              // Forward via standard Node http.request over the SOCKS5 socket so chunked/content-length framing stays RFC-compliant (fixes P1-02).
+              const forwardHeaders: http.OutgoingHttpHeaders = {};
+              for (const [k, v] of Object.entries(req.headers)) {
+                const lower = k.toLowerCase();
+                if (
+                  lower === "proxy-connection" ||
+                  lower === "proxy-authorization" ||
+                  lower === "connection" ||
+                  lower === "keep-alive" ||
+                  lower === "host"
+                ) {
+                  continue;
+                }
+                if (v !== undefined) forwardHeaders[k] = v;
+              }
+              forwardHeaders.host = target.host;
+              forwardHeaders.connection = "close";
+
+              const proxyReq = http.request(
+                {
+                  method: req.method ?? "GET",
+                  path: `${target.pathname}${target.search}`,
+                  headers: forwardHeaders,
+                  createConnection: () => upstream,
+                },
+                (proxyRes) => {
+                  const resHeaders: http.OutgoingHttpHeaders = { ...proxyRes.headers };
+                  delete resHeaders["proxy-connection"];
+                  resHeaders.connection = "close";
+                  res.writeHead(proxyRes.statusCode ?? 502, proxyRes.statusMessage, resHeaders);
+                  proxyRes.pipe(res);
+                  proxyRes.on("error", () => {
+                    if (!res.writableEnded) res.destroy();
+                  });
+                },
               );
-              clientSock.destroy();
-            }
-          });
-      });
-
-      await new Promise<void>((resolve, reject) => {
-        server.once("error", reject);
-        server.listen(0, "127.0.0.1", () => {
-          server.off("error", reject);
-          resolve();
+              proxyReq.on("error", (err) => {
+                if (!res.headersSent) {
+                  res.writeHead(502);
+                  res.end(`Upstream HTTP error: ${err.message}`);
+                } else if (!res.writableEnded) {
+                  res.destroy();
+                }
+                if (!upstream.destroyed) upstream.destroy();
+              });
+              req.on("aborted", () => {
+                proxyReq.destroy();
+                if (!upstream.destroyed) upstream.destroy();
+              });
+              req.pipe(proxyReq);
+            })
+            .catch((err) => {
+              clientSock.off("close", onClientClose);
+              releaseReservation();
+              if (!res.headersSent && !clientSock.destroyed) {
+                res.writeHead(502);
+                res.end(
+                  `SOCKS5 upstream error: ${err instanceof Error ? err.message : String(err)}`,
+                );
+              }
+            });
         });
-      });
-      const addr = server.address();
-      if (!addr || typeof addr === "string") {
-        await new Promise<void>((resolve) => server.close(() => resolve()));
-        throw new Error("Failed to bind loopback HTTP-to-SOCKS5 egress bridge");
-      }
-      this.bridgeServer = server;
-      this.httpBridgeUrl = `http://127.0.0.1:${addr.port}`;
-    }
 
-    if (this.requireExitIp) {
-      try {
-        await this.assertVerified(true);
-      } catch (err) {
-        // Roll back listening bridge if initial strict verification fails (fixes P1-04).
-        await this.stop();
-        throw err;
+        server.on("connect", (req, clientSocket, head) => {
+          const clientSock = clientSocket as net.Socket;
+          // Register error listener immediately so RST/errors during handshake can NEVER crash Host (fixes P0-02).
+          const onEarlyClientError = () => {
+            if (!clientSock.destroyed) clientSock.destroy();
+          };
+          clientSock.on("error", onEarlyClientError);
+
+          this.pruneDestroyedSockets();
+          if (this.activeSockets.size + this.reservedSocketSlots + 2 > MAX_BRIDGE_SOCKETS) {
+            clientSock.write("HTTP/1.1 503 Service Unavailable\r\n\r\n");
+            clientSock.destroy();
+            return;
+          }
+          const parsedTarget = parseConnectAuthority(req.url ?? "");
+          if (!parsedTarget) {
+            clientSock.write("HTTP/1.1 400 Bad Request\r\n\r\n");
+            clientSock.destroy();
+            return;
+          }
+          const ac = new AbortController();
+          this.pendingHandshakes.add(ac);
+          this.reservedSocketSlots += 2;
+          let releasedReservation = false;
+          const releaseReservation = () => {
+            if (!releasedReservation) {
+              releasedReservation = true;
+              this.reservedSocketSlots = Math.max(0, this.reservedSocketSlots - 2);
+            }
+            this.pendingHandshakes.delete(ac);
+          };
+          const onClientClose = () => ac.abort();
+          clientSock.once("close", onClientClose);
+          this.trackSocket(clientSock);
+
+          connectViaSocks5(upstreamProxy, parsedTarget.host, parsedTarget.port, 10_000, {
+            signal: ac.signal,
+            onSocketCreated: (s) => this.trackSocket(s),
+          })
+            .then(({ socket: upstream, extraBytes }) => {
+              clientSock.off("close", onClientClose);
+              releaseReservation();
+              if (clientSock.destroyed || clientSock.closed) {
+                upstream.destroy();
+                return;
+              }
+              clientSock.off("error", onEarlyClientError);
+              clientSock.write("HTTP/1.1 200 Connection Established\r\n\r\n");
+              if (head && head.length > 0) upstream.write(head);
+              if (extraBytes.length > 0) clientSock.write(extraBytes);
+              upstream.pipe(clientSock);
+              clientSock.pipe(upstream);
+              wireBidirectionalTunnel(clientSock, upstream, this.socketIdleTimeoutMs);
+            })
+            .catch((err) => {
+              clientSock.off("close", onClientClose);
+              releaseReservation();
+              if (!clientSock.destroyed) {
+                clientSock.write(
+                  `HTTP/1.1 502 Bad Gateway\r\nContent-Type: text/plain\r\n\r\n${err instanceof Error ? err.message : String(err)}`,
+                );
+                clientSock.destroy();
+              }
+            });
+        });
+
+        await new Promise<void>((resolve, reject) => {
+          server.once("error", reject);
+          server.listen(0, "127.0.0.1", () => {
+            server.off("error", reject);
+            resolve();
+          });
+        });
+        const addr = server.address();
+        if (!addr || typeof addr === "string") {
+          await new Promise<void>((resolve) => server.close(() => resolve()));
+          throw new Error("Failed to bind loopback HTTP-to-SOCKS5 egress bridge");
+        }
+        // Fixes P1-R2-01: If stop() or a newer generation happened while server.listen() was pending, close ONLY our local server!
+        if (epoch !== this.lifecycleEpoch || stopSignal.aborted) {
+          await new Promise<void>((resolve) => server.close(() => resolve()));
+          throw new Error("EgressGuard stopped during startup");
+        }
+        createdServer = server;
+        this.bridgeServer = server;
+        this.httpBridgeUrl = `http://127.0.0.1:${addr.port}`;
       }
-      this.startBackgroundMonitor();
+
+      if (this.requireExitIp) {
+        try {
+          await this.assertVerified(true);
+        } catch (err) {
+          // Fixes P1-R2-01: ONLY roll back if we still own the current lifecycle epoch; NEVER stop a newer generation!
+          if (epoch === this.lifecycleEpoch) {
+            await this.stop();
+          } else if (createdServer && createdServer !== this.bridgeServer) {
+            await new Promise<void>((resolve) => createdServer!.close(() => resolve()));
+          }
+          throw err;
+        }
+        if (epoch !== this.lifecycleEpoch || stopSignal.aborted) {
+          throw new Error("EgressGuard stopped during startup");
+        }
+        this.startBackgroundMonitor();
+      }
+    })();
+
+    this.startInFlight = runStart;
+    try {
+      await runStart;
+    } finally {
+      if (this.startInFlight === runStart) {
+        this.startInFlight = null;
+      }
     }
+  }
+
+  private clearRetryTimer(): void {
+    if (this.retryTimer) {
+      clearTimeout(this.retryTimer);
+      this.retryTimer = null;
+    }
+  }
+
+  private scheduleTransientRetry(): void {
+    if (!this.backgroundTimer || this.retryTimer) return;
+    this.retryTimer = setTimeout(() => {
+      this.retryTimer = null;
+      if (!this.backgroundTimer) return;
+      void this.assertVerified(true).catch(() => {});
+    }, this.unreachableRetryDelayMs);
+    this.retryTimer.unref();
   }
 
   private startBackgroundMonitor(): void {
@@ -1022,6 +1204,8 @@ export class EgressGuard {
   /**
    * Verifies that outbound requests through the configured proxy exit via `requireExitIp`.
    * Fail-closed: throws if unreachable or if observed IP !== requireExitIp.
+   * Never reuses stale/degraded cache for new operations (Fixes P0-01); stale probes after stop()
+   * cannot mutate state (Fixes P1-01); sustained unreachable fires violation once per outage (Fixes P1-02).
    */
   async assertVerified(force = false): Promise<string | null> {
     if (!this.parsedProxy) {
@@ -1030,16 +1214,24 @@ export class EgressGuard {
       }
       return null;
     }
-    if (!this.httpBridgeUrl) {
+    // Fixes P1-R3-02: Refuse new verifications while stop() is tearing down the SOCKS5 bridge!
+    if (this.stopInFlight) {
+      throw new Error("EgressGuard is stopping");
+    }
+    if (!this.running || !this.httpBridgeUrl) {
       await this.start();
+    }
+    if (!this.running || this.stopInFlight || !this.httpBridgeUrl) {
+      throw new Error("EgressGuard stopped during verification");
     }
     const now = Date.now();
     if (
       !force &&
+      this.consecutiveUnreachable === 0 &&
       this.lastVerifiedIp &&
       this.lastVerifiedAtMs !== null &&
       now - this.lastVerifiedAtMs <= this.verifyTtlMs &&
-      (!this.requireExitIp || this.lastVerifiedIp === this.requireExitIp)
+      this.matchesRequiredExitIp(this.lastVerifiedIp)
     ) {
       return this.lastVerifiedIp;
     }
@@ -1048,42 +1240,95 @@ export class EgressGuard {
       return this.verifyInFlight;
     }
 
+    const epoch = this.lifecycleEpoch;
+    const stopSignal = this.stopAbortController?.signal;
     const run = (async () => {
       let observedIp: string | null = null;
       let lastErr: unknown = null;
       if (this.customVerifier) {
         try {
-          observedIp = (await this.customVerifier(this.httpBridgeUrl!)).trim();
+          const raw = (await this.customVerifier(this.httpBridgeUrl!)).trim();
+          const norm = normalizeIpAddress(raw);
+          if (norm) {
+            observedIp = raw;
+          } else {
+            lastErr = new Error(`Invalid IP returned by custom verifier: ${raw.slice(0, 64)}`);
+          }
         } catch (err) {
           lastErr = err;
         }
       } else {
         for (const ep of this.checkEndpoints) {
+          if (
+            !this.running ||
+            this.stopInFlight ||
+            epoch !== this.lifecycleEpoch ||
+            stopSignal?.aborted
+          ) {
+            throw new Error("EgressGuard stopped during verification");
+          }
           try {
-            // Probe SOCKS5 directly so busy bridge traffic can never cause a false 503 egress violation (fixes P0-03).
-            const raw =
-              this.parsedProxy!.protocol === "socks5"
-                ? await fetchHttpsTextViaSocks5(this.parsedProxy!, ep, this.verifyTimeoutMs)
-                : await fetchHttpsTextViaHttpProxy(this.httpBridgeUrl!, ep, this.verifyTimeoutMs);
-            const ip = raw.trim();
-            if (ip && /^[0-9a-fA-F.:]+$/.test(ip)) {
-              observedIp = ip;
+            // Probe upstream proxy directly (SOCKS5 or HTTP CONNECT with credentials) with strict HTTP parsing (Fixes P0-03 & P1-03).
+            const raw = await fetchHttpsTextOverProxy(
+              this.parsedProxy!,
+              ep,
+              this.verifyTimeoutMs,
+              stopSignal,
+            );
+            const norm = normalizeIpAddress(raw);
+            if (norm) {
+              observedIp = raw.trim();
               break;
             }
+            lastErr = new Error(`Invalid IP body from ${ep.host}`);
           } catch (err) {
             lastErr = err;
           }
         }
       }
+
+      if (
+        !this.running ||
+        this.stopInFlight ||
+        epoch !== this.lifecycleEpoch ||
+        stopSignal?.aborted
+      ) {
+        throw new Error("EgressGuard stopped during verification");
+      }
+
       if (!observedIp) {
-        this.lastVerifiedIp = null;
-        this.lastVerifiedAtMs = null;
-        this.lastError = lastErr instanceof Error ? lastErr.message : String(lastErr ?? "no valid IP");
+        this.consecutiveUnreachable += 1;
+        this.lastError =
+          lastErr instanceof Error ? lastErr.message : String(lastErr ?? "no valid IP");
         const errMsg = `EGRESS_PROXY_UNREACHABLE: Failed to verify exit IP via ${this.parsedProxy!.redactedUrl}: ${this.lastError}`;
-        if (this.requireExitIp) this.onEgressViolation?.(errMsg);
+        if (this.requireExitIp) {
+          if (this.consecutiveUnreachable >= this.maxConsecutiveUnreachableProbes) {
+            this.clearRetryTimer();
+            this.lastVerifiedIp = null;
+            this.lastVerifiedAtMs = null;
+            if (!this.unreachableViolationTriggered) {
+              this.unreachableViolationTriggered = true;
+              this.onEgressViolation?.(
+                `${errMsg} (${this.consecutiveUnreachable} consecutive unreachable probes)`,
+              );
+            }
+          } else {
+            this.onEgressWarning?.(
+              `${errMsg} (transient probe ${this.consecutiveUnreachable}/${this.maxConsecutiveUnreachableProbes}; keeping live sessions and scheduling re-check)`,
+            );
+            this.scheduleTransientRetry();
+          }
+        } else {
+          this.lastVerifiedIp = null;
+          this.lastVerifiedAtMs = null;
+        }
         throw new Error(errMsg);
       }
-      if (this.requireExitIp && observedIp !== this.requireExitIp) {
+
+      if (this.requireExitIp && !this.matchesRequiredExitIp(observedIp)) {
+        this.consecutiveUnreachable = 0;
+        this.unreachableViolationTriggered = false;
+        this.clearRetryTimer();
         this.lastVerifiedIp = null;
         this.lastVerifiedAtMs = null;
         this.lastError = `Observed exit IP ${observedIp} != required ${this.requireExitIp}`;
@@ -1091,6 +1336,10 @@ export class EgressGuard {
         this.onEgressViolation?.(errMsg);
         throw new Error(errMsg);
       }
+
+      this.consecutiveUnreachable = 0;
+      this.unreachableViolationTriggered = false;
+      this.clearRetryTimer();
       this.lastVerifiedIp = observedIp;
       this.lastVerifiedAtMs = Date.now();
       this.lastError = null;
@@ -1105,6 +1354,146 @@ export class EgressGuard {
         this.verifyInFlight = null;
       }
     }
+  }
+
+  /**
+   * Opens a verified TLS socket to `targetHost:targetPort` strictly through the configured
+   * upstream proxy (preserving HTTP proxy auth credentials and SOCKS5 remote DNS), with unified
+   * deadline & AbortSignal teardown (Fixes P1-08).
+   */
+  async openVerifiedTlsSocket(
+    targetHost: string,
+    targetPort: number,
+    timeoutMs = 30_000,
+    signal?: AbortSignal,
+  ): Promise<tls.TLSSocket> {
+    if (!this.parsedProxy) {
+      throw new Error("EGRESS_PROXY_REQUIRED: EgressGuard has no configured proxy");
+    }
+    const deadlineMs = Date.now() + Math.max(1, timeoutMs);
+    if (signal?.aborted) {
+      throw new Error("Egress TLS connect aborted");
+    }
+    // Fixes P1-R2-03: Race caller's deadline & AbortSignal against shared assertVerified() without cancelling shared probe!
+    const verifyRemaining = deadlineMs - Date.now();
+    if (verifyRemaining <= 0) {
+      throw new Error("Egress verification timed out before tunnel connect");
+    }
+    await new Promise<void>((resolve, reject) => {
+      let settled = false;
+      const done = (err?: Error) => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer);
+        if (signal) signal.removeEventListener("abort", onAbort);
+        if (err) reject(err);
+        else resolve();
+      };
+      const onAbort = () =>
+        done(
+          signal?.reason instanceof Error ? signal.reason : new Error("Egress TLS connect aborted"),
+        );
+      if (signal) {
+        if (signal.aborted) {
+          onAbort();
+          return;
+        }
+        signal.addEventListener("abort", onAbort, { once: true });
+      }
+      const timer = setTimeout(
+        () => done(new Error("Egress verification timed out before tunnel connect")),
+        verifyRemaining,
+      );
+      this.assertVerified().then(
+        () => done(),
+        (err) => done(err instanceof Error ? err : new Error(String(err))),
+      );
+    });
+    if (signal?.aborted) {
+      throw new Error("Egress TLS connect aborted");
+    }
+    const connectRemaining = deadlineMs - Date.now();
+    if (connectRemaining <= 0) {
+      throw new Error("Egress tunnel connect timed out");
+    }
+    const { socket: rawSocket, extraBytes } =
+      this.parsedProxy.protocol === "socks5"
+        ? await connectViaSocks5(
+            this.parsedProxy,
+            targetHost,
+            targetPort,
+            connectRemaining,
+            signal ? { signal } : undefined,
+          )
+        : await connectViaHttpProxy(
+            this.parsedProxy,
+            targetHost,
+            targetPort,
+            connectRemaining,
+            signal,
+          );
+
+    if (extraBytes.length > 0) {
+      rawSocket.unshift(extraBytes);
+    }
+    const tlsRemaining = deadlineMs - Date.now();
+    if (tlsRemaining <= 0 || signal?.aborted) {
+      rawSocket.destroy();
+      throw new Error(
+        signal?.aborted ? "Egress TLS connect aborted" : "Egress TLS handshake timed out",
+      );
+    }
+
+    return new Promise<tls.TLSSocket>((resolve, reject) => {
+      let settled = false;
+      const tlsSocket = tls.connect({
+        socket: rawSocket,
+        servername: targetHost,
+        rejectUnauthorized: true,
+      });
+      const fail = (err: Error) => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer);
+        if (signal) signal.removeEventListener("abort", onAbort);
+        tlsSocket.off("secureConnect", onSecure);
+        tlsSocket.off("error", onError);
+        try {
+          tlsSocket.destroy();
+        } catch {
+          // ignore
+        }
+        try {
+          rawSocket.destroy();
+        } catch {
+          // ignore
+        }
+        reject(err);
+      };
+      const onSecure = () => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer);
+        if (signal) signal.removeEventListener("abort", onAbort);
+        tlsSocket.off("error", onError);
+        resolve(tlsSocket);
+      };
+      const onError = (err: Error) => fail(err);
+      const onAbort = () => fail(new Error("Egress TLS connect aborted"));
+      const timer = setTimeout(
+        () => fail(new Error("Egress TLS handshake timed out")),
+        tlsRemaining,
+      );
+      if (signal) {
+        if (signal.aborted) {
+          onAbort();
+          return;
+        }
+        signal.addEventListener("abort", onAbort, { once: true });
+      }
+      tlsSocket.once("secureConnect", onSecure);
+      tlsSocket.once("error", onError);
+    });
   }
 
   /**
@@ -1132,10 +1521,29 @@ export class EgressGuard {
   }
 
   async stop(): Promise<void> {
+    // Fixes P1-R3-02: Coalesce concurrent stops and clear ALL state SYNCHRONOUSLY before awaiting srv.close()!
+    if (this.stopInFlight) {
+      return this.stopInFlight;
+    }
+    this.lifecycleEpoch += 1;
+    this.running = false;
+    if (this.stopAbortController) {
+      this.stopAbortController.abort();
+      this.stopAbortController = null;
+    }
+    this.verifyInFlight = null;
+    this.startInFlight = null;
     if (this.backgroundTimer) {
       clearInterval(this.backgroundTimer);
       this.backgroundTimer = null;
     }
+    this.clearRetryTimer();
+    this.consecutiveUnreachable = 0;
+    this.unreachableViolationTriggered = false;
+    this.httpBridgeUrl = null;
+    this.lastVerifiedIp = null;
+    this.lastVerifiedAtMs = null;
+    this.lastError = null;
     for (const ac of [...this.pendingHandshakes]) {
       ac.abort();
     }
@@ -1149,14 +1557,18 @@ export class EgressGuard {
       }
     }
     this.activeSockets.clear();
-    if (this.bridgeServer) {
-      const srv = this.bridgeServer;
-      this.bridgeServer = null;
-      await new Promise<void>((resolve) => srv.close(() => resolve()));
+    const srv = this.bridgeServer;
+    this.bridgeServer = null;
+    if (!srv) return;
+
+    const doClose = new Promise<void>((resolve) => srv.close(() => resolve()));
+    this.stopInFlight = doClose;
+    try {
+      await doClose;
+    } finally {
+      if (this.stopInFlight === doClose) {
+        this.stopInFlight = null;
+      }
     }
-    this.httpBridgeUrl = null;
-    this.lastVerifiedIp = null;
-    this.lastVerifiedAtMs = null;
-    this.lastError = null;
   }
 }

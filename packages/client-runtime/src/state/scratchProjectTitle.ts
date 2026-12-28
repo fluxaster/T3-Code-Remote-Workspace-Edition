@@ -14,8 +14,9 @@ export function scratchProjectDefaultLabel(
   project: Pick<EnvironmentProject, "isScratch" | "hasCustomTitle" | "title">,
   resolve: M,
 ): string | null {
-  if (project.isScratch !== true) return null;
-  return project.hasCustomTitle !== true || project.title === SCRATCH_PROJECT_TITLE
-    ? resolve(msg("No project"))
-    : null;
+  // The project list can arrive before the environment publishes its scratch root.
+  const serverTitle = project.title === SCRATCH_PROJECT_TITLE;
+  if (project.isScratch !== true && !serverTitle) return null;
+  if (project.hasCustomTitle === true && !(project.isScratch && serverTitle)) return null;
+  return resolve(msg("No project"));
 }

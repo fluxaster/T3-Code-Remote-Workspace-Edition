@@ -332,8 +332,21 @@ export function withoutRedirectedSecrets(
       : entry;
   };
   const simlockHosts = new Map(current.simlockDeviceHosts.map((host) => [host.id, host]));
+  const cloudSpeechCredentials = { ...next.cloudSpeechCredentials };
+  if (
+    destination(current.doubaoSpeech.ttsBaseUrl) !== destination(next.doubaoSpeech.ttsBaseUrl) ||
+    destination(current.doubaoSpeech.asrBaseUrl) !== destination(next.doubaoSpeech.asrBaseUrl)
+  ) {
+    for (const field of ["doubao", "doubaoAppId", "doubaoAccessToken"] as const) {
+      const value = cloudSpeechCredentials[field];
+      const previous = current.cloudSpeechCredentials[field];
+      if (value && (kept(value, previous) || value === previous))
+        cloudSpeechCredentials[field] = "";
+    }
+  }
   return {
     ...next,
+    cloudSpeechCredentials,
     providerInstances: Object.fromEntries(
       Object.entries(next.providerInstances).map(([instanceId, instance]) => {
         const fields = providerSecretDestinations.get(instance.driver);

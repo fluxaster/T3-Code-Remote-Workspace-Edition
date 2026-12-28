@@ -2,6 +2,7 @@ import {
   AuthProvidersManageScope,
   type EnvironmentId,
   isManagedDriverAllowed,
+  isProviderCheckPlaceholder,
   type ProviderInstanceId,
   type ServerProvider,
 } from "@t3tools/contracts";
@@ -44,6 +45,7 @@ export function getProviderStatusBannerKey(status: ServerProvider | null): strin
     ].join("\u0000");
   }
   if (status.status === "ready") return null;
+  if (isProviderCheckPlaceholder(status)) return null;
   // Antigravity validates credentials at session start; unknown restart auth is not failure.
   if (
     status.driver === "antigravity" &&

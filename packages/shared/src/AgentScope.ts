@@ -2,6 +2,11 @@ import * as Context from "effect/Context";
 import * as Effect from "effect/Effect";
 import * as Scope from "effect/Scope";
 
+// Descendants inherit the thread marker even after the launching shell exits.
+export const AGENT_THREAD_ENV = "T3CODE_THREAD_ID";
+// Stdio MCP servers can launch outside the CLI's process group.
+export const AGENT_MCP_SERVER_ENV = "T3CODE_MCP_SERVER";
+
 export interface AgentProcess {
   readonly agent: string;
   readonly threadId?: string | undefined;

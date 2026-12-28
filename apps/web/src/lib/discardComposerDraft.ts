@@ -1,3 +1,5 @@
+import { scopeThreadRef } from "@t3tools/client-runtime/environment";
+import { releaseDraftParentTab } from "./sideChatPane";
 import { AsyncResult } from "effect/reactivity";
 import { getMessages, msg } from "gt-react";
 
@@ -47,6 +49,12 @@ export function discardComposerDraft(target: ComposerThreadTarget): void {
   cancelPreparingComposerImages(composerTargetKey(target));
   cancelPreparingComposerImages(key);
   if (discardsSession) {
+    if (session?.attachedParentThreadId && !session.promotedTo) {
+      releaseDraftParentTab(
+        scopeThreadRef(session.environmentId, session.threadId),
+        session.attachedParentThreadId,
+      );
+    }
     store.clearDraftThread(target);
   } else {
     store.clearComposerContent(target);

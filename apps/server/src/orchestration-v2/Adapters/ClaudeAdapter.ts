@@ -7,9 +7,21 @@ import {
 } from "@t3tools/shared/toolOutput";
 import {
   createRemoteClaudeSpawnProcess,
-  isRemoteClaudeSettings,
   runRemoteClaudeHistoryOp,
+  runRemoteClaudeHistoryJson,
 } from "./RemoteClaudeProcess.ts";
+import { isRemoteExecution } from "../../remote/remoteExecutionPolicy.ts";
+import { makeScopedRemoteWorkspaceRuntime } from "../../remote/remoteWorkspaceRuntime.ts";
+import {
+  resolveRemoteWorkspaceConfig,
+  withRemoteDeviceIdentity,
+} from "../../remote/remoteWorkspaceConfig.ts";
+import {
+  discoverRemoteLocalSkillsForProvider,
+  fetchRemoteSharedCatalogForTarget,
+  mapSharedSkillsToProviderSkills,
+  mergeLocalAndSharedSkills,
+} from "../../provider/RemoteSkillsCatalog.ts";
 import { makeProviderTextDeltaCoalescer } from "./ProviderTextDeltaCoalescer.ts";
 import {
   canSuggestPrompt,
@@ -68,6 +80,13 @@ import {
   type ClaudeModelLedger,
 } from "../../provider/ClaudeTurnTokenUsage.ts";
 import {
+  claudeMessageInputTokens,
+  claudeProviderTurnTokenUsage,
+  mergeClaudeStreamUsage,
+  optionalClaudeUsageTokenCount,
+  type ClaudeMessageUsage,
+} from "../../provider/ClaudeContextUsage.ts";
+import {
   mcpElicitationOffersSessionApproval,
   toMcpElicitationResponse,
 } from "../../provider/CodexMcpElicitation.ts";
@@ -94,7 +113,6 @@ import {
   type SDKAssistantMessage,
   type SDKAPIRetryMessage,
   type SDKMessage,
-  type SDKRateLimitInfo,
   type SDKResultMessage,
   type SDKUserMessage,
   type SessionCronSummary,
@@ -124,6 +142,7 @@ import { applyClaudePromptEffortPrefix, SLASH_COMMAND_PATTERN } from "@t3tools/s
 import { quoteGitPatchPath } from "@t3tools/shared/gitPatchPath";
 import { compareSemverVersions } from "@t3tools/shared/semver";
 import {
+  claudeAutoCompactThreshold,
   CLAUDE_RESUME_COMPACTION_COMPACT_ANSWER,
   CLAUDE_RESUME_COMPACTION_NEVER_ANSWER,
   formatClaudeResumeCompactionQuestion,
@@ -171,7 +190,9 @@ import {
   type RunId,
   type ResolvedMcpServer,
   type ThreadId,
+  DEFAULT_IDLE_COMPACTION_MIN_TOKENS,
   resolveIdleCompaction,
+  resolveIdleCompactionMinTokens,
 } from "@t3tools/contracts";
 
 import { FILE_HEADERS_ONLY, formatPatch, structuredPatch } from "diff";
@@ -266,6 +287,8 @@ import {
   type ClaudeScopedLimitNames,
 } from "../../provider/claudeUsageLimits.ts";
 import type { ManagedServerProvider } from "@t3tools/provider-core/server/snapshot";
+import type { ClaudeUsageSession } from "../../provider/Drivers/ClaudeUsageSession.ts";
+import { claudeUsageLimitResetAt, describeClaudeUsageLimit } from "./ClaudeUsageNotes.ts";
 import {
   T3_CODE_BROWSER_TOOL_INSTRUCTIONS,
   T3_CODE_DEVICE_TOOL_INSTRUCTIONS_WITH_TOOL_SEARCH,
@@ -354,25 +377,6 @@ export {
 
 const CLAUDE_AGENT_SDK_QUERY_PROTOCOL = "claude-agent-sdk.query" as const;
 
-interface ClaudeCacheCreation {
-  readonly ephemeral_1h_input_tokens: number;
-  readonly ephemeral_5m_input_tokens: number;
-}
-
-function claudePromptCacheTtlMs(
-  cacheCreation: ClaudeCacheCreation | null | undefined,
-): number | undefined {
-  if (!cacheCreation) return undefined;
-  if (cacheCreation.ephemeral_1h_input_tokens > 0) return 60 * 60_000;
-  if (cacheCreation.ephemeral_5m_input_tokens > 0) return 5 * 60_000;
-  return undefined;
-}
-
-// Claude caps the window at the model's context, so a setting at or above it never applies.
-// Below that, Claude compacts 33,000 tokens short of the window: Claude Code 2.1.305's
-// getContextUsage reports a 150,000 window as a 117,000 threshold, for every catalog model.
-const CLAUDE_AUTO_COMPACT_RESERVE_TOKENS = 33_000;
-
 // A /compact of a large session takes minutes; one still running after this is stuck.
 const CLAUDE_BACKGROUND_COMPACTION_TIMEOUT = "20 minutes";
 
@@ -381,98 +385,6 @@ function isClaudeEnvTruthy(value: string | undefined): boolean {
   return value !== undefined && ["1", "true", "yes", "on"].includes(value.trim().toLowerCase());
 }
 
-function claudeAutoCompactThreshold(autoCompactWindow: string, maxTokens: number | null) {
-  const windowTokens = Number(autoCompactWindow);
-  return windowTokens > 0 && (maxTokens === null || windowTokens < maxTokens)
-    ? { autoCompactThreshold: windowTokens - CLAUDE_AUTO_COMPACT_RESERVE_TOKENS }
-    : {};
-}
-
-function optionalClaudeUsageTokenCount(value: unknown): number | undefined {
-  return typeof value === "number" && Number.isFinite(value) && value >= 0
-    ? Math.round(value)
-    : undefined;
-}
-
-function claudeMessageInputTokens(usage: {
-  readonly input_tokens?: number | null | undefined;
-  readonly cache_creation_input_tokens?: number | null | undefined;
-  readonly cache_read_input_tokens?: number | null | undefined;
-}): number {
-  return (
-    (optionalClaudeUsageTokenCount(usage.input_tokens) ?? 0) +
-    (optionalClaudeUsageTokenCount(usage.cache_creation_input_tokens) ?? 0) +
-    (optionalClaudeUsageTokenCount(usage.cache_read_input_tokens) ?? 0)
-  );
-}
-
-function claudeProviderTurnTokenUsage(
-  usage: {
-    readonly iterations?: SDKAssistantMessage["message"]["usage"]["iterations"] | undefined;
-    readonly input_tokens?: number | null | undefined;
-    readonly cache_creation_input_tokens?: number | null | undefined;
-    readonly cache_read_input_tokens?: number | null | undefined;
-    readonly cache_creation?: ClaudeCacheCreation | null | undefined;
-    readonly output_tokens?: number | null | undefined;
-  },
-  maxTokens: number | null,
-  updatedAt: string,
-  autoCompactWindow = "",
-  requestedAt?: DateTime.Utc,
-) {
-  // After an advisor call, the response totals can count the same context twice.
-  const sample = usage.iterations?.findLast((iteration) => iteration.type === "message") ?? usage;
-  const inputTokens = claudeMessageInputTokens(sample);
-  const outputTokens = optionalClaudeUsageTokenCount(sample.output_tokens) ?? 0;
-  const cachedInputTokens = optionalClaudeUsageTokenCount(sample.cache_read_input_tokens) ?? 0;
-  const promptCacheTtlMs = claudePromptCacheTtlMs(usage.cache_creation);
-  // The cache lifetime starts with the request, not when its response ends.
-  const promptCacheExpiresAt =
-    promptCacheTtlMs === undefined || requestedAt === undefined
-      ? undefined
-      : DateTime.formatIso(DateTime.add(requestedAt, { milliseconds: promptCacheTtlMs }));
-  return {
-    usedTokens: inputTokens + outputTokens,
-    maxTokens,
-    inputTokens,
-    cachedInputTokens,
-    outputTokens,
-    reasoningOutputTokens: 0,
-    ...(promptCacheTtlMs === undefined ? {} : { promptCacheTtlMs }),
-    ...claudeAutoCompactThreshold(autoCompactWindow, maxTokens),
-    ...(promptCacheExpiresAt === undefined ? {} : { promptCacheExpiresAt }),
-    updatedAt,
-  };
-}
-
-type ClaudeMessageUsage = Parameters<typeof claudeProviderTurnTokenUsage>[0];
-
-// message_delta usage is per-message cumulative; null or absent fields retain message_start values and zeros replace them.
-function mergeClaudeStreamUsage(
-  current: ClaudeMessageUsage,
-  delta: ClaudeMessageUsage,
-): ClaudeMessageUsage {
-  return {
-    ...current,
-    iterations: delta.iterations ?? current.iterations,
-    input_tokens:
-      optionalClaudeUsageTokenCount(delta.input_tokens) ??
-      optionalClaudeUsageTokenCount(current.input_tokens) ??
-      0,
-    cache_creation_input_tokens:
-      optionalClaudeUsageTokenCount(delta.cache_creation_input_tokens) ??
-      optionalClaudeUsageTokenCount(current.cache_creation_input_tokens) ??
-      null,
-    cache_read_input_tokens:
-      optionalClaudeUsageTokenCount(delta.cache_read_input_tokens) ??
-      optionalClaudeUsageTokenCount(current.cache_read_input_tokens) ??
-      null,
-    output_tokens:
-      optionalClaudeUsageTokenCount(delta.output_tokens) ??
-      optionalClaudeUsageTokenCount(current.output_tokens) ??
-      0,
-  };
-}
 const CLAUDE_SCRIPT_EXTENSIONS = [".js", ".mjs", ".tsx", ".ts", ".jsx"];
 // The SDK has no control-request deadline; the CLI waits up to 30 s per MCP server.
 const CLAUDE_MCP_REGISTRATION_TIMEOUT = "90 seconds";
@@ -1606,16 +1518,14 @@ const runClaudeWorker = Effect.fn("runClaudeWorker")(function* (input: {
 const forkClaudeSessionInWorker = Effect.fn("forkClaudeSessionInWorker")(function* (
   input: ClaudeAgentSdkSessionForkInput,
 ) {
-  if (input.remoteClaude && isRemoteClaudeSettings(input.remoteClaude)) {
+  if (input.remoteClaude && isRemoteExecution(input.remoteClaude)) {
     const remoteJson = yield* Effect.tryPromise({
-      try: async () => {
-        const res = await runRemoteClaudeHistoryOp(input.remoteClaude!, undefined, {
+      try: () =>
+        runRemoteClaudeHistoryJson(input.remoteClaude!, undefined, {
           method: "forkSession",
           sessionId: input.sessionId,
           options: input.options as Record<string, unknown>,
-        });
-        return JSON.stringify(res);
-      },
+        }),
       catch: (cause) => new ClaudeAgentSdkQueryRunnerError({ method: "forkSession", cause }),
     });
     return yield* decodeClaudeHistoryFork(remoteJson);
@@ -1809,34 +1719,30 @@ export const makeClaudeQueryRunner = (
       let endsOnFailedRequest = false;
       if (input.resume && sdkOptions.resume !== undefined) {
         const remoteClaudeCfg = input.remoteClaude;
-        const messages = yield* (
-          remoteClaudeCfg && isRemoteClaudeSettings(remoteClaudeCfg)
-            ? Effect.tryPromise({
-                try: async () => {
-                  const res = await runRemoteClaudeHistoryOp(remoteClaudeCfg, undefined, {
-                    method: "getSessionMessages",
-                    sessionId: sdkOptions.resume!,
-                    options: sdkOptions.cwd === undefined ? {} : { dir: sdkOptions.cwd },
-                  });
-                  return JSON.stringify(res);
-                },
-                catch: (cause) => queryRunnerError(cause, "getSessionMessages"),
-              }).pipe(
-                Effect.flatMap(decodeClaudeHistoryMessages),
-                Effect.mapError((cause) => queryRunnerError(cause, "getSessionMessages")),
-              )
-            : runClaudeWorker({
-                method: "getSessionMessages",
-                sessionId: sdkOptions.resume,
-                options: sdkOptions.cwd === undefined ? {} : { dir: sdkOptions.cwd },
-                environment: sdkOptions.env ?? hostEnvironment,
-              }).pipe(
-                Effect.flatMap(decodeClaudeHistoryMessages),
-                Effect.mapError((cause) => queryRunnerError(cause, "getSessionMessages")),
-                Effect.provideService(ChildProcessSpawner.ChildProcessSpawner, spawner),
-                Effect.provideService(Path.Path, path),
-              )
-        );
+        const messages = yield* remoteClaudeCfg && isRemoteExecution(remoteClaudeCfg)
+          ? Effect.tryPromise({
+              try: () =>
+                runRemoteClaudeHistoryJson(remoteClaudeCfg, undefined, {
+                  method: "getSessionMessages",
+                  sessionId: sdkOptions.resume!,
+                  options: sdkOptions.cwd === undefined ? {} : { dir: sdkOptions.cwd },
+                }),
+              catch: (cause) => queryRunnerError(cause, "getSessionMessages"),
+            }).pipe(
+              Effect.flatMap(decodeClaudeHistoryMessages),
+              Effect.mapError((cause) => queryRunnerError(cause, "getSessionMessages")),
+            )
+          : runClaudeWorker({
+              method: "getSessionMessages",
+              sessionId: sdkOptions.resume,
+              options: sdkOptions.cwd === undefined ? {} : { dir: sdkOptions.cwd },
+              environment: sdkOptions.env ?? hostEnvironment,
+            }).pipe(
+              Effect.flatMap(decodeClaudeHistoryMessages),
+              Effect.mapError((cause) => queryRunnerError(cause, "getSessionMessages")),
+              Effect.provideService(ChildProcessSpawner.ChildProcessSpawner, spawner),
+              Effect.provideService(Path.Path, path),
+            );
         const boundary =
           resumeSessionAt === undefined
             ? messages.length
@@ -2397,17 +2303,15 @@ export const makeClaudeQueryRunner = (
         ...(input.dir === null ? {} : { dir: input.dir }),
         ...(limit === undefined ? {} : { limit }),
       };
-      if (input.remoteClaude && isRemoteClaudeSettings(input.remoteClaude)) {
+      if (input.remoteClaude && isRemoteExecution(input.remoteClaude)) {
         const remoteClaudeCfg = input.remoteClaude;
         return yield* Effect.tryPromise({
-          try: async () => {
-            const res = await runRemoteClaudeHistoryOp(remoteClaudeCfg, undefined, {
+          try: () =>
+            runRemoteClaudeHistoryJson(remoteClaudeCfg, undefined, {
               method: "getSubagentMessages",
               sessionId: input.sessionId,
               options: { ...options, agentId: input.agentId },
-            });
-            return JSON.stringify(res);
-          },
+            }),
           catch: (cause) => queryRunnerError(cause, "getSubagentMessages"),
         }).pipe(
           Effect.flatMap(decodeClaudeSubagentMessages),
@@ -5566,13 +5470,6 @@ const isClaudeBlockedAssistantRateLimit = Schema.is(
   }),
 );
 
-function claudeUsageLimitResetAt(resetsAt: unknown): string | null {
-  const resetMs = typeof resetsAt === "number" ? resetsAt * 1000 : NaN;
-  return Number.isFinite(resetMs) && resetMs > 0 && resetMs < 8.64e15
-    ? DateTime.formatIso(DateTime.makeUnsafe(resetMs))
-    : null;
-}
-
 function gatewayCooldownResetAt(
   cooldown: RegExpExecArray | null,
   completedAt: DateTime.Utc,
@@ -5818,48 +5715,6 @@ function buildAssistantArtifacts(input: {
   };
 }
 
-const CLAUDE_USAGE_LIMIT_WINDOWS = {
-  five_hour: "5-hour",
-  seven_day: "7-day",
-  seven_day_opus: "7-day Opus",
-  seven_day_sonnet: "7-day Sonnet",
-  seven_day_overage_included: "7-day model",
-  overage: "overage",
-} satisfies Record<NonNullable<SDKRateLimitInfo["rateLimitType"]>, string>;
-
-const CLAUDE_USAGE_LIMIT_MAX_WAIT_MS = 30 * 24 * 60 * 60 * 1000;
-
-function describeClaudeUsageLimit(
-  info: SDKRateLimitInfo,
-  nowMs: number,
-  names: ClaudeScopedLimitNames,
-): string {
-  const label =
-    info.rateLimitType === "seven_day_overage_included" && names.overageIncluded
-      ? `7-day ${names.overageIncluded}`
-      : info.rateLimitType
-        ? CLAUDE_USAGE_LIMIT_WINDOWS[info.rateLimitType]
-        : undefined;
-  const resetsAtMs = info.resetsAt === undefined ? undefined : info.resetsAt * 1000;
-  const waitMs =
-    resetsAtMs === undefined || !Number.isFinite(nowMs) ? undefined : resetsAtMs - nowMs;
-  const wait =
-    waitMs !== undefined && waitMs > 0 && waitMs <= CLAUDE_USAGE_LIMIT_MAX_WAIT_MS
-      ? formatClaudeUsageLimitWait(waitMs)
-      : undefined;
-  return `Claude usage limit reached. This turn is paused until the ${
-    label ? `${label} ` : ""
-  }limit resets${wait ? ` in ${wait}` : ""}.`;
-}
-
-function formatClaudeUsageLimitWait(waitMs: number): string {
-  const totalMinutes = Math.ceil(waitMs / 60_000);
-  const hours = Math.floor(totalMinutes / 60);
-  const minutes = totalMinutes % 60;
-  if (hours === 0) return `${totalMinutes}m`;
-  return minutes === 0 ? `${hours}h` : `${hours}h ${minutes}m`;
-}
-
 interface ActiveClaudeTurnContext {
   retryBudgetFailure?: OrchestrationV2ProviderFailure;
   // Set when the prompt starts or a request goes out; cleared by the turn's next frame.
@@ -6037,11 +5892,13 @@ const claudeQueryLeftNoSession = (query: ClaudeLiveQueryContext) =>
   !query.resumed && !query.receivedInit;
 
 interface ClaudeLiveQueryContext {
+  readonly usageSession: ClaudeUsageSession | undefined;
   // What the process was opened with; a background compaction runs its copy the same way.
   readonly options: ClaudeAgentSdkQueryOptions;
   readonly queryPolicy: ClaudeRuntimeQueryPolicy;
   nativeThreadId: string;
   readonly settingsCwd: string | null;
+  readonly effectiveAutoCompactWindow: string | undefined;
   readonly launchArgSettings: ClaudeSdkSettings | undefined;
   readonly query: ClaudeAgentSdkQuerySession;
   readonly queryPolicyKey: string;
@@ -6559,6 +6416,7 @@ export interface ClaudeAdapterOptions {
   readonly queryRunner: ClaudeAgentSdkQueryRunnerShape;
   readonly scopedLimitNames?: Ref.Ref<ClaudeScopedLimitNames>;
   readonly onUsageLimits?: ManagedServerProvider["applyUsageLimits"];
+  readonly openUsageSession?: Effect.Effect<ClaudeUsageSession>;
   /**
    * Called with the requested cwd on a process's first init message, after its synchronous
    * SessionStart hooks have run, so cwd-keyed workspace scans can be refreshed.
@@ -6600,6 +6458,7 @@ export const makeClaudeAdapter = Effect.fn("makeClaudeAdapter")(function* (
   yield* mcpSessions.showsApprovalRequests(adapterOptions.instanceId);
   const spawner = yield* ChildProcessSpawner.ChildProcessSpawner;
   const serverSettings = yield* Effect.serviceOption(ServerSettings.ServerSettingsService);
+  const remoteWorkspace = Option.getOrUndefined(serverSettings)?.remoteWorkspace;
   const { attachmentsDir, fileSystem, path, random, idAllocator, queryRunner } = adapterOptions;
   const loadModelCatalog = (
     adapterOptions.modelCatalog ?? Effect.succeed(BUNDLED_CLAUDE_MODEL_CATALOG)
@@ -6779,6 +6638,7 @@ export const makeClaudeAdapter = Effect.fn("makeClaudeAdapter")(function* (
     modelSelection: ModelSelection,
     launchArgSettings: ClaudeSdkSettings | undefined,
   ) {
+    if (isRemoteExecution(adapterOptions.settings)) return "";
     const launchEnvString = (name: string) => {
       const value = launchArgSettings?.env?.[name];
       return typeof value === "string" ? value : undefined;
@@ -6791,6 +6651,12 @@ export const makeClaudeAdapter = Effect.fn("makeClaudeAdapter")(function* (
     ) {
       return "";
     }
+    const validWindow = (value: unknown) => {
+      const selected = Option.getOrUndefined(decodeClaudeCompactWindow(value));
+      return typeof selected === "number" && selected >= 100_000 && selected <= 1_000_000
+        ? String(selected)
+        : undefined;
+    };
     const { contents, readEnv } = yield* readSettingsSnapshot(cwd, launchArgSettings);
     // With auto-compaction off Claude never compacts, so there is no threshold to report.
     if (
@@ -6809,12 +6675,6 @@ export const makeClaudeAdapter = Effect.fn("makeClaudeAdapter")(function* (
     if (explicitEnabled?.autoCompactEnabled === false) return "";
     if (adapterOptions.settings.autoCompactWindow !== "")
       return adapterOptions.settings.autoCompactWindow;
-    const validWindow = (value: unknown) => {
-      const selected = Option.getOrUndefined(decodeClaudeCompactWindow(value));
-      return typeof selected === "number" && selected >= 100_000 && selected <= 1_000_000
-        ? String(selected)
-        : undefined;
-    };
     // Claude gives CLAUDE_CODE_AUTO_COMPACT_WINDOW precedence over the autoCompactWindow keys.
     const envValue = readEnv("CLAUDE_CODE_AUTO_COMPACT_WINDOW");
     const envWindow =
@@ -6841,8 +6701,46 @@ export const makeClaudeAdapter = Effect.fn("makeClaudeAdapter")(function* (
     return "";
   });
 
-  const userInvocableSkills = (cwd: string | null) =>
-    discoverClaudeSkills(
+  const userInvocableSkills = (cwd: string | null) => {
+    // P1-09: In remote mode, derive user-invocable skills from the exact same remote local+team catalog
+    // shown in the Claude picker so `$team-skill` and custom-dir skills expand to `/name` instead of plain text!
+    if (isRemoteExecution(adapterOptions.settings)) {
+      return Effect.tryPromise({
+        try: async () => {
+          const localSkills = discoverRemoteLocalSkillsForProvider("claude", {
+            ...(cwd ? { cwd } : {}),
+            syncLocalSkills: adapterOptions.settings.remoteSyncLocalSkills,
+            customHome: adapterOptions.settings.homePath,
+            customSkillsDir: adapterOptions.settings.remoteLocalSkillsPath,
+          });
+          let sharedSkills: ReturnType<typeof mapSharedSkillsToProviderSkills> = [];
+          try {
+            const cfg = resolveRemoteWorkspaceConfig(
+              adapterOptions.settings,
+              "Claude",
+              remoteWorkspace?.stateDir,
+            );
+            const cat = await fetchRemoteSharedCatalogForTarget({
+              serverUrl: cfg.serverUrl,
+              accessKey: cfg.token,
+              clientId: cfg.deviceId,
+              engine: "claude",
+            });
+            sharedSkills = mapSharedSkillsToProviderSkills(cat.skills);
+          } catch {
+            // Non-fatal: keep local skills if remote catalog fetch fails
+          }
+          const merged = mergeLocalAndSharedSkills(localSkills, sharedSkills);
+          return new Map<string, ClaudeSkillTarget>(
+            merged
+              .filter((skill) => skill.enabled && skill.userInvocable !== false)
+              .map((skill) => [skill.name, skill]),
+          );
+        },
+        catch: () => new Map<string, ClaudeSkillTarget>(),
+      }).pipe(Effect.orElseSucceed(() => new Map<string, ClaudeSkillTarget>()));
+    }
+    return discoverClaudeSkills(
       adapterOptions.settings,
       cwd ?? undefined,
       adapterOptions.environment,
@@ -6858,6 +6756,7 @@ export const makeClaudeAdapter = Effect.fn("makeClaudeAdapter")(function* (
       Effect.provideService(FileSystem.FileSystem, fileSystem),
       Effect.provideService(Path.Path, path),
     );
+  };
   // The skills each running turn loaded at its start, so promotion can check a message without disk I/O.
   const runningTurnSkills = new Map<
     string,
@@ -6892,6 +6791,11 @@ export const makeClaudeAdapter = Effect.fn("makeClaudeAdapter")(function* (
         const promptSuggestionsEnabled = input.promptSuggestions ?? Effect.succeed(false);
         const backgroundCompactionEnabled = input.backgroundCompaction ?? Effect.succeed(false);
         const sessionScope = yield* Effect.scope;
+        const sessionRemoteWorkspace =
+          remoteWorkspace ??
+          (isRemoteExecution(adapterOptions.settings)
+            ? yield* makeScopedRemoteWorkspaceRuntime(undefined)
+            : undefined);
         const now = yield* DateTime.now;
         const session = providerSession({
           providerSessionId: input.providerSessionId,
@@ -8855,7 +8759,7 @@ export const makeClaudeAdapter = Effect.fn("makeClaudeAdapter")(function* (
               environment: adapterOptions.environment,
               threadId: context.input.threadId,
               providerSessionId: input.providerSessionId,
-              ...(isRemoteClaudeSettings(adapterOptions.settings)
+              ...(isRemoteExecution(adapterOptions.settings)
                 ? { remoteClaude: adapterOptions.settings }
                 : {}),
             })
@@ -8895,7 +8799,7 @@ export const makeClaudeAdapter = Effect.fn("makeClaudeAdapter")(function* (
               environment: adapterOptions.environment,
               threadId: resume.context.input.threadId,
               providerSessionId: input.providerSessionId,
-              ...(isRemoteClaudeSettings(adapterOptions.settings)
+              ...(isRemoteExecution(adapterOptions.settings)
                 ? { remoteClaude: adapterOptions.settings }
                 : {}),
             })
@@ -12714,8 +12618,9 @@ export const makeClaudeAdapter = Effect.fn("makeClaudeAdapter")(function* (
               : { overageIncluded: undefined };
             const update = claudeRateLimitEventToUpdate(rateLimitInfo, names);
             const now = yield* DateTime.now;
-            if (update && adapterOptions.onUsageLimits) {
-              yield* adapterOptions.onUsageLimits({
+            const report = liveQuery.usageSession?.report ?? adapterOptions.onUsageLimits;
+            if (update && report) {
+              yield* report({
                 ...update,
                 checkedAt: DateTime.formatIso(now),
               });
@@ -15172,14 +15077,37 @@ export const makeClaudeAdapter = Effect.fn("makeClaudeAdapter")(function* (
               if (request.dialogKind !== "resume_return") {
                 return { behavior: "cancelled" as const };
               }
-              const idleCompaction = Option.isSome(serverSettings)
+              if (callbackOptions.signal.aborted) {
+                return { behavior: "cancelled" as const };
+              }
+              const parseFallbackMinTokens = (raw: string | undefined): number => {
+                if (!raw) return DEFAULT_IDLE_COMPACTION_MIN_TOKENS;
+                const parsed = Number.parseInt(raw, 10);
+                return Number.isFinite(parsed) && parsed >= 100_000 && parsed <= 1_000_000
+                  ? parsed
+                  : DEFAULT_IDLE_COMPACTION_MIN_TOKENS;
+              };
+              const fallbackMinTokens = parseFallbackMinTokens(
+                adapterOptions.settings.idleCompactionMinTokens,
+              );
+              const { idleCompaction, idleCompactionMinTokens } = Option.isSome(serverSettings)
                 ? yield* serverSettings.value.getSettings.pipe(
-                    Effect.map((settings) =>
-                      resolveIdleCompaction(settings, adapterOptions.instanceId),
-                    ),
-                    Effect.orElseSucceed(() => adapterOptions.settings.idleCompaction),
+                    Effect.map((settings) => ({
+                      idleCompaction: resolveIdleCompaction(settings, adapterOptions.instanceId),
+                      idleCompactionMinTokens: resolveIdleCompactionMinTokens(
+                        settings,
+                        adapterOptions.instanceId,
+                      ),
+                    })),
+                    Effect.orElseSucceed(() => ({
+                      idleCompaction: adapterOptions.settings.idleCompaction,
+                      idleCompactionMinTokens: fallbackMinTokens,
+                    })),
                   )
-                : adapterOptions.settings.idleCompaction;
+                : {
+                    idleCompaction: adapterOptions.settings.idleCompaction,
+                    idleCompactionMinTokens: fallbackMinTokens,
+                  };
               if (idleCompaction === "off") {
                 return { behavior: "completed" as const, result: "continue" as const };
               }
@@ -15188,11 +15116,20 @@ export const makeClaudeAdapter = Effect.fn("makeClaudeAdapter")(function* (
                 Number.isFinite(request.payload.sessionAgeMinutes)
                   ? Math.max(0, Math.floor(request.payload.sessionAgeMinutes))
                   : 0;
-              const estimatedTokens =
+              const rawEstimatedTokens =
                 typeof request.payload.estimatedTokens === "number" &&
                 Number.isFinite(request.payload.estimatedTokens)
-                  ? Math.max(0, Math.floor(request.payload.estimatedTokens))
-                  : 0;
+                  ? Math.floor(request.payload.estimatedTokens)
+                  : null;
+              if (
+                rawEstimatedTokens !== null &&
+                rawEstimatedTokens > 0 &&
+                rawEstimatedTokens < idleCompactionMinTokens
+              ) {
+                return { behavior: "completed" as const, result: "continue" as const };
+              }
+              const estimatedTokens =
+                rawEstimatedTokens !== null && rawEstimatedTokens > 0 ? rawEstimatedTokens : 0;
               const question = formatClaudeResumeCompactionQuestion({
                 ageMinutes,
                 estimatedTokens,
@@ -15829,7 +15766,9 @@ export const makeClaudeAdapter = Effect.fn("makeClaudeAdapter")(function* (
             ...(toolSearchOverride === undefined ? {} : { toolSearchOverride }),
             claudeInChrome,
           });
-          if (isRemoteClaudeSettings(adapterOptions.settings)) {
+          let effectiveAutoCompactWindow: string | undefined;
+          const usageSession = yield* adapterOptions.openUsageSession ?? Effect.undefined;
+          if (isRemoteExecution(adapterOptions.settings)) {
             const t3McpTargets: Record<string, { url: string; headers?: Record<string, string> }> =
               {};
             if (mcpOverrides.mcpServers) {
@@ -15847,6 +15786,13 @@ export const makeClaudeAdapter = Effect.fn("makeClaudeAdapter")(function* (
               }
             }
             queryOptions.spawnClaudeCodeProcess = createRemoteClaudeSpawnProcess({
+              remoteWorkspace: sessionRemoteWorkspace!,
+              ...(usageSession
+                ? { onAccountConfirmed: (account) => runPromise(usageSession.confirm(account)) }
+                : {}),
+              onCompactWindow: (value) => {
+                effectiveAutoCompactWindow = value;
+              },
               settings: adapterOptions.settings,
               threadId: String(turnInput.threadId),
               runtimeMode: turnInput.runtimePolicy.runtimeMode,
@@ -15886,7 +15832,7 @@ export const makeClaudeAdapter = Effect.fn("makeClaudeAdapter")(function* (
                   providerSessionId: input.providerSessionId,
                   options: queryOptions,
                   ...(turnInput.resume ? { resume: true } : {}),
-                  ...(isRemoteClaudeSettings(adapterOptions.settings)
+                  ...(isRemoteExecution(adapterOptions.settings)
                     ? { remoteClaude: adapterOptions.settings }
                     : {}),
                   onStartupPhase: (phase) => reportStartupPhase(phase ?? openPhase),
@@ -15936,10 +15882,14 @@ export const makeClaudeAdapter = Effect.fn("makeClaudeAdapter")(function* (
           // A new process reads its own compaction point; the old one's is not carried over.
           autoCompactThresholds.delete(nativeThreadId);
           const context: ClaudeLiveQueryContext = {
+            usageSession,
             options: queryOptions,
             queryPolicy,
             nativeThreadId,
             settingsCwd: turnInput.runtimePolicy.cwd,
+            get effectiveAutoCompactWindow() {
+              return effectiveAutoCompactWindow;
+            },
             launchArgSettings,
             query: querySession,
             queryPolicyKey: openedQueryPolicyKey,
@@ -16331,7 +16281,9 @@ export const makeClaudeAdapter = Effect.fn("makeClaudeAdapter")(function* (
                       ),
                     },
               modelCatalog: turnCatalog,
-              autoCompactWindow,
+              get autoCompactWindow() {
+                return querySession.effectiveAutoCompactWindow ?? autoCompactWindow;
+              },
               canPrepareCompaction: yield* Deferred.make<boolean>(),
               queryPolicy: querySession.queryPolicy,
               nativeThreadId: querySession.nativeThreadId,
@@ -17051,6 +17003,28 @@ export const makeClaudeAdapter = Effect.fn("makeClaudeAdapter")(function* (
         const claudeTranscriptState = Effect.fn("ClaudeAdapter.claudeTranscriptState")(function* (
           nativeThreadId: string,
         ) {
+          if (isRemoteExecution(adapterOptions.settings)) {
+            const remoteMessages = yield* Effect.tryPromise({
+              try: () =>
+                runRemoteClaudeHistoryOp(
+                  adapterOptions.settings,
+                  sessionRemoteWorkspace?.stateDir,
+                  {
+                    method: "getSessionMessages",
+                    sessionId: nativeThreadId,
+                    options: { dir: session.cwd, limit: 1 },
+                  },
+                ),
+              catch: (cause) => queryRunnerError(cause, "getSessionMessages"),
+            }).pipe(Effect.option);
+            if (Option.isNone(remoteMessages)) {
+              return "unreadable" as const;
+            }
+            const arr = remoteMessages.value;
+            return Array.isArray(arr) && arr.length > 0
+              ? ("conversation" as const)
+              : ("missing" as const);
+          }
           const projectsDir = yield* claudeProjectsDir;
           // Any message in any transcript copy means Claude may still resume it.
           let found = false;
@@ -17407,7 +17381,7 @@ export const makeClaudeAdapter = Effect.fn("makeClaudeAdapter")(function* (
                   environment: adapterOptions.environment,
                   threadId,
                   providerSessionId: input.providerSessionId,
-                  ...(isRemoteClaudeSettings(adapterOptions.settings)
+                  ...(isRemoteExecution(adapterOptions.settings)
                     ? { remoteClaude: adapterOptions.settings }
                     : {}),
                 })
@@ -18316,7 +18290,7 @@ export const makeClaudeAdapter = Effect.fn("makeClaudeAdapter")(function* (
                 environment: adapterOptions.environment,
                 threadId: forkInput.targetThreadId,
                 providerSessionId: input.providerSessionId,
-                ...(isRemoteClaudeSettings(adapterOptions.settings)
+                ...(isRemoteExecution(adapterOptions.settings)
                   ? { remoteClaude: adapterOptions.settings }
                   : {}),
               });
@@ -18392,7 +18366,12 @@ export const createClaudeAdapter = Effect.fn("ClaudeAdapterDriver.create")(
     input: ProviderAdapterDriverCreateInput<ClaudeSettings>,
     hooks: Pick<
       ClaudeAdapterOptions,
-      "scopedLimitNames" | "onUsageLimits" | "onSessionInit" | "modelCatalog" | "routeModelCatalog"
+      | "scopedLimitNames"
+      | "onUsageLimits"
+      | "openUsageSession"
+      | "onSessionInit"
+      | "modelCatalog"
+      | "routeModelCatalog"
     > = {},
   ) {
     const { instanceId, environment, enabled, config } = input;
@@ -18417,7 +18396,7 @@ export const createClaudeAdapter = Effect.fn("ClaudeAdapterDriver.create")(
     );
     return yield* makeClaudeAdapter({
       instanceId,
-      settings: { ...config, enabled, binaryPath },
+      settings: withRemoteDeviceIdentity({ ...config, enabled, binaryPath }, serverConfig.stateDir),
       environment: claudeEnvironment,
       attachmentsDir: serverConfig.attachmentsDir,
       fileSystem,

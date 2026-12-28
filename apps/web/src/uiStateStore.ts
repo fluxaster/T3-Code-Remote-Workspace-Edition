@@ -19,10 +19,14 @@ const LEGACY_PERSISTED_STATE_KEYS = [
   "codething:renderer-state:v1",
 ] as const;
 
+export type SidebarViewMode = "projects" | "inbox";
+
 export interface PersistedUiState {
   projectExpandedById?: Record<string, boolean>;
   projectOrder?: string[];
   threadLastVisitedAtById?: Record<string, string>;
+  attachedThreadCollapsedById?: Record<string, boolean> | undefined;
+  sidebarViewMode?: SidebarViewMode | undefined;
   collapsedProjectCwds?: string[];
   expandedProjectCwds?: string[];
   projectOrderCwds?: string[];
@@ -38,10 +42,12 @@ export interface UiProjectState {
   projectOrder: string[];
   sidebarProjectScopeKeys: string[];
   sidebarExcludedEnvironmentIds: EnvironmentId[];
+  sidebarViewMode?: SidebarViewMode | undefined;
 }
 
 export interface UiThreadState {
   threadLastVisitedAtById: Record<string, string>;
+  attachedThreadCollapsedById?: Record<string, boolean> | undefined;
 }
 
 export interface UiEndpointState {
@@ -99,6 +105,10 @@ function sanitizeOptionalKey(value: unknown): string | null {
   return typeof value === "string" && value.length > 0 ? value : null;
 }
 
+function sanitizeSidebarViewMode(value: unknown): SidebarViewMode | undefined {
+  return value === "projects" || value === "inbox" ? value : undefined;
+}
+
 const isPullRequestMergeMethod = Schema.is(PullRequestMergeMethod);
 
 function sanitizeTimestampRecord(value: unknown): Record<string, string> {
@@ -140,10 +150,15 @@ export function parsePersistedState(parsed: PersistedUiState): UiState {
       ? sanitizeStringArray(parsed.projectOrderCwds).map(legacyProjectCwdPreferenceKey)
       : sanitizeStringArray(parsed.projectOrder);
 
+  const attachedThreadCollapsedById = sanitizeBooleanRecord(parsed.attachedThreadCollapsedById);
+  const sidebarViewMode = sanitizeSidebarViewMode(parsed.sidebarViewMode);
+
   return {
     projectExpandedById,
     projectOrder,
     threadLastVisitedAtById: sanitizeTimestampRecord(parsed.threadLastVisitedAtById),
+    ...(Object.keys(attachedThreadCollapsedById).length > 0 ? { attachedThreadCollapsedById } : {}),
+    ...(sidebarViewMode !== undefined ? { sidebarViewMode } : {}),
     defaultAdvertisedEndpointKey: sanitizeOptionalKey(parsed.defaultAdvertisedEndpointKey),
     sidebarExcludedEnvironmentIds: sanitizeStringArray(parsed.sidebarExcludedEnvironmentIds).filter(
       isEnvironmentId,
@@ -198,6 +213,11 @@ export function persistState(state: UiState): boolean {
         projectExpandedById: state.projectExpandedById,
         projectOrder: state.projectOrder,
         threadLastVisitedAtById: state.threadLastVisitedAtById,
+        ...(state.attachedThreadCollapsedById &&
+        Object.keys(state.attachedThreadCollapsedById).length > 0
+          ? { attachedThreadCollapsedById: state.attachedThreadCollapsedById }
+          : {}),
+        ...(state.sidebarViewMode !== undefined ? { sidebarViewMode: state.sidebarViewMode } : {}),
         defaultAdvertisedEndpointKey: state.defaultAdvertisedEndpointKey,
         sidebarProjectScopeKeys: state.sidebarProjectScopeKeys,
         sidebarExcludedEnvironmentIds: state.sidebarExcludedEnvironmentIds,
@@ -365,6 +385,39 @@ export function reorderProjects(
   return { ...state, projectOrder: projectOrder.concat(ordered.slice(index)) };
 }
 
+export function isAttachedThreadCollapsed(
+  attachedThreadCollapsedById: Readonly<Record<string, boolean>> | undefined,
+  threadKey: string,
+): boolean {
+  return attachedThreadCollapsedById?.[threadKey] === true;
+}
+
+function setAttachedThreadCollapsed(
+  state: UiState,
+  threadKey: string,
+  collapsed: boolean,
+): UiState {
+  const current = state.attachedThreadCollapsedById ?? {};
+  const currentlyCollapsed = current[threadKey] === true;
+  if (currentlyCollapsed === collapsed) {
+    return state;
+  }
+  const next = { ...current };
+  if (collapsed) {
+    next[threadKey] = true;
+  } else {
+    delete next[threadKey];
+  }
+  return {
+    ...state,
+    attachedThreadCollapsedById: next,
+  };
+}
+
+function setSidebarViewMode(state: UiState, mode: SidebarViewMode): UiState {
+  return state.sidebarViewMode === mode ? state : { ...state, sidebarViewMode: mode };
+}
+
 interface UiStateStore extends UiState {
   markThreadVisited: (threadId: string, visitedAt: string) => void;
   markThreadUnread: (threadId: string, latestTurnCompletedAt: string | null | undefined) => void;
@@ -373,6 +426,10 @@ interface UiStateStore extends UiState {
   setPullRequestMergeMethod: (method: PullRequestMergeMethod) => void;
   setProjectExpanded: (projectIds: string | readonly string[], expanded: boolean) => void;
   reorderProjects: (groups: readonly ProjectOrderGroup[], from: number, to: number) => void;
+  setAttachedThreadCollapsed: (threadKey: string, collapsed: boolean) => void;
+  toggleAttachedThreadCollapsed: (threadKey: string) => void;
+  setAttachedThreadExpanded: (threadKey: string, expanded: boolean) => void;
+  setSidebarViewMode: (mode: SidebarViewMode) => void;
 }
 
 // Keep only the latest local edit per key until a successful write. Other tabs
@@ -391,6 +448,13 @@ const debouncedPersistState = new Debouncer(
         threadLastVisitedAtById[threadId] = visitedAt;
       }
     }
+    const mergedAttachedCollapsed = {
+      ...latest.attachedThreadCollapsedById,
+      ...pendingPreferences.attachedThreadCollapsedById,
+    };
+    for (const [key, value] of Object.entries(mergedAttachedCollapsed)) {
+      if (!value) delete mergedAttachedCollapsed[key];
+    }
     const merged = {
       ...latest,
       ...pendingPreferences,
@@ -399,6 +463,9 @@ const debouncedPersistState = new Debouncer(
         ...latest.projectExpandedById,
         ...pendingPreferences.projectExpandedById,
       },
+      ...(Object.keys(mergedAttachedCollapsed).length > 0
+        ? { attachedThreadCollapsedById: mergedAttachedCollapsed }
+        : { attachedThreadCollapsedById: undefined }),
     };
     if (persistState(merged)) {
       pendingPreferences = {};
@@ -430,6 +497,19 @@ export const useUiStateStore = create<UiStateStore>((set) => ({
   setProjectExpanded: (projectIds, expanded) =>
     set((state) => setProjectExpanded(state, projectIds, expanded)),
   reorderProjects: (groups, from, to) => set((state) => reorderProjects(state, groups, from, to)),
+  setAttachedThreadCollapsed: (threadKey, collapsed) =>
+    set((state) => setAttachedThreadCollapsed(state, threadKey, collapsed)),
+  toggleAttachedThreadCollapsed: (threadKey) =>
+    set((state) =>
+      setAttachedThreadCollapsed(
+        state,
+        threadKey,
+        !isAttachedThreadCollapsed(state.attachedThreadCollapsedById, threadKey),
+      ),
+    ),
+  setAttachedThreadExpanded: (threadKey, expanded) =>
+    set((state) => setAttachedThreadCollapsed(state, threadKey, !expanded)),
+  setSidebarViewMode: (mode) => set((state) => setSidebarViewMode(state, mode)),
 }));
 
 useUiStateStore.subscribe((state, previous) => {
@@ -438,6 +518,22 @@ useUiStateStore.subscribe((state, previous) => {
     for (const [id, expanded] of Object.entries(state.projectExpandedById)) {
       if (expanded !== previous.projectExpandedById[id]) changes[id] = expanded;
     }
+  }
+  if (state.attachedThreadCollapsedById !== previous.attachedThreadCollapsedById) {
+    const changes: Record<string, boolean> = (pendingPreferences.attachedThreadCollapsedById ??=
+      {});
+    const allKeys = new Set([
+      ...Object.keys(state.attachedThreadCollapsedById ?? {}),
+      ...Object.keys(previous.attachedThreadCollapsedById ?? {}),
+    ]);
+    for (const key of allKeys) {
+      const nextVal = state.attachedThreadCollapsedById?.[key] === true;
+      const prevVal = previous.attachedThreadCollapsedById?.[key] === true;
+      if (nextVal !== prevVal) changes[key] = nextVal;
+    }
+  }
+  if (state.sidebarViewMode !== previous.sidebarViewMode) {
+    pendingPreferences.sidebarViewMode = state.sidebarViewMode;
   }
   if (state.projectOrder !== previous.projectOrder) {
     pendingPreferences.projectOrder = state.projectOrder;

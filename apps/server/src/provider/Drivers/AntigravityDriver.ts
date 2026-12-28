@@ -86,22 +86,19 @@ import {
 import * as IdAllocator from "@t3tools/provider-core/server/IdAllocator";
 import * as ProviderContinuationRequests from "@t3tools/provider-core/server/ProviderContinuationRequests";
 import type { AntigravityAdapterRuntimeInput } from "../../orchestration-v2/Adapters/AntigravityAdapter.ts";
+import { makeRemoteAgyChildProcessSpawner } from "../../orchestration-v2/Adapters/RemoteAgyProcess.ts";
+import { remoteWorkspaceFor } from "../../serverSettings.ts";
+import { isRemoteExecution, remoteRefreshPolicy } from "../../remote/remoteExecutionPolicy.ts";
 import {
-  isRemoteAntigravitySettings,
-  makeRemoteAgyChildProcessSpawner,
-  probeRemoteAgyHost,
-} from "../../orchestration-v2/Adapters/RemoteAgyProcess.ts";
-import {
-  fetchRemoteAccountEmail,
   normalizeRemoteWorkspaceWsUrlSafe,
-  probeRemoteProviderLimitsSnapshot,
-} from "../../orchestration-v2/Adapters/RemoteCodexAppServerClient.ts";
+  resolveRemoteWorkspaceConfig,
+} from "../../remote/remoteWorkspaceConfig.ts";
+import { probeRemoteEngineHost } from "../../remote/remoteWorkspaceRuntime.ts";
 import { ProviderDriverError } from "../Errors.ts";
 import {
   AntigravityProbeIncompatibility,
   makeAntigravityProvider,
 } from "../AntigravityProvider.ts";
-import { makeUnavailableUsageLimits } from "@t3tools/provider-core/server/usageLimits";
 import { makeAntigravityUsageProbe } from "../antigravityUsageLimits.ts";
 import * as ProviderEventLoggers from "@t3tools/provider-core/server/ProviderEventLoggers";
 import * as ModelCatalog from "@t3tools/provider-core/server/ModelCatalog";
@@ -118,8 +115,8 @@ import { DeferringFailedCheck } from "@t3tools/provider-core/server/managedProvi
 import { withInstanceIdentity } from "@t3tools/provider-core/server/instanceIdentity";
 import { readProviderStatusCache, resolveProviderStatusCachePath } from "../providerStatusCache.ts";
 import { discoverAntigravitySkills, resolveAntigravityUserHome } from "./AntigravitySkills.ts";
-import { resolveRemoteWorkspaceConfig } from "../../orchestration-v2/Adapters/RemoteCodexAppServerClient.ts";
 import {
+  discoverRemoteLocalSkillsForProvider,
   fetchRemoteSharedCatalogForTarget,
   mapSharedSkillsToProviderSkills,
   mergeLocalAndSharedSkills,
@@ -435,14 +432,22 @@ export const AntigravityDriver: ProviderDriver<
     const currentCatalog = modelCatalog.current(DRIVER);
     const continuationRequests = yield* ProviderContinuationRequests.ProviderContinuationRequests;
     const settings = { ...config, enabled } satisfies AntigravitySettings;
-    const isRemoteAgy = isRemoteAntigravitySettings(settings);
-    const auth: AntigravityAuthConfig = {
-      authMethod: settings.authMethod,
-      // The instance registry has already read a referenced key from its secret provider.
-      apiKey: settingsSecretLiteral(settings.apiKey),
-      gcpProject: settings.gcpProject,
-      gcpLocation: settings.gcpLocation,
-    };
+    const isRemoteAgy = isRemoteExecution(settings);
+    const remoteWorkspace = yield* remoteWorkspaceFor(host.paths.stateDir);
+    const auth: AntigravityAuthConfig = isRemoteAgy
+      ? {
+          authMethod: "oauth-personal",
+          apiKey: "",
+          gcpProject: "",
+          gcpLocation: "",
+        }
+      : {
+          authMethod: settings.authMethod,
+          // The instance registry has already read a referenced key from its secret provider.
+          apiKey: settingsSecretLiteral(settings.apiKey),
+          gcpProject: settings.gcpProject,
+          gcpLocation: settings.gcpLocation,
+        };
     const authConfigIssue = antigravityAuthConfigIssue(auth);
     const processEnvironment = yield* withVendorCliInstallPath(
       yield* mergeProviderInstanceEnvironment(environment),
@@ -510,7 +515,7 @@ export const AntigravityDriver: ProviderDriver<
     const continuationIdentity = isRemoteAgy
       ? {
           driverKind: DRIVER,
-          continuationKey: `${DRIVER}:remote:${normalizeRemoteWorkspaceWsUrlSafe(settings.remoteWorkspaceUrl)}|${settings.remoteDeviceId.trim() || "default"}|${settings.remoteAccountId.trim() || "default"}`,
+          continuationKey: `${DRIVER}:remote:${normalizeRemoteWorkspaceWsUrlSafe(settings.remoteWorkspaceUrl)}|${settings.remoteDeviceId.trim() || "default"}|${settings.remoteAccountId.trim().toLowerCase()}`,
         }
       : defaultProviderContinuationIdentity({
           driverKind: DRIVER,
@@ -781,13 +786,20 @@ export const AntigravityDriver: ProviderDriver<
       | undefined;
 
     const makeRuntime = Effect.fn("AntigravityDriver.makeRuntime")(function* (
-      input: AntigravityAdapterRuntimeInput & { readonly remotePurpose?: "chat" | "text-generation" | "health-check" },
+      input: AntigravityAdapterRuntimeInput & {
+        readonly remotePurpose?: "chat" | "text-generation" | "health-check";
+      },
     ): Effect.fn.Return<
       AcpSessionRuntime.AcpSessionRuntime["Service"],
       AcpErrors.AcpError | ProviderSetupError,
       Scope.Scope
     > {
-      const { processEnvironment: threadEnvironment, profileMcpLogFile, remotePurpose, ...runtimeInput } = input;
+      const {
+        processEnvironment: threadEnvironment,
+        profileMcpLogFile,
+        remotePurpose,
+        ...runtimeInput
+      } = input;
       const { makeAntigravityAcpRuntime } = yield* loadAcpSupport;
 
       if (isRemoteAgy) {
@@ -828,6 +840,7 @@ export const AntigravityDriver: ProviderDriver<
         };
         const remoteSpawner = makeRemoteAgyChildProcessSpawner({
           settings,
+          remoteWorkspace,
           cwd: runtimeInput.cwd,
           ...(runtimeInput.extraRoots ? { extraRoots: runtimeInput.extraRoots } : {}),
           attachmentsDir: host.paths.attachmentsDir,
@@ -874,14 +887,16 @@ export const AntigravityDriver: ProviderDriver<
               ),
             ),
           start: () =>
-            runtime.start().pipe(
-              Effect.tapError((cause): Effect.Effect<void> =>
-                runtimeInput.onAuthorizationUrl === undefined &&
-                isAntigravitySignInRequiredError(cause)
-                  ? provider.onAuthRequired
-                  : Effect.void,
+            runtime
+              .start()
+              .pipe(
+                Effect.tapError((cause): Effect.Effect<void> =>
+                  runtimeInput.onAuthorizationUrl === undefined &&
+                  isAntigravitySignInRequiredError(cause)
+                    ? provider.onAuthRequired
+                    : Effect.void,
+                ),
               ),
-            ),
         };
       }
 
@@ -1008,7 +1023,7 @@ export const AntigravityDriver: ProviderDriver<
       const failed = (detail: string, cause?: unknown) =>
         new ProviderSetupError({ instanceId, operation: "start", detail, cause });
       const activeSpawner = isRemoteAgy
-        ? makeRemoteAgyChildProcessSpawner({ settings, cwd })
+        ? makeRemoteAgyChildProcessSpawner({ settings, cwd, remoteWorkspace })
         : spawner;
       let child: ChildProcessSpawner.ChildProcessHandle;
       if (isRemoteAgy) {
@@ -1020,14 +1035,22 @@ export const AntigravityDriver: ProviderDriver<
               shell: false,
             }),
           )
-          .pipe(Effect.mapError((cause) => failed("Could not start remote Antigravity sign-in.", cause)));
+          .pipe(
+            Effect.mapError((cause) =>
+              failed("Could not start remote Antigravity sign-in.", cause),
+            ),
+          );
       } else {
         const { spawn } = yield* prepareSpawn(cwd, processEnvironment);
         // Without a display it prints the link only, instead of opening a browser on this machine.
         const { DISPLAY: _display, WAYLAND_DISPLAY: _wayland, ...env } = spawn.env ?? {};
-        const resolvedLogin = yield* resolveSpawnCommand(spawn.command, [...spawn.args, "--login"], {
-          env,
-        }).pipe(Effect.provideService(HostProcess.Platform, hostPlatform));
+        const resolvedLogin = yield* resolveSpawnCommand(
+          spawn.command,
+          [...spawn.args, "--login"],
+          {
+            env,
+          },
+        ).pipe(Effect.provideService(HostProcess.Platform, hostPlatform));
         child = yield* activeSpawner
           .spawn(
             ChildProcess.make(resolvedLogin.command, resolvedLogin.args, {
@@ -1133,7 +1156,7 @@ export const AntigravityDriver: ProviderDriver<
       yield* modelCatalog.refreshInBackground;
       if (isRemoteAgy) {
         const remote = yield* Effect.tryPromise({
-          try: () => probeRemoteAgyHost(settings),
+          try: (signal) => probeRemoteEngineHost(settings, "agy", remoteWorkspace, signal),
           catch: (cause) =>
             new ProviderSetupError({
               instanceId,
@@ -1162,7 +1185,8 @@ export const AntigravityDriver: ProviderDriver<
           agentInfo: {
             name: "antigravity-acp",
             title: `Google Antigravity (Remote: ${remote.hostName})`,
-            version: remote.version ?? "1.6.1",
+            // P2-27: Use "unknown" when Host omitted version so prior observed version is never overwritten with a fabricated "1.6.1".
+            version: remote.version ?? "unknown",
           },
         };
       }
@@ -1326,37 +1350,17 @@ export const AntigravityDriver: ProviderDriver<
       ),
       probe,
       probeUsage: isRemoteAgy
-        ? (probeOptions?: { readonly fresh?: boolean }) =>
-            Effect.tryPromise({
-              try: async () => {
-                const res = await probeRemoteProviderLimitsSnapshot(
-                  settings,
-                  "agy",
-                  host.paths.stateDir,
-                  probeOptions?.fresh === true,
-                );
-                return res.usageLimits;
-              },
-              catch: (err) => (err instanceof Error ? err.message : String(err)),
-            }).pipe(
-              Effect.catch((msg) =>
-                Effect.sync(() =>
-                  makeUnavailableUsageLimits({
-                    checkedAt: new Date().toISOString(),
-                    reason: "probeFailed",
-                    message: msg,
-                  }),
-                ),
-              ),
-            )
+        ? (probeOptions) =>
+            remoteWorkspace
+              .readLimits(settings, "agy", probeOptions)
+              .pipe(Effect.map((outcome) => outcome.usageLimits))
         : usage.probe,
       usageAccess,
       clearUsage: isRemoteAgy ? Effect.void : usage.clear,
       readAccountEmail: isRemoteAgy
-        ? Effect.tryPromise({
-            try: () => fetchRemoteAccountEmail(settings, "agy", host.paths.stateDir),
-            catch: () => undefined,
-          }).pipe(Effect.orElseSucceed(() => undefined))
+        ? remoteWorkspace
+            .accountIdentity(settings, "agy")
+            .pipe(Effect.map((account) => account.email))
         : usage.accountEmail,
       auth: { type: auth.authMethod, label: antigravityAuthLabel(auth.authMethod) },
       ...(rememberedRuntimeModes ? { rememberedRuntimeModes } : {}),
@@ -1377,6 +1381,7 @@ export const AntigravityDriver: ProviderDriver<
             Effect.provideService(Path.Path, path),
             Effect.orElseSucceed(() => false),
           ),
+      ...(isRemoteAgy ? remoteRefreshPolicy : {}),
     }).pipe(
       Effect.mapError(
         (cause) =>
@@ -1543,66 +1548,70 @@ export const AntigravityDriver: ProviderDriver<
       displayName,
       accentColor,
       enabled,
-      snapshot: provider.snapshot,
+      isRemote: isRemoteAgy,
+      ...(isRemoteAgy
+        ? yield* remoteWorkspace.bindUsage({
+            snapshot: provider.snapshot,
+            driver: DRIVER,
+            instanceId,
+            config: settings,
+            usageAccess,
+          })
+        : { snapshot: provider.snapshot }),
       snapshotForCwd: (cwd) =>
         !enabled
           ? provider.snapshot.getSnapshot
           : isRemoteAgy
-            ? discoverAntigravitySkills({
-                cwd,
-                userHome,
-                profileDirectory,
-                expandsHome: true,
+            ? Effect.tryPromise({
+                try: async () => {
+                  const localSkills = discoverRemoteLocalSkillsForProvider("agy", {
+                    cwd,
+                    syncLocalSkills: settings.remoteSyncLocalSkills,
+                    customSkillsDir: settings.remoteLocalSkillsPath,
+                  });
+                  let sharedSkills: ReturnType<typeof mapSharedSkillsToProviderSkills> = [];
+                  try {
+                    const cfg = resolveRemoteWorkspaceConfig(settings, DRIVER, host.paths.stateDir);
+                    const cat = await fetchRemoteSharedCatalogForTarget({
+                      serverUrl: cfg.serverUrl,
+                      accessKey: cfg.token,
+                      clientId: cfg.deviceId,
+                      engine: "agy",
+                    });
+                    sharedSkills = mapSharedSkillsToProviderSkills(cat.skills);
+                  } catch {
+                    // Non-fatal
+                  }
+                  return mergeLocalAndSharedSkills(localSkills, sharedSkills);
+                },
+                catch: () => [],
               }).pipe(
-                Effect.provideService(FileSystem.FileSystem, fileSystem),
-                Effect.provideService(Path.Path, path),
                 Effect.orElseSucceed(() => []),
-                Effect.flatMap((localSkills) =>
-                  Effect.tryPromise({
-                    try: async () => {
-                      let sharedSkills: ReturnType<typeof mapSharedSkillsToProviderSkills> = [];
-                      try {
-                        const cfg = resolveRemoteWorkspaceConfig(settings, DRIVER);
-                        const cat = await fetchRemoteSharedCatalogForTarget({
-                          serverUrl: cfg.serverUrl,
-                          accessKey: cfg.token,
-                          clientId: cfg.deviceId,
-                          engine: "agy",
-                        });
-                        sharedSkills = mapSharedSkillsToProviderSkills(cat.skills);
-                      } catch {
-                        // Non-fatal
-                      }
-                      return mergeLocalAndSharedSkills(localSkills, sharedSkills);
-                    },
-                    catch: () => localSkills,
-                  }).pipe(Effect.catch(() => Effect.succeed(localSkills))),
-                ),
                 Effect.flatMap((skills) => provider.snapshotForCwd(cwd, skills)),
               )
             : discoverAntigravitySkills({
-              cwd,
-              userHome,
-              profileDirectory,
-              // Only the version the last health check read from this executable counts: the
-              // cached status may describe a binary that has since been replaced.
-              expandsHome: antigravityExpandsSkillsConfigHome(
-                activeObservation?.executable.version,
+                cwd,
+                userHome,
+                profileDirectory,
+                // Only the version the last health check read from this executable counts: the
+                // cached status may describe a binary that has since been replaced.
+                expandsHome: antigravityExpandsSkillsConfigHome(
+                  activeObservation?.executable.version,
+                ),
+              }).pipe(
+                Effect.provideService(FileSystem.FileSystem, fileSystem),
+                Effect.provideService(Path.Path, path),
+                Effect.flatMap((skills) => provider.snapshotForCwd(cwd, skills)),
+                Effect.mapError(
+                  (cause) =>
+                    new ProviderDriverError({
+                      driver: DRIVER,
+                      instanceId,
+                      detail: "Could not read Antigravity workspace skills.",
+                      cause,
+                    }),
+                ),
               ),
-            }).pipe(
-              Effect.provideService(FileSystem.FileSystem, fileSystem),
-              Effect.provideService(Path.Path, path),
-              Effect.flatMap((skills) => provider.snapshotForCwd(cwd, skills)),
-              Effect.mapError(
-                (cause) =>
-                  new ProviderDriverError({
-                    driver: DRIVER,
-                    instanceId,
-                    detail: "Could not read Antigravity workspace skills.",
-                    cause,
-                  }),
-              ),
-            ),
       orchestrationAdapter,
       textGeneration,
       ...(isRemoteAgy ? {} : { auth: authFlow.controller }),

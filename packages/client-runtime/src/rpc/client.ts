@@ -121,6 +121,7 @@ export class EnvironmentRpcSubscriptionObserver extends Context.Reference<{
   }),
 }) {}
 
+export const isEnvironmentRpcUnavailable = Schema.is(EnvironmentRpcUnavailableError);
 export const isRpcClientError = Schema.is(RpcClientError.RpcClientError);
 
 /** The socket dropped before the reply arrived, so the server may or may not have applied it. */

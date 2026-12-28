@@ -1,4 +1,6 @@
 import type {
+  EnvironmentId,
+  ProviderDriverKind,
   ProviderInstanceConfig,
   ProviderInstanceId,
   RemoteLocalMcpEngine,
@@ -6,6 +8,12 @@ import type {
   RemoteWorkspaceFilesystemScope,
   ServerProvider,
 } from "@t3tools/contracts";
+import {
+  remoteAccountDefaults,
+  remoteAccountId,
+  remoteEngineToDriverKind,
+  remoteInstanceHost,
+} from "@t3tools/shared/remoteWorkspace";
 import { T, Var, useGT } from "gt-react";
 import {
   AlertCircleIcon,
@@ -24,11 +32,12 @@ import {
   UnplugIcon,
   UsersIcon,
 } from "lucide-react";
-import { useEffect, useState } from "react";
+import { useEffect, useEffectEvent, useRef, useState } from "react";
 
-import { readDesktopPrimaryBearerToken } from "../../environments/primary/desktopAuth";
-import { resolvePrimaryEnvironmentHttpUrl } from "../../environments/primary/target";
 import { cn } from "../../lib/utils";
+import { useEnvironmentHttpBaseUrl, usePrimaryEnvironmentId } from "../../state/environments";
+import { callEnvironmentRemoteSyncApi } from "../../state/remoteSyncHttp";
+import { createRemoteHostReads, runRemoteHostAction } from "../../state/remoteHostRequests";
 import { Button } from "../ui/button";
 import { Input } from "../ui/input";
 import { Select, SelectItem, SelectPopup, SelectTrigger, SelectValue } from "../ui/select";
@@ -37,17 +46,27 @@ import { toastManager } from "../ui/toast";
 import { SettingsGroup } from "./SettingsGroup";
 import { SettingsRow, SettingsSection } from "./settingsLayout";
 import {
-  buildProviderInstanceForRemoteHost,
   decodeRemoteAccessKeyBrowser,
   defaultRemoteTargetInstanceId,
   formatBytesCompact,
   formatRemoteAdminConsoleUrl,
   normalizeRemoteHostWsUrlBrowser,
+  planRemoteHostApplyTargets,
+  planRemoteHostDisconnectTargets,
   readUnifiedRemoteHostSummary,
   REMOTE_HOST_SUPPORTED_DRIVERS,
-  remoteAccountInstanceId,
+  resolveAutoBackupPausedState,
+  shouldManuallyBumpSyncScopeAfterApply,
+  type ProjectProviderOverrideMap,
   type RemoteHostSupportedDriver,
 } from "./RemoteWorkspaceHostSection.logic";
+import {
+  applyProviderInstancePatch,
+  readEffectiveEnvironmentProjectOverrides,
+  readEffectiveEnvironmentProviderInstances,
+  type ProviderInstancePatch,
+  type ProviderInstancePatchOutcome,
+} from "./providerInstanceSaveQueue";
 
 const DRIVER_LABELS: Record<RemoteHostSupportedDriver, string> = {
   codex: "Codex",
@@ -56,25 +75,34 @@ const DRIVER_LABELS: Record<RemoteHostSupportedDriver, string> = {
 };
 
 interface RemoteWorkspaceHostSectionProps {
+  readonly environmentId: EnvironmentId;
   readonly providerInstances: Readonly<Record<string, ProviderInstanceConfig>> | undefined;
+  readonly projectSettingsOverrides?: ProjectProviderOverrideMap;
   readonly serverProviders: readonly ServerProvider[];
   readonly filesystemScope: RemoteWorkspaceFilesystemScope;
   readonly localMcpServers: readonly RemoteLocalMcpServerConfig[];
   readonly autoBackupEnabled: boolean;
   readonly autoBackupIntervalMinutes: number;
   readonly autoBackupKeepCount: number;
+  readonly autoBackupTargetInstanceId?: string;
+  readonly autoBackupTargetHostUrl?: string;
+  readonly supportsRemoteCloudBackupTargetBinding?: boolean;
   readonly readOnly: boolean;
   readonly canManageProviders: boolean;
-  readonly onPersistInstance: (
+  readonly onApplyInstancePatch: (
     instanceId: ProviderInstanceId,
-    next: ProviderInstanceConfig,
-  ) => Promise<boolean>;
+    driver: ProviderDriverKind,
+    patch: ProviderInstancePatch,
+    options?: { readonly shouldCommit?: () => Promise<boolean> },
+  ) => Promise<ProviderInstancePatchOutcome>;
   readonly onUpdateFilesystemScope: (scope: RemoteWorkspaceFilesystemScope) => void;
   readonly onUpdateLocalMcpServers: (servers: readonly RemoteLocalMcpServerConfig[]) => void;
   readonly onUpdateAutoBackup: (patch: {
     readonly remoteCloudAutoBackupEnabled?: boolean;
     readonly remoteCloudAutoBackupIntervalMinutes?: number;
     readonly remoteCloudAutoBackupKeepCount?: number;
+    readonly remoteCloudAutoBackupTargetInstanceId?: string;
+    readonly remoteCloudAutoBackupTargetHostUrl?: string;
   }) => void;
   readonly onRefreshProviders: () => Promise<void> | void;
 }
@@ -82,6 +110,7 @@ interface RemoteWorkspaceHostSectionProps {
 interface RemoteHostAccountItem {
   readonly engine: "codex" | "claude" | "agy";
   readonly accountId: string;
+  readonly isDefault?: boolean;
   readonly label: string;
   readonly enabled: boolean;
   readonly authenticated: boolean;
@@ -153,33 +182,52 @@ interface RemoteSyncListResponse {
   readonly error?: string;
 }
 
-async function callLocalRemoteSyncApi<TResponse>(
-  path: string,
-  opts: { method?: "GET" | "POST"; body?: Record<string, unknown> } = {},
-): Promise<TResponse> {
-  const url = resolvePrimaryEnvironmentHttpUrl(path);
-  const bearer = await readDesktopPrimaryBearerToken().catch(() => null);
-  const headers: Record<string, string> = {};
-  if (bearer) {
-    headers.Authorization = `Bearer ${bearer}`;
-  }
-  if (opts.body !== undefined) {
-    headers["Content-Type"] = "application/json";
-  }
-  const resp = await fetch(url, {
-    method: opts.method ?? "GET",
-    headers,
-    credentials: bearer ? "omit" : "include",
-    ...(opts.body !== undefined ? { body: JSON.stringify(opts.body) } : {}),
-  });
-  const data = (await resp.json().catch(() => ({}))) as TResponse & {
-    ok?: boolean;
-    error?: string;
-  };
-  if (!resp.ok || data.ok === false) {
-    throw new Error(data.error || `HTTP ${resp.status}`);
-  }
-  return data;
+interface ScopedRemoteSyncState {
+  readonly scopeKey: string;
+  readonly scopeGen: number;
+  readonly syncLoading: boolean;
+  readonly accountsLoading: boolean;
+  readonly catalogLoading: boolean;
+  readonly syncEnabled: boolean | null;
+  readonly syncError: string | null;
+  readonly syncClientId: string;
+  readonly syncSnapshots: RemoteSyncSnapshotItem[];
+  readonly pendingRestore: PendingRestoreState | null;
+  readonly remoteAccounts: RemoteHostAccountItem[];
+  readonly sharedCatalog: RemoteSharedCatalogResponse | null;
+  readonly confirmDialog: {
+    readonly kind: "restore" | "delete";
+    readonly snapshot: RemoteSyncSnapshotItem;
+  } | null;
+}
+
+const EMPTY_SCOPED_REMOTE_SYNC_STATE: ScopedRemoteSyncState = {
+  scopeKey: "",
+  scopeGen: 0,
+  syncLoading: false,
+  accountsLoading: false,
+  catalogLoading: false,
+  syncEnabled: null,
+  syncError: null,
+  syncClientId: "",
+  syncSnapshots: [],
+  pendingRestore: null,
+  remoteAccounts: [],
+  sharedCatalog: null,
+  confirmDialog: null,
+};
+
+function mergeScopedSyncState(
+  prev: ScopedRemoteSyncState,
+  reqScopeKey: string,
+  reqScopeGen: number,
+  patch: Partial<Omit<ScopedRemoteSyncState, "scopeKey" | "scopeGen">>,
+): ScopedRemoteSyncState {
+  const base =
+    prev.scopeKey === reqScopeKey && prev.scopeGen === reqScopeGen
+      ? prev
+      : { ...EMPTY_SCOPED_REMOTE_SYNC_STATE, scopeKey: reqScopeKey, scopeGen: reqScopeGen };
+  return { ...base, ...patch };
 }
 
 function driverLiveStatusDot(
@@ -206,23 +254,35 @@ function driverLiveStatusDot(
 }
 
 export function RemoteWorkspaceHostSection({
+  environmentId,
   providerInstances,
+  projectSettingsOverrides,
   serverProviders,
   filesystemScope,
   localMcpServers,
   autoBackupEnabled,
   autoBackupIntervalMinutes,
   autoBackupKeepCount,
+  autoBackupTargetInstanceId = "",
+  autoBackupTargetHostUrl = "",
+  supportsRemoteCloudBackupTargetBinding = false,
   readOnly,
   canManageProviders,
-  onPersistInstance,
+  onApplyInstancePatch,
   onUpdateFilesystemScope,
   onUpdateLocalMcpServers,
   onUpdateAutoBackup,
   onRefreshProviders,
 }: RemoteWorkspaceHostSectionProps) {
   const gt = useGT();
-  const summary = readUnifiedRemoteHostSummary(providerInstances);
+  const primaryEnvironmentId = usePrimaryEnvironmentId();
+  const environmentHttpBaseUrl = useEnvironmentHttpBaseUrl(environmentId);
+  const syncEnvTarget = {
+    environmentId,
+    primaryEnvironmentId,
+    httpBaseUrl: environmentHttpBaseUrl,
+  };
+  const summary = readUnifiedRemoteHostSummary(providerInstances, projectSettingsOverrides);
 
   const [urlDraft, setUrlDraft] = useState<string | null>(null);
   const [accessKeyInput, setAccessKeyInput] = useState("");
@@ -234,27 +294,19 @@ export function RemoteWorkspaceHostSection({
       ? summary.enabledDrivers
       : { codex: true, claudeAgent: true, antigravity: true },
   );
+  const [userUncheckedDrivers, setUserUncheckedDrivers] = useState<
+    ReadonlySet<RemoteHostSupportedDriver>
+  >(() => new Set());
   const [isApplying, setIsApplying] = useState(false);
 
-  const [syncLoading, setSyncLoading] = useState(false);
   const [syncBusy, setSyncBusy] = useState(false);
-  const [syncEnabled, setSyncEnabled] = useState<boolean | null>(null);
-  const [syncError, setSyncError] = useState<string | null>(null);
-  const [syncClientId, setSyncClientId] = useState("");
-  const [syncSnapshots, setSyncSnapshots] = useState<RemoteSyncSnapshotItem[]>([]);
-  const [pendingRestore, setPendingRestore] = useState<PendingRestoreState | null>(null);
   const [backupNote, setBackupNote] = useState("");
-  const [confirmDialog, setConfirmDialog] = useState<{
-    readonly kind: "restore" | "delete";
-    readonly snapshot: RemoteSyncSnapshotItem;
-  } | null>(null);
-  const [remoteAccounts, setRemoteAccounts] = useState<RemoteHostAccountItem[]>([]);
-  const [accountsLoading, setAccountsLoading] = useState(false);
   const [syncingAccounts, setSyncingAccounts] = useState(false);
-
-  const [sharedCatalog, setSharedCatalog] = useState<RemoteSharedCatalogResponse | null>(null);
-  const [catalogLoading, setCatalogLoading] = useState(false);
   const [importingLocalMcps, setImportingLocalMcps] = useState(false);
+  // R26-P2-03 + R27-P2-02 + R27-P2-03: Tag fetched lists, loading flags & dialog with monotonic (scopeKey, scopeGen).
+  const [scopedSyncState, setScopedSyncState] = useState<ScopedRemoteSyncState>(
+    EMPTY_SCOPED_REMOTE_SYNC_STATE,
+  );
   const [showAddMcpForm, setShowAddMcpForm] = useState(false);
   const [mcpDraftSlug, setMcpDraftSlug] = useState("");
   const [mcpDraftName, setMcpDraftName] = useState("");
@@ -270,65 +322,106 @@ export function RemoteWorkspaceHostSection({
     antigravity: true,
   });
 
-  const targetInstanceId = summary.remoteInstanceIds[0] ?? null;
-  const syncInstanceQuery = targetInstanceId
-    ? `?instanceId=${encodeURIComponent(targetInstanceId)}`
-    : "";
+  // R23-P2-01 + R25-P0-01 + R26-P2-03 + R27-P2-03: Bind sync reads/mutations & dialog to monotonic (scopeKey, scopeGen).
+  const isConnected = summary.connectedCount > 0;
+  const targetInstanceId = summary.syncTargetInstanceId;
+  const savedNormalizedWsUrl = summary.url ? normalizeRemoteHostWsUrlBrowser(summary.url) : null;
+  const syncScopeKey = `${environmentId}|${targetInstanceId ?? ""}|${savedNormalizedWsUrl ?? ""}`;
+  const [scopeTracker, setScopeTracker] = useState<{
+    readonly key: string;
+    readonly gen: number;
+  }>(() => ({ key: syncScopeKey, gen: 1 }));
+  if (scopeTracker.key !== syncScopeKey) {
+    setScopeTracker({ key: syncScopeKey, gen: scopeTracker.gen + 1 });
+  }
+  const activeScopeGen =
+    scopeTracker.key === syncScopeKey ? scopeTracker.gen : scopeTracker.gen + 1;
+  const syncScopeSessionRef = useRef<{ readonly key: string; readonly gen: number }>({
+    key: syncScopeKey,
+    gen: activeScopeGen,
+  });
+  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- Keeps latest host/env scope key & monotonic generation readable inside in-flight async handlers to discard stale responses.
+  useEffect(() => {
+    syncScopeSessionRef.current = { key: syncScopeKey, gen: activeScopeGen };
+  }, [syncScopeKey, activeScopeGen]);
 
-  const loadSharedCatalog = async () => {
-    if (summary.connectedCount === 0 || !targetInstanceId) return;
-    setCatalogLoading(true);
-    try {
-      const res = await callLocalRemoteSyncApi<RemoteSharedCatalogResponse>(
-        `/api/remote-sync/shared-catalog${syncInstanceQuery}`,
-      );
-      setSharedCatalog(res);
-    } catch {
-      // keep previous state on transient network error
-    } finally {
-      setCatalogLoading(false);
-    }
+  const isCurrentScope =
+    scopedSyncState.scopeKey === syncScopeKey && scopedSyncState.scopeGen === activeScopeGen;
+  const syncLoading = isCurrentScope ? scopedSyncState.syncLoading : false;
+  const accountsLoading = isCurrentScope ? scopedSyncState.accountsLoading : false;
+  const catalogLoading = isCurrentScope ? scopedSyncState.catalogLoading : false;
+  const syncEnabled = isCurrentScope ? scopedSyncState.syncEnabled : null;
+  const syncError = isCurrentScope ? scopedSyncState.syncError : null;
+  const syncClientId = isCurrentScope ? scopedSyncState.syncClientId : "";
+  const syncSnapshots = isCurrentScope ? scopedSyncState.syncSnapshots : [];
+  const pendingRestore = isCurrentScope ? scopedSyncState.pendingRestore : null;
+  const remoteAccounts = isCurrentScope ? scopedSyncState.remoteAccounts : [];
+  const sharedCatalog = isCurrentScope ? scopedSyncState.sharedCatalog : null;
+  const confirmDialog = isCurrentScope ? scopedSyncState.confirmDialog : null;
+
+  const isScopeSessionCurrent = (reqScopeKey: string, reqScopeGen: number) =>
+    syncScopeSessionRef.current.key === reqScopeKey &&
+    syncScopeSessionRef.current.gen === reqScopeGen;
+
+  const updateScopedSyncState = (
+    reqScopeKey: string,
+    reqScopeGen: number,
+    patch: Partial<Omit<ScopedRemoteSyncState, "scopeKey" | "scopeGen">>,
+  ) => {
+    if (!isScopeSessionCurrent(reqScopeKey, reqScopeGen)) return;
+    setScopedSyncState((prev) => mergeScopedSyncState(prev, reqScopeKey, reqScopeGen, patch));
+  };
+
+  const setConfirmDialog = (
+    dialog: {
+      readonly kind: "restore" | "delete";
+      readonly snapshot: RemoteSyncSnapshotItem;
+    } | null,
+  ) => {
+    updateScopedSyncState(syncScopeKey, activeScopeGen, { confirmDialog: dialog });
   };
 
   const handleImportLocalMcps = async () => {
-    setImportingLocalMcps(true);
-    try {
-      const res = await callLocalRemoteSyncApi<DiscoverLocalMcpsResponse>(
-        "/api/remote-sync/discover-local-mcps",
-      );
-      const found = res.servers ?? [];
-      if (found.length === 0) {
+    await runRemoteHostAction(
+      setImportingLocalMcps,
+      async () => {
+        const res = await callEnvironmentRemoteSyncApi<DiscoverLocalMcpsResponse>(
+          syncEnvTarget,
+          "/api/remote-sync/discover-local-mcps",
+        );
+        const found = res.servers ?? [];
+        if (found.length === 0) {
+          toastManager.add({
+            type: "info",
+            title: gt`No local CLI MCPs found`,
+            description: gt`Scanned ~/.claude.json, ~/.codex/config.toml, and ~/.gemini/settings.json.`,
+          });
+          return;
+        }
+        const existingSlugs = new Set(localMcpServers.map((s) => s.slug.toLowerCase()));
+        const additions = found.filter((s) => !existingSlugs.has(s.slug.toLowerCase()));
+        if (additions.length === 0) {
+          toastManager.add({
+            type: "info",
+            title: gt`All discovered MCPs are already configured`,
+          });
+          return;
+        }
+        onUpdateLocalMcpServers([...localMcpServers, ...additions]);
         toastManager.add({
-          type: "info",
-          title: gt`No local CLI MCPs found`,
-          description: gt`Scanned ~/.claude.json, ~/.codex/config.toml, and ~/.gemini/settings.json.`,
+          type: "success",
+          title: gt`Imported ${{ count: additions.length }} local MCP server(s)`,
+          description: gt`Credentials stay strictly on this computer. Takes effect on new sessions.`,
         });
-        return;
-      }
-      const existingSlugs = new Set(localMcpServers.map((s) => s.slug.toLowerCase()));
-      const additions = found.filter((s) => !existingSlugs.has(s.slug.toLowerCase()));
-      if (additions.length === 0) {
+      },
+      (err) => {
         toastManager.add({
-          type: "info",
-          title: gt`All discovered MCPs are already configured`,
+          type: "error",
+          title: gt`Local MCP import failed`,
+          description: err instanceof Error ? err.message : String(err),
         });
-        return;
-      }
-      onUpdateLocalMcpServers([...localMcpServers, ...additions]);
-      toastManager.add({
-        type: "success",
-        title: gt`Imported ${{ count: additions.length }} local MCP server(s)`,
-        description: gt`Credentials stay strictly on this computer. Takes effect on new sessions.`,
-      });
-    } catch (err) {
-      toastManager.add({
-        type: "error",
-        title: gt`Local MCP import failed`,
-        description: err instanceof Error ? err.message : String(err),
-      });
-    } finally {
-      setImportingLocalMcps(false);
-    }
+      },
+    );
   };
 
   const handleAddLocalMcp = () => {
@@ -435,85 +528,111 @@ export function RemoteWorkspaceHostSection({
     });
   };
 
-  const loadRemoteAccounts = async () => {
-    if (summary.connectedCount === 0 || !targetInstanceId) return;
-    setAccountsLoading(true);
-    try {
-      const res = await callLocalRemoteSyncApi<RemoteHostAccountsResponse>(
-        `/api/remote-sync/accounts${syncInstanceQuery}`,
-      );
-      setRemoteAccounts(res.accounts ?? []);
-    } catch {
-      // keep previous list if transient
-    } finally {
-      setAccountsLoading(false);
-    }
+  const [reads] = useState(createRemoteHostReads);
+  const reportReadFailure = (error: unknown) => {
+    toastManager.add({
+      type: "error",
+      title: gt`Unavailable`,
+      description: error instanceof Error ? error.message : String(error),
+    });
+  };
+  const loadSharedCatalog = () => {
+    if (!isConnected || !targetInstanceId) return;
+    return reads.read<RemoteSharedCatalogResponse>(
+      syncEnvTarget,
+      targetInstanceId,
+      "shared-catalog",
+      (catalogLoading) => updateScopedSyncState(syncScopeKey, activeScopeGen, { catalogLoading }),
+      (sharedCatalog) => updateScopedSyncState(syncScopeKey, activeScopeGen, { sharedCatalog }),
+      reportReadFailure,
+    );
   };
 
-  const loadSyncSnapshots = async () => {
-    if (summary.connectedCount === 0 || !targetInstanceId) return;
-    setSyncLoading(true);
-    setSyncError(null);
-    try {
-      const res = await callLocalRemoteSyncApi<RemoteSyncListResponse>(
-        `/api/remote-sync/snapshots${syncInstanceQuery}`,
-      );
-      setSyncEnabled(res.enabled ?? false);
-      setSyncClientId(res.clientId ?? "");
-      setSyncSnapshots(res.snapshots ?? []);
-      setPendingRestore(res.pendingRestore ?? null);
-    } catch (err) {
-      setSyncEnabled(null);
-      setSyncError(err instanceof Error ? err.message : String(err));
-    } finally {
-      setSyncLoading(false);
-    }
+  const loadRemoteAccounts = () => {
+    if (!isConnected || !targetInstanceId) return;
+    return reads.read<RemoteHostAccountsResponse>(
+      syncEnvTarget,
+      targetInstanceId,
+      "accounts",
+      (accountsLoading) => updateScopedSyncState(syncScopeKey, activeScopeGen, { accountsLoading }),
+      (res) =>
+        updateScopedSyncState(syncScopeKey, activeScopeGen, { remoteAccounts: res.accounts ?? [] }),
+      reportReadFailure,
+    );
   };
 
-  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- Fetches remote backup snapshots from the primary server HTTP endpoint when remote mode connects or host URL changes.
+  const loadSyncSnapshots = () => {
+    if (!isConnected || !targetInstanceId) return;
+    return reads.read<RemoteSyncListResponse>(
+      syncEnvTarget,
+      targetInstanceId,
+      "snapshots",
+      (syncLoading) =>
+        updateScopedSyncState(syncScopeKey, activeScopeGen, {
+          syncLoading,
+          ...(syncLoading ? { syncError: null } : {}),
+        }),
+      (res) =>
+        updateScopedSyncState(syncScopeKey, activeScopeGen, {
+          syncError: null,
+          syncEnabled: res.enabled ?? false,
+          syncClientId: res.clientId ?? "",
+          syncSnapshots: res.snapshots ?? [],
+          pendingRestore: res.pendingRestore ?? null,
+        }),
+      (err) =>
+        updateScopedSyncState(syncScopeKey, activeScopeGen, {
+          syncEnabled: null,
+          syncError: err instanceof Error ? err.message : String(err),
+        }),
+    );
+  };
+
+  const loadHost = useEffectEvent((key: string, generation: number) => {
+    if (!isScopeSessionCurrent(key, generation)) return;
+    void loadSyncSnapshots();
+    void loadRemoteAccounts();
+    void loadSharedCatalog();
+  });
+
+  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- Load the active Host once and cancel reads that outlive its binding.
   useEffect(() => {
-    if (summary.connectedCount === 0 || !summary.url || !targetInstanceId) return;
-    const qs = `?instanceId=${encodeURIComponent(targetInstanceId)}`;
-    let cancelled = false;
-    void callLocalRemoteSyncApi<RemoteSyncListResponse>(`/api/remote-sync/snapshots${qs}`)
-      .then((res) => {
-        if (cancelled) return;
-        setSyncError(null);
-        setSyncEnabled(res.enabled ?? false);
-        setSyncClientId(res.clientId ?? "");
-        setSyncSnapshots(res.snapshots ?? []);
-        setPendingRestore(res.pendingRestore ?? null);
-      })
-      .catch((err) => {
-        if (!cancelled) {
-          setSyncEnabled(null);
-          setSyncError(err instanceof Error ? err.message : String(err));
-        }
-      });
-    void callLocalRemoteSyncApi<RemoteHostAccountsResponse>(`/api/remote-sync/accounts${qs}`)
-      .then((res) => {
-        if (!cancelled) {
-          setRemoteAccounts(res.accounts ?? []);
-        }
-      })
-      .catch(() => {});
-    void callLocalRemoteSyncApi<RemoteSharedCatalogResponse>(`/api/remote-sync/shared-catalog${qs}`)
-      .then((res) => {
-        if (!cancelled) {
-          setSharedCatalog(res);
-        }
-      })
-      .catch(() => {});
+    if (!isConnected || !savedNormalizedWsUrl || !targetInstanceId) return;
+    let active = true;
+    queueMicrotask(() => {
+      if (active) loadHost(syncScopeKey, activeScopeGen);
+    });
     return () => {
-      cancelled = true;
+      active = false;
+      reads.cancelAll();
     };
-  }, [summary.connectedCount, summary.url, targetInstanceId]);
+  }, [isConnected, syncScopeKey, activeScopeGen, savedNormalizedWsUrl, targetInstanceId, reads]);
 
+  const accountDefaults = remoteAccountDefaults(remoteAccounts);
   const effectiveUrlInput = urlDraft ?? summary.url;
-  const disabled = readOnly || !canManageProviders || isApplying;
+  // R26-P1-01: Prevent Connect/Disconnect mutations from racing an in-flight sync-accounts request.
+  const disabled = readOnly || !canManageProviders || isApplying || syncingAccounts;
   const hasUnsavedHostEdits =
     (urlDraft !== null && urlDraft.trim() !== summary.url.trim()) ||
     accessKeyInput.trim().length > 0;
+  // R27-P0-01: Require server target-binding/expectedHostWsUrl capability before allowing mutating remote-sync POSTs.
+  const canMutateSavedRemoteHost =
+    !hasUnsavedHostEdits &&
+    Boolean(targetInstanceId) &&
+    Boolean(savedNormalizedWsUrl) &&
+    supportsRemoteCloudBackupTargetBinding;
+  const canEnableOrRebindAutoBackup = canMutateSavedRemoteHost;
+  // R27-P2-01 + R28-P2-01: Match host-level syncEnabled by normalized Host URL (not instanceId)
+  // and avoid reporting multi-host binding pause on legacy servers without target-binding capability.
+  const { isPaused: isAutoBackupPaused } = resolveAutoBackupPausedState({
+    autoBackupEnabled,
+    supportsRemoteCloudBackupTargetBinding,
+    targetInstanceId: autoBackupTargetInstanceId,
+    targetHostUrl: autoBackupTargetHostUrl,
+    providerInstances,
+    viewedHostNormalizedWsUrl: savedNormalizedWsUrl,
+    viewedHostSyncEnabled: syncEnabled,
+  });
   const normalizedWsUrl = normalizeRemoteHostWsUrlBrowser(effectiveUrlInput);
   const adminConsoleUrl = formatRemoteAdminConsoleUrl(effectiveUrlInput);
   const decodedKey = accessKeyInput.trim() ? decodeRemoteAccessKeyBrowser(accessKeyInput) : null;
@@ -545,7 +664,7 @@ export function RemoteWorkspaceHostSection({
     ) {
       toastManager.add({
         type: "error",
-        title: gt`Invalid API Key`,
+        title: gt`Invalid remote key`,
         description: gt`Paste the complete t3sk_... API key (or legacy t3k_... key) from your Host Admin Console.`,
       });
       return;
@@ -563,225 +682,325 @@ export function RemoteWorkspaceHostSection({
         const engineList = missingKeyDrivers.map((d) => DRIVER_LABELS[d]).join(", ");
         toastManager.add({
           type: "error",
-          title: gt`API Key required`,
+          title: gt`Remote key required`,
           description: gt`Paste your t3sk_... API key to enable ${{ engines: engineList }}.`,
         });
         return;
       }
     }
 
-    setIsApplying(true);
-    try {
-      let allOk = true;
-      for (const driver of REMOTE_HOST_SUPPORTED_DRIVERS) {
-        const instanceId = defaultRemoteTargetInstanceId(driver);
-        const existing = providerInstances?.[instanceId];
-        const enableRemote = selectedDrivers[driver];
-        if (!enableRemote && !summary.enabledDrivers[driver]) {
-          continue;
-        }
-        const keyToStore = trimmedKey ? trimmedKey : summary.savedKeyByDriver[driver];
-        const nextDeviceId =
-          decodedKey?.kind === "api-key"
-            ? ""
-            : decodedKey?.kind === "device-key"
-              ? decodedKey.deviceId
-              : summary.deviceId;
-        const nextConfig = buildProviderInstanceForRemoteHost({
-          driver,
-          existing,
-          enableRemote,
-          normalizedWsUrl,
-          deviceId: nextDeviceId,
-          accessKeyValue: keyToStore,
-          preserveCredentials: true,
-        });
-        const ok = await onPersistInstance(instanceId, nextConfig);
-        if (!ok) {
-          allOk = false;
-        }
+    const submittedScopeKey = syncScopeKey;
+    const submittedNormalizedWsUrl = savedNormalizedWsUrl;
+    await runRemoteHostAction(setIsApplying, async () => {
+      // Snapshot server + optimistic instances AND pending/confirmed project overrides synchronously on click (R21..R23).
+      const effectiveInstances = readEffectiveEnvironmentProviderInstances(
+        environmentId,
+        providerInstances,
+      );
+      const { effectiveOverrides, pendingOnlyProjectEnablePromises } =
+        readEffectiveEnvironmentProjectOverrides(environmentId, projectSettingsOverrides);
+      const effectiveSummary = readUnifiedRemoteHostSummary(effectiveInstances, effectiveOverrides);
+      const { targets, conflictingDrivers } = planRemoteHostApplyTargets({
+        serverInstances: providerInstances,
+        effectiveInstances,
+        serverSummary: summary,
+        effectiveSummary,
+        pendingOnlyProjectEnablePromises,
+        selectedDrivers,
+        explicitlyUncheckedDrivers: userUncheckedDrivers,
+        normalizedWsUrl,
+        trimmedKey,
+        decodedKey,
+      });
+
+      const projectedInstances: Record<string, ProviderInstanceConfig> = { ...effectiveInstances };
+      for (const target of targets) {
+        const baseInstance = projectedInstances[target.instanceId] ?? {
+          driver: target.driver as ProviderDriverKind,
+        };
+        projectedInstances[target.instanceId] = applyProviderInstancePatch(
+          baseInstance,
+          target.patch,
+        );
       }
+      const projectedSummary = readUnifiedRemoteHostSummary(projectedInstances, effectiveOverrides);
+      const projectedNormalizedWsUrl = projectedSummary.url
+        ? normalizeRemoteHostWsUrlBrowser(projectedSummary.url)
+        : null;
+      const projectedScopeKey = `${environmentId}|${projectedSummary.syncTargetInstanceId ?? ""}|${projectedNormalizedWsUrl ?? ""}`;
+
+      if (conflictingDrivers.length > 0) {
+        const names = conflictingDrivers.map((d) => DRIVER_LABELS[d]).join(", ");
+        toastManager.add({
+          type: "error",
+          title: gt`Instance ID conflict`,
+          description: gt`A custom provider already uses the default ID for ${{ engines: names }}. Rename or remove it first.`,
+        });
+      }
+
+      const pending = targets.map((target) =>
+        onApplyInstancePatch(
+          target.instanceId,
+          target.driver as ProviderDriverKind,
+          target.patch,
+          target.pendingEnablePromises
+            ? {
+                shouldCommit: async () =>
+                  (await Promise.all(target.pendingEnablePromises!)).some(Boolean),
+              }
+            : undefined,
+        ),
+      );
+      const results = await Promise.all(pending);
+      // R24-P2-01: Connect patches require `"saved"` to confirm connection; disconnect patches also succeed on `"superseded"`.
+      const allOk =
+        conflictingDrivers.length === 0 &&
+        targets.every((target, index) => {
+          const outcome = results[index];
+          return target.intent === "connect" ? outcome === "saved" : outcome !== "failed";
+        });
+
       if (allOk) {
         setUrlDraft(null);
         setAccessKeyInput("");
+        setUserUncheckedDrivers(new Set());
         toastManager.add({
           type: "success",
           title: gt`Remote Workspace Host updated`,
           description: gt`Connected via ${{ endpoint: normalizedWsUrl }}. Refreshing provider status...`,
         });
         await onRefreshProviders();
-        void loadSyncSnapshots();
-        void loadRemoteAccounts();
+        // R28-P2-02: Only manually bump scope generation when Host URL and syncScopeKey remain unchanged
+        // (e.g. rotating an API key on the same Host); scope-key transitions already trigger one fresh GET batch.
+        if (
+          shouldManuallyBumpSyncScopeAfterApply({
+            submittedScopeKey,
+            projectedScopeKey,
+            currentScopeKey: syncScopeSessionRef.current.key,
+            submittedNormalizedWsUrl,
+            appliedNormalizedWsUrl: normalizedWsUrl,
+          })
+        ) {
+          setScopeTracker((prev) => ({ key: prev.key, gen: prev.gen + 1 }));
+        }
+      } else if (results.some((outcome) => outcome === "saved" || outcome === "superseded")) {
+        await onRefreshProviders();
       }
-    } finally {
-      setIsApplying(false);
-    }
+    });
   };
 
   const handleDisconnectAll = async () => {
-    setIsApplying(true);
-    try {
-      const defaultIds = new Set<ProviderInstanceId>(
-        REMOTE_HOST_SUPPORTED_DRIVERS.map((d) => defaultRemoteTargetInstanceId(d)),
+    await runRemoteHostAction(setIsApplying, async () => {
+      // Union of server + optimistic instances AND pending/confirmed project overrides (R21..R23).
+      const effectiveInstances = readEffectiveEnvironmentProviderInstances(
+        environmentId,
+        providerInstances,
       );
-      // P0-07: Disconnect ALL active remote instances (both default AND extra synced multi-account instances)!
-      const targetIds = new Set<ProviderInstanceId>(summary.remoteInstanceIds);
-      for (const driver of REMOTE_HOST_SUPPORTED_DRIVERS) {
-        if (summary.enabledDrivers[driver]) {
-          targetIds.add(defaultRemoteTargetInstanceId(driver));
+      const { effectiveOverrides, pendingOnlyProjectEnablePromises } =
+        readEffectiveEnvironmentProjectOverrides(environmentId, projectSettingsOverrides);
+      const effectiveSummary = readUnifiedRemoteHostSummary(effectiveInstances, effectiveOverrides);
+      const targets = planRemoteHostDisconnectTargets({
+        serverInstances: providerInstances,
+        effectiveInstances,
+        serverSummary: summary,
+        effectiveSummary,
+        pendingOnlyProjectEnablePromises,
+      });
+
+      // Enqueue all disconnect patches synchronously in one tick before awaiting (R21-P1-02).
+      const pending = targets.map((target) =>
+        onApplyInstancePatch(
+          target.instanceId,
+          target.driver as ProviderDriverKind,
+          target.patch,
+          target.pendingEnablePromises
+            ? {
+                shouldCommit: async () =>
+                  (await Promise.all(target.pendingEnablePromises!)).some(Boolean),
+              }
+            : undefined,
+        ),
+      );
+      const results = await Promise.all(pending);
+      // R22-P2-02: Only real `"failed"` writes count as disconnect failures; `"superseded"` by a succeeding delete/reset is already disconnected.
+      const failedTargets = targets.filter((_, index) => results[index] === "failed");
+
+      if (failedTargets.length === 0) {
+        setAccessKeyInput("");
+        setSelectedDrivers({ codex: false, claudeAgent: false, antigravity: false });
+        setUserUncheckedDrivers(new Set());
+        updateScopedSyncState(syncScopeKey, activeScopeGen, {
+          syncSnapshots: [],
+          syncError: null,
+          remoteAccounts: [],
+          confirmDialog: null,
+        });
+        toastManager.add({
+          type: "success",
+          title: gt`Disconnected from Remote Workspace Host`,
+          description: gt`All providers switched back to local CLI mode. Your saved host URL and API key are preserved for quick reconnection.`,
+        });
+        await onRefreshProviders();
+      } else {
+        // R21-P2-01: Keep failed drivers checked and report partial failure instead of claiming all disconnected.
+        const failedDrivers = new Set(failedTargets.map((t) => t.driver));
+        setSelectedDrivers({
+          codex: failedDrivers.has("codex"),
+          claudeAgent: failedDrivers.has("claudeAgent"),
+          antigravity: failedDrivers.has("antigravity"),
+        });
+        const failedNames = [...failedDrivers].map((d) => DRIVER_LABELS[d]).join(", ");
+        toastManager.add({
+          type: "error",
+          title: gt`Some providers could not be disconnected`,
+          description: gt`Still connected: ${{ engines: failedNames }}. Try disconnecting again.`,
+        });
+        if (results.some((outcome) => outcome !== "failed")) {
+          await onRefreshProviders();
         }
       }
-      for (const instanceId of targetIds) {
-        const existing = providerInstances?.[instanceId];
-        if (!existing) continue;
-        const driver = existing.driver as RemoteHostSupportedDriver;
-        if (!REMOTE_HOST_SUPPORTED_DRIVERS.includes(driver)) continue;
-        const isDefault = defaultIds.has(instanceId);
-        const nextConfig = buildProviderInstanceForRemoteHost({
-          driver,
-          existing: isDefault ? existing : { ...existing, enabled: false },
-          enableRemote: false,
-          normalizedWsUrl: "",
-          deviceId: "",
-          accessKeyValue: "",
-          preserveCredentials: true,
-        });
-        await onPersistInstance(instanceId, nextConfig);
-      }
-      setAccessKeyInput("");
-      setSelectedDrivers({ codex: false, claudeAgent: false, antigravity: false });
-      setSyncSnapshots([]);
-      setSyncError(null);
-      setRemoteAccounts([]);
-      toastManager.add({
-        type: "success",
-        title: gt`Disconnected from Remote Workspace Host`,
-        description: gt`All providers switched back to local CLI mode. Your saved host URL and API key are preserved for quick reconnection.`,
-      });
-      await onRefreshProviders();
-    } finally {
-      setIsApplying(false);
-    }
+    });
   };
 
   const handleSyncRemoteAccounts = async () => {
-    if (hasUnsavedHostEdits || summary.connectedCount === 0) {
+    if (!canMutateSavedRemoteHost || !isConnected || !targetInstanceId || !savedNormalizedWsUrl) {
       toastManager.add({
         type: "error",
-        title: gt`API Key required`,
+        title: gt`Remote key required`,
         description: gt`Connect your Remote Workspace Host before syncing remote accounts.`,
       });
       return;
     }
-    setSyncingAccounts(true);
-    try {
-      // P0-05 + P1-04: Perform controlled server-side sync bound strictly to the active Host targetInstanceId!
-      if (!targetInstanceId) {
-        throw new Error(gt`Connect your Remote Workspace Host before syncing remote accounts.`);
-      }
-      const res = await callLocalRemoteSyncApi<{
-        ok: boolean;
-        synced?: number;
-        failed?: number;
-        accounts?: RemoteHostAccountItem[];
-        error?: string;
-      }>("/api/remote-sync/sync-accounts", {
-        method: "POST",
-        body: { instanceId: targetInstanceId },
-      });
-      if (Array.isArray(res.accounts)) {
-        setRemoteAccounts(res.accounts);
-      }
-      if (!res.ok) {
-        throw new Error(res.error || gt`Failed to sync remote accounts`);
-      }
-      toastManager.add({
-        type: "success",
-        title: gt`Remote accounts synced`,
-        description: gt`Linked ${{ count: res.synced ?? 0 }} remote account instance(s) into T3 Code.`,
-      });
-      await onRefreshProviders();
-    } catch (err) {
-      toastManager.add({
-        type: "error",
-        title: gt`Failed to sync remote accounts`,
-        description: err instanceof Error ? err.message : String(err),
-      });
-    } finally {
-      setSyncingAccounts(false);
-    }
+    await runRemoteHostAction(
+      setSyncingAccounts,
+      async () => {
+        const reqScopeKey = syncScopeKey;
+        const reqScopeGen = activeScopeGen;
+        const res = await callEnvironmentRemoteSyncApi<{
+          ok: boolean;
+          synced?: number;
+          failed?: number;
+          accounts?: RemoteHostAccountItem[];
+          error?: string;
+        }>(syncEnvTarget, "/api/remote-sync/sync-accounts", {
+          method: "POST",
+          body: { instanceId: targetInstanceId, expectedHostWsUrl: savedNormalizedWsUrl },
+        });
+        if (Array.isArray(res.accounts) && isScopeSessionCurrent(reqScopeKey, reqScopeGen)) {
+          reads.cancel("accounts");
+          updateScopedSyncState(reqScopeKey, reqScopeGen, {
+            remoteAccounts: res.accounts,
+            accountsLoading: false,
+          });
+        }
+        if (!res.ok) {
+          throw new Error(res.error || gt`Failed to sync remote accounts`);
+        }
+        toastManager.add({
+          type: "success",
+          title: gt`Remote accounts synced`,
+          description: gt`Linked ${{ count: res.synced ?? 0 }} remote account instance(s) into T3 Code.`,
+        });
+        await onRefreshProviders();
+      },
+      (err) => {
+        toastManager.add({
+          type: "error",
+          title: gt`Failed to sync remote accounts`,
+          description: err instanceof Error ? err.message : String(err),
+        });
+      },
+    );
   };
 
   const handleBackupNow = async () => {
-    if (!targetInstanceId) return;
-    setSyncBusy(true);
-    try {
-      const res = await callLocalRemoteSyncApi<{ ok: boolean; snapshot: RemoteSyncSnapshotItem }>(
-        "/api/remote-sync/backup",
-        {
+    if (!canMutateSavedRemoteHost || !targetInstanceId || !savedNormalizedWsUrl) return;
+    await runRemoteHostAction(
+      setSyncBusy,
+      async () => {
+        const res = await callEnvironmentRemoteSyncApi<{
+          ok: boolean;
+          snapshot: RemoteSyncSnapshotItem;
+        }>(syncEnvTarget, "/api/remote-sync/backup", {
           method: "POST",
-          body: { note: backupNote.trim(), instanceId: targetInstanceId },
-        },
-      );
-      setBackupNote("");
-      toastManager.add({
-        type: "success",
-        title: gt`Cloud backup saved`,
-        description: gt`Uploaded ${{ count: res.snapshot.threadCount }} threads (${{ size: formatBytesCompact(res.snapshot.sizeBytes) }}) to the Remote Host.`,
-      });
-      await loadSyncSnapshots();
-    } catch (err) {
-      toastManager.add({
-        type: "error",
-        title: gt`Cloud backup failed`,
-        description: err instanceof Error ? err.message : String(err),
-      });
-    } finally {
-      setSyncBusy(false);
-    }
+          body: {
+            note: backupNote.trim(),
+            instanceId: targetInstanceId,
+            expectedHostWsUrl: savedNormalizedWsUrl,
+          },
+        });
+        setBackupNote("");
+        toastManager.add({
+          type: "success",
+          title: gt`Cloud backup saved`,
+          description: gt`Uploaded ${{ count: res.snapshot.threadCount }} threads (${{ size: formatBytesCompact(res.snapshot.sizeBytes) }}) to the Remote Host.`,
+        });
+        await loadSyncSnapshots();
+      },
+      (err) => {
+        toastManager.add({
+          type: "error",
+          title: gt`Cloud backup failed`,
+          description: err instanceof Error ? err.message : String(err),
+        });
+      },
+    );
   };
 
   const handleConfirmedSyncAction = async () => {
-    if (!confirmDialog || !targetInstanceId) return;
-    const { kind, snapshot } = confirmDialog;
-    setSyncBusy(true);
-    try {
-      if (kind === "restore") {
-        const res = await callLocalRemoteSyncApi<{
-          ok: boolean;
-          pendingRestore: PendingRestoreState;
-        }>("/api/remote-sync/restore", {
-          method: "POST",
-          body: { snapshotId: snapshot.snapshotId, instanceId: targetInstanceId },
-        });
-        setPendingRestore(res.pendingRestore);
-        toastManager.add({
-          type: "success",
-          title: gt`Cloud backup verified & staged`,
-          description: gt`Restart T3 Code to apply the restored database. Your previous local database will be backed up automatically.`,
-        });
-      } else {
-        await callLocalRemoteSyncApi("/api/remote-sync/delete", {
-          method: "POST",
-          body: { snapshotId: snapshot.snapshotId, instanceId: targetInstanceId },
-        });
-        toastManager.add({
-          type: "success",
-          title: gt`Cloud snapshot deleted`,
-          description: gt`Removed ${{ snapshotId: snapshot.snapshotId }} from the Remote Host.`,
-        });
-        await loadSyncSnapshots();
-      }
-      setConfirmDialog(null);
-    } catch (err) {
-      toastManager.add({
-        type: "error",
-        title: kind === "restore" ? gt`Restore failed` : gt`Delete failed`,
-        description: err instanceof Error ? err.message : String(err),
-      });
-    } finally {
-      setSyncBusy(false);
+    if (!confirmDialog || !canMutateSavedRemoteHost || !targetInstanceId || !savedNormalizedWsUrl) {
+      return;
     }
+    const { kind, snapshot } = confirmDialog;
+    const reqScopeKey = syncScopeKey;
+    const reqScopeGen = activeScopeGen;
+    await runRemoteHostAction(
+      setSyncBusy,
+      async () => {
+        if (kind === "restore") {
+          const res = await callEnvironmentRemoteSyncApi<{
+            ok: boolean;
+            pendingRestore: PendingRestoreState;
+          }>(syncEnvTarget, "/api/remote-sync/restore", {
+            method: "POST",
+            body: {
+              snapshotId: snapshot.snapshotId,
+              instanceId: targetInstanceId,
+              expectedHostWsUrl: savedNormalizedWsUrl,
+            },
+          });
+          updateScopedSyncState(reqScopeKey, reqScopeGen, { pendingRestore: res.pendingRestore });
+          toastManager.add({
+            type: "success",
+            title: gt`Cloud backup verified & staged`,
+            description: gt`Restart T3 Code to apply the restored database. Your previous local database will be backed up automatically.`,
+          });
+        } else {
+          await callEnvironmentRemoteSyncApi(syncEnvTarget, "/api/remote-sync/delete", {
+            method: "POST",
+            body: {
+              snapshotId: snapshot.snapshotId,
+              instanceId: targetInstanceId,
+              expectedHostWsUrl: savedNormalizedWsUrl,
+            },
+          });
+          toastManager.add({
+            type: "success",
+            title: gt`Cloud snapshot deleted`,
+            description: gt`Removed ${{ snapshotId: snapshot.snapshotId }} from the Remote Host.`,
+          });
+          await loadSyncSnapshots();
+        }
+        setConfirmDialog(null);
+      },
+      (err) => {
+        toastManager.add({
+          type: "error",
+          title: kind === "restore" ? gt`Restore failed` : gt`Delete failed`,
+          description: err instanceof Error ? err.message : String(err),
+        });
+      },
+    );
   };
 
   return (
@@ -856,7 +1075,7 @@ export function RemoteWorkspaceHostSection({
         />
 
         <SettingsRow
-          title={gt`API Key`}
+          title={gt`Remote API key`}
           description={
             decodedKey?.kind === "api-key" ? (
               <span className="inline-flex items-center gap-1 text-success-foreground">
@@ -883,6 +1102,7 @@ export function RemoteWorkspaceHostSection({
             <div className="flex w-72 items-center gap-1.5 sm:w-80">
               <Input
                 type={showKey ? "text" : "password"}
+                aria-label={gt`Remote API key`}
                 value={accessKeyInput}
                 disabled={disabled}
                 placeholder={
@@ -895,7 +1115,7 @@ export function RemoteWorkspaceHostSection({
                 size="icon-xs"
                 variant="ghost-muted"
                 disabled={disabled}
-                aria-label={showKey ? gt`Hide API key` : gt`Show API key`}
+                aria-label={showKey ? gt`Hide remote key` : gt`Show remote key`}
                 onClick={() => setShowKey((prev) => !prev)}
               >
                 {showKey ? <EyeOffIcon className="size-3.5" /> : <EyeIcon className="size-3.5" />}
@@ -927,9 +1147,16 @@ export function RemoteWorkspaceHostSection({
                     <Switch
                       checked={selectedDrivers[driver]}
                       disabled={disabled}
-                      onCheckedChange={(checked) =>
-                        setSelectedDrivers((prev) => ({ ...prev, [driver]: Boolean(checked) }))
-                      }
+                      onCheckedChange={(checked) => {
+                        const nextChecked = Boolean(checked);
+                        setSelectedDrivers((prev) => ({ ...prev, [driver]: nextChecked }));
+                        setUserUncheckedDrivers((prev) => {
+                          const next = new Set(prev);
+                          if (nextChecked) next.delete(driver);
+                          else next.add(driver);
+                          return next;
+                        });
+                      }}
                       aria-label={gt`Route ${{ engine: DRIVER_LABELS[driver] }} via Remote Workspace Host`}
                     />
                   </label>
@@ -1016,7 +1243,7 @@ export function RemoteWorkspaceHostSection({
                   type="button"
                   size="sm"
                   variant="outline"
-                  disabled={accountsLoading || syncingAccounts}
+                  disabled={!targetInstanceId || accountsLoading || syncingAccounts}
                   onClick={() => void loadRemoteAccounts()}
                 >
                   <RefreshCwIcon className={cn("size-3.5", accountsLoading && "animate-spin")} />
@@ -1026,9 +1253,9 @@ export function RemoteWorkspaceHostSection({
                   type="button"
                   size="sm"
                   disabled={
+                    !canMutateSavedRemoteHost ||
                     disabled ||
                     syncingAccounts ||
-                    hasUnsavedHostEdits ||
                     remoteAccounts.length === 0
                   }
                   onClick={() => void handleSyncRemoteAccounts()}
@@ -1042,26 +1269,16 @@ export function RemoteWorkspaceHostSection({
           {remoteAccounts.length > 0 ? (
             <div className="divide-y divide-border/60 border-t border-border/60">
               {remoteAccounts.map((acct) => {
-                const expectedDriver =
-                  acct.engine === "codex"
-                    ? "codex"
-                    : acct.engine === "claude"
-                      ? "claudeAgent"
-                      : "antigravity";
+                const expectedDriver = remoteEngineToDriverKind(acct.engine);
                 const cleanAcct = acct.accountId.trim().toLowerCase();
-                const linked = Object.values(providerInstances ?? {}).some((inst) => {
-                  if (!inst || inst.driver !== expectedDriver) return false;
-                  const cfg = inst.config as Record<string, unknown> | undefined;
-                  const cfgUrl =
-                    typeof cfg?.remoteWorkspaceUrl === "string"
-                      ? normalizeRemoteHostWsUrlBrowser(cfg.remoteWorkspaceUrl)
-                      : null;
-                  const cfgAcct =
-                    typeof cfg?.remoteAccountId === "string" && cfg.remoteAccountId.trim()
-                      ? cfg.remoteAccountId.trim().toLowerCase()
-                      : "default";
-                  return Boolean(normalizedWsUrl && cfgUrl === normalizedWsUrl && cfgAcct === cleanAcct);
-                });
+                const linked =
+                  Boolean(savedNormalizedWsUrl) &&
+                  Object.values(providerInstances ?? {}).some(
+                    (inst) =>
+                      inst.driver === expectedDriver &&
+                      remoteInstanceHost(inst) === savedNormalizedWsUrl &&
+                      remoteAccountId(inst, accountDefaults) === cleanAcct,
+                  );
                 return (
                   <div
                     key={`${acct.engine}:${acct.accountId}`}
@@ -1115,7 +1332,7 @@ export function RemoteWorkspaceHostSection({
         </SettingsGroup>
       ) : null}
 
-      {summary.connectedCount > 0 ? (
+      {summary.connectedCount > 0 || autoBackupEnabled ? (
         <SettingsGroup>
           <SettingsRow
             title={gt`Cloud Backup & Cross-Device Restore`}
@@ -1138,7 +1355,7 @@ export function RemoteWorkspaceHostSection({
                   type="button"
                   size="sm"
                   variant="outline"
-                  disabled={syncLoading || syncBusy}
+                  disabled={!targetInstanceId || syncLoading || syncBusy}
                   onClick={() => void loadSyncSnapshots()}
                 >
                   <RefreshCwIcon className={cn("size-3.5", syncLoading && "animate-spin")} />
@@ -1147,7 +1364,9 @@ export function RemoteWorkspaceHostSection({
                 <Button
                   type="button"
                   size="sm"
-                  disabled={disabled || syncBusy || syncEnabled === false}
+                  disabled={
+                    !canMutateSavedRemoteHost || disabled || syncBusy || syncEnabled === false
+                  }
                   onClick={() => void handleBackupNow()}
                 >
                   <CloudUploadIcon className="size-3.5" />
@@ -1210,15 +1429,66 @@ export function RemoteWorkspaceHostSection({
                 </Select>
                 <Switch
                   checked={autoBackupEnabled}
-                  disabled={readOnly || !canManageProviders || syncEnabled === false}
-                  onCheckedChange={(checked) =>
-                    onUpdateAutoBackup({ remoteCloudAutoBackupEnabled: Boolean(checked) })
+                  disabled={
+                    readOnly ||
+                    !canManageProviders ||
+                    (!autoBackupEnabled && (syncEnabled === false || !canEnableOrRebindAutoBackup))
                   }
+                  onCheckedChange={(checked) => {
+                    const enable = Boolean(checked);
+                    if (enable) {
+                      if (
+                        !canEnableOrRebindAutoBackup ||
+                        !targetInstanceId ||
+                        !savedNormalizedWsUrl
+                      ) {
+                        return;
+                      }
+                      onUpdateAutoBackup({
+                        remoteCloudAutoBackupEnabled: true,
+                        remoteCloudAutoBackupTargetInstanceId: targetInstanceId,
+                        remoteCloudAutoBackupTargetHostUrl: savedNormalizedWsUrl,
+                      });
+                    } else {
+                      onUpdateAutoBackup({ remoteCloudAutoBackupEnabled: false });
+                    }
+                  }}
                   aria-label={gt`Enable automatic cloud backup`}
                 />
               </div>
             }
           />
+
+          {isAutoBackupPaused ? (
+            <div className="flex flex-wrap items-center justify-between gap-2 border-t border-border/60 bg-warning/10 px-4 py-2.5 text-xs text-warning-foreground">
+              <div className="flex items-start gap-2">
+                <AlertCircleIcon className="mt-0.5 size-3.5 shrink-0" />
+                <span>
+                  <T>
+                    Automatic cloud backup is paused because its bound Remote Host target changed or
+                    is unavailable.
+                  </T>
+                </span>
+              </div>
+              {canEnableOrRebindAutoBackup && targetInstanceId && savedNormalizedWsUrl ? (
+                <Button
+                  type="button"
+                  size="xs"
+                  variant="outline"
+                  disabled={readOnly || !canManageProviders}
+                  onClick={() =>
+                    onUpdateAutoBackup({
+                      remoteCloudAutoBackupEnabled: true,
+                      remoteCloudAutoBackupTargetInstanceId: targetInstanceId,
+                      remoteCloudAutoBackupTargetHostUrl: savedNormalizedWsUrl,
+                    })
+                  }
+                >
+                  <T>Bind to current Host</T>
+                </Button>
+              ) : null}
+            </div>
+          ) : null}
 
           {pendingRestore ? (
             <div className="border-t border-border/60 bg-success/10 px-4 py-3 text-xs text-success-foreground">
@@ -1275,7 +1545,7 @@ export function RemoteWorkspaceHostSection({
                       type="button"
                       size="xs"
                       variant="outline"
-                      disabled={disabled || syncBusy}
+                      disabled={!canMutateSavedRemoteHost || disabled || syncBusy}
                       onClick={() => setConfirmDialog({ kind: "restore", snapshot: snap })}
                     >
                       <CloudDownloadIcon className="size-3" />
@@ -1285,7 +1555,7 @@ export function RemoteWorkspaceHostSection({
                       type="button"
                       size="icon-xs"
                       variant="ghost-muted"
-                      disabled={disabled || syncBusy}
+                      disabled={!canMutateSavedRemoteHost || disabled || syncBusy}
                       aria-label={gt`Delete snapshot ${{ snapshotId: snap.snapshotId }}`}
                       onClick={() => setConfirmDialog({ kind: "delete", snapshot: snap })}
                     >

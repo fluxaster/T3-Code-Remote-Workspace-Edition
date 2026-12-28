@@ -3,12 +3,10 @@ import * as NodeCrypto from "node:crypto";
 import * as NodeFS from "node:fs";
 import * as NodeOS from "node:os";
 import * as NodePath from "node:path";
-import type {
-  RemoteLocalMcpServerConfig,
-  ServerProviderSkill,
-} from "@t3tools/contracts";
+import type { RemoteLocalMcpServerConfig, ServerProviderSkill } from "@t3tools/contracts";
+import { discoverLocalSkillsForEngine } from "@t3tools/remote-workspace/client";
 
-import { normalizeRemoteWorkspaceWsUrl } from "../orchestration-v2/Adapters/RemoteCodexAppServerClient.ts";
+import { normalizeRemoteWorkspaceWsUrl } from "../remote/remoteWorkspaceConfig.ts";
 
 export interface RemoteSharedSkillMeta {
   readonly id: string;
@@ -50,10 +48,7 @@ function parseSimpleFrontmatter(raw: string): { name?: string; description?: str
     const kv = /^\s*(name|description)\s*:\s*(.+?)\s*$/i.exec(line);
     if (!kv) continue;
     let val = kv[2]!.trim();
-    if (
-      (val.startsWith('"') && val.endsWith('"')) ||
-      (val.startsWith("'") && val.endsWith("'"))
-    ) {
+    if ((val.startsWith('"') && val.endsWith('"')) || (val.startsWith("'") && val.endsWith("'"))) {
       val = val.slice(1, -1).trim();
     }
     if (!val) continue;
@@ -120,10 +115,7 @@ function scanSkillRoot(
  * scans project `<cwd>/.agents/skills`, `<cwd>/.codex/skills` (walking up to Git root) and
  * user-level `~/.agents/skills`, `~/.codex/skills` (or custom `homePath/skills`).
  */
-export function discoverLocalCodexSkills(
-  cwd?: string,
-  homePath?: string,
-): ServerProviderSkill[] {
+export function discoverLocalCodexSkills(cwd?: string, homePath?: string): ServerProviderSkill[] {
   const out: ServerProviderSkill[] = [];
   const seen = new Set<string>();
 
@@ -179,7 +171,7 @@ export async function fetchRemoteSharedCatalogForTarget(input: {
 }): Promise<RemoteSharedCatalogResult> {
   const keyDigest = NodeCrypto.createHash("sha256").update(input.accessKey, "utf8").digest("hex");
   const cacheKey = `${input.serverUrl}::${keyDigest}::${input.clientId ?? ""}::${input.engine ?? "all"}`;
-  const now = Date.now();
+  const now = performance.now();
   if (!input.bypassCache) {
     const cached = sharedCatalogCache.get(cacheKey);
     if (cached && cached.expiresAtMs > now) return cached.value;
@@ -192,41 +184,36 @@ export async function fetchRemoteSharedCatalogForTarget(input: {
   };
   if (input.clientId) headers["X-T3RW-Client-Id"] = input.clientId;
 
-  const ctrl = new AbortController();
-  const timer = setTimeout(() => ctrl.abort(), 4500);
-  try {
-    const resp = await fetch(`${base}/api/sync/shared-catalog${suffix}`, {
-      method: "GET",
-      headers,
-      signal: ctrl.signal,
-    });
-    const data = (await resp.json().catch(() => ({}))) as {
-      ok?: boolean;
-      hostId?: string;
-      hostName?: string;
-      allowLocalMcpBridge?: boolean;
-      skills?: RemoteSharedSkillMeta[];
-      mcps?: RemoteSharedMcpMeta[];
-      error?: string;
-    };
-    if (!resp.ok || !data.ok) {
-      throw new Error(data.error || `HTTP ${resp.status}`);
-    }
-    const result: RemoteSharedCatalogResult = {
-      hostId: data.hostId ?? "",
-      hostName: data.hostName ?? "",
-      allowLocalMcpBridge: data.allowLocalMcpBridge !== false,
-      skills: Array.isArray(data.skills) ? data.skills : [],
-      mcps: Array.isArray(data.mcps) ? data.mcps : [],
-    };
-    if (sharedCatalogCache.size >= 64) {
-      sharedCatalogCache.clear();
-    }
-    sharedCatalogCache.set(cacheKey, { expiresAtMs: now + 20_000, value: result });
-    return result;
-  } finally {
-    clearTimeout(timer);
+  // oxlint-disable-next-line effecttsgo/global-fetch -- The Host's Promise catalog API lacks a timeout signal. Bound discovery independently of the driver.
+  const resp = await fetch(`${base}/api/sync/shared-catalog${suffix}`, {
+    method: "GET",
+    headers,
+    signal: AbortSignal.timeout(4_500),
+  });
+  const data = (await resp.json()) as {
+    ok?: boolean;
+    hostId?: string;
+    hostName?: string;
+    allowLocalMcpBridge?: boolean;
+    skills?: RemoteSharedSkillMeta[];
+    mcps?: RemoteSharedMcpMeta[];
+    error?: string;
+  };
+  if (!resp.ok || !data.ok) {
+    throw new Error(data.error || `HTTP ${resp.status}`);
   }
+  const result: RemoteSharedCatalogResult = {
+    hostId: data.hostId ?? "",
+    hostName: data.hostName ?? "",
+    allowLocalMcpBridge: data.allowLocalMcpBridge !== false,
+    skills: Array.isArray(data.skills) ? data.skills : [],
+    mcps: Array.isArray(data.mcps) ? data.mcps : [],
+  };
+  if (sharedCatalogCache.size >= 64) {
+    sharedCatalogCache.clear();
+  }
+  sharedCatalogCache.set(cacheKey, { expiresAtMs: now + 20_000, value: result });
+  return result;
 }
 
 export function mapSharedSkillsToProviderSkills(
@@ -242,12 +229,50 @@ export function mapSharedSkillsToProviderSkills(
   }));
 }
 
+/**
+ * Unified engine-scoped local skill discovery shared by BOTH remote Drivers (UI picker) and
+ * remote Adapters (session sync), ensuring 100% consistency for `remoteSyncLocalSkills`,
+ * `remoteLocalSkillsPath`, custom home override, directory priority, limits, and slug identity.
+ */
+export function discoverRemoteLocalSkillsForProvider(
+  engine: "codex" | "claude" | "agy",
+  opts: {
+    readonly cwd?: string;
+    readonly syncLocalSkills?: boolean;
+    readonly customHome?: string;
+    readonly customSkillsDir?: string;
+  },
+): ServerProviderSkill[] {
+  if (opts.syncLocalSkills === false) {
+    return [];
+  }
+  const discovered = discoverLocalSkillsForEngine(engine, {
+    ...(opts.cwd ? { cwd: opts.cwd } : {}),
+    ...(opts.customHome ? { customHome: opts.customHome } : {}),
+    ...(opts.customSkillsDir ? { customSkillsDir: opts.customSkillsDir } : {}),
+  });
+  return discovered.map((s) => ({
+    name: s.slug,
+    displayName: s.name || s.slug,
+    ...(s.description ? { description: s.description } : {}),
+    path: s.clientDir ? NodePath.join(s.clientDir, "SKILL.md") : s.slug,
+    scope: s.scope ?? ("user" as const),
+    enabled: true,
+  }));
+}
+
 export function mergeLocalAndSharedSkills(
   localSkills: ReadonlyArray<ServerProviderSkill>,
   sharedSkills: ReadonlyArray<ServerProviderSkill>,
 ): ServerProviderSkill[] {
-  const out: ServerProviderSkill[] = [...localSkills];
-  const seen = new Set(localSkills.map((s) => s.name.trim().toLowerCase()));
+  const out: ServerProviderSkill[] = [];
+  const seen = new Set<string>();
+  for (const s of localSkills) {
+    const k = s.name.trim().toLowerCase();
+    if (!k || seen.has(k)) continue;
+    seen.add(k);
+    out.push(s);
+  }
   for (const s of sharedSkills) {
     const k = s.name.trim().toLowerCase();
     if (!k || seen.has(k)) continue;
@@ -345,7 +370,11 @@ export function discoverLocalCliMcpConfigs(): RemoteLocalMcpServerConfig[] {
       if (servers && typeof servers === "object" && !Array.isArray(servers)) {
         for (const [name, val] of Object.entries(servers as Record<string, unknown>)) {
           if (val && typeof val === "object" && !Array.isArray(val)) {
-            pushEntry(name, val as Record<string, unknown>, ["codex", "claudeAgent", "antigravity"]);
+            pushEntry(name, val as Record<string, unknown>, [
+              "codex",
+              "claudeAgent",
+              "antigravity",
+            ]);
           }
         }
       }

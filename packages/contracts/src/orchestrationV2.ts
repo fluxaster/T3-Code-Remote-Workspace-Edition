@@ -1,4 +1,28 @@
+import {
+  OrchestrationV2DispatchCommandResult,
+  OrchestrationV2ForceStopThreadInput,
+  OrchestrationV2ForceStopThreadResult,
+  ReconnectThreadSessionInput,
+  ReconnectThreadSessionResult,
+} from "./threadRecovery.ts";
+export * from "./threadRecovery.ts";
+import {
+  GetThreadLinkMetadataInput,
+  OrchestrationV2GetThreadTitlesInput,
+  OrchestrationV2ThreadLinkMetadata,
+  OrchestrationV2ThreadTitles,
+} from "./threadLinkMetadata.ts";
+export * from "./threadLinkMetadata.ts";
 import { OrchestrationMessageContext } from "./composerContext.ts";
+import {
+  OrchestrationV2DispatchExpectations,
+  ThreadProjectAdoptFolder,
+  ThreadWorkspaceMove,
+} from "./threadCommandTargets.ts";
+export {
+  OrchestrationV2DispatchExpectations,
+  dispatchTargetSnapshot,
+} from "./threadCommandTargets.ts";
 import { withRecordIdTable } from "./orchestrationV2IdTable.ts";
 import { withCompactShellWire } from "./orchestrationV2ShellWire.ts";
 import * as DateTime from "effect/DateTime";
@@ -327,6 +351,7 @@ export const OrchestrationV2ProviderTurnTokenUsage = Schema.Struct({
   reasoningOutputTokens: Schema.optional(NonNegativeInt),
   promptCacheTtlMs: Schema.optional(PositiveInt),
   autoCompactThreshold: Schema.optional(PositiveInt),
+  autoCompactThresholdEstimated: Schema.optional(Schema.Literal(true)),
   promptCacheExpiresAt: Schema.optional(Schema.String),
   updatedAt: Schema.String,
 });
@@ -371,6 +396,7 @@ export const OrchestrationV2SessionCapabilities = Schema.Struct({
 export type OrchestrationV2SessionCapabilities = typeof OrchestrationV2SessionCapabilities.Type;
 
 export const OrchestrationV2ThreadCapabilities = Schema.Struct({
+  confirmsConnectionOnResume: Schema.optionalKey(Schema.Literal(true)),
   canCreateEmptyThread: Schema.Boolean,
   canReadThreadSnapshot: Schema.Boolean,
   canRollbackThread: Schema.Boolean,
@@ -658,6 +684,8 @@ export const OrchestrationV2AppThread = Schema.Struct({
   /** Absent on threads written before tags existed; read as empty. */
   tags: Schema.optional(StoredThreadTags),
   group: Schema.optional(Schema.NullOr(ThreadGroup)),
+  /** Parent thread this thread is visually/organizationally attached under (orthogonal to lineage). */
+  attachedParentThreadId: Schema.optional(Schema.NullOr(ThreadId)),
   /** MCP servers and skills this thread switches on or off. Absent: tools follow settings. */
   toolOverrides: Schema.optional(ThreadToolOverrides),
   lastVisitedAt: Schema.NullOr(Schema.DateTimeUtc).pipe(
@@ -976,6 +1004,7 @@ export const OrchestrationV2Run = Schema.Struct({
   contextHandoffId: Schema.NullOr(ContextHandoffId),
   restartContinuationOfRunId: Schema.optional(RunId),
   manualContinuationOfRunId: Schema.optional(RunId),
+  recoveryAction: Schema.optionalKey(Schema.Literals(["retry", "continue"])),
   usageLimitContinuationOfRunId: Schema.optional(RunId),
   delegatedTaskId: Schema.optional(NodeId),
   workStartedAt: Schema.optional(Schema.DateTimeUtc),
@@ -2806,6 +2835,8 @@ export const OrchestrationV2ThreadShell = Schema.Struct({
   /** Absent on threads written before tags existed; read as empty. */
   tags: Schema.optional(StoredThreadTags),
   group: Schema.optional(Schema.NullOr(ThreadGroup)),
+  /** Parent thread this thread is visually/organizationally attached under (orthogonal to lineage). */
+  attachedParentThreadId: Schema.optional(Schema.NullOr(ThreadId)),
   /** MCP servers and skills this thread switches on or off. Absent: tools follow settings. */
   toolOverrides: Schema.optional(ThreadToolOverrides),
   lastVisitedAt: Schema.optional(Schema.NullOr(Schema.DateTimeUtc)),
@@ -2897,6 +2928,7 @@ export const OrchestrationV2ThreadShellPatch = Schema.Struct({
   activeOrderAt: OrchestrationV2ThreadShell.fields.activeOrderAt,
   tags: OrchestrationV2ThreadShell.fields.tags,
   group: OrchestrationV2ThreadShell.fields.group,
+  attachedParentThreadId: OrchestrationV2ThreadShell.fields.attachedParentThreadId,
   toolOverrides: OrchestrationV2ThreadShell.fields.toolOverrides,
   lastVisitedAt: OrchestrationV2ThreadShell.fields.lastVisitedAt,
   opens: OrchestrationV2ThreadShell.fields.opens,
@@ -3579,6 +3611,8 @@ export const OrchestrationV2Command = Schema.Union([
     ),
     /** The group the new thread starts in. Ignored while Thread groups is off. */
     group: Schema.optional(ThreadGroup),
+    /** Parent thread this thread starts attached under (orthogonal to lineage). */
+    attachedParentThreadId: Schema.optional(ThreadId),
     /** Only the server sets this; a client's thread.create never carries one. */
     linkOrigin: Schema.optional(OrchestrationV2LinkOrigin),
     /** Only the server sets this, with `linkOrigin`, for a linked environment's delegated task. */
@@ -3708,6 +3742,13 @@ export const OrchestrationV2Command = Schema.Union([
     threadId: ThreadId,
     group: Schema.NullOr(ThreadGroup),
     expectedGroup: Schema.optional(Schema.NullOr(ThreadGroup)),
+  }),
+  Schema.Struct({
+    /** Attaches this thread under a parent thread (ThreadId) or detaches it (null). */
+    type: Schema.Literal("thread.attached-parent.set"),
+    commandId: CommandId,
+    threadId: ThreadId,
+    parentThreadId: Schema.NullOr(ThreadId),
   }),
   Schema.Struct({
     /** Replaces the thread's tool switches; the next turn starts a session with them. */
@@ -3882,6 +3923,7 @@ export const OrchestrationV2Command = Schema.Union([
   }),
   Schema.Struct({
     type: Schema.Literal("message.dispatch"),
+    ...OrchestrationV2DispatchExpectations.fields,
     notification: Schema.optional(OrchestrationV2Notification),
     /** Sends this pending guest message; the server uses the guest's text, not `text`. */
     guestMessageId: Schema.optional(GuestMessageId),
@@ -4160,22 +4202,8 @@ const OrchestrationV2InternalCommand = Schema.Union([
     text: Schema.String,
     attachments: Schema.optional(Schema.Array(ChatAttachment)),
   }),
-  Schema.Struct({
-    type: Schema.Literal("thread.workspace.move"),
-    commandId: CommandId,
-    threadId: ThreadId,
-    projectId: ProjectId,
-    worktreePath: Schema.NullOr(TrimmedNonEmptyString),
-    expectedProjectId: ProjectId,
-    expectedWorktreePath: Schema.NullOr(TrimmedNonEmptyString),
-  }),
-  /** Moves a thread to a project rooted at the folder it already works in, so its cwd never changes. */
-  Schema.Struct({
-    type: Schema.Literal("thread.project.adopt-folder"),
-    commandId: CommandId,
-    threadId: ThreadId,
-    projectId: ProjectId,
-  }),
+  ThreadWorkspaceMove,
+  ThreadProjectAdoptFolder,
   /**
    * After a push, the thread's watches forget whether their checks were running, since the push
    * can start new ones. Applied to the watches as they are then, so no earlier read overwrites them.
@@ -4464,6 +4492,7 @@ export const ORCHESTRATION_V2_WS_METHODS = {
   getNativeChildWork: "orchestration.getNativeChildWork",
   stopWorkflow: "orchestration.stopWorkflow",
   forceStopThread: "orchestration.forceStopThread",
+  reconnectThreadSession: "orchestration.reconnectThreadSession",
   getTurnItem: "orchestration.getTurnItem",
   launchThread: "orchestration.launchThread",
   subscribeShell: "orchestration.subscribeShell",
@@ -4554,9 +4583,12 @@ export const OrchestrationV2ThreadLaunchInput = Schema.Struct({
   ]),
   /** The group a new thread starts in. Ignored for an existing thread or while Thread groups is off. */
   group: Schema.optional(ThreadGroup),
+  /** Optional parent thread to attach a newly created thread under as a nested session. */
+  attachedParentThreadId: Schema.optional(ThreadId),
   initialMessage: Schema.optional(
     Schema.Struct({
       messageId: Schema.optional(MessageId),
+      senderThreadId: Schema.optional(ThreadId),
       text: Schema.String,
       context: Schema.optional(OrchestrationMessageContext),
       attachments: Schema.Array(ChatAttachment),
@@ -4573,11 +4605,6 @@ export const OrchestrationV2ThreadLaunchResult = Schema.Struct({
   sequence: Schema.optionalKey(NonNegativeInt),
 });
 export type OrchestrationV2ThreadLaunchResult = typeof OrchestrationV2ThreadLaunchResult.Type;
-
-export const OrchestrationV2DispatchCommandResult = Schema.Struct({
-  sequence: NonNegativeInt,
-});
-export type OrchestrationV2DispatchCommandResult = typeof OrchestrationV2DispatchCommandResult.Type;
 
 const OrchestrationV2ProjectionRecordField = Schema.Literals([
   "runs",
@@ -4668,19 +4695,6 @@ export const OrchestrationV2ThreadFamily = withCompactShellWire(
   }),
 );
 export type OrchestrationV2ThreadFamily = typeof OrchestrationV2ThreadFamily.Type;
-
-export const OrchestrationV2GetThreadTitlesInput = Schema.Struct({
-  threadIds: Schema.Array(ThreadId),
-});
-
-/** Titles of the requested threads that exist, archived ones included. Deleted and unknown ids are absent. */
-export const OrchestrationV2ThreadTitles = Schema.Record(ThreadId, Schema.String);
-
-export const OrchestrationV2ThreadLinkMetadata = Schema.Struct({
-  title: Schema.String,
-  projectId: Schema.NullOr(ProjectId),
-});
-export type OrchestrationV2ThreadLinkMetadata = typeof OrchestrationV2ThreadLinkMetadata.Type;
 
 export const OrchestrationV2GetWorktreeThreadIdsInput = Schema.Struct({
   worktreePath: TrimmedNonEmptyString,
@@ -5028,41 +5042,6 @@ export class OrchestrationV2StopWorkflowError extends Schema.TaggedError<Orchest
   }
 }
 
-export const OrchestrationV2ForceStopThreadInput = Schema.Struct({
-  threadId: ThreadId,
-  /** The run the user saw ignore Stop; Force stop refuses once a newer run has started. */
-  runId: Schema.optionalKey(RunId),
-});
-export type OrchestrationV2ForceStopThreadInput = typeof OrchestrationV2ForceStopThreadInput.Type;
-
-export const OrchestrationV2ForceStopThreadResult = Schema.Struct({
-  /**
-   * `killed`: its own agent processes were killed. `released`: its provider session was torn
-   * down (killing the agent's process group) or handed to its newer run. `releasing`: teardown
-   * continues on the server. `shared`: the agent process also works for `sharedWithThreadIds`,
-   * so only this thread's turn was ended.
-   */
-  outcome: Schema.Literals(["killed", "released", "releasing", "shared"]),
-  sharedWithThreadIds: Schema.Array(ThreadId),
-});
-export type OrchestrationV2ForceStopThreadResult = typeof OrchestrationV2ForceStopThreadResult.Type;
-
-export class OrchestrationV2ForceStopThreadError extends Schema.TaggedError<OrchestrationV2ForceStopThreadError>()(
-  "OrchestrationV2ForceStopThreadError",
-  {
-    threadId: ThreadId,
-    /** `superseded`: a newer run started since the user asked; nothing was stopped. */
-    reason: Schema.optional(Schema.Literal("superseded")),
-    cause: Schema.optional(Schema.Defect()),
-  },
-) {
-  override get message(): string {
-    return this.reason === "superseded"
-      ? "A new turn started, so nothing was force stopped."
-      : "Failed to force stop the agent.";
-  }
-}
-
 export const OrchestrationV2GetWorkflowScriptInput = Schema.Struct({
   threadId: ThreadId,
   scriptPath: TrimmedNonEmptyString,
@@ -5304,7 +5283,7 @@ export const OrchestrationV2RpcSchemas = {
     output: OrchestrationV2ThreadTitles,
   },
   getThreadLinkMetadata: {
-    input: OrchestrationV2GetThreadTitlesInput,
+    input: GetThreadLinkMetadataInput,
     output: Schema.Record(ThreadId, OrchestrationV2ThreadLinkMetadata),
   },
   getWorktreeThreadIds: {
@@ -5322,6 +5301,10 @@ export const OrchestrationV2RpcSchemas = {
   stopWorkflow: {
     input: OrchestrationV2StopWorkflowInput,
     output: Schema.Void,
+  },
+  reconnectThreadSession: {
+    input: ReconnectThreadSessionInput,
+    output: ReconnectThreadSessionResult,
   },
   forceStopThread: {
     input: OrchestrationV2ForceStopThreadInput,

@@ -9,16 +9,18 @@ import {
 import { createModelCapabilities } from "@t3tools/shared/model";
 import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
+import * as Exit from "effect/Exit";
 import * as Fiber from "effect/Fiber";
 import * as Layer from "effect/Layer";
 import * as PubSub from "effect/PubSub";
 import * as Queue from "effect/Queue";
 import * as Ref from "effect/Ref";
+import * as Scope from "effect/Scope";
 import * as Stream from "effect/Stream";
 import * as TestClock from "effect/testing/TestClock";
 
 import * as ProviderHost from "./ProviderHost.ts";
-import { makeManagedServerProvider } from "./managedProvider.ts";
+import { makeManagedServerProvider, RefreshUsageOptions } from "./managedProvider.ts";
 
 const emptyCapabilities = createModelCapabilities({ optionDescriptors: [] });
 const fastModeCapabilities = createModelCapabilities({
@@ -228,6 +230,47 @@ describe("makeManagedServerProvider", () => {
         ),
       );
     }),
+  );
+
+  it.effect.each(["active", "failed"] as const)(
+    "disabling intervals blocks both health and usage probes with %s windows for 24 hours",
+    (state) =>
+      Effect.gen(function* () {
+        const checked = yield* Deferred.make<void>();
+        const calls: string[] = [];
+        const usageLimits = {
+          checkedAt: refreshedSnapshot.checkedAt,
+          windows: [{ id: "weekly", label: "Weekly", kind: "weekly" as const, usedPercent: 16 }],
+          ...(state === "failed" ? { unavailable: { reason: "probeFailed" as const } } : {}),
+        };
+        const read = (label: string) =>
+          Effect.sync(() => {
+            calls.push(label);
+            return usageLimits;
+          });
+        const provider = yield* makeManagedServerProvider<TestSettings>({
+          resolveMaintenance: () => Effect.succeed(maintenanceCapabilities),
+          getSettings: Effect.succeed({ enabled: true }),
+          streamSettings: Stream.empty,
+          haveSettingsChanged: () => false,
+          initialSnapshot: () => Effect.succeed(initialSnapshot),
+          checkProvider: Effect.gen(function* () {
+            calls.push("health");
+            yield* Deferred.succeed(checked, undefined);
+            return { ...refreshedSnapshot, usageLimits };
+          }),
+          refreshOnInterval: false,
+          refreshInterval: "1 minute",
+          checkUsageLimits: read("read"),
+          recoverUsageOnInterval: true,
+          refreshUsageOnInterval: read("periodic"),
+        });
+        yield* Deferred.await(checked);
+        yield* TestClock.adjust("24 hours");
+        assert.deepStrictEqual(calls, ["health"]);
+        yield* provider.refreshUsage!({ fresh: true });
+        assert.deepStrictEqual(calls, ["health", "read"]);
+      }).pipe(Effect.provide(Layer.mergeAll(layerAlwaysRunTest, TestClock.layer()))),
   );
 
   it.effect("skips periodic provider refreshes without foreground provider-status demand", () =>
@@ -707,6 +750,55 @@ describe("makeManagedServerProvider", () => {
   );
 
   it.effect(
+    "finishes the cold health check without restoring the profile superseded by an opening ACK",
+    () =>
+      Effect.scoped(
+        Effect.gen(function* () {
+          const checking = yield* Deferred.make<void>();
+          const release = yield* Deferred.make<void>();
+          const provider = yield* makeManagedServerProvider<TestSettings>({
+            resolveMaintenance: () => Effect.succeed(maintenanceCapabilities),
+            getSettings: Effect.succeed({ enabled: true }),
+            streamSettings: Stream.empty,
+            haveSettingsChanged: () => false,
+            initialSnapshot: () => Effect.succeed({ ...initialSnapshot, installed: false }),
+            checkProvider: Deferred.succeed(checking, undefined).pipe(
+              Effect.andThen(Deferred.await(release)),
+              Effect.as({
+                ...refreshedSnapshot,
+                auth: { status: "authenticated", remoteAccountFingerprint: "profile-a" },
+                usageLimits: {
+                  checkedAt: refreshedSnapshot.checkedAt,
+                  windows: [{ id: "seven_day", kind: "weekly", label: "Weekly", usedPercent: 23 }],
+                },
+              }),
+            ),
+            refreshOnInterval: false,
+          });
+          yield* Deferred.await(checking);
+          const sourceAccount = { remoteAccountFingerprint: "profile-b" };
+          yield* provider.confirmUsageAccount!(sourceAccount, initialSnapshot.auth);
+          yield* provider.applyUsageLimits({
+            sourceAccount,
+            checkedAt: refreshedSnapshotSecond.checkedAt,
+            windows: [{ id: "five_hour", kind: "session", label: "Session", usedPercent: 62 }],
+          });
+          yield* Deferred.succeed(release, undefined);
+          yield* TestClock.adjust("1 second");
+          const live = yield* provider.getSnapshot;
+          assert.strictEqual(yield* provider.isAwaitingFirstCheck!, false);
+          assert.strictEqual(live.installed, true);
+          assert.strictEqual(live.status, "ready");
+          assert.strictEqual(live.auth.remoteAccountFingerprint, "profile-b");
+          assert.deepStrictEqual(
+            live.usageLimits?.windows.map((window) => window.usedPercent),
+            [62],
+          );
+        }),
+      ).pipe(Effect.provide(layerAlwaysRunTest)),
+  );
+
+  it.effect(
     "refreshUsage uses checkUsageLimits directly without probing provider or maintenance",
     () =>
       Effect.scoped(
@@ -1121,6 +1213,212 @@ describe("makeManagedServerProvider", () => {
           );
           const refreshed = yield* hybrid.refresh;
           assert.deepStrictEqual(refreshed.versionAdvisory, behindAdvisory);
+        }),
+      ).pipe(Effect.provide(layerAlwaysRunTest)),
+  );
+
+  it.effect.each(["unchanged", "success", "another-failure"] as const)(
+    "checks a queued recovery against the completed foreground read (%s)",
+    (outcome) =>
+      Effect.gen(function* () {
+        const started = yield* Deferred.make<void>();
+        const release = yield* Deferred.make<void>();
+        const requests: Array<string | undefined> = [];
+        const failure = {
+          checkedAt: refreshedSnapshot.checkedAt,
+          windows: [],
+          unavailable: {
+            reason: "probeFailed" as const,
+            failure: { origin: "host" as const, checkedAt: refreshedSnapshot.checkedAt },
+          },
+        };
+        const provider = yield* makeManagedServerProvider<TestSettings>({
+          resolveMaintenance: () => Effect.succeed(maintenanceCapabilities),
+          getSettings: Effect.succeed({ enabled: true }),
+          streamSettings: Stream.empty,
+          haveSettingsChanged: () => false,
+          initialSnapshot: () => Effect.succeed(initialSnapshot),
+          checkProvider: Effect.succeed({ ...refreshedSnapshot, usageLimits: failure }),
+          refreshOnInterval: false,
+          checkUsageLimits: Effect.gen(function* () {
+            requests.push((yield* RefreshUsageOptions).recoverFromFailedAt);
+            yield* Deferred.succeed(started, undefined);
+            yield* Deferred.await(release);
+            if (outcome === "unchanged") return failure;
+            const checkedAt = refreshedSnapshotSecond.checkedAt;
+            if (outcome === "another-failure")
+              return {
+                ...failure,
+                checkedAt,
+                unavailable: { ...failure.unavailable, failure: { origin: "host", checkedAt } },
+              };
+            return {
+              checkedAt,
+              windows: [{ id: "five_hour", kind: "session", label: "Session", usedPercent: 42 }],
+            };
+          }),
+        });
+        yield* Stream.take(provider.streamChanges, 1).pipe(Stream.runDrain);
+        const foreground = yield* provider.refreshUsage!({ fresh: true }).pipe(Effect.forkChild);
+        yield* Deferred.await(started);
+        const recovery = yield* provider.refreshUsage!({
+          fresh: true,
+          recoverFromFailedAt: failure.checkedAt,
+        }).pipe(Effect.forkChild({ startImmediately: true }));
+        yield* Deferred.succeed(release, undefined);
+        yield* Effect.all([Fiber.join(foreground), Fiber.join(recovery)]);
+        assert.deepStrictEqual(
+          requests,
+          outcome === "unchanged" ? [undefined, failure.checkedAt] : [undefined],
+        );
+      }).pipe(Effect.provide(layerAlwaysRunTest)),
+  );
+
+  it.effect(
+    "upgrades a queued normal refreshUsage to fresh when a concurrent fresh refresh arrives (P2-04)",
+    () =>
+      Effect.scoped(
+        Effect.gen(function* () {
+          const observedFresh: boolean[] = [];
+          const firstStarted = yield* Deferred.make<void>();
+          const releaseFirst = yield* Deferred.make<void>();
+          const callCount = yield* Ref.make(0);
+
+          const provider = yield* makeManagedServerProvider<TestSettings>({
+            resolveMaintenance: () => Effect.succeed(maintenanceCapabilities),
+            getSettings: Effect.succeed({ enabled: true }),
+            streamSettings: Stream.empty,
+            haveSettingsChanged: () => false,
+            initialSnapshot: () => Effect.succeed(initialSnapshot),
+            checkProvider: Effect.succeed({
+              ...refreshedSnapshot,
+              usageLimits: {
+                checkedAt: "2026-04-10T00:00:01.000Z",
+                windows: [{ id: "five_hour", kind: "session", label: "Session", usedPercent: 10 }],
+              },
+            }),
+            checkUsageLimits: Effect.gen(function* () {
+              const idx = yield* Ref.updateAndGet(callCount, (n) => n + 1);
+              const isFresh = (yield* RefreshUsageOptions).fresh === true;
+              observedFresh.push(isFresh);
+              if (idx === 1) {
+                yield* Deferred.succeed(firstStarted, undefined);
+                yield* Deferred.await(releaseFirst);
+              }
+              return {
+                checkedAt: `2026-04-10T00:0${idx}:00.000Z`,
+                windows: [
+                  { id: "five_hour", kind: "session", label: "Session", usedPercent: 10 + idx },
+                ],
+              };
+            }),
+            refreshOnInterval: false,
+          });
+          yield* Stream.take(provider.streamChanges, 1).pipe(Stream.runDrain);
+
+          const f1 = yield* Effect.forkChild(provider.refreshUsage!({ fresh: false }), {
+            startImmediately: true,
+          });
+          yield* Deferred.await(firstStarted);
+          const f2 = yield* Effect.forkChild(provider.refreshUsage!({ fresh: false }), {
+            startImmediately: true,
+          });
+          yield* Effect.yieldNow;
+          const f3 = yield* Effect.forkChild(provider.refreshUsage!({ fresh: true }), {
+            startImmediately: true,
+          });
+          yield* Effect.yieldNow;
+          // Interrupting caller 2 (e.g. WS disconnect) must not cancel the shared upgraded fresh refresh awaited by caller 3 (R17-P2-04).
+          yield* Fiber.interrupt(f2);
+          yield* Deferred.succeed(releaseFirst, undefined);
+          yield* Effect.all([Fiber.join(f1), Fiber.join(f3)]);
+
+          assert.deepStrictEqual(observedFresh, [false, true]);
+        }),
+      ).pipe(Effect.provide(layerAlwaysRunTest)),
+  );
+
+  it.effect(
+    "settles all refreshUsage waiters cleanly when the provider scope closes mid-refresh or beforehand (R18-P1-02)",
+    () =>
+      Effect.gen(function* () {
+        const probeStarted = yield* Deferred.make<void>();
+        const providerScope = yield* Scope.make();
+        const provider = yield* makeManagedServerProvider<TestSettings>({
+          resolveMaintenance: () => Effect.succeed(maintenanceCapabilities),
+          getSettings: Effect.succeed({ enabled: true }),
+          streamSettings: Stream.empty,
+          haveSettingsChanged: () => false,
+          initialSnapshot: () => Effect.succeed(initialSnapshot),
+          checkProvider: Effect.succeed({
+            ...refreshedSnapshot,
+            usageLimits: {
+              checkedAt: "2026-04-10T00:00:01.000Z",
+              windows: [{ id: "five_hour", kind: "session", label: "Session", usedPercent: 10 }],
+            },
+          }),
+          checkUsageLimits: Deferred.succeed(probeStarted, undefined).pipe(
+            Effect.andThen(Effect.never),
+          ),
+          refreshOnInterval: false,
+        }).pipe(Scope.provide(providerScope));
+        yield* Stream.take(provider.streamChanges, 1).pipe(Stream.runDrain);
+
+        const inFlight = yield* Effect.forkChild(provider.refreshUsage!({ fresh: true }), {
+          startImmediately: true,
+        });
+        yield* Deferred.await(probeStarted);
+        const queued = yield* Effect.forkChild(provider.refreshUsage!({ fresh: true }), {
+          startImmediately: true,
+        });
+        yield* Effect.yieldNow;
+
+        // Close the provider scope while both calls are waiting; neither waiter may hang.
+        yield* Scope.close(providerScope, Exit.void);
+        yield* Effect.all([Fiber.join(inFlight), Fiber.join(queued)]);
+
+        // Calling refreshUsage after scope closure must also return immediately without hanging.
+        yield* provider.refreshUsage!({ fresh: true });
+      }).pipe(Effect.provide(layerAlwaysRunTest)),
+  );
+
+  it.effect(
+    "propagates synchronous getSettings failure from refreshUsage instead of reporting success (R19-P2-03)",
+    () =>
+      Effect.scoped(
+        Effect.gen(function* () {
+          let shouldFail = false;
+          const err = new ServerSettingsError({
+            operation: "read-file",
+            settingsPath: "/synthetic",
+            cause: "sync-failure",
+          });
+          const provider = yield* makeManagedServerProvider<TestSettings>({
+            resolveMaintenance: () => Effect.succeed(maintenanceCapabilities),
+            getSettings: Effect.suspend(() =>
+              shouldFail ? Effect.fail(err) : Effect.succeed({ enabled: true }),
+            ),
+            streamSettings: Stream.empty,
+            haveSettingsChanged: () => false,
+            initialSnapshot: () => Effect.succeed(initialSnapshot),
+            checkProvider: Effect.succeed({
+              ...refreshedSnapshot,
+              usageLimits: {
+                checkedAt: "2026-04-10T00:00:01.000Z",
+                windows: [{ id: "five_hour", kind: "session", label: "Session", usedPercent: 10 }],
+              },
+            }),
+            refreshOnInterval: false,
+          });
+          yield* Stream.take(provider.streamChanges, 1).pipe(Stream.runDrain);
+
+          shouldFail = true;
+          const failedExit = yield* Effect.exit(provider.refreshUsage!({ fresh: true }));
+          assert.isTrue(Exit.isFailure(failedExit));
+
+          shouldFail = false;
+          const okExit = yield* Effect.exit(provider.refreshUsage!({ fresh: true }));
+          assert.isTrue(Exit.isSuccess(okExit));
         }),
       ).pipe(Effect.provide(layerAlwaysRunTest)),
   );

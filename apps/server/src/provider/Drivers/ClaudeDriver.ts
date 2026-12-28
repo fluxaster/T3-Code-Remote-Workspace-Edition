@@ -29,21 +29,21 @@ import {
   ClaudeProviderCapabilities,
   type ClaudeAdapterDriverEnv,
 } from "../../orchestration-v2/Adapters/ClaudeAdapterSupport.ts";
-import { isRemoteClaudeSettings } from "../../orchestration-v2/Adapters/RemoteClaudeProcess.ts";
+import { remoteWorkspaceFor } from "../../serverSettings.ts";
+import { isRemoteExecution, remoteRefreshPolicy } from "../../remote/remoteExecutionPolicy.ts";
 import {
   normalizeRemoteWorkspaceWsUrlSafe,
-  probeRemoteProviderLimitsSnapshot,
-  RemoteUsageForceRefresh,
   resolveRemoteWorkspaceConfig,
-} from "../../orchestration-v2/Adapters/RemoteCodexAppServerClient.ts";
+} from "../../remote/remoteWorkspaceConfig.ts";
 import {
+  discoverRemoteLocalSkillsForProvider,
   fetchRemoteSharedCatalogForTarget,
   mapSharedSkillsToProviderSkills,
   mergeLocalAndSharedSkills,
 } from "../RemoteSkillsCatalog.ts";
-import { discoverClaudeSkills } from "./ClaudeSkills.ts";
 import { ProviderDriverError } from "../Errors.ts";
 import { claudeUsageReader } from "./claudeUsage.ts";
+import { createClaudeUsageSessions } from "./ClaudeUsageSession.ts";
 import { makeClaudeScopedLimitNames, recordClaudeUsageResponse } from "../claudeUsageLimits.ts";
 import * as ClaudeResetCredits from "../claudeResetCredits.ts";
 import * as ResetCreditCoordinator from "../resetCreditCoordinator.ts";
@@ -54,7 +54,10 @@ import {
   probeClaudeWorkspaceSnapshot,
   type ClaudeCapabilitiesProbe,
 } from "../ClaudeProvider.ts";
-import { makeManagedServerProvider } from "@t3tools/provider-core/server/managedProvider";
+import {
+  makeManagedServerProvider,
+  RefreshUsageOptions,
+} from "@t3tools/provider-core/server/managedProvider";
 import * as ModelCatalog from "@t3tools/provider-core/server/ModelCatalog";
 import {
   resolveClaudeModelCatalog,
@@ -90,7 +93,6 @@ const decodeClaudeSettings = Schema.decodeSync(ClaudeSettings);
 
 const DRIVER_KIND = ProviderDriverKind.make("claudeAgent");
 const CAPABILITIES_PROBE_TTL = Duration.minutes(5);
-
 const withoutUsage = (capabilities: ClaudeCapabilitiesProbe): ClaudeCapabilitiesProbe => {
   const result = { ...capabilities };
   delete result.usage;
@@ -126,8 +128,8 @@ export const ClaudeDriver: ProviderDriver<ClaudeSettings, ClaudeDriverEnv, Path.
     accentColor,
     environment,
     enabled,
-    usageAccess = Effect.succeed(false),
     config,
+    usageAccess = Effect.succeed(isRemoteExecution(config)),
   }) {
     const spawner = yield* ChildProcessSpawner.ChildProcessSpawner;
     const fileSystem = yield* FileSystem.FileSystem;
@@ -136,6 +138,7 @@ export const ClaudeDriver: ProviderDriver<ClaudeSettings, ClaudeDriverEnv, Path.
     // The server cwd is $HOME in packaged desktop builds, and `claude`
     // wrappers that scope themselves to their cwd refuse to run there.
     const { stateDir } = yield* ServerConfig.ServerConfig;
+    const remoteWorkspace = yield* remoteWorkspaceFor(stateDir);
     const httpClient = yield* HttpClient.HttpClient;
     const latestVersions = yield* ProviderLatestVersions.ProviderLatestVersions;
     const resetCreditCoordinator = yield* ResetCreditCoordinator.ResetCreditCoordinator;
@@ -168,13 +171,13 @@ export const ClaudeDriver: ProviderDriver<ClaudeSettings, ClaudeDriverEnv, Path.
       Effect.provideService(Path.Path, path),
       Effect.provideService(HttpClient.HttpClient, httpClient),
     );
-    const isRemote = isRemoteClaudeSettings(effectiveConfig);
+    const isRemote = isRemoteExecution(effectiveConfig);
     const localContinuationGroupKey = yield* makeClaudeContinuationGroupKey(
       effectiveConfig,
       processEnv,
     );
     const continuationGroupKey = isRemote
-      ? `claude:remote:${normalizeRemoteWorkspaceWsUrlSafe(effectiveConfig.remoteWorkspaceUrl)}|${effectiveConfig.remoteDeviceId.trim() || "default"}|${effectiveConfig.remoteAccountId.trim() || "default"}`
+      ? `claude:remote:${normalizeRemoteWorkspaceWsUrlSafe(effectiveConfig.remoteWorkspaceUrl)}|${effectiveConfig.remoteDeviceId.trim() || "default"}|${effectiveConfig.remoteAccountId.trim().toLowerCase()}`
       : localContinuationGroupKey;
     const configDir = yield* resolveClaudeHomePath(effectiveConfig, processEnv);
     const accountConfigPath = yield* ClaudeResetCredits.claudeAccountConfigPath(
@@ -193,7 +196,9 @@ export const ClaudeDriver: ProviderDriver<ClaudeSettings, ClaudeDriverEnv, Path.
     const canInstall = !isRemote && ["", "claude"].includes(config.binaryPath.trim());
     const stampIdentity = (provider: Parameters<typeof stampInstanceIdentity>[0]) => ({
       ...stampInstanceIdentity(provider),
-      setup: isRemote ? { canAuthenticate: false, canInstall: false } : { canAuthenticate: true, canInstall },
+      setup: isRemote
+        ? { canAuthenticate: false, canInstall: false }
+        : { canAuthenticate: true, canInstall },
     });
 
     const scopedLimitNames = yield* makeClaudeScopedLimitNames;
@@ -236,7 +241,9 @@ export const ClaudeDriver: ProviderDriver<ClaudeSettings, ClaudeDriverEnv, Path.
           },
           {
             scopedLimitNames,
-            onUsageLimits: (update) => snapshot.applyUsageLimits(update),
+            ...(isRemote
+              ? { openUsageSession: createClaudeUsageSessions(snapshot) }
+              : { onUsageLimits: snapshot.applyUsageLimits }),
             onSessionInit: (cwd) => Queue.offer(workspaceRescans, cwd).pipe(Effect.asVoid),
             modelCatalog,
             routeModelCatalog: modelRoutes.route,
@@ -250,13 +257,14 @@ export const ClaudeDriver: ProviderDriver<ClaudeSettings, ClaudeDriverEnv, Path.
       modelRoutes.route,
     );
 
-    const isRemoteClaude = isRemoteClaudeSettings(effectiveConfig);
     // The organization ID comes from Claude's sign-in file, which T3 reads only with usage access.
-    const readOrganizationId = isRemoteClaude
+    const readOrganizationId = isRemote
       ? Effect.undefined
       : usageAccess.pipe(
           Effect.flatMap((allowed) =>
-            allowed ? ClaudeResetCredits.readClaudeOrganizationId(accountConfigPath) : Effect.undefined,
+            allowed
+              ? ClaudeResetCredits.readClaudeOrganizationId(accountConfigPath)
+              : Effect.undefined,
           ),
         );
     // Per-instance capabilities cache: keyed on binary + resolved HOME so
@@ -266,38 +274,38 @@ export const ClaudeDriver: ProviderDriver<ClaudeSettings, ClaudeDriverEnv, Path.
     const capabilitiesProbeCache = yield* Cache.makeWith(
       () =>
         probeClaudeCapabilities(effectiveConfig, processEnv, stateDir).pipe(
-              Effect.zipWith(readOrganizationId, (capabilities, workspaceId) => ({
-                _tag: "fresh" as const,
-                capabilities:
-                  workspaceId === undefined ? capabilities : { ...capabilities, workspaceId },
-              })),
-              Effect.tap(({ capabilities }) =>
-                Ref.set(lastGoodCapabilities, capabilities).pipe(
-                  Effect.andThen(modelRoutes.record(capabilities.models ?? [])),
-                ),
-              ),
-              Effect.ensuring(modelRoutes.settle),
-              Effect.catch((error) =>
-                Ref.getAndSet(lastGoodCapabilities, undefined).pipe(
-                  Effect.flatMap((capabilities) =>
-                    capabilities === undefined
-                      ? Effect.fail(error)
-                      : readOrganizationId.pipe(
-                          Effect.flatMap((workspaceId) =>
-                            workspaceId === capabilities.workspaceId
-                              ? Effect.succeed({
-                                  _tag: "fallback" as const,
-                                  capabilities: withoutUsage(capabilities),
-                                })
-                              : Effect.fail(error),
-                          ),
-                        ),
-                  ),
-                ),
-              ),
-              Effect.provideService(FileSystem.FileSystem, fileSystem),
-              Effect.provideService(Path.Path, path),
+          Effect.zipWith(readOrganizationId, (capabilities, workspaceId) => ({
+            _tag: "fresh" as const,
+            capabilities:
+              workspaceId === undefined ? capabilities : { ...capabilities, workspaceId },
+          })),
+          Effect.tap(({ capabilities }) =>
+            Ref.set(lastGoodCapabilities, capabilities).pipe(
+              Effect.andThen(modelRoutes.record(capabilities.models ?? [])),
             ),
+          ),
+          Effect.ensuring(modelRoutes.settle),
+          Effect.catch((error) =>
+            Ref.getAndSet(lastGoodCapabilities, undefined).pipe(
+              Effect.flatMap((capabilities) =>
+                capabilities === undefined
+                  ? Effect.fail(error)
+                  : readOrganizationId.pipe(
+                      Effect.flatMap((workspaceId) =>
+                        workspaceId === capabilities.workspaceId
+                          ? Effect.succeed({
+                              _tag: "fallback" as const,
+                              capabilities: withoutUsage(capabilities),
+                            })
+                          : Effect.fail(error),
+                      ),
+                    ),
+              ),
+            ),
+          ),
+          Effect.provideService(FileSystem.FileSystem, fileSystem),
+          Effect.provideService(Path.Path, path),
+        ),
       {
         capacity: 1,
         timeToLive: (exit) =>
@@ -315,16 +323,12 @@ export const ClaudeDriver: ProviderDriver<ClaudeSettings, ClaudeDriverEnv, Path.
       processEnv,
     );
     // A probe holds the organization ID only if access was allowed, so a changed answer probes again.
-    const resolveCapabilities = isRemoteClaude
-      ? modelRoutes.settle.pipe(
-          Effect.as({ email: undefined } as unknown as ClaudeCapabilitiesProbe),
-        )
-      : usageAccess.pipe(
-          Effect.flatMap((allowed) =>
-            Cache.get(capabilitiesProbeCache, `${capabilitiesCacheKey}\0${allowed}`),
-          ),
-          Effect.map((result) => result.capabilities),
-        );
+    const resolveCapabilities = usageAccess.pipe(
+      Effect.flatMap((allowed) =>
+        Cache.get(capabilitiesProbeCache, `${capabilitiesCacheKey}\0${allowed}`),
+      ),
+      Effect.map((result) => result.capabilities),
+    );
 
     const checkProvider = catalogService.refreshInBackground.pipe(
       Effect.andThen(
@@ -332,7 +336,7 @@ export const ClaudeDriver: ProviderDriver<ClaudeSettings, ClaudeDriverEnv, Path.
           Effect.flatMap((catalog) =>
             checkClaudeProviderStatus(
               effectiveConfig,
-              () => resolveCapabilities,
+              isRemote ? undefined : () => resolveCapabilities,
               processEnv,
               stateDir,
               catalog,
@@ -349,6 +353,8 @@ export const ClaudeDriver: ProviderDriver<ClaudeSettings, ClaudeDriverEnv, Path.
                   Effect.provideService(FileSystem.FileSystem, fileSystem),
                   Effect.provideService(Path.Path, path),
                 ),
+              remoteWorkspace,
+              usageAccess,
             ),
           ),
           Effect.tap((provider) =>
@@ -372,24 +378,12 @@ export const ClaudeDriver: ProviderDriver<ClaudeSettings, ClaudeDriverEnv, Path.
       const current = yield* readCurrentSnapshot;
       const version = current?.version ?? undefined;
       const checkedAt = DateTime.formatIso(yield* DateTime.now);
-      if (isRemoteClaude) {
-        const forceRefresh = yield* RemoteUsageForceRefresh;
-        const remoteLim = yield* Effect.tryPromise({
-          try: () =>
-            probeRemoteProviderLimitsSnapshot(effectiveConfig, "claude", stateDir, forceRefresh),
-          catch: (err) => (err instanceof Error ? err.message : String(err)),
-        }).pipe(Effect.result);
-        if (remoteLim._tag === "Failure") {
-          return makeUnavailableUsageLimits({
-            checkedAt,
-            reason: "probeFailed",
-            message: remoteLim.failure,
-          });
-        }
-        return {
-          usageLimits: remoteLim.success.usageLimits,
-          ...(remoteLim.success.email ? { auth: { email: remoteLim.success.email } } : {}),
-        };
+      if (isRemote) {
+        return yield* remoteWorkspace.readLimits(
+          effectiveConfig,
+          "claude",
+          yield* RefreshUsageOptions,
+        );
       }
       const probed = yield* probeClaudeCapabilities(
         effectiveConfig,
@@ -451,11 +445,12 @@ export const ClaudeDriver: ProviderDriver<ClaudeSettings, ClaudeDriverEnv, Path.
     );
 
     const snapshotSettings = yield* makeProviderSnapshotSettingsSource(effectiveConfig);
-    const snapshot = yield* makeManagedServerProvider<ProviderSnapshotSettings<ClaudeSettings>>({
+    const managed = yield* makeManagedServerProvider<ProviderSnapshotSettings<ClaudeSettings>>({
       resolveMaintenance,
       getSettings: snapshotSettings.getSettings,
       streamSettings: snapshotSettings.streamSettings,
       haveSettingsChanged: haveProviderSnapshotSettingsChanged,
+      ...(isRemote ? remoteRefreshPolicy : {}),
       initialSnapshot: (settings) =>
         modelCatalog.pipe(
           Effect.flatMap((catalog) => makePendingClaudeProvider(settings.provider, catalog)),
@@ -490,9 +485,19 @@ export const ClaudeDriver: ProviderDriver<ClaudeSettings, ClaudeDriverEnv, Path.
           }),
       ),
     );
+    const usage = isRemote
+      ? yield* remoteWorkspace.bindUsage({
+          snapshot: managed,
+          driver: DRIVER_KIND,
+          instanceId,
+          config: effectiveConfig,
+          usageAccess,
+        })
+      : { snapshot: managed };
+    const { snapshot } = usage;
     readCurrentSnapshot = snapshot.getSnapshot;
 
-    const auth = isRemoteClaude
+    const auth = isRemote
       ? undefined
       : yield* makeClaudeAuth({
           instanceId,
@@ -572,19 +577,6 @@ export const ClaudeDriver: ProviderDriver<ClaudeSettings, ClaudeDriverEnv, Path.
       ),
     );
 
-    const effectiveSnapshot = isRemoteClaude
-      ? {
-          ...snapshot,
-          ...(snapshot.refreshUsage
-            ? {
-                refreshUsage: (options?: { readonly fresh?: boolean }) =>
-                  snapshot.refreshUsage!(options).pipe(
-                    Effect.provideService(RemoteUsageForceRefresh, options?.fresh === true),
-                  ),
-              }
-            : {}),
-        }
-      : snapshot;
     return {
       instanceId,
       driverKind: DRIVER_KIND,
@@ -597,7 +589,8 @@ export const ClaudeDriver: ProviderDriver<ClaudeSettings, ClaudeDriverEnv, Path.
       displayName,
       accentColor,
       enabled,
-      snapshot: effectiveSnapshot,
+      isRemote,
+      ...usage,
       invalidateCaches: Cache.invalidateAll(capabilitiesProbeCache),
       workspaceRescans: Stream.fromQueue(workspaceRescans),
       // Unreadable settings report no limit; the thread's own notice covers a refused mode.
@@ -626,42 +619,37 @@ export const ClaudeDriver: ProviderDriver<ClaudeSettings, ClaudeDriverEnv, Path.
           Effect.provideService(HostProcess.HomeDirectory, homeDirectory),
         ),
       snapshotForCwd: (cwd: string) =>
-        isRemoteClaude
+        isRemote
           ? snapshot.getSnapshot.pipe(
               Effect.flatMap((machineSnapshot) =>
-                discoverClaudeSkills(effectiveConfig, cwd, processEnv).pipe(
-                  Effect.provideService(FileSystem.FileSystem, fileSystem),
-                  Effect.provideService(Path.Path, path),
-                  Effect.orElseSucceed(() => []),
-                  Effect.flatMap((localSkills) =>
-                    Effect.tryPromise({
-                      try: async () => {
-                        let sharedSkills: ReturnType<typeof mapSharedSkillsToProviderSkills> = [];
-                        try {
-                          const cfg = resolveRemoteWorkspaceConfig(effectiveConfig, "Claude");
-                          const cat = await fetchRemoteSharedCatalogForTarget({
-                            serverUrl: cfg.serverUrl,
-                            accessKey: cfg.token,
-                            clientId: cfg.deviceId,
-                            engine: "claude",
-                          });
-                          sharedSkills = mapSharedSkillsToProviderSkills(cat.skills);
-                        } catch {
-                          // Non-fatal: keep local skills if remote catalog fails
-                        }
-                        return {
-                          ...machineSnapshot,
-                          skills: mergeLocalAndSharedSkills(localSkills, sharedSkills),
-                        };
-                      },
-                      catch: () => ({ ...machineSnapshot, skills: localSkills }),
-                    }).pipe(
-                      Effect.catch(() =>
-                        Effect.succeed({ ...machineSnapshot, skills: localSkills }),
-                      ),
-                    ),
-                  ),
-                ),
+                Effect.tryPromise({
+                  try: async () => {
+                    const localSkills = discoverRemoteLocalSkillsForProvider("claude", {
+                      cwd,
+                      syncLocalSkills: effectiveConfig.remoteSyncLocalSkills,
+                      customHome: effectiveConfig.homePath,
+                      customSkillsDir: effectiveConfig.remoteLocalSkillsPath,
+                    });
+                    let sharedSkills: ReturnType<typeof mapSharedSkillsToProviderSkills> = [];
+                    try {
+                      const cfg = resolveRemoteWorkspaceConfig(effectiveConfig, "Claude", stateDir);
+                      const cat = await fetchRemoteSharedCatalogForTarget({
+                        serverUrl: cfg.serverUrl,
+                        accessKey: cfg.token,
+                        clientId: cfg.deviceId,
+                        engine: "claude",
+                      });
+                      sharedSkills = mapSharedSkillsToProviderSkills(cat.skills);
+                    } catch {
+                      // Non-fatal: keep local skills if remote catalog fails
+                    }
+                    return {
+                      ...machineSnapshot,
+                      skills: mergeLocalAndSharedSkills(localSkills, sharedSkills),
+                    };
+                  },
+                  catch: () => machineSnapshot,
+                }).pipe(Effect.orElseSucceed(() => machineSnapshot)),
               ),
             )
           : snapshot.getSnapshot.pipe(
@@ -674,8 +662,8 @@ export const ClaudeDriver: ProviderDriver<ClaudeSettings, ClaudeDriverEnv, Path.
             ),
       orchestrationAdapter,
       textGeneration,
-      investigatesCheckout: !isRemoteClaude,
-      ...(isRemoteClaude ? {} : { consumeResetCredit, ...(auth ? { auth } : {}) }),
+      investigatesCheckout: !isRemote,
+      ...(isRemote ? {} : { consumeResetCredit, ...(auth ? { auth } : {}) }),
     } satisfies ProviderInstance;
   }),
 };

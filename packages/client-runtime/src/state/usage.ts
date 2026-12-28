@@ -1,13 +1,14 @@
+import { refreshLimitsVisit, usageLimitsRefreshPolicyAtom } from "./usageLimitsRefreshPolicy.ts";
 import {
   UsageProviderKind,
-  type EnvironmentId,
+  EnvironmentId,
   type UsageModelFilter,
   type UsageSummary,
   type UsageSummaryInput,
 } from "@t3tools/contracts";
 import * as Cause from "effect/Cause";
 import * as Schema from "effect/Schema";
-import type { Atom, AtomRegistry } from "effect/reactivity";
+import { Atom, type AtomRegistry } from "effect/reactivity";
 import { mSource, msg } from "gt-i18n";
 import type { M } from "gt-i18n";
 
@@ -80,37 +81,61 @@ export function environmentIdsKey(environmentIds: Iterable<EnvironmentId>): stri
   return sorted.length === 0 ? "" : JSON.stringify(sorted);
 }
 
-const limitsRefreshAfter = new Map<EnvironmentId, number>();
-const limitsRefreshes = new Map<
-  EnvironmentId,
-  { readonly done: Promise<unknown>; readonly automatic: boolean }
->();
+export function createLimitsRefreshAtoms(
+  server: Pick<
+    ReturnType<typeof createServerEnvironmentAtoms>,
+    "refreshProviders" | "configValueAtom"
+  >,
+) {
+  const failure = Atom.family((id: EnvironmentId) =>
+    Atom.make(false).pipe(Atom.withLabel(`limits-refresh-failed:${id}`)),
+  );
+  const latest = Atom.family((_id: EnvironmentId) =>
+    Atom.make(() => ({ request: 0 })).pipe(Atom.keepAlive),
+  );
+  async function refreshEnvironmentLimits(
+    registry: AtomRegistry.AtomRegistry,
+    environmentId: EnvironmentId,
+    options: { readonly automatic?: boolean } = {},
+  ) {
+    const config = registry.get(server.configValueAtom(environmentId));
+    const version = registry.get(latest(environmentId));
+    let current: number | undefined;
+    const result = await refreshLimitsVisit(
+      registry.get(usageLimitsRefreshPolicyAtom),
+      (target) => {
+        current ??= ++version.request;
+        return runAtomCommand(registry, server.refreshProviders, target, { reportFailure: false });
+      },
+      {
+        environmentId,
+        connected: true,
+        settings: config?.settings,
+        providers: config?.providers ?? [],
+        readConfig: () => registry.get(server.configValueAtom(environmentId)),
+      },
+      options.automatic === true,
+    );
+    if (result !== undefined && version.request === current)
+      registry.set(failure(environmentId), !result);
+  }
 
-export async function refreshUsageLimits<A>(
-  environmentId: EnvironmentId,
-  refresh: () => Promise<A>,
-  automatic = false,
-): Promise<A | undefined> {
-  const pending = limitsRefreshes.get(environmentId);
-  if (pending !== undefined && (automatic || !pending.automatic)) {
-    return automatic ? undefined : ((await pending.done) as A);
-  }
-  const refreshAfter = limitsRefreshAfter.get(environmentId) ?? 0;
-  // oxlint-disable-next-line effecttsgo/global-date -- plain async function that throttles automatic refreshes against a wall-clock cooldown
-  if (automatic && Date.now() < refreshAfter) return;
-  // A manual refresh asks providers to read again, so it runs after an automatic one, not with it.
-  const entry = {
-    done: (pending?.done.catch(() => undefined) ?? Promise.resolve()).then(refresh),
-    automatic,
-  };
-  limitsRefreshes.set(environmentId, entry);
-  try {
-    return await entry.done;
-  } finally {
-    if (limitsRefreshes.get(environmentId) === entry) limitsRefreshes.delete(environmentId);
-    // oxlint-disable-next-line effecttsgo/global-date -- plain async function that stamps the next allowed automatic refresh
-    limitsRefreshAfter.set(environmentId, Date.now() + 5 * 60_000);
-  }
+  const automatic = Atom.family((environmentId: EnvironmentId) =>
+    Atom.make((get) => {
+      void refreshEnvironmentLimits(get.registry, environmentId, { automatic: true });
+    }).pipe(Atom.withLabel(`limits-auto-refresh:${environmentId}`)),
+  );
+  const split = (key: string) =>
+    key === "" ? [] : (JSON.parse(key) as string[]).map((id) => EnvironmentId.make(id));
+  const limitsAutoRefreshSetAtom = Atom.family((ids: string) =>
+    Atom.make((get) => {
+      for (const id of split(ids)) get(automatic(id));
+    }),
+  );
+  const limitsRefreshFailuresAtom = Atom.family((ids: string) =>
+    Atom.make((get) => split(ids).filter((id) => get(failure(id)))),
+  );
+  return { refreshEnvironmentLimits, limitsAutoRefreshSetAtom, limitsRefreshFailuresAtom };
 }
 
 /**

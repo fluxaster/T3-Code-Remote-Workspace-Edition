@@ -112,3 +112,61 @@ export function planProjectRemoval<
 
   return { projectThreads, isWholeGroup, targetKind, confirmationMessage, confirmedThreads };
 }
+
+export interface RemovalDraftVersion {
+  readonly session?: object | undefined;
+  readonly content?: object | undefined;
+  readonly hasContent: boolean;
+  readonly busy: boolean;
+}
+
+/** Both stores replace their immutable draft/session objects on edits. Compare immediately
+ * before each operation, including when another draft's migration changed a mapping. */
+export function captureRemovalDrafts<Id>(
+  ids: Iterable<Id>,
+  read: (id: Id) => RemovalDraftVersion | undefined,
+) {
+  const rows = Array.from(ids).flatMap((id) => {
+    const version = read(id);
+    return version ? [{ id, version }] : [];
+  });
+  return {
+    count: rows.filter(({ version }) => version.hasContent).length,
+    movable: rows.filter(({ version }) => version.hasContent && !version.busy).length,
+    apply(operations: {
+      readonly keepContent: (id: Id) => void;
+      readonly clearEmpty: (id: Id) => void;
+    }) {
+      for (const { id, version } of rows) {
+        if (version.busy) continue;
+        const current = read(id);
+        if (
+          !current ||
+          current.busy ||
+          current.hasContent !== version.hasContent ||
+          current.session !== version.session ||
+          current.content !== version.content
+        )
+          continue;
+        if (version.hasContent) operations.keepContent(id);
+        else operations.clearEmpty(id);
+      }
+    },
+  };
+}
+
+export function removalDraftSummary(
+  message: string,
+  label: string,
+  plan: { readonly count: number; readonly movable: number },
+  destination?: string,
+) {
+  if (plan.count === 0) return message;
+  const summary = [message];
+  if (destination && plan.movable) {
+    summary.push(`${label} × ${plan.movable} → ${destination}`);
+  }
+  const kept = destination ? plan.count - plan.movable : plan.count;
+  if (kept > 0) summary.push(`${label} × ${kept}`);
+  return summary.join("\n");
+}

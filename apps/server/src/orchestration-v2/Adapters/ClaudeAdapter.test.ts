@@ -58,6 +58,7 @@ import {
 } from "@t3tools/provider-core/server/orchestrationInstructions";
 import * as AdapterHarness from "@t3tools/provider-testing/adapterHarness";
 import * as HostProcess from "@t3tools/shared/HostProcess";
+import { symlinksSupported } from "@t3tools/shared/testing/symlinks";
 import { formatClaudeResumeCompactionQuestion } from "@t3tools/shared/claudeCompaction";
 import { backgroundWorkHoldsCompletion } from "@t3tools/shared/orchestrationV2PendingBackgroundWork";
 import { mcpAppFromToolItem, toolOutputImages } from "@t3tools/shared/toolOutput";
@@ -1828,7 +1829,7 @@ describe("ClaudeAdapter approvals, permissions, settings restrictions & plan mod
           .requestUserDialog(
             {
               dialogKind: "resume_return",
-              payload: { sessionAgeMinutes: 90, estimatedTokens: 120000 },
+              payload: { sessionAgeMinutes: 90, estimatedTokens: 650000 },
             },
             { requestId: "dialog-resume-1" },
           )
@@ -1842,7 +1843,7 @@ describe("ClaudeAdapter approvals, permissions, settings restrictions & plan mod
         assert.equal(dialogNode?.node.parentNodeId, turn.rootNodeId);
         const resumeQuestion = formatClaudeResumeCompactionQuestion({
           ageMinutes: 90,
-          estimatedTokens: 120000,
+          estimatedTokens: 650000,
         });
         yield* h.runtime.respondToRuntimeRequest({
           requestId: dialogReq.id,
@@ -1854,7 +1855,7 @@ describe("ClaudeAdapter approvals, permissions, settings restrictions & plan mod
           yield* h.claude.requestUserDialog(
             {
               dialogKind: "resume_return",
-              payload: { sessionAgeMinutes: 90, estimatedTokens: 120000 },
+              payload: { sessionAgeMinutes: 90, estimatedTokens: 650000 },
             },
             { signal: AbortSignal.abort(), requestId: "dialog-resume-2" },
           ),
@@ -2993,8 +2994,148 @@ describe("ClaudeAdapter attachments, native fork & background compaction", () =>
       });
       assert.equal(h.claude.latestOptions()?.resume, forkedSessionId);
       assert.isUndefined(h.claude.latestOptions()?.sessionId);
-      assert.equal(h.claude.latestOptions()?.cwd, NodePath.resolve("/workspace"));
+      const actualCwd = h.claude.latestOptions()?.cwd;
+      assert.isString(actualCwd);
+      if (typeof actualCwd === "string") {
+        assert.equal(NodePath.resolve(actualCwd), NodePath.resolve("/workspace"));
+        assert.notEqual(NodePath.resolve(actualCwd), NodePath.resolve("/old-workspace"));
+      }
     }).pipe(Effect.provide(layerAdapterTest)),
+  );
+
+  it.effect(
+    "applies idleCompactionMinTokens threshold to native resume_return dialogs (P2-03)",
+    () =>
+      Effect.gen(function* () {
+        // 1. Default threshold (600,000): positive tokens below threshold auto-continue without prompting.
+        const hDefault = yield* makeClaudeHarness();
+        yield* hDefault.startTurn("Resume threshold check");
+        const belowResult = yield* hDefault.claude.requestUserDialog(
+          {
+            dialogKind: "resume_return",
+            payload: { sessionAgeMinutes: 90, estimatedTokens: 120_000 },
+          },
+          { requestId: "dialog-below-threshold" },
+        );
+        assert.deepEqual(belowResult, { behavior: "completed", result: "continue" });
+        assert.isEmpty(
+          hDefault.harness
+            .eventsOf("runtime_request.updated")
+            .filter((e) => e.runtimeRequest.kind === "user_input"),
+        );
+
+        // 2. Exact threshold (600,000): prompts the user and forwards the chosen action.
+        const exactDialog = yield* hDefault.claude
+          .requestUserDialog(
+            {
+              dialogKind: "resume_return",
+              payload: { sessionAgeMinutes: 90, estimatedTokens: 600_000 },
+            },
+            { requestId: "dialog-exact-threshold" },
+          )
+          .pipe(Effect.forkScoped);
+        const exactReq = yield* hDefault.harness.awaitRequest((r) => r.kind === "user_input");
+        const exactQuestion = formatClaudeResumeCompactionQuestion({
+          ageMinutes: 90,
+          estimatedTokens: 600_000,
+        });
+        yield* hDefault.runtime.respondToRuntimeRequest({
+          requestId: exactReq.id,
+          answers: { [exactQuestion]: "Compact and continue" },
+        });
+        assert.deepEqual(yield* Fiber.join(exactDialog), {
+          behavior: "completed",
+          result: "compact",
+        });
+
+        // 3. Unknown token count (omitted / 0): does not silently skip; still prompts the user.
+        const unknownDialog = yield* hDefault.claude
+          .requestUserDialog(
+            {
+              dialogKind: "resume_return",
+              payload: { sessionAgeMinutes: 90 },
+            },
+            { requestId: "dialog-unknown-tokens" },
+          )
+          .pipe(Effect.forkScoped);
+        const unknownReq = yield* hDefault.harness.awaitRequest(
+          (r) => r.kind === "user_input" && r.id !== exactReq.id,
+        );
+        const unknownQuestion = formatClaudeResumeCompactionQuestion({
+          ageMinutes: 90,
+          estimatedTokens: 0,
+        });
+        yield* hDefault.runtime.respondToRuntimeRequest({
+          requestId: unknownReq.id,
+          answers: { [unknownQuestion]: "Keep full history" },
+        });
+        assert.deepEqual(yield* Fiber.join(unknownDialog), {
+          behavior: "completed",
+          result: "continue",
+        });
+        yield* hDefault.finishTurn();
+
+        // 4. Custom per-provider threshold (250,000): 249,999 skips, 250,000 prompts.
+        const hCustom = yield* makeClaudeHarness({
+          settings: { ...DEFAULT_CLAUDE_SETTINGS, idleCompactionMinTokens: "250000" },
+        });
+        yield* hCustom.startTurn("Custom threshold check");
+        assert.deepEqual(
+          yield* hCustom.claude.requestUserDialog(
+            {
+              dialogKind: "resume_return",
+              payload: { sessionAgeMinutes: 90, estimatedTokens: 249_999 },
+            },
+            { requestId: "dialog-custom-below" },
+          ),
+          { behavior: "completed", result: "continue" },
+        );
+        const customAtDialog = yield* hCustom.claude
+          .requestUserDialog(
+            {
+              dialogKind: "resume_return",
+              payload: { sessionAgeMinutes: 90, estimatedTokens: 250_000 },
+            },
+            { requestId: "dialog-custom-exact" },
+          )
+          .pipe(Effect.forkScoped);
+        const customReq = yield* hCustom.harness.awaitRequest((r) => r.kind === "user_input");
+        const customQuestion = formatClaudeResumeCompactionQuestion({
+          ageMinutes: 90,
+          estimatedTokens: 250_000,
+        });
+        yield* hCustom.runtime.respondToRuntimeRequest({
+          requestId: customReq.id,
+          answers: { [customQuestion]: "Compact and continue" },
+        });
+        assert.deepEqual(yield* Fiber.join(customAtDialog), {
+          behavior: "completed",
+          result: "compact",
+        });
+        yield* hCustom.finishTurn();
+
+        // 5. Idle compaction off: even tokens above threshold auto-continue without prompting.
+        const hOff = yield* makeClaudeHarness({
+          settings: { ...DEFAULT_CLAUDE_SETTINGS, idleCompaction: "off" },
+        });
+        yield* hOff.startTurn("Off check");
+        assert.deepEqual(
+          yield* hOff.claude.requestUserDialog(
+            {
+              dialogKind: "resume_return",
+              payload: { sessionAgeMinutes: 90, estimatedTokens: 800_000 },
+            },
+            { requestId: "dialog-off" },
+          ),
+          { behavior: "completed", result: "continue" },
+        );
+        assert.isEmpty(
+          hOff.harness
+            .eventsOf("runtime_request.updated")
+            .filter((e) => e.runtimeRequest.kind === "user_input"),
+        );
+        yield* hOff.finishTurn();
+      }).pipe(Effect.provide(layerAdapterTest)),
   );
 
   it("only accepts enqueues accounted for by the copy's own /compact or task notification", () => {
@@ -4395,40 +4536,42 @@ describe("ClaudeAdapter skills, steering & model/selection updates", () => {
     }).pipe(Effect.provide(layerAdapterTest)),
   );
 
-  it.effect("restarts after a Claude Code binary update only when the model changes", () =>
-    Effect.gen(function* () {
-      const fileSystem = yield* FileSystem.FileSystem;
-      const root = yield* fileSystem.makeTempDirectoryScoped({ prefix: "claude-program-" });
-      const link = NodePath.join(root, "claude");
-      const install = (version: string) => {
-        const file = NodePath.join(root, version);
-        NodeFS.writeFileSync(file, "#!/bin/sh\n", { mode: 0o755 });
-        NodeFS.rmSync(link, { force: true });
-        NodeFS.symlinkSync(file, link);
-      };
-      install("1.0.0");
+  it.effect.skipIf(!symlinksSupported)(
+    "restarts after a Claude Code binary update only when the model changes",
+    () =>
+      Effect.gen(function* () {
+        const fileSystem = yield* FileSystem.FileSystem;
+        const root = yield* fileSystem.makeTempDirectoryScoped({ prefix: "claude-program-" });
+        const link = NodePath.join(root, "claude");
+        const install = (version: string) => {
+          const file = NodePath.join(root, version);
+          NodeFS.writeFileSync(file, "#!/bin/sh\n", { mode: 0o755 });
+          NodeFS.rmSync(link, { force: true });
+          NodeFS.symlinkSync(file, link);
+        };
+        install("1.0.0");
 
-      const opus: ModelSelection = {
-        instanceId: ClaudeAdapter.CLAUDE_DEFAULT_INSTANCE_ID,
-        model: "claude-opus-5-5",
-      };
-      const sonnet: ModelSelection = { ...opus, model: "claude-sonnet-4-6" };
-      const h = yield* makeClaudeHarness({
-        settings: { ...DEFAULT_CLAUDE_SETTINGS, binaryPath: link },
-        modelSelection: opus,
-      });
-      yield* h.startTurn("One", { modelSelection: opus });
-      yield* h.finishTurn();
-      install("1.0.1");
-      yield* h.startTurn("Two", { modelSelection: opus });
-      yield* h.finishTurn();
-      assert.equal(h.claude.processCount(), 1);
+        const opus: ModelSelection = {
+          instanceId: ClaudeAdapter.CLAUDE_DEFAULT_INSTANCE_ID,
+          model: "claude-opus-5-5",
+        };
+        const sonnet: ModelSelection = { ...opus, model: "claude-sonnet-4-6" };
+        const h = yield* makeClaudeHarness({
+          settings: { ...DEFAULT_CLAUDE_SETTINGS, binaryPath: link },
+          modelSelection: opus,
+        });
+        yield* h.startTurn("One", { modelSelection: opus });
+        yield* h.finishTurn();
+        install("1.0.1");
+        yield* h.startTurn("Two", { modelSelection: opus });
+        yield* h.finishTurn();
+        assert.equal(h.claude.processCount(), 1);
 
-      yield* h.startTurn("Three", { modelSelection: sonnet });
-      assert.equal(h.claude.processCount(), 2);
-      assert.equal(h.claude.latestOptions()?.model, "claude-sonnet-4-6");
-      assert.deepEqual(h.claude.selectionWrites(), []);
-    }).pipe(Effect.provide(layerAdapterTest)),
+        yield* h.startTurn("Three", { modelSelection: sonnet });
+        assert.equal(h.claude.processCount(), 2);
+        assert.equal(h.claude.latestOptions()?.model, "claude-sonnet-4-6");
+        assert.deepEqual(h.claude.selectionWrites(), []);
+      }).pipe(Effect.provide(layerAdapterTest)),
   );
 
   it.effect.each(["claude-haiku-4-5-20251001", "claude-sonnet-4-6"] as const)(

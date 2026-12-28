@@ -9,6 +9,7 @@ import {
   ThreadId,
 } from "@t3tools/contracts";
 import * as ProviderAdapter from "@t3tools/provider-core/server/ProviderAdapter";
+import { directoryLinksSupported, linkTestDirectory } from "@t3tools/shared/testing/symlinks";
 import * as Cause from "effect/Cause";
 import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
@@ -160,7 +161,7 @@ const withSymlinkedWorkspace = <A, E, R>(
     const real = path.join(base, "real-workspace");
     const link = path.join(base, "linked-workspace");
     yield* fs.makeDirectory(real, { recursive: true });
-    yield* fs.symlink(real, link);
+    yield* linkTestDirectory(fs, real, link);
     return yield* use(link);
   });
 
@@ -340,28 +341,30 @@ export function suite<R = never, E = never, LE = never>(
     );
 
     if (driver.symlinkedWorkspace !== false) {
-      runCase("runs a turn in a symlinked workspace cwd without path mismatch", () =>
-        provide(
-          withSymlinkedWorkspace(`t3-contract-symlink-${driver.driver}-`, (symlinkCwd) =>
-            Effect.gen(function* () {
-              const fixture = yield* driver.basicTurn({
-                cwd: symlinkCwd,
-                model: driver.defaultModel,
-              });
-              const harness = yield* AdapterHarness.open(fixture.adapter, {
-                cwd: symlinkCwd,
-                model: driver.defaultModel,
-                ...fixture.openOptions,
-              });
-              const thread = yield* harness.ensureThread();
-              const { terminal } = yield* thread.turn(fixture.prompt ?? "Hello from symlink");
-              assert.equal(terminal.status, "completed");
-              assert.isNull(terminal.failure);
-              yield* harness.assertCanonicalInvariants();
-              if (fixture.verify) yield* fixture.verify(harness);
-            }),
+      runCase.skipIf(!directoryLinksSupported)(
+        "runs a turn in a symlinked workspace cwd without path mismatch",
+        () =>
+          provide(
+            withSymlinkedWorkspace(`t3-contract-symlink-${driver.driver}-`, (symlinkCwd) =>
+              Effect.gen(function* () {
+                const fixture = yield* driver.basicTurn({
+                  cwd: symlinkCwd,
+                  model: driver.defaultModel,
+                });
+                const harness = yield* AdapterHarness.open(fixture.adapter, {
+                  cwd: symlinkCwd,
+                  model: driver.defaultModel,
+                  ...fixture.openOptions,
+                });
+                const thread = yield* harness.ensureThread();
+                const { terminal } = yield* thread.turn(fixture.prompt ?? "Hello from symlink");
+                assert.equal(terminal.status, "completed");
+                assert.isNull(terminal.failure);
+                yield* harness.assertCanonicalInvariants();
+                if (fixture.verify) yield* fixture.verify(harness);
+              }),
+            ),
           ),
-        ),
       );
     }
 

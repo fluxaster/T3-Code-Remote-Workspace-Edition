@@ -98,6 +98,7 @@ import * as ServerSettings from "../serverSettings.ts";
 import * as RemoteDelegation from "../peer/RemoteDelegation.ts";
 import type { McpInvocationScope } from "./McpInvocationContext.ts";
 import { idleThreadProjection, liveThreadShell } from "./McpToolAccess.testkit.ts";
+import * as McpToolExposure from "./McpToolExposure.ts";
 import * as OrchestratorMcpService from "./OrchestratorMcpService.ts";
 import { resolveRuntimeMode, taskPrompt } from "./delegatedTaskModes.ts";
 import type * as ProviderAdapter from "@t3tools/provider-core/server/ProviderAdapter";
@@ -5258,6 +5259,172 @@ describe("OrchestratorMcpService thread stop", () => {
           );
           assert.equal(childAfter.runs.find((run) => run.id === sent.runId)?.status, "cancelled");
           assert.isFalse(Orchestrator.threadHasUnfinishedWork(childAfter));
+        }).pipe(Effect.provide(layerTest));
+      }),
+  );
+
+  it.effect(
+    "exposes attachedParentThreadId & attachedChildren in MCP list/read, keeps runtime limits with attached-parent guidance, and lists t3_thread_read/send directly",
+    () =>
+      Effect.gen(function* () {
+        const exposure = McpToolExposure.make(
+          () => [],
+          () => Effect.void,
+        );
+        assert.isTrue(exposure.isListed("sess-1", "t3_thread_read", "deferred"));
+        assert.isTrue(exposure.isListed("sess-1", "t3_thread_send", "deferred"));
+        assert.isTrue(exposure.isListed("sess-1", "t3_thread_read", "deferred-proxy"));
+        assert.isTrue(exposure.isListed("sess-1", "t3_thread_send", "deferred-proxy"));
+
+        const layerTest = layerIsolatedMcpEnvironment({
+          name: "mcp-attached-sessions",
+          adapters: [makeStubAdapter(modelSelection.instanceId, ProviderDriverKind.make("codex"))],
+        });
+        yield* Effect.gen(function* () {
+          const orchestrator = yield* Orchestrator.OrchestratorV2;
+          const service = yield* OrchestratorMcpService.OrchestratorMcpService;
+          const projectId = ProjectId.make("project:mcp-attached");
+          const parentId = ThreadId.make("thread:mcp-attached-parent");
+          const childAId = ThreadId.make("thread:mcp-attached-child-a");
+          const childBId = ThreadId.make("thread:mcp-attached-child-b");
+          const archivedChildId = ThreadId.make("thread:mcp-attached-child-archived");
+          const standaloneId = ThreadId.make("thread:mcp-standalone");
+
+          const create = (
+            id: ThreadId,
+            title: string,
+            options?: {
+              readonly attachedParentThreadId?: ThreadId;
+              readonly runtimeMode?: "full-access" | "approval-required";
+            },
+          ) =>
+            orchestrator.dispatch({
+              type: "thread.create",
+              commandId: CommandId.make(`create:${id}`),
+              threadId: id,
+              projectId,
+              title,
+              modelSelection,
+              runtimeMode: options?.runtimeMode ?? "full-access",
+              interactionMode: "default",
+              branch: null,
+              worktreePath: null,
+              createdBy: "user",
+              creationSource: "web",
+              ...(options?.attachedParentThreadId === undefined
+                ? {}
+                : { attachedParentThreadId: options.attachedParentThreadId }),
+            });
+
+          yield* create(parentId, "Main Parent", { runtimeMode: "full-access" });
+          yield* create(childAId, "Child A", {
+            attachedParentThreadId: parentId,
+            runtimeMode: "approval-required",
+          });
+          yield* create(childBId, "Child B", {
+            attachedParentThreadId: parentId,
+            runtimeMode: "full-access",
+          });
+          yield* create(archivedChildId, "Archived Child", {
+            attachedParentThreadId: parentId,
+          });
+          yield* create(standaloneId, "Standalone");
+          yield* orchestrator.dispatch({
+            type: "thread.archive",
+            commandId: CommandId.make("archive:mcp-attached-child"),
+            threadId: archivedChildId,
+          });
+
+          const externalScope: McpInvocationScope = {
+            environmentId: defaultEnvDescriptor.environmentId,
+            requestNamespace: "external:mcp-attached",
+            thread: undefined,
+            client: undefined,
+            capabilities: new Set(["orchestration"]),
+            issuedAt: 1,
+          };
+
+          // 1. t3_thread_list supports attachedParentThreadId filtering and exposes attachedParentThreadId.
+          const filteredList = yield* service.listThreads(externalScope, {
+            allProjects: true,
+            attachedParentThreadId: parentId,
+          });
+          assert.deepEqual(
+            filteredList.threads.map((item) => item.threadId).toSorted(),
+            [childAId, childBId].toSorted(),
+          );
+          for (const item of filteredList.threads) {
+            assert.equal(item.attachedParentThreadId, parentId);
+          }
+
+          const allList = yield* service.listThreads(externalScope, { allProjects: true });
+          assert.isUndefined(
+            allList.threads.find((item) => item.threadId === standaloneId)?.attachedParentThreadId,
+          );
+          assert.equal(
+            allList.threads.find((item) => item.threadId === childAId)?.attachedParentThreadId,
+            parentId,
+          );
+
+          // 2. t3_thread_read exposes attachedChildren on parent (excluding archived) and attachedParentThreadId on child.
+          const parentDetail = yield* service.readThread(externalScope, { threadId: parentId });
+          assert.isUndefined(parentDetail.thread.attachedParentThreadId);
+          assert.deepEqual(
+            (parentDetail.thread.attachedChildren ?? []).map((child) => child.threadId).toSorted(),
+            [childAId, childBId].toSorted(),
+          );
+          const childAEntry = parentDetail.thread.attachedChildren?.find(
+            (child) => child.threadId === childAId,
+          );
+          assert.equal(childAEntry?.title, "Child A");
+          assert.equal(childAEntry?.status, "idle");
+          assert.equal(childAEntry?.providerInstanceId, modelSelection.instanceId);
+          assert.equal(childAEntry?.model, modelSelection.model);
+
+          const childDetail = yield* service.readThread(externalScope, { threadId: childAId });
+          assert.equal(childDetail.thread.attachedParentThreadId, parentId);
+          assert.isUndefined(childDetail.thread.attachedChildren);
+
+          const standaloneDetail = yield* service.readThread(externalScope, {
+            threadId: standaloneId,
+          });
+          assert.isUndefined(standaloneDetail.thread.attachedParentThreadId);
+          assert.isUndefined(standaloneDetail.thread.attachedChildren);
+
+          // 3. Narrower attached child is STILL denied sending to broader parent, with gentle guidance.
+          // Give childA an active run so live-caller check passes and runtime-mode limits are enforced.
+          yield* orchestrator.dispatch({
+            type: "message.dispatch",
+            commandId: CommandId.make("start-narrow-child"),
+            threadId: childAId,
+            messageId: MessageId.make("msg-narrow-child"),
+            text: "Working in narrower mode",
+            attachments: [],
+            dispatchMode: { type: "start_immediately" },
+            createdBy: "user",
+            creationSource: "web",
+          });
+          const narrowChildScope: McpInvocationScope = {
+            environmentId: defaultEnvDescriptor.environmentId,
+            requestNamespace: `provider-session:${childAId}`,
+            thread: {
+              threadId: childAId,
+              providerSessionId: `provider-session:${childAId}`,
+              providerInstanceId: modelSelection.instanceId,
+            },
+            client: undefined,
+            capabilities: new Set(["orchestration"]),
+            issuedAt: 1,
+          };
+          const denied = yield* service
+            .sendToThread(narrowChildScope, {
+              threadId: parentId,
+              message: "Report from narrower child",
+            })
+            .pipe(Effect.flip);
+          assert.equal(denied.code, "runtime_mode_escalation_denied");
+          assert.include(denied.message, "回传主会话");
+          assert.include(denied.message, "t3_thread_read");
         }).pipe(Effect.provide(layerTest));
       }),
   );

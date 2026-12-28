@@ -7,6 +7,7 @@ import {
   ProviderInstanceId,
   type ProviderOptionDescriptor,
   type ProviderOptionSelection,
+  type ServerProviderModel,
 } from "@t3tools/contracts";
 import * as Option from "effect/Option";
 import * as Schema from "effect/Schema";
@@ -73,6 +74,25 @@ export function getModelSelectionStringOptionValue(
   id: string,
 ): string | undefined {
   return getProviderOptionStringSelectionValue(modelSelection?.options, id);
+}
+
+export function resolveModelContextWindowTokens(
+  model: Pick<ServerProviderModel, "capabilities" | "contextWindowTokens">,
+  selection: ModelSelection | undefined,
+) {
+  const windows = model.contextWindowTokens;
+  if (typeof windows === "number" || !windows) return windows;
+  const explicit = getModelSelectionStringOptionValue(selection, "contextWindow");
+  if (explicit && !Object.hasOwn(windows, explicit)) return undefined;
+  if (model.capabilities === null) return explicit ? windows[explicit] : undefined;
+  const descriptors = getProviderOptionDescriptors({
+    caps: model.capabilities,
+    ...(explicit ? { selections: [{ id: "contextWindow", value: explicit }] } : {}),
+  });
+  const choice = getProviderOptionCurrentValue(
+    descriptors.find((item) => item.id === "contextWindow"),
+  );
+  return typeof choice === "string" && Object.hasOwn(windows, choice) ? windows[choice] : undefined;
 }
 
 export function getModelSelectionBooleanOptionValue(

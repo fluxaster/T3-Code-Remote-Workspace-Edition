@@ -39,8 +39,25 @@ export function claudeResumeCompactionAge(questionAnswer: {
 }
 
 /**
- * Context size below which T3 does not suggest or run a Claude compaction:
- * the stale-thread Compact chip and idle compaction. Matches Claude Code's
- * idleCompaction default of 200K.
+ * Default context size below which T3 does not suggest or run a Claude idle compaction:
+ * the stale-thread Compact chip and idle compaction. Defaults to 600K for 1M-context models
+ * and can be customized per Claude provider via `idleCompactionMinTokens`.
  */
-export const COMPACTION_SUGGESTION_MIN_TOKENS = 200_000;
+export const COMPACTION_SUGGESTION_MIN_TOKENS = 600_000;
+
+// Claude caps the window at the model's context, so a setting at or above it never applies.
+// Below that, Claude compacts 33,000 tokens short of the window: Claude Code 2.1.305's
+// getContextUsage reports a 150,000 window as a 117,000 threshold, for every catalog model.
+export const CLAUDE_AUTO_COMPACT_RESERVE_TOKENS = 33_000;
+
+export function claudeAutoCompactThreshold(autoCompactWindow: string, maxTokens: number | null) {
+  const windowTokens = Number(autoCompactWindow);
+  return Number.isSafeInteger(windowTokens) &&
+    windowTokens > CLAUDE_AUTO_COMPACT_RESERVE_TOKENS &&
+    (maxTokens === null || windowTokens < maxTokens)
+    ? {
+        autoCompactThreshold: windowTokens - CLAUDE_AUTO_COMPACT_RESERVE_TOKENS,
+        autoCompactThresholdEstimated: true as const,
+      }
+    : {};
+}

@@ -62,6 +62,7 @@ export type VoiceInputErrorCode =
   | "microphone-disconnected";
 
 export type VoiceInputState = {
+  readonly preview?: string;
   readonly phase: VoiceInputPhase;
   readonly error: string | null;
   readonly i18nMessage?: MarkedText;
@@ -416,6 +417,14 @@ export class VoiceInputController {
     return this.state;
   }
 
+  private get recorder() {
+    return this.transcription?.capture ?? this.dependencies.recorder;
+  }
+
+  sampleStreamingAudio() {
+    return this.transcription?.capture?.sample();
+  }
+
   async start(): Promise<void> {
     if (this.state.phase !== "idle" && this.state.phase !== "error") return;
     const initiatingDraft = this.dependencies.readDraft();
@@ -486,7 +495,21 @@ export class VoiceInputController {
       try {
         if (transcriber)
           this.transcription = await runTranscriptionOperation(() =>
-            transcriber.prepare({ signal: abortController.signal }),
+            transcriber.prepare({
+              signal: abortController.signal,
+              onPreview: (preview) => {
+                if (
+                  this.isCurrent(operationToken) &&
+                  this.state.phase === "recording" &&
+                  this.state.preview !== preview
+                )
+                  this.setState({ ...this.state, preview });
+              },
+              onStreamError: (error) => {
+                if (this.isCurrent(operationToken))
+                  void this.interruptRecording(messageFromError(error));
+              },
+            }),
           );
       } catch (error) {
         if (this.isCurrent(operationToken)) this.setFailure(preparationFailure(error), "retry");
@@ -497,10 +520,10 @@ export class VoiceInputController {
       await this.dependencies.configureRecording();
       this.recordingConfigured = true;
       if (!this.isCurrent(operationToken)) return;
-      await this.dependencies.recorder.prepareToRecordAsync(abortController.signal);
+      await this.recorder.prepareToRecordAsync(abortController.signal);
       if (!this.isCurrent(operationToken)) return;
       if (this.dependencies.canStart?.() === false) return this.cancel();
-      this.recordingUri = this.dependencies.recorder.uri;
+      this.recordingUri = this.recorder.uri;
       this.rememberRecordingUri(this.recordingUri);
 
       const capturedDraft = this.dependencies.readDraft();
@@ -524,7 +547,7 @@ export class VoiceInputController {
           },
         );
       }
-      this.dependencies.recorder.record();
+      this.recorder.record();
       this.setState({ phase: "recording", error: null, errorAction: null });
     } catch (error) {
       if (!this.isCurrent(operationToken)) return;
@@ -666,10 +689,10 @@ export class VoiceInputController {
           durationMillis = this.dependencies.recordingDurationMillis?.();
         } catch {}
       }
-      if (!alreadyStopped) await this.dependencies.recorder.stop();
+      if (!alreadyStopped) await this.recorder.stop();
       if (this.recordingHandler) pendingRelease = this.releaseAudioSession();
       else await this.releaseAudioSession();
-      this.recordingUri = completedUri ?? this.dependencies.recorder.uri ?? this.recordingUri;
+      this.recordingUri = completedUri ?? this.recorder.uri ?? this.recordingUri;
       this.rememberRecordingUri(this.recordingUri);
       if (!this.isCurrent(operationToken)) return;
       const transcription = this.transcription;
@@ -824,11 +847,11 @@ export class VoiceInputController {
     this.postProcessingAbortController?.abort();
     this.rememberRecordingUri(this.recordingUri);
     try {
-      this.rememberRecordingUri(this.dependencies.recorder.uri);
+      this.rememberRecordingUri(this.recorder.uri);
     } catch {}
     if (this.recordingConfigured) {
       try {
-        await this.dependencies.recorder.stop();
+        await this.recorder.stop();
       } catch {}
     }
     await this.liveTranscription;

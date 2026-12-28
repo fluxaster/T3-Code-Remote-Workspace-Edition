@@ -10,6 +10,7 @@ export const AcpProviderCapabilities = {
   },
   threads: {
     canCreateEmptyThread: true,
+    confirmsConnectionOnResume: true,
     canReadThreadSnapshot: false,
     canRollbackThread: true,
     canForkThread: false,

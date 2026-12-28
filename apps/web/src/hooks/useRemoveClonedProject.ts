@@ -6,7 +6,8 @@ import { useMessages, msg } from "gt-react";
 
 import { useComposerDraftStore } from "../composerDraftStore";
 import { resolveThreadRouteTarget } from "../threadRoutes";
-import { releaseProjectDraftUploads } from "../lib/composerDraftUploads";
+import { planWebDraftRemoval } from "../lib/projectDraftRemoval";
+import { readLocalApi } from "../localApi";
 import { waitForProjectRemoval } from "../state/entities";
 import { projectEnvironment } from "../state/projects";
 import { useAtomCommand } from "../state/use-atom-command";
@@ -18,7 +19,19 @@ export function useRemoveClonedProject() {
   const deleteProject = useAtomCommand(projectEnvironment.delete, { reportFailure: false });
 
   return async (projectRef: ScopedProjectRef) => {
-    const draftStore = useComposerDraftStore.getState();
+    const drafts = planWebDraftRemoval(projectRef, [], {
+      draft: m(msg("Unsent draft")),
+      scratch: m(msg("No project")),
+    });
+    if (
+      drafts.count > 0 &&
+      !(await readLocalApi()?.dialogs.confirm(drafts.summarize(m(msg("Remove project"))), {
+        variant: "destructive",
+      }))
+    )
+      return false;
+    const finishDrafts = await drafts.prepare();
+    if (!finishDrafts) return false;
     const result = await deleteProject({
       environmentId: projectRef.environmentId,
       // Leave deletion unforced so a thread created since the failed clone cannot be silently deleted.
@@ -39,16 +52,13 @@ export function useRemoveClonedProject() {
     // Re-read the route after deletion; the user may have left this project.
     const routeParams = router.state.matches[router.state.matches.length - 1]?.params ?? {};
     const routeTarget = resolveThreadRouteTarget(routeParams);
-    const viewingDraft =
-      routeTarget?.kind === "draft" ? draftStore.getDraftSession(routeTarget.draftId) : null;
-    const viewingThisProject =
-      viewingDraft?.environmentId === projectRef.environmentId &&
-      viewingDraft.projectId === projectRef.projectId;
-    releaseProjectDraftUploads(projectRef);
-    const projectDraft = draftStore.getDraftThreadByProjectRef(projectRef);
-    if (projectDraft) draftStore.clearDraftThread(projectDraft.draftId);
-    draftStore.clearProjectDraftThreadId(projectRef);
-    if (viewingThisProject) void router.navigate({ to: "/", replace: true });
+    finishDrafts();
+    if (
+      routeTarget?.kind === "draft" &&
+      !useComposerDraftStore.getState().getDraftSession(routeTarget.draftId)
+    ) {
+      void router.navigate({ to: "/", replace: true });
+    }
     return true;
   };
 }

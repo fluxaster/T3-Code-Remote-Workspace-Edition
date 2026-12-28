@@ -1,4 +1,5 @@
 import { describe, expect, it } from "vite-plus/test";
+import { readAloudEnvironmentLabel } from "./speechCopy.ts";
 import { DEFAULT_SPEECH_TRANSCRIPTION_OPTIONS, SPEECH_MAX_OPTIONS_BYTES } from "@t3tools/contracts";
 
 import {
@@ -12,6 +13,16 @@ import {
   encodeSpeechPcmRequest,
   resolveSpeechVocabulary,
 } from "./speech.ts";
+
+it.each([
+  ["zh", "Work PC 107", " Work PC 107 "],
+  ["zh-CN", "本机", "本机"],
+  ["zh", "云端107", "云端107 "],
+  ["zh", "Studio电脑", " Studio电脑"],
+  ["en", "Work PC 107", "Work PC 107"],
+] as const)("spaces the read-aloud environment in %s for %s", (locale, label, expected) => {
+  expect(readAloudEnvironmentLabel(label, locale)).toBe(expected);
+});
 
 describe("speech PCM request framing", () => {
   it("round-trips options and unaligned PCM without changing audio bytes", () => {

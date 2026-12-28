@@ -1,5 +1,6 @@
 import * as Schema from "effect/Schema";
 
+import { MessageDeliveryReceipt } from "./threadRecovery.ts";
 import { GitRefName, TrimmedNonEmptyString } from "./baseSchemas.ts";
 
 /** Uses the managed worktree folder; handoff detaches the provider, ending this turn and resuming there next run. */
@@ -52,7 +53,7 @@ export type WorktreeMcpSetupScriptStatus = typeof WorktreeMcpSetupScriptStatus.T
 export const WorktreeMcpContinuationStatus = Schema.Union([
   Schema.Struct({
     status: Schema.Literal("scheduled"),
-    delivery: Schema.Literals(["started", "queued", "steered", "restarted"]),
+    delivery: MessageDeliveryReceipt.fields.delivery,
   }),
   Schema.Struct({
     status: Schema.Literal("skipped"),

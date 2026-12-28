@@ -125,7 +125,7 @@ describe("latestProviderTurnTokenUsage", () => {
   });
 
   const sourceUsage = {
-    usedTokens: 513_000,
+    usedTokens: 650_000,
     maxTokens: 1_000_000,
     promptCacheTtlMs: 5 * 60_000,
     updatedAt: "2026-10-19T12:00:00.000Z",
@@ -167,13 +167,32 @@ describe("latestProviderTurnTokenUsage", () => {
     const usage = latestProviderTurnTokenUsage([], forkProjection());
     expect(usage).toEqual(sourceUsage);
     const snapshot = deriveLatestContextWindowSnapshot([], usage);
-    expect(snapshot?.usedTokens).toBe(513_000);
+    expect(snapshot?.usedTokens).toBe(650_000);
     expect(
       shouldOfferResumeCompaction({
         provider: "claudeAgent",
         usedTokens: snapshot?.usedTokens,
         updatedAt: snapshot?.updatedAt,
         promptCacheTtlMs: usage?.promptCacheTtlMs,
+        now: "2026-10-19T12:06:00.000Z",
+      }),
+    ).toBe(true);
+    expect(
+      shouldOfferResumeCompaction({
+        provider: "claudeAgent",
+        usedTokens: 513_000,
+        updatedAt: snapshot?.updatedAt,
+        promptCacheTtlMs: usage?.promptCacheTtlMs,
+        now: "2026-10-19T12:06:00.000Z",
+      }),
+    ).toBe(false);
+    expect(
+      shouldOfferResumeCompaction({
+        provider: "claudeAgent",
+        usedTokens: 513_000,
+        updatedAt: snapshot?.updatedAt,
+        promptCacheTtlMs: usage?.promptCacheTtlMs,
+        minContextTokens: 200_000,
         now: "2026-10-19T12:06:00.000Z",
       }),
     ).toBe(true);

@@ -14,6 +14,7 @@ import { msg, T, useGT, useMessages, plural, part, type Msg } from "gt-react";
 import { Link, useNavigate } from "@tanstack/react-router";
 import { useRef, useState } from "react";
 import {
+  AUTO_COMPACT_WINDOW_PATTERN,
   AgentFeedbackMode,
   type DesktopUpdateChannel,
   IDLE_COMPACTION_MODES,
@@ -2009,6 +2010,11 @@ export function CompactIdleThreadsRow() {
   return useOptionalSettingsScope() === null ? null : <ScopedCompactIdleThreadsRow />;
 }
 
+/** Paired directly below CompactIdleThreadsRow in Providers > Advanced. */
+export function IdleCompactionMinTokensRow() {
+  return useOptionalSettingsScope() === null ? null : <ScopedIdleCompactionMinTokensRow />;
+}
+
 const IDLE_COMPACTION_MODE_LABELS: Record<IdleCompactionMode, string | Msg> = {
   onReturn: msg("When you return"),
   beforeCacheExpires: msg("Before the cache expires (beta)"),
@@ -2030,7 +2036,7 @@ function ScopedCompactIdleThreadsRow() {
       settingKeys={["idleCompaction", "compactIdleThreads"]}
       mixed={idleCompaction.mixed}
       {...setting("compact-idle-threads")}
-      description={gt`When to compact an idle Claude thread over 200,000 tokens: after you return, just before its prompt cache expires, or never. Each Claude provider can override this.`}
+      description={gt`When to compact an idle Claude thread over the idle compaction threshold (default 600,000 tokens): after you return, just before its prompt cache expires, or never. Each Claude provider can override this.`}
       resetAction={
         globalIdleCompaction(settings) !== globalIdleCompaction(DEFAULT_UNIFIED_SETTINGS) ? (
           <SettingResetButton
@@ -2074,6 +2080,78 @@ function ScopedCompactIdleThreadsRow() {
             ))}
           </SelectPopup>
         </Select>
+      }
+    />
+  );
+}
+
+function ScopedIdleCompactionMinTokensRow() {
+  const setting = useSearchableSetting();
+  const gt = useGT();
+  const settings = useScopedSettings();
+  const updateSettings = useUpdateScopedSettings();
+  const { targets } = useSettingsScope();
+  const idleCompaction = scopedIdleCompaction(targets.length > 0 ? targets : [{ settings }]);
+  const mixed = useScopedSettingsMixed(["idleCompactionMinTokens"]);
+  const persisted = mixed ? "" : (settings.idleCompactionMinTokens ?? "");
+  const [rejectedState, setRejectedState] = useState<{
+    readonly persisted: string;
+    readonly value: string;
+  } | null>(null);
+  const rejected =
+    rejectedState !== null && rejectedState.persisted === persisted ? rejectedState.value : null;
+  if (rejectedState !== null && rejected === null) {
+    setRejectedState(null);
+  }
+  const dimmed = !idleCompaction.mixed && globalIdleCompaction(settings) === "off";
+
+  return (
+    <SettingsRow
+      serverScoped
+      settingKeys={["idleCompactionMinTokens"]}
+      mixed={mixed}
+      {...setting("idle-compaction-min-tokens")}
+      className={dimmed ? "opacity-65" : undefined}
+      description={gt`Minimum context tokens before compacting an idle Claude thread (100,000 to 1,000,000). Leave empty for 600,000. Each Claude provider can override this.`}
+      resetAction={
+        !mixed && persisted.length > 0 ? (
+          <SettingResetButton
+            ariaLabel={gt`Reset idle compaction threshold to default`}
+            onClick={() => {
+              setRejectedState(null);
+              updateSettings({ idleCompactionMinTokens: "" });
+            }}
+          />
+        ) : null
+      }
+      control={
+        <div className="flex w-full min-w-0 flex-col gap-1 sm:w-56">
+          <DraftInput
+            size="sm"
+            className="w-full"
+            value={rejected ?? persisted}
+            placeholder={mixed ? gt`Mixed` : "600000"}
+            aria-label={gt`Idle compaction threshold`}
+            aria-invalid={rejected !== null || undefined}
+            spellCheck={false}
+            onCommit={(next) => {
+              const trimmed = next.trim();
+              if (trimmed.length > 0 && !AUTO_COMPACT_WINDOW_PATTERN.test(trimmed)) {
+                setRejectedState({ persisted, value: next });
+                return;
+              }
+              setRejectedState(null);
+              if (trimmed !== persisted) {
+                updateSettings({ idleCompactionMinTokens: trimmed });
+              }
+            }}
+          />
+          {rejected !== null ? (
+            <p role="alert" className="text-2xs text-destructive">
+              <T>Enter a valid value. It was not saved.</T>
+            </p>
+          ) : null}
+        </div>
       }
     />
   );
@@ -2607,26 +2685,12 @@ export function MaintenanceSettingsPanel() {
           settingKeys={["enableProviderUpdateChecks"]}
           {...setting("provider-update-checks")}
           description={gt`Check installed provider CLIs for newer available versions and fetch model catalog updates. When off, new models may not appear.`}
-          resetAction={
-            settings.enableProviderUpdateChecks !==
-            DEFAULT_UNIFIED_SETTINGS.enableProviderUpdateChecks ? (
-              <SettingResetButton
-                ariaLabel={gt`Reset provider update checks to default`}
-                onClick={() =>
-                  updateSettings({
-                    enableProviderUpdateChecks: DEFAULT_UNIFIED_SETTINGS.enableProviderUpdateChecks,
-                  })
-                }
-              />
-            ) : null
-          }
+          status={gt`Automatic background provider update checks are disabled in this edition.`}
           control={
             <ScopedSwitch
               settingKeys={["enableProviderUpdateChecks"]}
-              checked={settings.enableProviderUpdateChecks}
-              onCheckedChange={(checked) =>
-                updateSettings({ enableProviderUpdateChecks: Boolean(checked) })
-              }
+              checked={false}
+              disabled
               aria-label={gt`Check provider versions`}
             />
           }

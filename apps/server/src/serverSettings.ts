@@ -1,3 +1,4 @@
+import { isRemoteSelection } from "@t3tools/shared/remoteWorkspace";
 import {
   DEFAULT_SERVER_SETTINGS,
   type McpServerName,
@@ -52,10 +53,12 @@ import { redactConfiguredUrl } from "@t3tools/shared/httpObservability";
 import { resolveSymlinkTarget } from "@t3tools/shared/symlink";
 import { isAgentMcpServerOff } from "@t3tools/shared/agentTools";
 import * as ServerConfig from "./config.ts";
+import { normalizeRemoteWorkspaceWsUrl } from "./remote/remoteWorkspaceConfig.ts";
 import {
-  setActiveRemoteFilesystemScope,
-  setActiveRemoteLocalMcpServers,
-} from "./orchestration-v2/Adapters/RemoteCodexAppServerClient.ts";
+  makeScopedRemoteWorkspaceRuntime,
+  type RemoteWorkspaceRuntime,
+} from "./remote/remoteWorkspaceRuntime.ts";
+import { isRemoteExecution } from "./remote/remoteExecutionPolicy.ts";
 import { type DeepPartial, deepMerge } from "@t3tools/shared/Struct";
 import { fromJsonStringPretty, fromLenientJson } from "@t3tools/shared/schemaJson";
 import {
@@ -388,6 +391,95 @@ function ensureProviderInstanceMutationAllowed(
   return Effect.void;
 }
 
+// R27-P0-02: Enabling or rebinding automatic cloud backup must explicitly supply a valid,
+// active remote target binding in the same patch so older clients cannot silently revive stale targets.
+function ensureAutoBackupEnablePatchHasValidBinding(
+  nextSettings: ServerSettings,
+  patch: ServerSettingsPatch,
+  settingsPath: string,
+): Effect.Effect<void, ServerSettingsError> {
+  if (patch.remoteCloudAutoBackupEnabled !== true) {
+    return Effect.void;
+  }
+  const rawTargetId =
+    typeof patch.remoteCloudAutoBackupTargetInstanceId === "string"
+      ? patch.remoteCloudAutoBackupTargetInstanceId.trim()
+      : "";
+  const rawTargetUrl =
+    typeof patch.remoteCloudAutoBackupTargetHostUrl === "string"
+      ? patch.remoteCloudAutoBackupTargetHostUrl.trim()
+      : "";
+  if (!rawTargetId || !rawTargetUrl) {
+    return Effect.fail(
+      new ServerSettingsError({
+        settingsPath,
+        operation: "normalize",
+        cause: new Error(
+          "Enabling automatic cloud backup requires explicit remoteCloudAutoBackupTargetInstanceId and remoteCloudAutoBackupTargetHostUrl in the same patch.",
+        ),
+      }),
+    );
+  }
+  let normalizedPatchUrl: string;
+  try {
+    normalizedPatchUrl = normalizeRemoteWorkspaceWsUrl(rawTargetUrl);
+  } catch {
+    return Effect.fail(
+      new ServerSettingsError({
+        settingsPath,
+        operation: "normalize",
+        cause: new Error(`Invalid automatic cloud backup target host URL: ${rawTargetUrl}`),
+      }),
+    );
+  }
+  const boundInst = nextSettings.providerInstances[rawTargetId as ProviderInstanceId];
+  if (!boundInst || !resolveProviderInstanceEnabled(boundInst)) {
+    return Effect.fail(
+      new ServerSettingsError({
+        settingsPath,
+        operation: "normalize",
+        cause: new Error(
+          `Automatic cloud backup target instance "${rawTargetId}" is missing or disabled.`,
+        ),
+      }),
+    );
+  }
+  const cfg = boundInst.config as Record<string, unknown> | undefined;
+  if (!isRemoteExecution(cfg)) {
+    return Effect.fail(
+      new ServerSettingsError({
+        settingsPath,
+        operation: "normalize",
+        cause: new Error(
+          `Automatic cloud backup target instance "${rawTargetId}" is not in remote mode.`,
+        ),
+      }),
+    );
+  }
+  const rawInstUrl =
+    typeof cfg?.remoteWorkspaceUrl === "string" ? cfg.remoteWorkspaceUrl.trim() : "";
+  let normalizedInstUrl = "";
+  if (rawInstUrl) {
+    try {
+      normalizedInstUrl = normalizeRemoteWorkspaceWsUrl(rawInstUrl);
+    } catch {
+      normalizedInstUrl = "";
+    }
+  }
+  if (!normalizedInstUrl || normalizedInstUrl !== normalizedPatchUrl) {
+    return Effect.fail(
+      new ServerSettingsError({
+        settingsPath,
+        operation: "normalize",
+        cause: new Error(
+          `Automatic cloud backup target host URL does not match instance "${rawTargetId}".`,
+        ),
+      }),
+    );
+  }
+  return Effect.void;
+}
+
 /** Applies an updater to one project's overrides without replacing concurrent changes. */
 function applyProjectSettingsOverridesUpdate(
   settings: ServerSettings,
@@ -406,6 +498,7 @@ function applyProjectSettingsOverridesUpdate(
 export class ServerSettingsService extends Context.Service<
   ServerSettingsService,
   {
+    readonly remoteWorkspace?: RemoteWorkspaceRuntime;
     readonly start: Effect.Effect<void, ServerSettingsError>;
 
     readonly ready: Effect.Effect<void, ServerSettingsError>;
@@ -423,7 +516,21 @@ export class ServerSettingsService extends Context.Service<
     readonly updateProviderInstance: (
       mutation: ProviderInstanceMutation,
       patch?: ServerSettingsPatch,
+      guard?: (current: ServerSettings) => boolean,
     ) => Effect.Effect<ServerSettings, ServerSettingsError>;
+
+    /** Atomically transforms a provider instance using the latest materialized settings under the write lock (R27-P1-01). */
+    readonly updateProviderInstanceWithCurrent: (
+      instanceId: ProviderInstanceId,
+      transform: (
+        current: ServerSettings,
+      ) =>
+        | { readonly kind: "skip" }
+        | { readonly kind: "upsert"; readonly instance: ProviderInstanceConfig },
+    ) => Effect.Effect<
+      { readonly applied: boolean; readonly settings: ServerSettings },
+      ServerSettingsError
+    >;
 
     /** One MCP server in a project's overrides, set on the latest settings so no other change is lost. */
     readonly updateProjectMcpServer: (
@@ -471,6 +578,10 @@ const makeTest = Effect.fn("serverSettings.makeTest")(function* (
       ? { providerHealthRefreshInterval: providerHealthRefreshInterval as Duration.Duration }
       : {}),
   });
+  const config = yield* Effect.serviceOption(ServerConfig.ServerConfig);
+  const remoteWorkspace = yield* makeScopedRemoteWorkspaceRuntime(
+    Option.getOrUndefined(config)?.stateDir,
+  );
   const currentSettingsRef = yield* Ref.make<ServerSettings>(initialSettings);
   const changesPubSub = yield* PubSub.unbounded<ServerSettings>();
   const writeSemaphore = yield* Semaphore.make(1);
@@ -485,6 +596,7 @@ const makeTest = Effect.fn("serverSettings.makeTest")(function* (
         const current = yield* Ref.get(currentSettingsRef);
         if (guard && !guard(current)) return resolveTextGenerationProvider(current);
         return yield* update(current).pipe(
+          Effect.map((next) => withoutRedirectedSecrets(current, next)),
           Effect.flatMap(normalizeServerSettings),
           Effect.tap((nextSettings) => Ref.set(currentSettingsRef, nextSettings)),
           Effect.map(resolveTextGenerationProvider),
@@ -495,20 +607,55 @@ const makeTest = Effect.fn("serverSettings.makeTest")(function* (
 
   return {
     managedPolicy,
+    remoteWorkspace,
     start: Effect.void,
     ready: Effect.void,
     getSettings,
     updateSettings: (patch, guard) =>
       updateTestSettings(
-        (currentSettings) => Effect.succeed(applyServerSettingsPatch(currentSettings, patch)),
+        (currentSettings) =>
+          Effect.gen(function* () {
+            const next = applyServerSettingsPatch(currentSettings, patch);
+            yield* ensureAutoBackupEnablePatchHasValidBinding(next, patch, "test settings");
+            return next;
+          }),
         guard,
       ),
-    updateProviderInstance: (mutation, patch = {}) =>
-      updateTestSettings((currentSettings) =>
+    updateProviderInstance: (mutation, patch = {}, guard) =>
+      updateTestSettings(
+        (currentSettings) =>
+          Effect.gen(function* () {
+            yield* ensureProviderInstanceMutationAllowed(
+              currentSettings,
+              mutation,
+              "test settings",
+            );
+            const patched = applyServerSettingsPatch(currentSettings, patch);
+            const next = applyProviderInstanceMutation(patched, mutation);
+            yield* ensureAutoBackupEnablePatchHasValidBinding(next, patch, "test settings");
+            return next;
+          }),
+        guard,
+      ),
+    updateProviderInstanceWithCurrent: (instanceId, transform) =>
+      writeSemaphore.withPermits(1)(
         Effect.gen(function* () {
-          yield* ensureProviderInstanceMutationAllowed(currentSettings, mutation, "test settings");
-          const patched = applyServerSettingsPatch(currentSettings, patch);
-          return applyProviderInstanceMutation(patched, mutation);
+          const current = resolveTextGenerationProvider(yield* Ref.get(currentSettingsRef));
+          const decision = transform(current);
+          if (decision.kind === "skip") {
+            return { applied: false, settings: current };
+          }
+          const next = yield* normalizeServerSettings(
+            applyProviderInstanceMutation(current, {
+              operation: "upsert",
+              instanceId,
+              instance: decision.instance,
+            }),
+          );
+          yield* Ref.set(currentSettingsRef, next);
+          const resolved = resolveTextGenerationProvider(next);
+          yield* PubSub.publish(changesPubSub, resolved);
+          return { applied: true, settings: resolved };
         }),
       ),
     updateProjectMcpServer: (projectId, name, server) =>
@@ -865,6 +1012,7 @@ function resolveTextGenerationProvider(
   isDriverAllowed: DriverAllowed = anyDriver,
 ): ServerSettings {
   const selection = settings.textGenerationModelSelection;
+  if (isRemoteSelection(settings, selection)) return settings;
   return isModelSelectionProviderEnabled(settings, selection) &&
     isDriverAllowed(
       settings.providerInstances[selection.instanceId]?.driver ??
@@ -1019,8 +1167,19 @@ function foldLegacyProjectSettings(
   };
 }
 
+export const remoteWorkspaceFor = Effect.fn("ServerSettings.remoteWorkspaceFor")(function* (
+  stateDir: string,
+) {
+  const settings = yield* Effect.serviceOption(ServerSettingsService);
+  return (
+    Option.getOrUndefined(settings)?.remoteWorkspace ??
+    (yield* makeScopedRemoteWorkspaceRuntime(stateDir))
+  );
+});
+
 const make = Effect.gen(function* () {
-  const { settingsPath } = yield* ServerConfig.ServerConfig;
+  const { settingsPath, stateDir } = yield* ServerConfig.ServerConfig;
+  const remoteWorkspace = yield* makeScopedRemoteWorkspaceRuntime(stateDir);
   const fs = yield* FileSystem.FileSystem;
   const pathService = yield* Path.Path;
   const secretStore = yield* ServerSecretStore.ServerSecretStore;
@@ -1046,8 +1205,8 @@ const make = Effect.gen(function* () {
 
   const emitChange = (settings: ServerSettings) =>
     Effect.sync(() => {
-      setActiveRemoteFilesystemScope(settings.remoteWorkspaceFilesystemScope);
-      setActiveRemoteLocalMcpServers(settings.remoteLocalMcpServers);
+      remoteWorkspace.setActiveRemoteFilesystemScope(settings.remoteWorkspaceFilesystemScope);
+      remoteWorkspace.setActiveRemoteLocalMcpServers(settings.remoteLocalMcpServers);
     }).pipe(Effect.andThen(PubSub.publish(changesPubSub, settings)), Effect.asVoid);
 
   const readConfigExists = fs.exists(settingsPath).pipe(
@@ -1298,8 +1457,10 @@ const make = Effect.gen(function* () {
     Effect.andThen(Cache.get(settingsCache, cacheKey)),
     Effect.tap((loaded) =>
       Effect.sync(() => {
-        setActiveRemoteFilesystemScope(loaded.settings.remoteWorkspaceFilesystemScope);
-        setActiveRemoteLocalMcpServers(loaded.settings.remoteLocalMcpServers);
+        remoteWorkspace.setActiveRemoteFilesystemScope(
+          loaded.settings.remoteWorkspaceFilesystemScope,
+        );
+        remoteWorkspace.setActiveRemoteLocalMcpServers(loaded.settings.remoteLocalMcpServers);
       }),
     ),
   );
@@ -1592,6 +1753,75 @@ const make = Effect.gen(function* () {
     );
   };
 
+  const persistUpdatedSettingsUnderLock = Effect.fn(
+    "serverSettings.persistUpdatedSettingsUnderLock",
+  )(function* (current: ServerSettings, nextCandidate: ServerSettings, patch: ServerSettingsPatch) {
+    // An older client echoes a reference as the redacted marker; restore it before vetting so
+    // a removed provider's reference is cleared below rather than restored by persistence.
+    const updated = withoutRedirectedSecrets(
+      current,
+      withEchoedObservabilityUrls(current, withEchoedSecretReferences(current, nextCandidate)),
+    );
+    // Vet before secrets: a variable the policy hides from clients is not one they removed.
+    const vetted = managed.vetWrite(current, yield* normalizeServerSettings(updated), patch);
+    if (vetted._tag === "Locked") {
+      return yield* new ServerSettingsError({
+        settingsPath,
+        operation: "write-managed-setting",
+        managedSetting: vetted.path,
+        managedBy: managedPolicy?.organization,
+      });
+    }
+    const vettedProviders = managedProviders.vetWrite(current, vetted.settings);
+    if (vettedProviders._tag === "Locked") {
+      return yield* new ServerSettingsError({
+        settingsPath,
+        operation: "write-managed-setting",
+        managedSetting: vettedProviders.path,
+        managedBy: managedPolicy?.organization,
+      });
+    }
+    if (vettedProviders._tag === "Disallowed") {
+      return yield* new ServerSettingsError({
+        settingsPath,
+        operation: "use-disallowed-provider",
+        providerInstanceId: vettedProviders.instanceId,
+        providerLabel: vettedProviders.label,
+        managedBy: managedPolicy?.organization,
+      });
+    }
+    // After vetting, which can keep stored variables a policy hides from clients.
+    const persisted = yield* persistSettingsSecrets(
+      current,
+      withoutRemovedSecretProviderReferences(current, vettedProviders.settings),
+    );
+    const next = yield* normalizeServerSettings(persisted.settings);
+    const resolved = yield* Effect.uninterruptibleMask(() =>
+      Effect.gen(function* () {
+        yield* bumpSecretWriteGeneration;
+        const rollbackSecretChanges = yield* applySettingsSecretChanges(persisted.changes);
+        const materializedExit = yield* Effect.exit(materializeSettingsSecrets(next));
+        if (Exit.isFailure(materializedExit)) {
+          yield* rollbackSecretChanges;
+          return yield* Effect.failCause(materializedExit.cause);
+        }
+        const writeExit = yield* Effect.exit(writeSettingsAtomically(next));
+        if (Exit.isFailure(writeExit)) {
+          yield* rollbackSecretChanges;
+          return yield* Effect.failCause(writeExit.cause);
+        }
+        yield* Cache.set(settingsCache, cacheKey, {
+          settings: next,
+          parseFailure: Option.none(),
+        });
+        materialized = { source: next, value: toEffective(materializedExit.value) };
+        return materialized.value;
+      }).pipe(Effect.ensuring(bumpSecretWriteGeneration)),
+    );
+    yield* emitChange(resolved);
+    return resolved;
+  });
+
   const updateAndPersistSettings = (
     patch: ServerSettingsPatch,
     update: (current: ServerSettings) => Effect.Effect<ServerSettings, ServerSettingsError>,
@@ -1612,75 +1842,36 @@ const make = Effect.gen(function* () {
           const snapshot = yield* getMaterializedSettings;
           if (!guard(snapshot)) return snapshot;
         }
-        // An older client echoes a reference as the redacted marker; restore it before vetting so
-        // a removed provider's reference is cleared below rather than restored by persistence.
-        const updated = withoutRedirectedSecrets(
-          current,
-          withEchoedObservabilityUrls(
-            current,
-            withEchoedSecretReferences(current, yield* update(current)),
-          ),
-        );
-        // Vet before secrets: a variable the policy hides from clients is not one they removed.
-        const vetted = managed.vetWrite(current, yield* normalizeServerSettings(updated), patch);
-        if (vetted._tag === "Locked") {
-          return yield* new ServerSettingsError({
-            settingsPath,
-            operation: "write-managed-setting",
-            managedSetting: vetted.path,
-            managedBy: managedPolicy?.organization,
-          });
-        }
-        const vettedProviders = managedProviders.vetWrite(current, vetted.settings);
-        if (vettedProviders._tag === "Locked") {
-          return yield* new ServerSettingsError({
-            settingsPath,
-            operation: "write-managed-setting",
-            managedSetting: vettedProviders.path,
-            managedBy: managedPolicy?.organization,
-          });
-        }
-        if (vettedProviders._tag === "Disallowed") {
-          return yield* new ServerSettingsError({
-            settingsPath,
-            operation: "use-disallowed-provider",
-            providerInstanceId: vettedProviders.instanceId,
-            providerLabel: vettedProviders.label,
-            managedBy: managedPolicy?.organization,
-          });
-        }
-        // After vetting, which can keep stored variables a policy hides from clients.
-        const persisted = yield* persistSettingsSecrets(
-          current,
-          withoutRemovedSecretProviderReferences(current, vettedProviders.settings),
-        );
-        const next = yield* normalizeServerSettings(persisted.settings);
-        const resolved = yield* Effect.uninterruptibleMask(() =>
-          Effect.gen(function* () {
-            yield* bumpSecretWriteGeneration;
-            const rollbackSecretChanges = yield* applySettingsSecretChanges(persisted.changes);
-            const materializedExit = yield* Effect.exit(materializeSettingsSecrets(next));
-            if (Exit.isFailure(materializedExit)) {
-              yield* rollbackSecretChanges;
-              return yield* Effect.failCause(materializedExit.cause);
-            }
-            const writeExit = yield* Effect.exit(writeSettingsAtomically(next));
-            if (Exit.isFailure(writeExit)) {
-              yield* rollbackSecretChanges;
-              return yield* Effect.failCause(writeExit.cause);
-            }
-            yield* Cache.set(settingsCache, cacheKey, {
-              settings: next,
-              parseFailure: Option.none(),
-            });
-            materialized = { source: next, value: toEffective(materializedExit.value) };
-            return materialized.value;
-          }).pipe(Effect.ensuring(bumpSecretWriteGeneration)),
-        );
-        yield* emitChange(resolved);
-        return resolved;
+        return yield* persistUpdatedSettingsUnderLock(current, yield* update(current), patch);
       }),
     );
+
+  const updateProviderInstanceWithCurrent: ServerSettingsService["Service"]["updateProviderInstanceWithCurrent"] =
+    (instanceId, transform) =>
+      writeSemaphore.withPermits(1)(
+        Effect.gen(function* () {
+          const { settings: current, parseFailure } = yield* reloadSettings;
+          if (Option.isSome(parseFailure)) {
+            return yield* new ServerSettingsError({
+              settingsPath,
+              operation: "read-file",
+              cause: parseFailure.value,
+            });
+          }
+          const snapshot = yield* getMaterializedSettings;
+          const decision = transform(snapshot);
+          if (decision.kind === "skip") {
+            return { applied: false, settings: snapshot };
+          }
+          const nextCandidate = applyProviderInstanceMutation(current, {
+            operation: "upsert",
+            instanceId,
+            instance: decision.instance,
+          });
+          const resolved = yield* persistUpdatedSettingsUnderLock(current, nextCandidate, {});
+          return { applied: true, settings: resolved };
+        }),
+      );
 
   const withSettingsSnapshot: ServerSettingsService["Service"]["withSettingsSnapshot"] = (use) =>
     writeSemaphore.withPermits(1)(getMaterializedSettings.pipe(Effect.flatMap(use)));
@@ -1835,6 +2026,7 @@ const make = Effect.gen(function* () {
   });
 
   return {
+    remoteWorkspace,
     managedPolicy,
     start,
     ready: Deferred.await(startedDeferred),
@@ -1843,20 +2035,29 @@ const make = Effect.gen(function* () {
       updateAndPersistSettings(
         patch,
         (current) =>
-          ensureSecretProviderWritesAllowed(patch, settingsPath).pipe(
-            Effect.as(applyServerSettingsPatch(current, patch)),
-          ),
+          Effect.gen(function* () {
+            yield* ensureSecretProviderWritesAllowed(patch, settingsPath);
+            const next = applyServerSettingsPatch(current, patch);
+            yield* ensureAutoBackupEnablePatchHasValidBinding(next, patch, settingsPath);
+            return next;
+          }),
         guard,
       ),
-    updateProviderInstance: (mutation, patch = {}) =>
-      updateAndPersistSettings(patch, (current) =>
-        Effect.gen(function* () {
-          yield* ensureSecretProviderWritesAllowed(patch, settingsPath);
-          yield* ensureProviderInstanceMutationAllowed(current, mutation, settingsPath);
-          const patched = applyServerSettingsPatch(current, patch);
-          return applyProviderInstanceMutation(patched, mutation);
-        }),
+    updateProviderInstance: (mutation, patch = {}, guard) =>
+      updateAndPersistSettings(
+        patch,
+        (current) =>
+          Effect.gen(function* () {
+            yield* ensureSecretProviderWritesAllowed(patch, settingsPath);
+            yield* ensureProviderInstanceMutationAllowed(current, mutation, settingsPath);
+            const patched = applyServerSettingsPatch(current, patch);
+            const next = applyProviderInstanceMutation(patched, mutation);
+            yield* ensureAutoBackupEnablePatchHasValidBinding(next, patch, settingsPath);
+            return next;
+          }),
+        guard,
       ),
+    updateProviderInstanceWithCurrent,
     updateProjectMcpServer: (projectId, name, server) =>
       updateAndPersistSettings({}, (current) =>
         Effect.succeed(setProjectMcpServer(current, projectId, name, server)),

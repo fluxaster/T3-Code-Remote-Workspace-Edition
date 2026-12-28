@@ -1,6 +1,15 @@
 import { describe, expect, it } from "@effect/vitest";
 import {
   DEFAULT_SPEECH_TRANSCRIPTION_OPTIONS,
+  DEFAULT_DOUBAO_ENDPOINTS,
+  DEFAULT_READ_ALOUD_SETTINGS,
+  DOUBAO_TTS_MODEL,
+  DOUBAO_TTS_VOICE,
+  EMPTY_SPEECH_SYNTHESIS_CATALOG,
+  READ_ALOUD_SPEEDS,
+  SecretProviderId,
+  SpeechSynthesisPlayback,
+  SpeechSynthesisRequest,
   EnvironmentId,
   type EnvironmentSpeechModel,
 } from "@t3tools/contracts";
@@ -14,6 +23,10 @@ import {
   type PreparedConnection,
 } from "../connection/model.ts";
 import * as RpcHttp from "../rpc/http.ts";
+import * as Schema from "effect/Schema";
+import * as Queue from "effect/Queue";
+import { createEnvironmentReadAloud } from "../readAloud.ts";
+import { doubaoConfiguration, selectDoubaoSpeech, parseDoubaoDictionary } from "./doubao.ts";
 import {
   downloadSpeechSynthesisModel,
   finishOpenRouterSignIn,
@@ -287,6 +300,123 @@ describe("speechModelDownloadErrorDetail", () => {
         "The model download server answered with HTTP 503.",
       );
       expect(error.message).toBe("The model download server answered with HTTP 503.");
+    }),
+  );
+});
+
+const decodePlayback = Schema.decodeUnknownSync(SpeechSynthesisPlayback);
+const decodeSynthesis = Schema.decodeUnknownSync(SpeechSynthesisRequest);
+
+describe("Doubao speech settings and playback", () => {
+  it("keeps the reading defaults, pronunciation edits and sensitive deltas on their own paths", () => {
+    const selection = selectDoubaoSpeech(DEFAULT_READ_ALOUD_SETTINGS);
+    expect(selection).toMatchObject({
+      provider: "doubao",
+      voice: DOUBAO_TTS_VOICE,
+      model: DOUBAO_TTS_MODEL,
+      language: "zh",
+      speed: 1,
+      doubao: { fidelityBoost: true, enableInlineTag: true, enableAudioCache: true },
+    });
+    expect(READ_ALOUD_SPEEDS).toEqual(expect.arrayContaining([0.9, 0.95, 1, 1.05, 1.1]));
+    expect(
+      parseDoubaoDictionary(" 重新 / (chong2)(xin1)\r\n\n合肥168中学/合肥一六八中学 "),
+    ).toEqual({
+      tone: ["重新/(chong2)(xin1)", "合肥168中学/合肥一六八中学"],
+    });
+    for (const bad of ["重新", "词/读法/重复", "字/   ", "词/一\n词/二"])
+      expect(parseDoubaoDictionary(bad)).toBeUndefined();
+    const initial = DEFAULT_DOUBAO_ENDPOINTS;
+    const patch = doubaoConfiguration(
+      initial,
+      { ...initial, asrBaseUrl: "https://speech.example.test" },
+      {
+        apiKey: "test-value-only",
+      },
+    )!;
+    expect(patch.moved).toBe(true);
+    expect(patch.payload.bindingId).not.toBe(patch.bindingId);
+    expect(Object.keys(patch.payload).toSorted()).toEqual(["apiKey", "asrBaseUrl", "bindingId"]);
+    expect(JSON.stringify(patch)).not.toContain("test-value-only");
+    const reference = {
+      provider: SecretProviderId.make("work"),
+      reference: "op://Work/Voice/pass",
+    };
+    expect(doubaoConfiguration(initial, initial, { apiKey: reference })?.payload.apiKey).toEqual(
+      reference,
+    );
+    expect(doubaoConfiguration(initial, initial, { apiKey: reference.reference })).toBeUndefined();
+    for (const ttsBaseUrl of [
+      "http://speech.example.test",
+      "https://user@voice.example.test",
+      "https://voice.example.test?token=sample",
+    ])
+      expect(doubaoConfiguration(initial, { ...initial, ttsBaseUrl }, {})).toBeUndefined();
+  });
+
+  it.live("uses one synthesis session per reading and cancels each open media token on stop", () =>
+    Effect.gen(function* () {
+      const sessions: string[] = [];
+      const cancelled: string[] = [];
+      const stopped = Promise.withResolvers<void>();
+      const http = RpcHttp.layerRemoteHttpClient(async (input, init) => {
+        const request = new Request(input, init);
+        if (request.method === "GET")
+          return Response.json({
+            ...EMPTY_SPEECH_SYNTHESIS_CATALOG,
+            defaultModel: DOUBAO_TTS_MODEL,
+          });
+        const payload: unknown = await request.json();
+        if (new URL(request.url).pathname.endsWith("/playback")) {
+          const event = decodePlayback(payload);
+          expect(event.action).toBe("cancel");
+          cancelled.push(event.token);
+          if (cancelled.length === 2) stopped.resolve();
+          return new Response(null, { status: 204 });
+        }
+        const synthesis = decodeSynthesis(payload);
+        expect(synthesis.paced).toBe(true);
+        expect(synthesis.doubaoSessionId).toMatch(/^[a-f0-9-]{36}$/);
+        sessions.push(synthesis.doubaoSessionId!);
+        return Response.json({ token: "audio-" + sessions.length });
+      });
+      const pending = yield* Queue.unbounded<Effect.Effect<void, never, HttpClient.HttpClient>>();
+      yield* Queue.take(pending).pipe(
+        Effect.flatten,
+        Effect.forever,
+        Effect.provide(http),
+        Effect.forkScoped,
+      );
+      const reader = createEnvironmentReadAloud({
+        connection: () => SPEECH_PREPARED,
+        run: (effect) =>
+          new Promise((resolve, reject) => {
+            Queue.offerUnsafe(
+              pending,
+              Effect.match(effect, { onSuccess: resolve, onFailure: reject }),
+            );
+          }),
+      });
+      const settings = {
+        ...DEFAULT_READ_ALOUD_SETTINGS,
+        ...selectDoubaoSpeech(DEFAULT_READ_ALOUD_SETTINGS),
+        environmentId: SPEECH_PREPARED.environmentId,
+      };
+      const begin = (text: string, signal: AbortSignal) =>
+        Effect.promise(() => reader.start(text, settings, signal, undefined));
+      yield* Effect.scoped(
+        Effect.gen(function* () {
+          const first = yield* Effect.abortSignal;
+          const player = yield* begin("第一段。", first);
+          yield* Effect.promise(() => player.monitor(Promise.resolve()));
+          yield* begin("第二段。", first);
+          yield* begin("新任务。", yield* Effect.abortSignal);
+        }),
+      );
+      yield* Effect.promise(() => stopped.promise);
+      expect(sessions[0]).toBe(sessions[1]);
+      expect(sessions[2]).not.toBe(sessions[0]);
+      expect(cancelled.toSorted()).toEqual(["audio-2", "audio-3"]);
     }),
   );
 });

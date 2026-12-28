@@ -106,7 +106,7 @@ function newChatTitle(text: string, attachments: ReadonlyArray<DraftAttachment>)
   );
 }
 
-const creationStartedAtom = Atom.family(({ environmentId, threadId }: ScopedThreadRef) =>
+export const creationStartedAtom = Atom.family(({ environmentId, threadId }: ScopedThreadRef) =>
   Atom.make(
     (get) =>
       get(threadPendingMessageAtom(`${environmentId}:${threadId}`)) !== null ||

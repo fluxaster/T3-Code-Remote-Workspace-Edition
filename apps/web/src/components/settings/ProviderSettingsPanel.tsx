@@ -7,6 +7,7 @@ import {
 } from "@t3tools/contracts";
 import { useEnvironmentScope, readEnvironmentScope } from "../../state/session";
 import { RegistryContext, useAtomValue } from "@effect/atom-react";
+import { usageLimitsRefreshPolicyAtom } from "@t3tools/client-runtime/state/usage-limits-refresh-policy";
 import { connectionErrorText, connectionStatusTitle } from "@t3tools/client-runtime/connection";
 import {
   errorDisplayMessage,
@@ -42,7 +43,7 @@ import * as Arr from "effect/Array";
 import * as Duration from "effect/Duration";
 import * as Result from "effect/Result";
 import { PlusIcon } from "lucide-react";
-import { useContext, useRef, useState, type ReactNode } from "react";
+import { useContext, useEffect, useRef, useState, type ReactNode } from "react";
 import { getMessages, msg, plural, T, useGT, useMessages, Var } from "gt-react";
 import { type MessageResolver } from "../../i18n/messages";
 
@@ -105,7 +106,23 @@ import { useManagedPolicy } from "~/state/managedPolicy";
 import { ExpandableText } from "./ExpandableText";
 import { IntervalSecondsField } from "./IntervalSecondsField";
 import { ProviderInstanceCard } from "./ProviderInstanceCard";
+import {
+  diffProviderInstancePatch,
+  enqueueLegacyProjectProviderOverrideWrite,
+  enqueueProviderInstancePatch,
+  enqueueProviderInstancePatchDetailed,
+  enqueueProviderInstanceRemoveBarrier,
+  providerInstanceSaveLaneKey,
+  reconcileEnvironmentProjectProviderOverrides,
+  reconcileEnvironmentProviderInstanceSnapshots,
+  trackEnvironmentProjectProviderOverrideWrite,
+  useOptimisticProviderInstance,
+  type ProviderInstancePatch,
+  type ProviderInstancePatchOutcome,
+  type ProviderInstancePersistOutcome,
+} from "./providerInstanceSaveQueue";
 import { RemoteWorkspaceHostSection } from "./RemoteWorkspaceHostSection";
+import { readUnifiedRemoteHostSummary } from "./RemoteWorkspaceHostSection.logic";
 import { useSecretSources } from "./SecretSourceInput";
 import { TextGeneratorsSettings } from "./TextGeneratorsSettings";
 import { UsageProviderSettings } from "./UsageProviderSettings";
@@ -116,7 +133,7 @@ import { readCodexSetupMode } from "./CodexSetupSection.logic";
 import { getProviderReinstallCommand } from "./providerStatus";
 import { providerClients } from "./providerDriverMeta";
 import { useSearchableSetting } from "./settingsSearch";
-import { CompactIdleThreadsRow } from "./SettingsPanels";
+import { CompactIdleThreadsRow, IdleCompactionMinTokensRow } from "./SettingsPanels";
 import {
   backgroundActivityOverrideSettings,
   buildProviderInstanceUpdatePatch,
@@ -602,6 +619,17 @@ export function EnvironmentProviderSettings({
     serverEnvironment.configValueAtom(environmentId),
     (config) => config?.environment.capabilities.projectProviderInstanceOverrides === true,
   );
+  // R26-P1-03: Distinguish incremental instance-level project override patch from legacy whole-entry replacement.
+  const supportsIncrementalProjectOverrides = useAtomValue(
+    serverEnvironment.configValueAtom(environmentId),
+    (config) =>
+      config?.environment.capabilities.projectProviderInstanceIncrementalOverrides === true,
+  );
+  // R26-P0-03: Only enable/rebind cloud auto-backup when server persists explicit target binding fields.
+  const supportsRemoteCloudBackupTargetBinding = useAtomValue(
+    serverEnvironment.configValueAtom(environmentId),
+    (config) => config?.environment.capabilities.remoteCloudBackupTargetBinding === true,
+  );
   const refreshServerProviders = useAtomCommand(serverEnvironment.refreshProviders, {
     reportFailure: false,
   });
@@ -831,19 +859,30 @@ export function EnvironmentProviderSettings({
     rows.find((row) => row.instanceId === selectedInstanceId) ??
     (targetInstanceMissing ? null : (rows[0] ?? null));
 
+  // Reconcile server settings stream snapshots into active per-instance save lanes and project override tracks (R19-P1-02 / R23-P1-01).
+  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- synchronize incoming server instance snapshots with module-scoped per-instance save lanes
+  useEffect(() => {
+    reconcileEnvironmentProviderInstanceSnapshots(environmentId, settings.providerInstances);
+    reconcileEnvironmentProjectProviderOverrides(environmentId, settings.projectSettingsOverrides);
+  }, [environmentId, settings.providerInstances, settings.projectSettingsOverrides]);
+
   const persistInstance = async (
     instanceId: ProviderInstanceId,
+    previous: ProviderInstanceConfig,
     next: ProviderInstanceConfig,
     textGenerationModelSelection?: Parameters<
       typeof buildProviderInstanceUpdatePatch
     >[0]["textGenerationModelSelection"],
-  ) => {
+  ): Promise<ProviderInstancePersistOutcome> => {
     const { providerInstances: _providerInstances, ...patch } = buildProviderInstanceUpdatePatch({
       settings,
       instanceId,
       instance: next,
       textGenerationModelSelection,
     });
+    const previousConfigurationId = registry
+      .get(serverEnvironment.configValueAtom(environmentId))
+      ?.providers.find((provider) => provider.instanceId === instanceId)?.remoteConfigurationId;
     const result = await persistProviderInstance(
       { operation: "upsert", instanceId, instance: next },
       patch,
@@ -858,7 +897,7 @@ export function EnvironmentProviderSettings({
             ? (thrownErrorMessage(error, resolveNow) ?? error.message)
             : gt`The settings update failed.`,
       });
-      return false;
+      return { ok: false };
     }
     if (
       result._tag === "Success" &&
@@ -869,9 +908,24 @@ export function EnvironmentProviderSettings({
         title: gt`Could not update provider instance`,
         description: gt`This environment does not support this setting. Update T3 Code on it.`,
       });
-      return false;
+      return { ok: false };
     }
-    return result._tag !== "Failure";
+    if (result._tag === "Failure") {
+      return { ok: false };
+    }
+    const confirmedInstance = result.value.providerInstances?.[instanceId] ?? next;
+    registry.get(usageLimitsRefreshPolicyAtom).bindingSaved({
+      environmentId,
+      instanceId,
+      previous,
+      submitted: next,
+      confirmed: confirmedInstance,
+      previousConfigurationId,
+    });
+    return {
+      ok: true,
+      confirmedInstance,
+    };
   };
 
   const updateInstance = useStableCallback(
@@ -880,22 +934,80 @@ export function EnvironmentProviderSettings({
       previous: ProviderInstanceConfig,
       next: ProviderInstanceConfig,
     ) => {
-      const isDisabling = next.enabled === false && resolveProviderInstanceEnabled(previous);
-      const shouldClearTextGen =
-        isDisabling &&
-        resolveAppModelSelectionState(settings, serverProviders).instanceId === instanceId &&
-        readEnvironmentScope(environmentId, AuthSettingsWriteScope);
-      return persistInstance(
-        instanceId,
-        next,
-        shouldClearTextGen ? DEFAULT_UNIFIED_SETTINGS.textGenerationModelSelection : undefined,
-      );
+      const laneKey = providerInstanceSaveLaneKey(environmentId, instanceId);
+      const serverInstance = settings.providerInstances?.[instanceId] ?? {
+        driver: previous.driver,
+      };
+      const patch = diffProviderInstancePatch(previous, next);
+      return enqueueProviderInstancePatch({
+        laneKey,
+        serverInstance,
+        patch,
+        execute: (base, submitted) => {
+          const isDisabling = submitted.enabled === false && resolveProviderInstanceEnabled(base);
+          const shouldClearTextGen =
+            isDisabling &&
+            resolveAppModelSelectionState(settings, serverProviders).instanceId === instanceId &&
+            readEnvironmentScope(environmentId, AuthSettingsWriteScope);
+          return persistInstance(
+            instanceId,
+            base,
+            submitted,
+            shouldClearTextGen ? DEFAULT_UNIFIED_SETTINGS.textGenerationModelSelection : undefined,
+          );
+        },
+      });
     },
   );
 
   const enableInstance = useStableCallback(
-    (instanceId: ProviderInstanceId, next: ProviderInstanceConfig) =>
-      persistInstance(instanceId, next),
+    (instanceId: ProviderInstanceId, next: ProviderInstanceConfig) => {
+      const laneKey = providerInstanceSaveLaneKey(environmentId, instanceId);
+      const serverInstance = settings.providerInstances?.[instanceId] ?? { driver: next.driver };
+      const patch = diffProviderInstancePatch(serverInstance, next);
+      return enqueueProviderInstancePatch({
+        laneKey,
+        serverInstance,
+        patch,
+        execute: (base, submitted) => persistInstance(instanceId, base, submitted),
+      });
+    },
+  );
+
+  const applyInstancePatch = useStableCallback(
+    (
+      instanceId: ProviderInstanceId,
+      driver: ProviderDriverKind,
+      patch: ProviderInstancePatch,
+      options?: { readonly shouldCommit?: () => Promise<boolean> },
+    ): Promise<ProviderInstancePatchOutcome> => {
+      const existing = settings.providerInstances?.[instanceId];
+      // R21-P2-02: Refuse patching a slot owned by a different driver.
+      if (existing && existing.driver !== driver) {
+        return Promise.resolve("failed");
+      }
+      const laneKey = providerInstanceSaveLaneKey(environmentId, instanceId);
+      const serverInstance = existing ?? { driver };
+      return enqueueProviderInstancePatchDetailed({
+        laneKey,
+        serverInstance,
+        patch,
+        ...(options?.shouldCommit ? { shouldCommit: options.shouldCommit } : {}),
+        execute: (base, submitted) => {
+          const isDisabling = submitted.enabled === false && resolveProviderInstanceEnabled(base);
+          const shouldClearTextGen =
+            isDisabling &&
+            resolveAppModelSelectionState(settings, serverProviders).instanceId === instanceId &&
+            readEnvironmentScope(environmentId, AuthSettingsWriteScope);
+          return persistInstance(
+            instanceId,
+            base,
+            submitted,
+            shouldClearTextGen ? DEFAULT_UNIFIED_SETTINGS.textGenerationModelSelection : undefined,
+          );
+        },
+      });
+    },
   );
 
   const deleteInstance = useStableCallback(
@@ -904,22 +1016,35 @@ export function EnvironmentProviderSettings({
         gt`Remove the ${{ provider: providerInstanceName(instance) }} provider instance?`,
       );
       if (!confirmed) return;
-      const updateResult = await persistProviderInstance({
-        operation: "remove",
-        instanceId,
+      const serverInstance = settings.providerInstances?.[instanceId] ?? {
+        driver: instance.driver,
+      };
+      const removed = await enqueueProviderInstanceRemoveBarrier({
+        laneKey: providerInstanceSaveLaneKey(environmentId, instanceId),
+        driver: instance.driver,
+        serverInstance,
+        mode: "delete",
+        execute: async () => {
+          const updateResult = await persistProviderInstance({
+            operation: "remove",
+            instanceId,
+          });
+          if (updateResult._tag === "Failure") {
+            const error = squashAtomCommandFailure(updateResult);
+            toastManager.add({
+              type: "error",
+              title: gt`Could not delete provider instance`,
+              description:
+                error instanceof Error
+                  ? (thrownErrorMessage(error, resolveNow) ?? error.message)
+                  : gt`The settings update failed.`,
+            });
+            return false;
+          }
+          return true;
+        },
       });
-      if (updateResult._tag === "Failure") {
-        const error = squashAtomCommandFailure(updateResult);
-        toastManager.add({
-          type: "error",
-          title: gt`Could not delete provider instance`,
-          description:
-            error instanceof Error
-              ? (thrownErrorMessage(error, resolveNow) ?? error.message)
-              : gt`The settings update failed.`,
-        });
-        return;
-      }
+      if (!removed) return;
 
       if (instance.driver !== ProviderDriverKind.make("acpRegistry")) return;
       if (providerConfigString(instance.config, "source") === "local") return;
@@ -956,29 +1081,93 @@ export function EnvironmentProviderSettings({
       turnsOff ? ` ${gt`It will also be turned off.`}` : "",
     );
     if (!confirmed) return;
-    const result = await persistProviderInstance({ operation: "remove", instanceId });
-    if (result._tag === "Failure" && !isAtomCommandInterrupted(result)) {
-      const error = squashAtomCommandFailure(result);
-      toastManager.add({
-        type: "error",
-        title: gt`Could not reset provider instance`,
-        description:
-          error instanceof Error
-            ? (thrownErrorMessage(error, resolveNow) ?? error.message)
-            : gt`The settings update failed.`,
-      });
-    }
+    await enqueueProviderInstanceRemoveBarrier({
+      laneKey: providerInstanceSaveLaneKey(environmentId, instanceId),
+      driver: driverKind,
+      serverInstance: instance,
+      mode: "reset",
+      execute: async () => {
+        const result = await persistProviderInstance({ operation: "remove", instanceId });
+        if (result._tag === "Failure") {
+          if (!isAtomCommandInterrupted(result)) {
+            const error = squashAtomCommandFailure(result);
+            toastManager.add({
+              type: "error",
+              title: gt`Could not reset provider instance`,
+              description:
+                error instanceof Error
+                  ? (thrownErrorMessage(error, resolveNow) ?? error.message)
+                  : gt`The settings update failed.`,
+            });
+          }
+          return false;
+        }
+        return true;
+      },
+    });
   });
 
   const writeProjectOverride = useStableCallback(
     (instanceId: ProviderInstanceId, next: boolean | undefined) => {
-      updateSettings({
-        projectSettingsOverrides: buildProviderInstanceOverridePatch(
-          settings,
-          projectIds,
-          instanceId,
-          next,
-        ),
+      const tracker = trackEnvironmentProjectProviderOverrideWrite({
+        environmentId,
+        projectIds,
+        instanceId,
+        desiredEnabled: next,
+        serverOverrides: settings.projectSettingsOverrides,
+      });
+      if (supportsIncrementalProjectOverrides) {
+        // R24-P1-01 + R26-P1-03: Submit instance-level incremental patch on servers that advertise support.
+        const incrementalPatch: Record<
+          ProjectId,
+          Record<ProviderInstanceId, { readonly enabled?: boolean } | null>
+        > = {};
+        for (const projectId of projectIds) {
+          incrementalPatch[projectId] = {
+            [instanceId]: next === undefined ? null : { enabled: next },
+          };
+        }
+        updateSettings(
+          {
+            projectProviderInstanceOverrides: incrementalPatch,
+          },
+          tracker,
+        );
+        return;
+      }
+      // R27-P1-02: Legacy server fallback — serialize whole-entry patches per environment from confirmed state only.
+      const readLatestServerOverrides = () =>
+        registry.get(serverEnvironment.settingsValueAtom(environmentId))
+          ?.projectSettingsOverrides ?? settings.projectSettingsOverrides;
+      enqueueLegacyProjectProviderOverrideWrite({
+        environmentId,
+        projectIds,
+        instanceId,
+        desiredEnabled: next,
+        readLatestServerOverrides,
+        dispatch: (confirmedBase, queueCallbacks) => {
+          const legacyPatch = buildProviderInstanceOverridePatch(
+            { projectSettingsOverrides: confirmedBase },
+            projectIds,
+            instanceId,
+            next,
+          );
+          updateSettings(
+            {
+              projectSettingsOverrides: legacyPatch,
+            },
+            {
+              onSaved: () => {
+                queueCallbacks.onSaved();
+                tracker.onSaved();
+              },
+              onFailed: () => {
+                queueCallbacks.onFailed();
+                tracker.onFailed();
+              },
+            },
+          );
+        },
       });
     },
   );
@@ -1000,6 +1189,13 @@ export function EnvironmentProviderSettings({
   // resolveModelPreferences falls back to a fresh `[]`; keep it stable for the rows.
   const favorites = settings.favorites.length > 0 ? settings.favorites : NO_FAVORITES;
 
+  const unifiedRemoteHostSummary = readUnifiedRemoteHostSummary(
+    settings.providerInstances,
+    settings.projectSettingsOverrides,
+  );
+  const hasUnifiedRemoteHost =
+    unifiedRemoteHostSummary.url.length > 0 && unifiedRemoteHostSummary.hasSavedKey;
+
   const representativeProjectId = projectIds[0];
   const renderProviderInstance = (row: InstanceRow, mode: "list" | "editor") => {
     const showProjectOverride =
@@ -1018,6 +1214,8 @@ export function EnvironmentProviderSettings({
         selected={mode === "list" && selectedRow?.instanceId === row.instanceId}
         readOnly={readOnly}
         canWriteSettings={canWriteSettings}
+        hasUnifiedRemoteHost={hasUnifiedRemoteHost}
+        unifiedRemoteHostUrl={unifiedRemoteHostSummary.url}
         liveProvider={serverProviders.find((candidate) => candidate.instanceId === row.instanceId)}
         isUpdateDispatching={updatingProviderInstanceIds.has(row.instanceId)}
         showProjectOverride={showProjectOverride}
@@ -1047,22 +1245,25 @@ export function EnvironmentProviderSettings({
   return (
     <>
       <RemoteWorkspaceHostSection
+        environmentId={environmentId}
         providerInstances={settings.providerInstances}
+        projectSettingsOverrides={settings.projectSettingsOverrides}
         serverProviders={serverProviders}
         filesystemScope={settings.remoteWorkspaceFilesystemScope}
         localMcpServers={settings.remoteLocalMcpServers}
         autoBackupEnabled={settings.remoteCloudAutoBackupEnabled}
         autoBackupIntervalMinutes={settings.remoteCloudAutoBackupIntervalMinutes}
         autoBackupKeepCount={settings.remoteCloudAutoBackupKeepCount}
+        autoBackupTargetInstanceId={settings.remoteCloudAutoBackupTargetInstanceId}
+        autoBackupTargetHostUrl={settings.remoteCloudAutoBackupTargetHostUrl}
+        supportsRemoteCloudBackupTargetBinding={supportsRemoteCloudBackupTargetBinding}
         readOnly={readOnly}
         canManageProviders={canManageProviders}
-        onPersistInstance={(instanceId, next) => persistInstance(instanceId, next)}
+        onApplyInstancePatch={applyInstancePatch}
         onUpdateFilesystemScope={(scope) =>
           updateSettings({ remoteWorkspaceFilesystemScope: scope })
         }
-        onUpdateLocalMcpServers={(servers) =>
-          updateSettings({ remoteLocalMcpServers: servers })
-        }
+        onUpdateLocalMcpServers={(servers) => updateSettings({ remoteLocalMcpServers: servers })}
         onUpdateAutoBackup={(patch) => updateSettings(patch)}
         onRefreshProviders={refreshProviders}
       />
@@ -1209,15 +1410,9 @@ export function EnvironmentProviderSettings({
           {...searchableSetting("provider-auto-update")}
           settingKeys={["autoUpdateProviders"]}
           description={gt`Install newer provider CLIs when no agent is working. Needs provider update checks; pinned or manually installed CLIs are left alone.`}
+          status={gt`Automatic background provider CLI updates are disabled in this edition.`}
           control={
-            <Switch
-              checked={settings.autoUpdateProviders}
-              disabled={readOnly || !canManageProviders}
-              onCheckedChange={(checked) =>
-                updateSettings({ autoUpdateProviders: Boolean(checked) })
-              }
-              aria-label={gt`Automatically update provider CLIs`}
-            />
+            <Switch checked={false} disabled aria-label={gt`Automatically update provider CLIs`} />
           }
         />
         <SettingsRow
@@ -1291,6 +1486,7 @@ export function EnvironmentProviderSettings({
           }
         />
         <CompactIdleThreadsRow />
+        <IdleCompactionMinTokensRow />
       </SettingsSection>
 
       {isAddInstanceDialogOpen && !readOnly ? (
@@ -1353,6 +1549,8 @@ function ProviderInstanceRow({
   selected,
   readOnly,
   canWriteSettings,
+  hasUnifiedRemoteHost,
+  unifiedRemoteHostUrl,
   liveProvider,
   isUpdateDispatching,
   showProjectOverride,
@@ -1373,6 +1571,8 @@ function ProviderInstanceRow({
   readonly selected: boolean;
   readonly readOnly: boolean;
   readonly canWriteSettings: boolean;
+  readonly hasUnifiedRemoteHost: boolean;
+  readonly unifiedRemoteHostUrl: string;
   readonly liveProvider: ServerProvider | undefined;
   readonly isUpdateDispatching: boolean;
   readonly showProjectOverride: boolean;
@@ -1391,7 +1591,11 @@ function ProviderInstanceRow({
     mode === "editor" && liveProvider?.driver === "acpRegistry"
       ? allProjects.filter((project) => project.environmentId === environmentId)
       : undefined;
-  const instance = explicitInstance ?? { driver };
+  const serverInstance = explicitInstance ?? { driver };
+  const instance = useOptimisticProviderInstance(
+    providerInstanceSaveLaneKey(environmentId, instanceId),
+    serverInstance,
+  );
   const driverOption = providerClients.get(driver);
   const updateCandidate =
     liveProvider !== undefined &&
@@ -1427,6 +1631,8 @@ function ProviderInstanceRow({
   return (
     <ProviderInstanceCard
       environmentId={environmentId}
+      hasUnifiedRemoteHost={hasUnifiedRemoteHost}
+      unifiedRemoteHostUrl={unifiedRemoteHostUrl}
       secretSources={secretSources}
       acpProjects={acpProjects}
       projectOverride={projectOverride}

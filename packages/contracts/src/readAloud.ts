@@ -2,9 +2,15 @@ import * as Effect from "effect/Effect";
 import * as Schema from "effect/Schema";
 import * as SchemaTransformation from "effect/SchemaTransformation";
 import { EnvironmentId, NonNegativeInt } from "./baseSchemas.ts";
-import { CloudSpeechProvider } from "./speech.ts";
+import { CloudSpeechProvider, SpeechErrorCause } from "./speech.ts";
+import { DoubaoNarration } from "./doubaoSpeech.ts";
 /** Hosted read-aloud APIs. OpenAI is left out: its speech models shut down on 6 January 2027. */
-export const CloudSpeechSynthesisProvider = Schema.Literals(["xai", "openrouter", "elevenlabs"]);
+export const CloudSpeechSynthesisProvider = Schema.Literals([
+  "xai",
+  "openrouter",
+  "elevenlabs",
+  "doubao",
+]);
 export type CloudSpeechSynthesisProvider = typeof CloudSpeechSynthesisProvider.Type;
 /** `local` runs a downloaded model on the selected environment; the rest are hosted APIs. */
 export const SpeechSynthesisProvider = Schema.Union([
@@ -19,6 +25,7 @@ export const READ_ALOUD_LABELS = {
   xai: "Grok TTS",
   openrouter: "OpenRouter",
   elevenlabs: "ElevenLabs",
+  doubao: "Doubao Speech",
 } as const;
 
 export const ReadAloudSettings = Schema.Struct({
@@ -31,9 +38,10 @@ export const ReadAloudSettings = Schema.Struct({
     "xai",
     "openrouter",
     "elevenlabs",
+    "doubao",
   ]).pipe(
     Schema.decodeTo(
-      Schema.Literals(["off", "system", "local", "xai", "openrouter", "elevenlabs"]),
+      Schema.Literals(["off", "system", "local", ...CloudSpeechSynthesisProvider.literals]),
       SchemaTransformation.transform({
         decode: (value) => (value === "chatgpt" || value === "openai" ? ("off" as const) : value),
         encode: (value) => value,
@@ -47,10 +55,11 @@ export const ReadAloudSettings = Schema.Struct({
   language: Schema.String.check(Schema.isMinLength(2), Schema.isMaxLength(16)),
   skipCodeBlocks: Schema.Boolean,
   backgroundPlayback: Schema.Boolean.pipe(Schema.withDecodingDefault(Effect.succeed(true))),
+  doubao: Schema.optionalKey(DoubaoNarration),
 });
 export type ReadAloudSettings = typeof ReadAloudSettings.Type;
 /** The speeds clients offer, within the settings' range. */
-export const READ_ALOUD_SPEEDS = [0.75, 1, 1.25, 1.5] as const;
+export const READ_ALOUD_SPEEDS = [0.75, 0.9, 0.95, 1, 1.05, 1.1, 1.25, 1.5] as const;
 export const DEFAULT_READ_ALOUD_SETTINGS: ReadAloudSettings = {
   provider: "off",
   environmentId: null,
@@ -69,6 +78,11 @@ export const SPEECH_SYNTHESIS_MAX_TEXT = 32_000;
 /** Serves a started synthesis as one MP3 stream that native players read while it is produced. */
 export const SPEECH_SYNTHESIS_AUDIO_PATH = "/api/voice/synthesis/audio";
 export const SpeechSynthesisRequest = Schema.Struct({
+  doubao: Schema.optionalKey(DoubaoNarration),
+  /** All chunks of one reply share this ID, independent of the media access token. */
+  doubaoSessionId: Schema.optionalKey(Schema.String.check(Schema.isUUID(4))),
+  /** This player reports the segment it has reached and explicitly cancels a stopped job. */
+  paced: Schema.optionalKey(Schema.Boolean),
   text: Schema.String.check(Schema.isMinLength(1), Schema.isMaxLength(SPEECH_SYNTHESIS_MAX_TEXT)),
   model: Schema.String.check(Schema.isMaxLength(160)),
   voice: Schema.String.check(Schema.isMaxLength(160)),
@@ -83,6 +97,15 @@ export const SpeechSynthesisRequest = Schema.Struct({
 export type SpeechSynthesisRequest = typeof SpeechSynthesisRequest.Type;
 /** Single-purpose credential for `SPEECH_SYNTHESIS_AUDIO_PATH`, so media elements need no headers. */
 export const SpeechSynthesisStream = Schema.Struct({ token: Schema.String });
+export const SpeechSynthesisPlayback = Schema.Union([
+  Schema.Struct({ token: Schema.String, action: Schema.Literal("cancel") }),
+  Schema.Struct({
+    token: Schema.String,
+    action: Schema.Literal("advance"),
+    segment: NonNegativeInt,
+  }),
+]);
+export type SpeechSynthesisPlayback = typeof SpeechSynthesisPlayback.Type;
 /**
  * Where a provider's word timings come from: `provider` timestamps from its API, `boundary`
  * events from a platform voice, or an `estimated` spread of the text over the audio.
@@ -91,6 +114,7 @@ export const ReadAloudWordTimings = Schema.Literals(["provider", "boundary", "es
 export type ReadAloudWordTimings = typeof ReadAloudWordTimings.Type;
 /** A spoken word: UTF-16 offsets in the request text and seconds into its audio. */
 export const SpeechSynthesisWord = Schema.Struct({
+  segment: Schema.optionalKey(NonNegativeInt),
   start: Schema.Int,
   end: Schema.Int,
   startSeconds: Schema.Finite,
@@ -207,7 +231,7 @@ export class SpeechSynthesisError extends Schema.TaggedError<SpeechSynthesisErro
   "SpeechSynthesisError",
   {
     provider: SpeechSynthesisProvider,
-    cause: Schema.optionalKey(Schema.Defect()),
+    cause: SpeechErrorCause,
     reason: Schema.Literals([
       "missing-key",
       "key-changed",
@@ -217,6 +241,11 @@ export class SpeechSynthesisError extends Schema.TaggedError<SpeechSynthesisErro
       "unavailable",
       "model-unavailable",
       "missing-model",
+      "incomplete-audio",
+      "invalid-voice",
+      "invalid-settings",
+      "insufficient-credits",
+      "timeout",
     ]),
   },
   { httpApiStatus: 422 },
@@ -238,6 +267,16 @@ export class SpeechSynthesisError extends Schema.TaggedError<SpeechSynthesisErro
         return `Choose an available ${name} speech model in Settings → Voice.`;
       case "missing-model":
         return "Download a local speech model in Settings → Voice.";
+      case "incomplete-audio":
+        return "The speech stream ended early. Try again.";
+      case "invalid-voice":
+        return "The selected voice is unavailable. Choose another voice in Voice settings.";
+      case "invalid-settings":
+        return "The speech service rejected these settings. Check the voice, language and pronunciation dictionary.";
+      case "insufficient-credits":
+        return "Check your Doubao Speech balance in the Volcengine console.";
+      case "timeout":
+        return "The speech service timed out. Try again.";
       case "unavailable":
         return `${name} could not generate speech. Try again later.`;
     }

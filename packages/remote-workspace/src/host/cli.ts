@@ -1,3 +1,4 @@
+import { optionalFields } from "../optionalFields.ts";
 import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
@@ -84,7 +85,13 @@ async function main(): Promise<void> {
           : typeof live.token === "string"
             ? encodeRemoteAccessKey(deviceId, live.token)
             : undefined;
-      console.log(JSON.stringify({ ...live, ...(accessKey ? { accessKey } : {}), appliedLive: true }, null, 2));
+      console.log(
+        JSON.stringify(
+          { ...live, ...(accessKey ? { accessKey } : {}), appliedLive: true },
+          null,
+          2,
+        ),
+      );
       return;
     }
     const paired = registry.pairDevice(deviceId, name, flags.get("token"));
@@ -113,7 +120,9 @@ async function main(): Promise<void> {
   if (cmd === "create-key") {
     const name = positional.join(" ").trim() || flags.get("name")?.trim() || "";
     if (!name) {
-      console.error("Usage: host create-key <name> [--note ...] [--daily-limit N] [--monthly-limit N] [--max-sessions N] [--engines codex,claude,agy] [--ips ip1,ip2]");
+      console.error(
+        "Usage: host create-key <name> [--note ...] [--daily-limit N] [--monthly-limit N] [--max-sessions N] [--engines codex,claude,agy] [--ips ip1,ip2]",
+      );
       process.exit(1);
     }
     const enginesRaw = flags.get("engines");
@@ -124,15 +133,24 @@ async function main(): Promise<void> {
           .filter((e) => e === "codex" || e === "claude" || e === "agy") as AgentEngineKind[])
       : undefined;
     const ipsRaw = flags.get("ips");
-    const allowedIps = ipsRaw ? ipsRaw.split(",").map((s) => s.trim()).filter(Boolean) : [];
+    const allowedIps = ipsRaw
+      ? ipsRaw
+          .split(",")
+          .map((s) => s.trim())
+          .filter(Boolean)
+      : [];
     const payload = {
       name,
       note: flags.get("note") ?? "",
-      ...(flags.get("expires-at") ? { expiresAt: flags.get("expires-at") } : {}),
+      ...optionalFields({ expiresAt: flags.get("expires-at") }),
       ...(allowedEngines && allowedEngines.length > 0 ? { allowedEngines } : {}),
-      ...(flags.get("max-sessions") ? { maxConcurrentSessions: Number(flags.get("max-sessions")) } : {}),
+      ...(flags.get("max-sessions")
+        ? { maxConcurrentSessions: Number(flags.get("max-sessions")) }
+        : {}),
       ...(flags.get("daily-limit") ? { dailyTokenLimit: Number(flags.get("daily-limit")) } : {}),
-      ...(flags.get("monthly-limit") ? { monthlyTokenLimit: Number(flags.get("monthly-limit")) } : {}),
+      ...(flags.get("monthly-limit")
+        ? { monthlyTokenLimit: Number(flags.get("monthly-limit")) }
+        : {}),
       allowedIps,
     };
     const live = await tryLiveAdmin(dataDir, "POST", "/admin/keys/create", payload);
@@ -142,7 +160,13 @@ async function main(): Promise<void> {
     }
     const store = new AdminStore(dataDir);
     const created = store.createApiKey(payload, "127.0.0.1");
-    console.log(JSON.stringify({ ok: true, key: created.record, apiKey: created.apiKey, appliedLive: false }, null, 2));
+    console.log(
+      JSON.stringify(
+        { ok: true, key: created.record, apiKey: created.apiKey, appliedLive: false },
+        null,
+        2,
+      ),
+    );
     return;
   }
 
@@ -153,7 +177,9 @@ async function main(): Promise<void> {
       return;
     }
     const store = new AdminStore(dataDir);
-    console.log(JSON.stringify({ ok: true, keys: store.listApiKeys(), appliedLive: false }, null, 2));
+    console.log(
+      JSON.stringify({ ok: true, keys: store.listApiKeys(), appliedLive: false }, null, 2),
+    );
     return;
   }
 
@@ -206,6 +232,8 @@ async function main(): Promise<void> {
     const port = Number.parseInt(flags.get("port") ?? "18920", 10);
     const codexAuthDir = flags.get("codex-auth-dir") ?? path.join(os.homedir(), ".codex");
     const codexExe = flags.get("codex-exe");
+    const codexAgentsMdFile =
+      flags.get("codex-agents-md-file") ?? process.env.T3_RW_CODEX_AGENTS_MD_FILE;
     const claudeExe = flags.get("claude-exe");
     const claudeConfigDir = flags.get("claude-config-dir");
     const claudeProxyUrl = flags.get("claude-proxy-url");
@@ -220,7 +248,9 @@ async function main(): Promise<void> {
       process.env.T3_RW_ALLOW_DIRECT_EGRESS === "true";
     const maxPerDeviceRaw = flags.get("max-per-device");
     const maxTotalRaw = flags.get("max-total-sessions");
-    const maxActiveRunnersPerDevice = maxPerDeviceRaw ? Number.parseInt(maxPerDeviceRaw, 10) : undefined;
+    const maxActiveRunnersPerDevice = maxPerDeviceRaw
+      ? Number.parseInt(maxPerDeviceRaw, 10)
+      : undefined;
     const maxTotalActiveRunners = maxTotalRaw ? Number.parseInt(maxTotalRaw, 10) : undefined;
     const mcpBridgeScriptPath = path.resolve(__dirname, "../mcp/stdioBridge.js");
 
@@ -229,26 +259,36 @@ async function main(): Promise<void> {
       port,
       hostName: flags.get("host-name") ?? os.hostname(),
       dataDir,
-      adminPassword: flags.get("admin-password") ?? process.env.T3_RW_ADMIN_PASSWORD,
       registry,
       codexAuthSourceDir: codexAuthDir,
-      codexExecutable: codexExe,
-      claudeExecutable: claudeExe,
-      claudeConfigDir,
-      claudeProxyUrl,
       claudeProxyVerified,
-      agyExecutable: agyExe,
-      agyAuthDir,
-      egressProxyUrl,
-      requireExitIp,
       allowDirectEgress,
-      ...(Number.isFinite(maxActiveRunnersPerDevice) ? { maxActiveRunnersPerDevice } : {}),
-      ...(Number.isFinite(maxTotalActiveRunners) ? { maxTotalActiveRunners } : {}),
+      ...optionalFields({
+        adminPassword: flags.get("admin-password") ?? process.env.T3_RW_ADMIN_PASSWORD,
+        codexExecutable: codexExe,
+        codexAgentsMdFile,
+        claudeExecutable: claudeExe,
+        claudeConfigDir,
+        claudeProxyUrl,
+        agyExecutable: agyExe,
+        agyAuthDir,
+        egressProxyUrl,
+        requireExitIp,
+        maxActiveRunnersPerDevice: Number.isFinite(maxActiveRunnersPerDevice)
+          ? maxActiveRunnersPerDevice
+          : undefined,
+        maxTotalActiveRunners: Number.isFinite(maxTotalActiveRunners)
+          ? maxTotalActiveRunners
+          : undefined,
+      }),
       mcpBridgeScriptPath,
     });
 
     await server.start();
-    const httpBase = server.url.replace(/^ws:/i, "http:").replace(/^wss:/i, "https:").replace(/\/ws$/i, "");
+    const httpBase = server.url
+      .replace(/^ws:/i, "http:")
+      .replace(/^wss:/i, "https:")
+      .replace(/\/ws$/i, "");
     console.log(
       JSON.stringify({
         event: "host.listening",

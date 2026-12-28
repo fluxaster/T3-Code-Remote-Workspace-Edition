@@ -304,6 +304,7 @@
       "types": "./src/providerSubProviders.ts",
       "default": "./src/providerSubProviders.ts"
     },
+    "./voice-input/pcm-resampler": "./src/voice-input/pcmResampler.ts",
     "./voice-input": {
       "types": "./src/voice-input/index.ts",
       "default": "./src/voice-input/index.ts"
@@ -440,6 +441,18 @@
       "types": "./src/state/peerPairingCode.ts",
       "default": "./src/state/peerPairingCode.ts"
     },
+    "./state/cross-thread-send": {
+      "types": "./src/state/crossThreadSend.ts",
+      "default": "./src/state/crossThreadSend.ts"
+    },
+    "./state/remote-quota": {
+      "types": "./src/state/remoteQuota.ts",
+      "default": "./src/state/remoteQuota.ts"
+    },
+    "./state/remoteSyncHttp": {
+      "types": "./src/state/remoteSyncHttp.ts",
+      "default": "./src/state/remoteSyncHttp.ts"
+    },
     "./state/preview": {
       "types": "./src/state/preview.ts",
       "default": "./src/state/preview.ts"
@@ -483,6 +496,10 @@
     "./state/usage": {
       "types": "./src/state/usage.ts",
       "default": "./src/state/usage.ts"
+    },
+    "./state/usage-limits-refresh-policy": {
+      "types": "./src/state/usageLimitsRefreshPolicy.ts",
+      "default": "./src/state/usageLimitsRefreshPolicy.ts"
     },
     "./state/usage-selection": {
       "types": "./src/state/usageSelection.ts",
@@ -643,6 +660,34 @@
     "./state/composer-dispatch": {
       "types": "./src/state/composerDispatch.ts",
       "default": "./src/state/composerDispatch.ts"
+    },
+    "./state/conversation-usage": {
+      "types": "./src/state/conversationUsage.ts",
+      "default": "./src/state/conversationUsage.ts"
+    },
+    "./state/compaction-availability": {
+      "types": "./src/state/compactionAvailability.ts",
+      "default": "./src/state/compactionAvailability.ts"
+    },
+    "./state/provider-limit-summary": {
+      "types": "./src/state/providerLimitSummary.ts",
+      "default": "./src/state/providerLimitSummary.ts"
+    },
+    "./state/attached-threads": {
+      "types": "./src/state/attachedThreads.ts",
+      "default": "./src/state/attachedThreads.ts"
+    },
+    "./state/sidebar-rows": {
+      "types": "./src/state/sidebarRows.ts",
+      "default": "./src/state/sidebarRows.ts"
+    },
+    "./state/cross-thread-targets": {
+      "types": "./src/state/crossThreadTargets.ts",
+      "default": "./src/state/crossThreadTargets.ts"
+    },
+    "./state/recovery-attempt": {
+      "types": "./src/state/recoveryAttempt.ts",
+      "default": "./src/state/recoveryAttempt.ts"
     },
     "./state/context-window": {
       "types": "./src/state/contextWindow.ts",
