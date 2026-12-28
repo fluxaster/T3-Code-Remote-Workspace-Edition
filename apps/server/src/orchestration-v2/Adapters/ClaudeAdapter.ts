@@ -16713,16 +16713,22 @@ export const makeClaudeAdapter = Effect.fn("makeClaudeAdapter")(function* (
               return next;
             });
             if (!(yield* Deferred.isDone(existing.closed))) {
-              yield* existing.query.interrupt.pipe(
+              const interruptResult = yield* existing.query.interrupt.pipe(
                 Effect.timeoutOption("10 seconds"),
-                // Teardown can close the CLI between the check and the write.
-                Effect.catch((error) =>
-                  Deferred.isDone(existing.closed).pipe(
-                    Effect.flatMap((closed) => (closed ? Effect.void : Effect.fail(error))),
-                  ),
-                ),
+                Effect.result,
               );
+              // Always tear down the query even if interrupt failed (e.g., ProcessTransport already closed/exited),
+              // so Stop never gets trapped retrying writes to a dead transport.
               yield* existing.query.close.pipe(Effect.ignore);
+              if (interruptResult._tag === "Failure") {
+                const closedAfterClose = yield* Deferred.await(existing.closed).pipe(
+                  Effect.timeoutOption("2 seconds"),
+                );
+                if (Option.isNone(closedAfterClose)) {
+                  return yield* interruptResult.failure;
+                }
+                return;
+              }
             }
             const closed = yield* Deferred.await(existing.closed).pipe(
               Effect.timeoutOption(CLAUDE_STOP_CONFIRM_TIMEOUT_MS),

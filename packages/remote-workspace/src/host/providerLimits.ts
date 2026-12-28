@@ -14,6 +14,7 @@ import type { EgressGuard } from "./egressGuard.ts";
 import {
   CLAUDE_SETUP_TOKEN_FILE,
   commitUpdatedAuthSnapshot,
+  computeClaudeJsonIdentityDigest,
   getAccountAuthEpoch,
   isAccountLoginActive,
   isValidAgyCredentialPayload,
@@ -218,8 +219,12 @@ export function computeAccountAuthFingerprint(engine: AgentEngineKind, authDir: 
       ]) {
         const f = path.join(authDir, name);
         if (!isRegularNonSymlinkFile(f)) continue;
-        const hash = crypto.createHash("sha256").update(fs.readFileSync(f)).digest("hex");
-        parts.push(`${name}=${hash}`);
+        const buf = fs.readFileSync(f);
+        const digest =
+          name === ".claude.json"
+            ? computeClaudeJsonIdentityDigest(buf)
+            : crypto.createHash("sha256").update(buf).digest("hex");
+        parts.push(`${name}=${digest}`);
       }
       return parts.length > 0 ? `claude:${parts.join("|")}` : "claude:none";
     }
@@ -751,6 +756,7 @@ async function probeCodexLimits(
         const commitRes = await commitUpdatedAuthSnapshot(authSnapshot, {
           signal: ctx.signal,
           requireAuthIdentityUnchanged: true,
+          onlyIdentityCredentials: true,
         }).catch(() => null);
         if (
           !commitRes ||
@@ -1164,6 +1170,7 @@ async function probeClaudeLimits(
         const commitRes = await commitUpdatedAuthSnapshot(authSnapshot, {
           signal: ctx.signal,
           requireAuthIdentityUnchanged: true,
+          onlyIdentityCredentials: true,
         }).catch(() => null);
         if (
           !commitRes ||

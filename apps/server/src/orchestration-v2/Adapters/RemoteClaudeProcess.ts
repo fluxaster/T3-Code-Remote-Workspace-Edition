@@ -88,6 +88,9 @@ export function createRemoteClaudeSpawnProcess(input: {
         onAbort = null;
       }
       proxy = null;
+      if (!stdin.destroyed && !stdin.writableEnded) {
+        stdin.end();
+      }
       stdout.end();
       for (const unsubscribe of subscriptions.splice(0)) unsubscribe();
       const rel = releasePool;
@@ -136,10 +139,21 @@ export function createRemoteClaudeSpawnProcess(input: {
       const p = proxy;
       proxy = null;
       if (p) {
-        void p
+        let timer: ReturnType<typeof setTimeout> | undefined;
+        const closeDone = p
           .close(false)
-          .catch((error) => reportClientFailure("Claude shutdown", error))
-          .finally(() => emitExit(null, sig));
+          .catch((error) => reportClientFailure("Claude shutdown", error));
+        const bounded = Promise.race([
+          closeDone,
+          new Promise<void>((resolve) => {
+            // oxlint-disable-next-line effecttsgo/global-timers -- Native Node SpawnedProcess.kill() boundary outside Effect.
+            timer = setTimeout(resolve, 1500);
+          }),
+        ]);
+        void bounded.finally(() => {
+          if (timer) clearTimeout(timer);
+          emitExit(null, sig);
+        });
       } else {
         emitExit(null, sig);
       }
@@ -309,7 +323,11 @@ export function createRemoteClaudeSpawnProcess(input: {
         subscriptions.push(
           opened.onTerminated((info) => {
             if (info.reason) input.stderr?.(`${info.reason}\n`);
-            emitExit(info.code, null);
+            // Never emit (null, null) on unexpected remote termination (e.g. host restart / lease expiry):
+            // @anthropic-ai/claude-agent-sdk's ProcessTransport treats (null, null) as no error while
+            // waitForExit() refuses to resolve when exitCode === null && !killed, deadlocking readMessages().
+            const resolvedCode = info.code !== null ? info.code : killed ? 0 : 1;
+            emitExit(resolvedCode, null);
           }),
         );
         for (const pending of bufferedLines) {

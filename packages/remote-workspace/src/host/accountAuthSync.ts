@@ -140,6 +140,7 @@ export async function withAccountAuthLock<T>(
 export interface AuthFileSnapshotEntry {
   readonly relPath: string;
   readonly srcSha256: string;
+  readonly srcIdentityDigest?: string;
   readonly srcMtimeMs: number;
   readonly existedAtStart: boolean;
 }
@@ -585,6 +586,45 @@ const CODEX_IDENTITY_FILES = ["auth.json"] as const;
 const CLAUDE_IDENTITY_FILES = [".credentials.json", "credentials.json", ".claude.json"] as const;
 const CLAUDE_OAUTH_CREDENTIAL_FILES = [".credentials.json", "credentials.json"] as const;
 
+/**
+ * Stable account-identity digest for Claude's `.claude.json`.
+ * `.claude.json` mixes account identity (`oauthAccount`, `primaryApiKey`) with volatile runtime state
+ * (`numStartups`, `tipsHistory`, `projects`, `cachedStatsigGates`, etc.) rewritten by every active Claude CLI.
+ * Hashing only canonical identity fields prevents live sessions from falsely tripping "credentials changed"
+ * during concurrent limits probes while still immediately detecting real account switches or corruption.
+ */
+export function computeClaudeJsonIdentityDigest(buf: Buffer): string {
+  try {
+    const parsed = JSON.parse(buf.toString("utf8")) as unknown;
+    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+      return `raw:${sha256Buf(buf)}`;
+    }
+    const obj = parsed as Record<string, unknown>;
+    const oauth =
+      obj.oauthAccount && typeof obj.oauthAccount === "object" && !Array.isArray(obj.oauthAccount)
+        ? (obj.oauthAccount as Record<string, unknown>)
+        : null;
+    const identity = {
+      accountUuid: typeof oauth?.accountUuid === "string" ? oauth.accountUuid : null,
+      emailAddress: typeof oauth?.emailAddress === "string" ? oauth.emailAddress : null,
+      organizationUuid: typeof oauth?.organizationUuid === "string" ? oauth.organizationUuid : null,
+      organizationName: typeof oauth?.organizationName === "string" ? oauth.organizationName : null,
+      billingType: typeof oauth?.billingType === "string" ? oauth.billingType : null,
+      primaryApiKey: typeof obj.primaryApiKey === "string" ? obj.primaryApiKey : null,
+    };
+    return `id:${sha256Buf(Buffer.from(JSON.stringify(identity), "utf8"))}`;
+  } catch {
+    return `raw:${sha256Buf(buf)}`;
+  }
+}
+
+function computeIdentityFileDigest(engine: AgentEngineKind, relPath: string, buf: Buffer): string {
+  if (engine === "claude" && relPath === ".claude.json") {
+    return computeClaudeJsonIdentityDigest(buf);
+  }
+  return sha256Buf(buf);
+}
+
 function isIdentityCredentialFile(engine: AgentEngineKind, relPath: string): boolean {
   if (engine === "codex") return relPath === "auth.json";
   if (engine === "claude") {
@@ -809,6 +849,7 @@ export function prepareAuthSnapshotSync(input: {
         entries.set(rel, {
           relPath: rel,
           srcSha256: sha256Buf(buf),
+          srcIdentityDigest: computeIdentityFileDigest(input.engine, rel, buf),
           srcMtimeMs: st.mtimeMs,
           existedAtStart: true,
         });
@@ -836,6 +877,8 @@ export interface CommitAuthSnapshotOptions {
   signal?: AbortSignal;
   /** When true, verifies ALL core credential files remain unchanged before writing ANY file (including config/cache). */
   requireAuthIdentityUnchanged?: boolean;
+  /** When true (e.g. read-only limits probes), commit only actual credential files and skip volatile metadata files like `.claude.json`. */
+  onlyIdentityCredentials?: boolean;
 }
 
 export interface CommitAuthSnapshotResult {
@@ -948,7 +991,7 @@ export async function commitUpdatedAuthSnapshot(
         const initial = snapshot.entries.get(rel);
         const srcPath = path.join(snapshot.sourceDir, rel);
         let srcExists = false;
-        let curSrcHash = "";
+        let curSrcDigest = "";
         try {
           const curSt = fs.lstatSync(srcPath);
           if (curSt.isSymbolicLink() || !curSt.isFile()) {
@@ -956,7 +999,7 @@ export async function commitUpdatedAuthSnapshot(
             continue;
           }
           srcExists = true;
-          curSrcHash = sha256Buf(fs.readFileSync(srcPath));
+          curSrcDigest = computeIdentityFileDigest(snapshot.engine, rel, fs.readFileSync(srcPath));
         } catch (err) {
           if ((err as NodeJS.ErrnoException)?.code !== "ENOENT") {
             skippedConflicts.push(rel);
@@ -964,11 +1007,12 @@ export async function commitUpdatedAuthSnapshot(
           }
           srcExists = false;
         }
+        const initialDigest = initial?.srcIdentityDigest ?? initial?.srcSha256;
         if (initial?.existedAtStart) {
-          if (!srcExists || curSrcHash !== initial.srcSha256) {
+          if (!srcExists || curSrcDigest !== initialDigest) {
             skippedConflicts.push(rel);
           } else {
-            lockedIdentityHashes.set(rel, curSrcHash);
+            lockedIdentityHashes.set(rel, curSrcDigest);
           }
         } else if (srcExists) {
           skippedConflicts.push(rel);
@@ -992,6 +1036,9 @@ export async function commitUpdatedAuthSnapshot(
     }
 
     for (const rel of candidateRelPaths) {
+      if (options?.onlyIdentityCredentials && !isIdentityCredentialFile(snapshot.engine, rel)) {
+        continue;
+      }
       // P1-03: In setup-token mode, NEVER write back standard OAuth credential files (prevents dual-credential state!)
       if (
         claudeIsSetupToken &&

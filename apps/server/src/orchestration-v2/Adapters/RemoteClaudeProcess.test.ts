@@ -319,4 +319,118 @@ rl.on("line", (line) => {
         ]);
       }),
   );
+
+  it.live(
+    "emits non-zero exit code 1 (never null,null) when remote host restarts and expires an active Claude lease",
+    () =>
+      Effect.gen(function* () {
+        const { DeviceRegistry, RemoteWorkspaceHost } =
+          yield* Effect.promise(loadRemoteHostRuntime);
+        const dataDir = makeTempDir("t3-remote-claude-restart-data-");
+        const authDir = makeTempDir("t3-remote-claude-restart-auth-");
+        const fakeBinDir = makeTempDir("t3-remote-claude-restart-bin-");
+        const wsDir = makeTempDir("t3-remote-claude-restart-ws-");
+        const stateDir = makeTempDir("t3-remote-claude-restart-state-");
+        NodeFS.writeFileSync(NodePath.join(authDir, "auth.json"), '{"tokens":{}}', "utf8");
+
+        const fakeClaudeJs = NodePath.join(fakeBinDir, "fake-claude-hang.mjs");
+        NodeFS.writeFileSync(
+          fakeClaudeJs,
+          `
+process.stdout.write(JSON.stringify({ type: "system", subtype: "init" }) + "\\n");
+setInterval(() => {}, 60000);
+`,
+          "utf8",
+        );
+
+        const mcpBridge = resolveRemoteWorkspaceMcpBridgePath();
+        const registry = new DeviceRegistry(NodePath.join(dataDir, "devices.json"));
+        const paired = registry.pairDevice("restart-test-win11", "Restart Test PC");
+
+        const host1 = new RemoteWorkspaceHost({
+          host: "127.0.0.1",
+          port: 0,
+          dataDir,
+          registry,
+          codexAuthSourceDir: authDir,
+          claudeExecutable: fakeClaudeJs,
+          claudeProxyVerified: true,
+          allowDirectEgress: true,
+          mcpBridgeScriptPath: mcpBridge,
+        });
+        yield* Effect.promise(() => host1.start());
+        const port = Number(new URL(host1.url).port);
+
+        const runtime = makeRemoteWorkspaceRuntime(stateDir);
+        const settings = decodeClaudeSettings({
+          enabled: true,
+          remoteExecutionMode: "remote",
+          remoteWorkspaceUrl: host1.url,
+          remoteDeviceId: paired.deviceId,
+          remotePairingToken: paired.token,
+        });
+
+        let host2: InstanceType<typeof RemoteWorkspaceHost> | undefined;
+        try {
+          const spawnFn = createRemoteClaudeSpawnProcess({
+            remoteWorkspace: runtime,
+            settings,
+            threadId: "thread-restart-deadlock-test",
+            runtimeMode: "full-access",
+            cwd: wsDir,
+          });
+          const proc = spawnFn({
+            command: "claude",
+            args: ["--output-format", "stream-json"],
+            cwd: wsDir,
+            env: {},
+            signal: AbortSignal.timeout(30_000),
+          });
+
+          const firstLine = yield* Effect.promise(
+            () =>
+              new Promise<string>((resolve) => {
+                proc.stdout.once("data", (buf: Buffer) => resolve(buf.toString("utf8")));
+              }),
+          );
+          expect(firstLine).toContain('"subtype":"init"');
+
+          const exitPromise = new Promise<{ code: number | null; signal: NodeJS.Signals | null }>(
+            (resolve) => {
+              proc.once("exit", (code, signal) => resolve({ code, signal }));
+            },
+          );
+
+          // Simulate 107 host restart on the exact same port (fresh host has no memory of the old lease!)
+          yield* Effect.promise(() => host1.stop());
+          const restartedHost = new RemoteWorkspaceHost({
+            host: "127.0.0.1",
+            port,
+            dataDir,
+            registry,
+            codexAuthSourceDir: authDir,
+            claudeExecutable: fakeClaudeJs,
+            claudeProxyVerified: true,
+            allowDirectEgress: true,
+            mcpBridgeScriptPath: mcpBridge,
+          });
+          host2 = restartedHost;
+          yield* Effect.promise(() => restartedHost.start());
+
+          const exitInfo = yield* Effect.promise(() => exitPromise);
+          // Must be non-zero (1), NEVER (null, null) which deadlocks Claude Agent SDK's waitForExit()!
+          expect(exitInfo.code).toBe(1);
+          expect(exitInfo.signal).toBeNull();
+          expect(proc.exitCode).toBe(1);
+        } finally {
+          yield* Effect.promise(runtime.close);
+          if (host2) {
+            const toStop = host2;
+            yield* Effect.promise(() => toStop.stop());
+          } else {
+            yield* Effect.promise(() => host1.stop().catch(() => {}));
+          }
+        }
+      }),
+  );
 });
