@@ -11,8 +11,8 @@
 </p>
 
 <p align="center">
-  <a href="https://github.com/fluxaster/T3-Code-Remote-Workspace-Edition/releases/tag/v0.1.17-remote.19">
-    <img src="https://img.shields.io/badge/Release-v0.1.17--remote.19-blue?style=flat-square" alt="Release" />
+  <a href="https://github.com/fluxaster/T3-Code-Remote-Workspace-Edition/releases/tag/v0.1.17-remote.20">
+    <img src="https://img.shields.io/badge/Release-v0.1.17--remote.20-blue?style=flat-square" alt="Release" />
   </a>
   <a href="https://github.com/fluxaster/T3-Code-Remote-Workspace-Edition/actions/workflows/release-remote-fork.yml">
     <img src="https://img.shields.io/github/actions/workflow/status/fluxaster/T3-Code-Remote-Workspace-Edition/release-remote-fork.yml?style=flat-square&label=Release%20Build" alt="Release Build" />
@@ -29,7 +29,7 @@
   &nbsp;·&nbsp;
   <a href="./docs/REMOTE_USER_GUIDE.md">完整使用教程</a>
   &nbsp;·&nbsp;
-  <a href="https://github.com/fluxaster/T3-Code-Remote-Workspace-Edition/releases/tag/v0.1.17-remote.19">更新日志</a>
+  <a href="https://github.com/fluxaster/T3-Code-Remote-Workspace-Edition/releases/tag/v0.1.17-remote.20">更新日志</a>
   &nbsp;·&nbsp;
   <a href="https://github.com/fluxaster/T3-Code-Remote-Workspace-Edition/issues">问题反馈</a>
 </p>
