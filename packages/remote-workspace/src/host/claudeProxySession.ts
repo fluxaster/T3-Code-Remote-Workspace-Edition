@@ -24,6 +24,7 @@ import {
 } from "./hookMaterializer.ts";
 import { terminateProxyProcessTree } from "./processTree.ts";
 import { buildRemoteWorkspacePrompt, mergeClaudePrompt } from "./claudeWorkspacePrompt.ts";
+import { readHostInstructionsFile } from "./workspacePrompt.ts";
 import { isAllowedMcpBridgeRouteId } from "../protocol/types.ts";
 import {
   commitUpdatedAuthSnapshot,
@@ -77,6 +78,8 @@ export interface ClaudeProxySessionOptions {
   mcpBridgeScriptPath: string;
   claudeAuthSourceDir?: string;
   claudeExecutable?: string;
+  /** Optional host-side Markdown file appended to Claude system prompt for chat sessions only */
+  claudeMdFile?: string;
   /** HARD SAFETY GATE: Claude exits through verified egress proxy unless allowDirectEgress is explicitly opted in */
   egressGuard?: EgressGuard;
   requiredProxyUrl?: string;
@@ -167,6 +170,7 @@ export function sanitizeClaudeCliArgs(
   enforced: {
     mcpConfigPath: string;
     appendSystemPrompt: string;
+    hostInstructions?: string;
     projectInstructions?: string;
     enableShadowUserSettings?: boolean;
     /** Host-controlled session-only hooks settings file outside shadowClaudeHome (Fixes P0-01) */
@@ -251,6 +255,7 @@ function prepareClaudeArgs(
     enforced.appendSystemPrompt,
     enforced.projectInstructions,
     userAppendPrompts,
+    enforced.hostInstructions,
   );
 
   // Enforce remote workspace MCP & block all host native file/shell tools
@@ -681,9 +686,14 @@ export class ClaudeProxySession {
       this.purpose === "chat" &&
       ((this.opts.sharedSkills?.some((s) => s.enabled) ?? false) ||
         (this.opts.localSkills?.length ?? 0) > 0);
+    const hostInstructions =
+      this.purpose === "chat"
+        ? readHostInstructionsFile(this.opts.claudeMdFile, "claude-proxy")
+        : undefined;
     const { args: sanitizedArgs, meterOnly } = prepareClaudeArgs(this.opts.requestedArgs, {
       mcpConfigPath: this.mcpConfigPath,
       appendSystemPrompt: this.remotePrompt,
+      ...(hostInstructions ? { hostInstructions } : {}),
       ...(this.enableWorkspaceTools && this.opts.projectInstructions !== undefined
         ? { projectInstructions: this.opts.projectInstructions }
         : {}),

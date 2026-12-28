@@ -1,5 +1,5 @@
 import { optionalFields } from "../optionalFields.ts";
-import { workspacePrompt } from "./workspacePrompt.ts";
+import { readHostInstructionsFile, workspacePrompt } from "./workspacePrompt.ts";
 import * as crypto from "node:crypto";
 import * as fs from "node:fs";
 import * as os from "node:os";
@@ -708,25 +708,17 @@ export class CodexProxySession {
       : [];
 
     let agentsMdBytes = 0;
-    if (this.purpose === "chat" && this.opts.codexAgentsMdFile?.trim()) {
-      const agentsSrc = this.opts.codexAgentsMdFile.trim();
-      try {
-        if (fs.existsSync(agentsSrc) && fs.statSync(agentsSrc).isFile()) {
-          const content = fs.readFileSync(agentsSrc, "utf8").trim();
-          if (content) {
-            const payload = `${content}\n`;
-            agentsMdBytes = Buffer.byteLength(payload, "utf8");
-            fs.writeFileSync(path.join(this.shadowCodexHome, "AGENTS.md"), payload, {
-              encoding: "utf8",
-              mode: 0o600,
-            });
-          }
-        }
-      } catch (err) {
-        console.warn(
-          `[codex-proxy] failed to load codexAgentsMdFile (${agentsSrc}): ${err instanceof Error ? err.message : String(err)}`,
-        );
-      }
+    const hostAgentsMd =
+      this.purpose === "chat"
+        ? readHostInstructionsFile(this.opts.codexAgentsMdFile, "codex-proxy")
+        : undefined;
+    if (hostAgentsMd) {
+      const payload = `${hostAgentsMd}\n`;
+      agentsMdBytes = Buffer.byteLength(payload, "utf8");
+      fs.writeFileSync(path.join(this.shadowCodexHome, "AGENTS.md"), payload, {
+        encoding: "utf8",
+        mode: 0o600,
+      });
     }
 
     const enableCloudApps = this.purpose === "chat";

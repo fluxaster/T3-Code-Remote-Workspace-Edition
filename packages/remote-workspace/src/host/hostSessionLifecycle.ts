@@ -701,6 +701,7 @@ export class HostSessionLifecycle {
         ...optionalFields({
           claudeAuthSourceDir,
           claudeExecutable: this.host.opts.claudeExecutable,
+          claudeMdFile: this.host.opts.claudeMdFile,
           egressGuard: this.host.egressGuard,
           requiredProxyUrl: this.host.opts.claudeProxyUrl,
           proxyVerified: this.host.opts.claudeProxyVerified,
@@ -1105,6 +1106,7 @@ export class HostSessionLifecycle {
         ...optionalFields({
           agyAuthSourceDir: acct.authDir ?? this.host.opts.agyAuthDir,
           agyExecutable: this.host.opts.agyExecutable,
+          agyMdFile: this.host.opts.agyMdFile,
           mode: msg.mode,
           egressGuard: this.host.egressGuard,
           requiredProxyUrl: this.host.opts.claudeProxyUrl,

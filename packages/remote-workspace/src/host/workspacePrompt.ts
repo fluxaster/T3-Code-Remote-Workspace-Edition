@@ -1,3 +1,4 @@
+import * as fs from "node:fs";
 import type {
   ClientCapabilities,
   FilesystemScope,
@@ -5,6 +6,35 @@ import type {
   WorkspaceRootDescriptor,
 } from "../protocol/types.ts";
 import { MAX_TASK_WAIT_MS } from "../protocol/taskQuery.ts";
+
+const MAX_HOST_INSTRUCTIONS_BYTES = 64 * 1024;
+
+/**
+ * Reads an optional host-side global Markdown instruction file for chat sessions.
+ * Returns undefined when unset, missing, empty, or unreadable (warns without failing startup).
+ */
+export function readHostInstructionsFile(
+  filePath: string | undefined,
+  tag: string,
+): string | undefined {
+  const src = filePath?.trim();
+  if (!src) return undefined;
+  try {
+    if (!fs.existsSync(src) || !fs.statSync(src).isFile()) return undefined;
+    const raw = fs.readFileSync(src, "utf8").trim();
+    if (!raw) return undefined;
+    const buf = Buffer.from(raw, "utf8");
+    if (buf.byteLength <= MAX_HOST_INSTRUCTIONS_BYTES) return raw;
+    let end = MAX_HOST_INSTRUCTIONS_BYTES;
+    while (end > 0 && (buf[end]! & 0xc0) === 0x80) end--;
+    return buf.subarray(0, end).toString("utf8").trimEnd();
+  } catch (err) {
+    console.warn(
+      `[${tag}] failed to load host instructions (${src}): ${err instanceof Error ? err.message : String(err)}`,
+    );
+    return undefined;
+  }
+}
 
 /**
  * Formats platform-appropriate path guidance for Remote Workspace system instructions,
@@ -41,6 +71,7 @@ interface WorkspacePromptOptions {
   roots: readonly WorkspaceRootDescriptor[];
   runtimeMode: RuntimeMode;
   filesystemScope?: FilesystemScope;
+  hostInstructions?: string;
   projectInstructions?: string;
 }
 
@@ -80,6 +111,8 @@ export function workspacePrompt(
       "Save sediment:// media with workspace_save_media using sedimentUri and destination path. Never pass signed download URLs.",
     );
   }
+  const host = options.hostInstructions?.trim();
+  if (host) lines.push(host);
   const project = options.projectInstructions?.trim();
   if (project) lines.push(`Project instructions:\n${project.slice(0, 12_000)}`);
   return lines.join("\n");

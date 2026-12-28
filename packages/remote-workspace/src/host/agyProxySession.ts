@@ -1,5 +1,5 @@
 import { optionalFields } from "../optionalFields.ts";
-import { workspacePrompt } from "./workspacePrompt.ts";
+import { readHostInstructionsFile, workspacePrompt } from "./workspacePrompt.ts";
 import * as crypto from "node:crypto";
 import * as fs from "node:fs";
 import * as os from "node:os";
@@ -53,6 +53,8 @@ export interface AgyProxySessionOptions {
   mcpBridgeScriptPath: string;
   agyAuthSourceDir?: string;
   agyExecutable?: string;
+  /** Optional host-side Markdown file appended to Antigravity system prompt for chat sessions only */
+  agyMdFile?: string;
   /** Safe launch mode: "acp" (default isolated session) or "login" (headless `agy acp --login` persisting token into agyAuthSourceDir) */
   mode?: "acp" | "login";
   /** HARD SAFETY GATE: Antigravity (agy) exits strictly through verified HTTP-CONNECT bridge unless allowDirectEgress is opted in */
@@ -344,7 +346,14 @@ export class AgyProxySession {
     this.stableWorkspaceDir = layout.workspaceBaseDir;
     this.emptyCwd = layout.workCwd;
     this.shadowGeminiHome = path.join(this.sandboxBaseDir, "gemini_home");
-    this.remotePrompt = this.enableWorkspaceTools ? workspacePrompt("agy-proxy", opts) : "";
+    const hostInstructions =
+      this.purpose === "chat" ? readHostInstructionsFile(opts.agyMdFile, "agy-proxy") : undefined;
+    this.remotePrompt = this.enableWorkspaceTools
+      ? workspacePrompt("agy-proxy", {
+          ...opts,
+          ...(hostInstructions ? { hostInstructions } : {}),
+        })
+      : (hostInstructions ?? "");
   }
 
   get sandboxEmptyCwd(): string {

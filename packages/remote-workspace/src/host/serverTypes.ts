@@ -481,6 +481,10 @@ export interface RemoteWorkspaceHostOptions {
   ) => Promise<{ bytes: number; sha256: string }>;
   /** Optional host-side Markdown file materialized as $CODEX_HOME/AGENTS.md for Codex chat sessions only */
   codexAgentsMdFile?: string;
+  /** Optional host-side Markdown file appended to Claude system prompt for Claude chat sessions only */
+  claudeMdFile?: string;
+  /** Optional host-side Markdown file appended to Antigravity system prompt for Antigravity chat sessions only */
+  agyMdFile?: string;
   claudeExecutable?: string;
   claudeProxyUrl?: string;
   claudeProxyVerified?: boolean;

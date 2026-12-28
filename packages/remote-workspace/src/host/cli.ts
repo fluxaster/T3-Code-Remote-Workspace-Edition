@@ -235,10 +235,12 @@ async function main(): Promise<void> {
     const codexAgentsMdFile =
       flags.get("codex-agents-md-file") ?? process.env.T3_RW_CODEX_AGENTS_MD_FILE;
     const claudeExe = flags.get("claude-exe");
+    const claudeMdFile = flags.get("claude-md-file") ?? process.env.T3_RW_CLAUDE_MD_FILE;
     const claudeConfigDir = flags.get("claude-config-dir");
     const claudeProxyUrl = flags.get("claude-proxy-url");
     const claudeProxyVerified = flags.get("claude-proxy-verified") === "true";
     const agyExe = flags.get("agy-exe");
+    const agyMdFile = flags.get("agy-md-file") ?? process.env.T3_RW_AGY_MD_FILE;
     const agyAuthDir = flags.get("agy-auth-dir");
     const egressProxyUrl = flags.get("egress-proxy") ?? process.env.T3_RW_EGRESS_PROXY;
     const requireExitIp = flags.get("require-exit-ip") ?? process.env.T3_RW_REQUIRE_EXIT_IP;
@@ -268,9 +270,11 @@ async function main(): Promise<void> {
         codexExecutable: codexExe,
         codexAgentsMdFile,
         claudeExecutable: claudeExe,
+        claudeMdFile,
         claudeConfigDir,
         claudeProxyUrl,
         agyExecutable: agyExe,
+        agyMdFile,
         agyAuthDir,
         egressProxyUrl,
         requireExitIp,

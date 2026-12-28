@@ -18,29 +18,51 @@ function instructionBody(text: string): string {
     .trim();
 }
 
-/** Prefer explicit CLI text when a complete project instruction block also occurs there. */
+/** Prefer explicit CLI text when a complete project or host instruction block also occurs there. */
 export function mergeClaudePrompt(
   environment: string,
   project: string | undefined,
   explicit: readonly string[],
+  hostInstructions?: string,
 ): string {
   const parts: string[] = [];
   const seen = new Set<string>();
+  const explicitParts: string[] = [];
   for (const value of explicit) {
     const key = instructionBody(value);
     if (key && !seen.has(key)) {
-      parts.push(value);
+      explicitParts.push(value);
       seen.add(key);
+    }
+  }
+  const hasCompleteBody = (body: string) =>
+    explicitParts.some((part) =>
+      ("\n" + instructionBody(part) + "\n").includes("\n" + body + "\n"),
+    );
+
+  if (environment) {
+    const envKey = instructionBody(environment);
+    if (!seen.has(envKey)) {
+      parts.push(environment);
+      if (envKey) seen.add(envKey);
+    }
+  }
+  const host = hostInstructions?.trim();
+  if (host) {
+    const body = instructionBody(host);
+    if (body && !seen.has(body) && !hasCompleteBody(body)) {
+      parts.push(host);
+      seen.add(body);
     }
   }
   const instructions = project?.trim().slice(0, 12_000);
   if (instructions) {
     const body = instructionBody(instructions);
-    const present = parts.some((part) =>
-      ("\n" + instructionBody(part) + "\n").includes("\n" + body + "\n"),
-    );
-    if (body && !present) parts.unshift(instructions);
+    if (body && !seen.has(body) && !hasCompleteBody(body)) {
+      parts.push(instructions);
+      seen.add(body);
+    }
   }
-  if (environment && !seen.has(instructionBody(environment))) parts.unshift(environment);
+  parts.push(...explicitParts);
   return parts.join("\n\n");
 }
