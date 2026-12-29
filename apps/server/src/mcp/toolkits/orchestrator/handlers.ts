@@ -5,7 +5,6 @@ import * as Effect from "effect/Effect";
 import * as PeerForwarding from "../../../peer/PeerForwarding.ts";
 import * as PeerLinkRequests from "../../../peer/PeerLinkRequests.ts";
 import * as PeerLinks from "../../../peer/PeerLinks.ts";
-import * as RemoteDelegation from "../../../peer/RemoteDelegation.ts";
 import * as ThreadHandoff from "../../../peer/handoff/ThreadHandoff.ts";
 import { readCaller } from "../../threadAccess.ts";
 import * as McpInvocationContext from "../../McpInvocationContext.ts";
@@ -34,18 +33,24 @@ const handlers = {
       return yield* service.capabilities(scope, input);
     }),
   ),
-  delegate_task: McpToolAccess.actsAsCaller((input) =>
+  delegate_task: McpToolAccess.delegates((input) =>
     Effect.gen(function* () {
       const scope = yield* McpInvocationContext.McpInvocationContext;
       const service = yield* OrchestratorMcpService.OrchestratorMcpService;
       return yield* service.delegateTask(scope, input);
     }),
   ),
-  task_status: McpToolAccess.actsAsCaller(({ taskId }) =>
+  task_status: McpToolAccess.actsAsCaller((input) =>
     Effect.gen(function* () {
       const scope = yield* McpInvocationContext.McpInvocationContext;
       const service = yield* OrchestratorMcpService.OrchestratorMcpService;
-      return yield* service.taskStatus(scope, taskId);
+      if (input.view === "list") return yield* service.taskList(scope, input);
+      if (!input.taskId)
+        return yield* new OrchestratorMcpFailure({
+          code: "invalid_request",
+          message: "Pass taskId or use view='list'.",
+        });
+      return yield* service.taskStatus(scope, input.taskId, input);
     }),
   ),
   task_cancel: McpToolAccess.actsAsCaller((input) =>
@@ -218,7 +223,7 @@ const handlers = {
         return yield* service.update(scope, input);
       }),
   ),
-  t3_thread_send: McpToolAccess.afterForwarding(
+  t3_thread_send: McpToolAccess.aroundForwarding(
     McpToolAccess.writesThreads(
       (input) => [input.threadId],
       (input) =>
@@ -228,20 +233,27 @@ const handlers = {
           return yield* service.sendToThread(scope, input);
         }),
     ),
-    // There the thread's parent is here, so only this side can make a follow-up a task.
-    (input, environmentId, sent) =>
+    (input, environmentId, forward) =>
       Effect.gen(function* () {
         const scope = yield* McpInvocationContext.McpInvocationContext;
-        const remote = yield* RemoteDelegation.RemoteDelegation;
-        return yield* remote.followUp(scope, environmentId, input, sent);
+        const service = yield* OrchestratorMcpService.OrchestratorMcpService;
+        return yield* service.sendToPeer(scope, environmentId, input, forward);
       }),
   ),
-  t3_thread_wait: McpToolAccess.reads((input) =>
-    Effect.gen(function* () {
-      const scope = yield* McpInvocationContext.McpInvocationContext;
-      const service = yield* OrchestratorMcpService.OrchestratorMcpService;
-      return yield* service.waitForThread(scope, input);
-    }),
+  t3_thread_wait: McpToolAccess.aroundForwarding(
+    McpToolAccess.reads((input) =>
+      Effect.gen(function* () {
+        const scope = yield* McpInvocationContext.McpInvocationContext;
+        const service = yield* OrchestratorMcpService.OrchestratorMcpService;
+        return yield* service.waitForThread(scope, input);
+      }),
+    ),
+    (input, environmentId, send) =>
+      Effect.gen(function* () {
+        const scope = yield* McpInvocationContext.McpInvocationContext;
+        const service = yield* OrchestratorMcpService.OrchestratorMcpService;
+        return yield* service.waitOnPeer(scope, environmentId, input, send(input));
+      }),
   ),
   t3_thread_handoff: McpToolAccess.writesThreads(
     () => [],

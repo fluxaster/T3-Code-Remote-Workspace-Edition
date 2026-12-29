@@ -286,12 +286,10 @@ export function ComposerAttachmentMediaRow({
                   aria-label={gt`Preview ${{ name: image.name }}`}
                   disabled={!ready}
                   onClick={() => {
-                    const preview = buildExpandedImagePreview(
-                      images,
-                      image.id,
+                    const preview = buildExpandedImagePreview(images, image.id, {
                       onCopySnapshot,
                       onSaveImageEdit,
-                    );
+                    });
                     if (!preview) return;
                     onExpandImage(preview);
                   }}
@@ -690,12 +688,10 @@ export function ComposerRestingImagePreviews({
           aria-label={gt`Preview ${{ name: image.name }}`}
           onPointerDown={(event) => event.preventDefault()}
           onClick={() => {
-            const preview = buildExpandedImagePreview(
-              allImages,
-              image.id,
+            const preview = buildExpandedImagePreview(allImages, image.id, {
               onCopySnapshot,
               onSaveImageEdit,
-            );
+            });
             if (preview) onExpandImage(preview);
           }}
         >

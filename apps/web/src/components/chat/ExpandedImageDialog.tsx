@@ -1,4 +1,4 @@
-import { memo, useRef, useState, type ReactNode, type KeyboardEvent } from "react";
+import { memo, useId, useRef, useState, type ReactNode, type KeyboardEvent } from "react";
 import { flushSync } from "react-dom";
 import { useGT } from "gt-react";
 import {
@@ -16,6 +16,7 @@ import { Dialog, DialogPopup, DialogTitle } from "../ui/dialog";
 import type { ExpandedImageItem, ExpandedImagePreview } from "./ExpandedImagePreview";
 import { resolveExternalWebLinkHost } from "./externalLinkContextMenu";
 import { useAssetUrlRefresh, useAssetUrlState } from "../../assets/assetUrls";
+import { useRetryableAssetUrl } from "../../assets/useRetryableAssetUrl";
 import { OpenMediaLink } from "../media/OpenMediaLink";
 import { MediaActions, type MediaActionSource, useMediaActions } from "../media/MediaActions";
 import type { AttachPreviewFile } from "../media/mediaContent";
@@ -165,8 +166,21 @@ export const ExpandedImageDialog = memo(function ExpandedImageDialog({
   const imageCount = preview.images.length;
   const index =
     imageCount > 0 ? (((preview.index + imageOffset) % imageCount) + imageCount) % imageCount : 0;
-  const previewItem = preview.images[index];
+  const original = preview.images[index];
   const editedImage = editedImages[index];
+  const asset =
+    original?.type !== "video" && !editedImage ? original?.actionsSource?.asset : undefined;
+  const opening = useId();
+  const imageUrl = useRetryableAssetUrl(
+    asset?.environmentId ?? null,
+    asset?.resource ?? null,
+    asset ? JSON.stringify(["gallery", opening, index]) : undefined,
+    "replace",
+  );
+  const previewItem =
+    original && asset && imageUrl.url
+      ? { ...original, src: imageUrl.url + (original.srcFragment ?? "") }
+      : original;
   const item =
     previewItem && editedImage
       ? {
@@ -186,11 +200,13 @@ export const ExpandedImageDialog = memo(function ExpandedImageDialog({
             : {}),
         }
       : previewItem;
-  const source: MediaActionSource = item?.actionsSource ?? {
-    kind: item?.type === "video" ? "video" : "image",
-    name: item?.name ?? gt`Media`,
-    src: item?.src ?? null,
-  };
+  const source: MediaActionSource = item?.actionsSource
+    ? { ...item.actionsSource, src: item.src }
+    : {
+        kind: item?.type === "video" ? "video" : "image",
+        name: item?.name ?? gt`Media`,
+        src: item?.src ?? null,
+      };
   const openFile = source.onOpenFile;
   const actionsSource: MediaActionSource = openFile
     ? {
@@ -246,7 +262,8 @@ export const ExpandedImageDialog = memo(function ExpandedImageDialog({
   if (!item) return null;
   const isVideo = item.type === "video";
   const editTarget = editing && !isVideo ? item.edit : undefined;
-  const imageUnavailable = item.src === null || failedImageSrc === item.src;
+  const imageUnavailable =
+    item.src === null || failedImageSrc === item.src || imageUrl.failed || imageUrl.retrying;
   const openOriginalLink =
     item.originalUrl && resolveExternalWebLinkHost(item.originalUrl) !== null ? (
       <OpenMediaLink originalUrl={item.originalUrl} />
@@ -377,7 +394,7 @@ export const ExpandedImageDialog = memo(function ExpandedImageDialog({
                   source={actionsSource}
                   disabled={
                     (item.src === null && actionsSource.asset === undefined) ||
-                    (!isVideo && failedImageSrc === item.src)
+                    (!isVideo && imageUnavailable)
                   }
                   onAttach={onAttachFile}
                 />
@@ -419,13 +436,25 @@ export const ExpandedImageDialog = memo(function ExpandedImageDialog({
                   className="h-[min(var(--media-height),40rem)] w-[min(var(--media-width),42rem)] transition-opacity duration-140 ease-out starting:opacity-0 rounded-lg border border-border/70 bg-background p-4 text-xs leading-5 shadow-2xl motion-reduce:transition-none"
                 />
               ) : null
-            ) : item.src === null || failedImageSrc === item.src ? (
+            ) : imageUrl.retrying ? (
+              <div className={EXPANDED_MEDIA_STATE_CLASS_NAME} role="status">{gt`Loading…`}</div>
+            ) : item.src === null || imageUnavailable ? (
               <ExpandedMediaFailure>
                 <p>
-                  {openOriginalLink
-                    ? gt`This image could not be loaded.`
-                    : gt`Image unavailable. The file may have been moved or deleted.`}
+                  {imageUrl.error ??
+                    (openOriginalLink
+                      ? gt`This image could not be loaded.`
+                      : gt`Image unavailable. The file may have been moved or deleted.`)}
                 </p>
+                {imageUrl.retry ? (
+                  <Button
+                    variant="media-action"
+                    onClick={() => {
+                      setFailedImageSrc(null);
+                      void imageUrl.retry?.();
+                    }}
+                  >{gt`Retry`}</Button>
+                ) : null}
                 {openOriginalLink}
               </ExpandedMediaFailure>
             ) : (
@@ -436,7 +465,8 @@ export const ExpandedImageDialog = memo(function ExpandedImageDialog({
                 name={item.name}
                 mimeType={itemMimeType(item)}
                 onError={() => {
-                  setFailedImageSrc(item.src);
+                  if (imageUrl.retry && !imageUrl.retried) void imageUrl.retry();
+                  else setFailedImageSrc(item.src);
                   setEditing(false);
                   setEditStatus({ dirty: false, saving: false });
                 }}

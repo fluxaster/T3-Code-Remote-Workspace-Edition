@@ -1,20 +1,17 @@
 import { scopeThreadRef, scopedThreadKey } from "@t3tools/client-runtime/environment";
-import {
-  resolveThreadConnectionStatus,
-  resolveThreadWorkingStartedAt,
-} from "@t3tools/client-runtime/state/models";
+import { resolveThreadWorkingStartedAt } from "@t3tools/client-runtime/state/models";
 import { isShownUnderParent } from "@t3tools/client-runtime/state/threads";
 import { type ThreadListSection } from "@t3tools/client-runtime/state/thread-list";
 import {
   hasUnseenCompletion,
+  resolveThreadActivityStatus,
   resolveThreadListStatus,
   type ThreadListStatusInput,
-  waitsOnlyOnUserAction,
 } from "@t3tools/client-runtime/state/thread-status";
 import { backgroundWorkHoldsCompletion } from "@t3tools/shared/orchestrationV2PendingBackgroundWork";
 import { threadPullRequestSearchTerms } from "@t3tools/shared/threadPullRequests";
 import * as React from "react";
-import { type M, mSource, msg } from "gt-react";
+import { type M, type Msg, mSource, msg } from "gt-react";
 import type { MessageResolver } from "../i18n/messages";
 import {
   isAtomCommandInterrupted,
@@ -854,8 +851,7 @@ export function buildBulkUnpinContextMenuItem(
 }
 
 export interface ThreadStatusPill {
-  /** A `msg()` string; render it through `useMessages()`. */
-  label: string;
+  label: string | Msg;
   colorClass: string;
   dotClass: string;
   pulse: boolean;
@@ -879,7 +875,7 @@ type ThreadStatusInput = Pick<
   source?:
     | Pick<SidebarThreadSummary["source"], "pendingRuntimeRequest" | "latestRunQuiet">
     | undefined;
-  blockedOnThreadWait?: boolean | undefined;
+  blockedOnThreadWait?: boolean;
 };
 
 // Read at event time: subscribing Sidebar to terminal or modifier state re-renders every row.
@@ -1248,8 +1244,9 @@ export function resolveThreadStatusPill(input: {
   thread: ThreadStatusInput;
 }): ThreadStatusPill | null {
   const { thread } = input;
+  const status = resolveThreadListStatus(thread);
 
-  if (thread.hasPendingApprovals || thread.pendingSubagentRequest === "approval") {
+  if (status === "approval") {
     return {
       label: msg("Pending Approval"),
       colorClass: "text-amber-600 dark:text-amber-300/90",
@@ -1258,16 +1255,16 @@ export function resolveThreadStatusPill(input: {
     };
   }
 
-  if (thread.hasPendingUserInput || thread.pendingSubagentRequest === "user_input") {
+  if (status === "input" || status === "action") {
     return {
-      label: waitsOnlyOnUserAction(thread) ? msg("Needs you") : msg("Awaiting Input"),
+      label: status === "action" ? msg("Needs you") : msg("Awaiting Input"),
       colorClass: "text-indigo-600 dark:text-indigo-300/90",
       dotClass: "bg-indigo-500 dark:bg-indigo-300/90",
       pulse: false,
     };
   }
 
-  if ((thread.pendingGuestMessageCount ?? 0) > 0) {
+  if (status === "request") {
     return {
       label: msg("Guest Request"),
       colorClass: "text-guest-foreground",
@@ -1276,13 +1273,12 @@ export function resolveThreadStatusPill(input: {
     };
   }
 
-  const connectionStatus = resolveThreadConnectionStatus(thread);
-  if (connectionStatus !== null) {
+  if (status === "connecting" || status === "reconnecting" || status === "offline") {
     return {
       label:
-        connectionStatus === "connecting"
+        status === "connecting"
           ? msg("Connecting")
-          : connectionStatus === "reconnecting"
+          : status === "reconnecting"
             ? msg("Reconnecting")
             : msg("Offline"),
       colorClass: "text-sidebar-muted-foreground",
@@ -1291,29 +1287,18 @@ export function resolveThreadStatusPill(input: {
     };
   }
 
-  if (
-    thread.remoteWorking ||
-    (thread.runtime?.status === "running" && thread.blockedOnThreadWait !== true) ||
-    thread.runtime?.status === "waiting"
-  ) {
+  const activity = resolveThreadActivityStatus(thread);
+  if (status === "working" || status === "preparing") {
     return {
-      label: msg("Working"),
+      label:
+        activity === "queued"
+          ? msg({ context: "agent status" })`Queued`
+          : status === "preparing" || thread.runtime?.status === "starting"
+            ? msg("Connecting")
+            : msg("Working"),
       colorClass: "text-sky-600 dark:text-sky-300/80",
       dotClass: "bg-sky-500 dark:bg-sky-300/80",
-      pulse: true,
-    };
-  }
-
-  if (
-    thread.runtime?.status === "preparing" ||
-    thread.runtime?.status === "starting" ||
-    thread.runtime?.status === "queued"
-  ) {
-    return {
-      label: msg("Connecting"),
-      colorClass: "text-sky-600 dark:text-sky-300/80",
-      dotClass: "bg-sky-500 dark:bg-sky-300/80",
-      pulse: true,
+      pulse: activity === "working",
     };
   }
 
@@ -1323,7 +1308,9 @@ export function resolveThreadStatusPill(input: {
     dotClass: "bg-sidebar-muted-foreground",
     pulse: false,
   };
-  if (thread.runtime?.status === "running" && thread.blockedOnThreadWait === true) return waiting;
+  if (activity === "waiting_child") return waiting;
+  if (activity === "stopped")
+    return { ...waiting, label: msg({ context: "agent status" })`Stopped` };
 
   // A failed run goes to the inbox even while background work holds the thread.
   if (hasUnseenRunFailure(thread)) {

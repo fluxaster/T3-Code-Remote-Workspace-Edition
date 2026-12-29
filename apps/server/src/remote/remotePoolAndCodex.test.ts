@@ -475,7 +475,10 @@ describe("remote workspace leases", () => {
                             tool: request.toString(),
                             args: { argv: ["echo", "test"] },
                             signal: new AbortController().signal,
-                          }).then((decision) => socket.send(decision));
+                          }).then(
+                            (decision) => socket.send(decision),
+                            (failure: unknown) => socket.send(JSON.stringify(failure)),
+                          );
                         });
                       });
                     }),
@@ -517,7 +520,10 @@ describe("remote workspace leases", () => {
         expect(yield* Effect.promise(() => response)).toBe("accept");
         yield* controller.completeTurn({ threadId, turnId });
         yield* turn.awaitTerminal();
-        expect(yield* Effect.promise(ask)).toBe("decline");
+        expect(JSON.parse(yield* Effect.promise(ask))).toMatchObject({
+          _tag: "RemoteApprovalError",
+          code: "APPROVAL_ROUTE_UNAVAILABLE",
+        });
         expect(
           harness
             .eventsOf("runtime_request.updated")

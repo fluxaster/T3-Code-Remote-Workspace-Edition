@@ -96,6 +96,7 @@ function retain<T>(map: Map<string, T>, key: string, value: T) {
 /** A thread may receive many jobs. Declarations affect its next native turn,
  * while an already bound pair retains its original parent and model. */
 export class CodexChildTurns {
+  private readonly amend: (changes: UsageAmendment[]) => void;
   private readonly history = new Map<string, ChildTurn>();
   private readonly current = new Map<string, ChildTurn>();
   private readonly intents = new Map<string, Intent>();
@@ -150,7 +151,9 @@ export class CodexChildTurns {
     return false;
   }
 
-  constructor(private readonly amend: (changes: UsageAmendment[]) => void) {}
+  constructor(amend: (changes: UsageAmendment[]) => void) {
+    this.amend = amend;
+  }
 
   /** Native turn IDs are scoped to their sender. Every bound child already
    * carries the root receipt, so this lookup works at any nesting depth. */

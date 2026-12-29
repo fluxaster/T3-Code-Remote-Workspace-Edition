@@ -35,7 +35,13 @@ vi.mock(import("../../hooks/useThreadActions"), async (importOriginal) => ({
 
 vi.mock(import("../../state/entities"), async (importOriginal) => ({
   ...(await importOriginal()),
-  useChildThreadInputs: (() => state.childThreadInputs) as never,
+  useChildThreadRequests: () => ({
+    children: state.childThreadInputs,
+    approvals: [],
+    questions: [],
+    approvalCount: state.childThreadInputs.filter((row) => row.hasPendingApprovals).length,
+    questionCount: state.childThreadInputs.filter((row) => row.hasPendingUserInput).length,
+  }),
 }));
 
 import { render } from "../../../test/render";
@@ -79,12 +85,14 @@ it.each([
       environmentId: childEnvironmentId,
       title: "Child",
       hasPendingApprovals: approval,
+      hasPendingUserInput: !approval,
       lineage: { sideChat: false },
     } as EnvironmentThreadShell,
   ];
   await using screen = await render(
     <RestoreBranchHarness
       thread={parent}
+      shell={{ hasPendingUserInput: true } as EnvironmentThreadShell}
       currentRouteThreadKeyRef={{ current: parent.routeThreadKey }}
       refreshGitStatus={() => undefined}
       focusComposer={() => undefined}
@@ -126,8 +134,6 @@ function RestoreBranchHarness(props: {
     runIsLive: false,
     pendingBackgroundTasks: [{ taskId: "background-command", kind: "command" }] as never,
     turnItems: [],
-    activePendingApproval: null as never,
-    activePendingUserInput: null as never,
     gitStatusQuery: { refresh: props.refreshGitStatus },
     composerRef: {
       current: {

@@ -336,6 +336,7 @@ function makeThreadCreatedEvent(input: {
   readonly now: DateTime.Utc;
   readonly projectId?: ProjectId;
   readonly delegatedBy?: ThreadId;
+  readonly delegatedFrom?: OrchestrationV2AppThread["delegatedFrom"];
   readonly toolOverrides?: ThreadToolOverrides;
 }) {
   return Effect.gen(function* () {
@@ -361,6 +362,7 @@ function makeThreadCreatedEvent(input: {
       branch: null,
       worktreePath: null,
       activeProviderThreadId: providerThreadId,
+      delegatedFrom: input.delegatedFrom,
       lineage:
         input.delegatedBy === undefined
           ? { parentThreadId: null, relationshipToParent: null, rootThreadId: input.threadId }
@@ -970,6 +972,7 @@ function runBrowserAccessScenario(input: {
   readonly createThread?: boolean;
   readonly projectExists?: boolean;
   readonly delegatedBy?: ThreadId;
+  readonly delegatedFrom?: OrchestrationV2AppThread["delegatedFrom"];
   readonly toolOverrides?: ThreadToolOverrides;
   readonly settingsUnreadable?: boolean;
   readonly settingsReadsBeforeFailure?: number;
@@ -1006,6 +1009,7 @@ function runBrowserAccessScenario(input: {
               now,
               projectId,
               ...(input.delegatedBy === undefined ? {} : { delegatedBy: input.delegatedBy }),
+              delegatedFrom: input.delegatedFrom,
               ...(input.toolOverrides === undefined ? {} : { toolOverrides: input.toolOverrides }),
             }),
           ],
@@ -1056,6 +1060,28 @@ function runBrowserAccessScenario(input: {
     return (yield* Ref.get(mcpConfigs))[0];
   });
 }
+
+it.effect(
+  "marks peer-delegated and unreadable threads as restricted before opening the provider",
+  () =>
+    Effect.gen(function* () {
+      const options = { enableAgentBrowserAccess: false, projectOverride: false };
+      const peer = yield* runBrowserAccessScenario({
+        ...options,
+        delegatedFrom: {
+          threadId: ThreadId.make("parent"),
+          environmentId: EnvironmentId.make("peer"),
+          title: "Parent",
+        },
+      });
+      assert.equal(peer?.subagent, true);
+      assert.equal(
+        (yield* runBrowserAccessScenario({ ...options, createThread: false }))?.subagent,
+        true,
+      );
+      assert.equal((yield* runBrowserAccessScenario(options))?.subagent, false);
+    }),
+);
 
 it.effect("ProviderSessionManagerV2 opens independent sessions concurrently", () =>
   Effect.gen(function* () {

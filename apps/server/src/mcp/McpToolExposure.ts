@@ -1,6 +1,13 @@
+import type { OrchestrationV2ThreadShell, ThreadId } from "@t3tools/contracts";
 import type { McpToolExposureMode } from "@t3tools/provider-core/server/mcpSession";
 import * as Context from "effect/Context";
 import * as Effect from "effect/Effect";
+import * as Option from "effect/Option";
+import {
+  canDelegate,
+  McpInvocationContext,
+  type McpInvocationScope,
+} from "./McpInvocationContext.ts";
 
 export const TOOL_SEARCH = "tool_search";
 export const TOOL_CALL = "tool_call";
@@ -39,6 +46,7 @@ export interface SearchableTool {
 export class McpToolExposure extends Context.Service<
   McpToolExposure,
   {
+    readonly listsDelegation: (scope?: McpInvocationScope) => Effect.Effect<boolean>;
     /** Finds tools for the query and, in dynamic mode, lists them to the session from now on. */
     readonly search: (
       providerSessionId: string,
@@ -79,6 +87,7 @@ const utf8Bytes = (value: unknown): number => {
 export const make = (
   tools: () => ReadonlyArray<SearchableTool>,
   announceListChanged: () => Effect.Effect<void>,
+  readShell?: (threadId: ThreadId) => Effect.Effect<OrchestrationV2ThreadShell | null>,
 ) => {
   const loaded = new Map<string, Set<string>>();
   const load = (providerSessionId: string, names: ReadonlyArray<string>) => {
@@ -91,7 +100,16 @@ export const make = (
       loaded.delete(oldest);
     }
   };
+  // A stale call still reaches the runtime refusal. A native worker can outlive its main run.
+  const listsDelegation = Effect.fnUntraced(function* (scope?: McpInvocationScope) {
+    if (!scope) return true;
+    if (!scope.thread || !canDelegate(scope.thread)) return false;
+    if (!readShell) return true;
+    const shell = yield* readShell(scope.thread.threadId);
+    return shell !== null && canDelegate(scope.thread, shell);
+  });
   return McpToolExposure.of({
+    listsDelegation,
     search: Effect.fn("McpToolExposure.search")(function* (providerSessionId, query, options) {
       const terms = query
         .toLowerCase()
@@ -103,7 +121,7 @@ export const make = (
       ) {
         terms.push("schedule_task");
       }
-      const found = tools()
+      const ranked = tools()
         .filter(
           (tool) =>
             tool.name !== TOOL_SEARCH &&
@@ -112,7 +130,17 @@ export const make = (
         )
         .map((tool) => ({ tool, score: score(tool, terms) }))
         .filter((match) => match.score > 0)
-        .sort((a, b) => b.score - a.score)
+        .sort((a, b) => b.score - a.score);
+      const offered = ranked
+        .slice(0, MAX_RESULTS)
+        .some(({ tool }) => tool.name === "delegate_task");
+      const includeDelegation =
+        offered &&
+        (yield* listsDelegation(
+          Option.getOrUndefined(yield* Effect.serviceOption(McpInvocationContext)),
+        ));
+      const found = ranked
+        .filter(({ tool }) => tool.name !== "delegate_task" || includeDelegation)
         .slice(0, MAX_RESULTS)
         .map((match) => match.tool);
       if (options?.mode === "deferred-proxy") {

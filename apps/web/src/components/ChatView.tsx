@@ -2451,14 +2451,9 @@ export default function ChatView(props: ChatViewProps) {
   // Built only from hook outputs that keep their identity, so the compiler reuses the map and
   // timeline rows skip a render each time this view does.
   let subagentRequests: ReadonlyMap<ThreadId, "approval" | "user_input"> | undefined;
-  if (rawChildSubagentShells.length > 0) {
-    const runs = serverProjection?.runs;
-    const subagents = serverProjection?.subagents;
-    const rolledBack = partitionProjectionSubagents(
-      runs && subagents ? { runs, subagents } : null,
-    ).rolledBackOnlyChildThreadIds;
+  if (childSubagentShells.length > 0) {
     const next = new Map<ThreadId, "approval" | "user_input">();
-    for (const shell of filterNonRolledBackSubagentShells(rawChildSubagentShells, rolledBack)) {
+    for (const shell of childSubagentShells) {
       const request = subagentRequest(shell);
       if (request) next.set(shell.id, request);
     }
@@ -2950,6 +2945,7 @@ export default function ChatView(props: ChatViewProps) {
     attentionNow,
     workNow,
     childInputNow,
+    childRequests,
     goalNow,
     handleSwitchCheckoutToThread,
     handleSwitchCheckoutToThreadStable,
@@ -2983,8 +2979,6 @@ export default function ChatView(props: ChatViewProps) {
     runIsLive: (isWorking && activeRuntime?.status !== "waiting") || phase === "connecting",
     pendingBackgroundTasks,
     turnItems: serverProjection?.turnItems ?? EMPTY_TURN_ITEMS,
-    activePendingApproval,
-    activePendingUserInput,
     localCheckoutBranchMismatch,
     gitStatusQuery,
     composerRef,
@@ -4435,7 +4429,12 @@ export default function ChatView(props: ChatViewProps) {
                         : undefined
                     }
                   >
-                    <ChildThreadApprovals threadRef={activeThreadRef} />
+                    {composerMounted && (
+                      <ChildThreadApprovals
+                        requests={childRequests}
+                        onOpenThread={onOpenRelatedThreadStable}
+                      />
+                    )}
                     <div className="relative">
                       <ComposerSurface.Shell
                         contextRow={showComposerContextStrip}
@@ -4556,7 +4555,6 @@ export default function ChatView(props: ChatViewProps) {
                                     : undefined
                                 }
                                 environmentUnavailable={activeEnvironmentUnavailableState}
-                                activePendingApproval={activePendingApproval}
                                 pendingApprovals={pendingApprovals}
                                 onHeldRequestIdsChange={onHeldRequestIdsChange}
                                 pendingUserInputs={pendingUserInputs}

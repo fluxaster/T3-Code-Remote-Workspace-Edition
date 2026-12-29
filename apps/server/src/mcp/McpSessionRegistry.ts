@@ -5,6 +5,7 @@ import * as Digest from "effect/crypto/Digest";
 import * as SecureRandom from "effect/crypto/SecureRandom";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
+import * as Option from "effect/Option";
 import * as SynchronizedRef from "effect/SynchronizedRef";
 import { HttpServer } from "effect/http";
 import * as NetAddress from "effect/net/NetAddress";
@@ -234,28 +235,17 @@ const makeWithOptions = Effect.fn("McpSessionRegistry.make")(function* (
   });
 });
 
-let activeMcpSessionRegistry: McpSessionRegistryShape | undefined;
+export const layer = Layer.effect(McpSessionRegistry, makeWithOptions());
 
-const make = Effect.acquireRelease(
-  makeWithOptions().pipe(
-    Effect.tap((registry) =>
-      Effect.sync(() => {
-        activeMcpSessionRegistry = registry;
-      }),
-    ),
+// Standalone orchestration runtimes may have no MCP transport.
+export const threadLiveness = Effect.serviceOption(McpSessionRegistry).pipe(
+  Effect.map((registry) =>
+    Option.isSome(registry) ? registry.value.touch : (_threadId: ThreadId) => Effect.void,
   ),
-  (registry) =>
-    Effect.sync(() => {
-      if (activeMcpSessionRegistry === registry) {
-        activeMcpSessionRegistry = undefined;
-      }
-    }),
 );
 
-export const layer = Layer.effect(McpSessionRegistry, make);
-
-export const touchActiveMcpThread = (threadId: ThreadId): Effect.Effect<void> =>
-  activeMcpSessionRegistry ? activeMcpSessionRegistry.touch(threadId) : Effect.void;
+export const touchActiveMcpThread = (threadId: ThreadId) =>
+  Effect.flatMap(threadLiveness, (touch) => touch(threadId));
 
 export const __testing = {
   make: makeWithOptions,

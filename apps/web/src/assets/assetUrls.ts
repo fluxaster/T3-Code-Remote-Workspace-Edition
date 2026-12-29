@@ -28,6 +28,7 @@ export { resolveAssetUrl } from "@t3tools/client-runtime/state/assets";
 export type AssetUrlState = RuntimeAssetUrlState & { readonly waiting?: boolean };
 
 const revisionedAssetUrl = makeRevisionedAssetUrlFamily(assetEnvironment.createUrl);
+const freshAssetUrl = makeRevisionedAssetUrlFamily(assetEnvironment.createUrl, Date.now, "replace");
 
 /**
  * Pass `revision` for a workspace file whose bytes can change under the same
@@ -37,18 +38,20 @@ export function useAssetUrlState(
   environmentId: EnvironmentId | null,
   resource: AssetResource | null,
   revision?: string | null,
+  unchangedFile: "keep" | "replace" = "keep",
 ): AssetUrlState {
   const blocked = blockedAssetUrlState(
     resource,
     useFilesystemReadAccess(environmentId, useMessages()),
   );
   const preparedConnection = usePreparedConnection(environmentId);
+  const revisionedUrl = unchangedFile === "replace" ? freshAssetUrl : revisionedAssetUrl;
   const result = useAtomValue(
     blocked !== null || environmentId === null || resource === null
       ? EMPTY_ASSET_URL_ATOM
       : revision === undefined
         ? assetEnvironment.createUrl({ environmentId, input: { resource } })
-        : revisionedAssetUrl({ environmentId, input: { resource }, revision }),
+        : revisionedUrl({ environmentId, input: { resource }, revision }),
   );
   if (blocked !== null) return blocked;
   return {

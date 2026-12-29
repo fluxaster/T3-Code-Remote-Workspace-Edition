@@ -383,13 +383,19 @@ const LABELS_NOT_ADDED =
 const PUSH_HOOKS_SKIPPED =
   "The repository's push hooks were not run, because this client cannot ask a person to approve them.";
 
-const pushHooksRefused = (answer: "declined" | "unconfirmed") =>
-  answer === "declined"
-    ? new PullRequestForgeError({ local: "push-hooks-declined", detail: PUSH_HOOKS_DECLINED })
-    : new PullRequestForgeError({
-        local: "push-hooks-unconfirmed",
-        detail: PUSH_HOOKS_UNCONFIRMED,
-      });
+const pushHooksRefused = (answer: Exclude<McpClientInput.Approval, "accepted" | "asked">) =>
+  new PullRequestForgeError({
+    local: answer === "declined" ? "push-hooks-declined" : "push-hooks-unconfirmed",
+    reasonCode: McpClientInput.approvalReason(answer),
+    detail:
+      answer === "declined"
+        ? PUSH_HOOKS_DECLINED
+        : answer === "cancelled"
+          ? "Approval was cancelled. Nothing was pushed."
+          : answer === "expired"
+            ? "Approval expired. Nothing was pushed."
+            : PUSH_HOOKS_UNCONFIRMED,
+  });
 
 // Each request is followed by one push, so the last approval is tried too.
 const PUSH_HOOKS_MAX_REQUESTS = 3;
@@ -1479,7 +1485,7 @@ const make = Effect.gen(function* () {
               approvedDigest = outcome.digest;
               continue;
             }
-            if (answer === "unavailable") {
+            if (answer === "unavailable" && !(yield* McpClientInput.canAskApproval)) {
               hooksSkipped = true;
               return yield* create("off").pipe(
                 Effect.catchTags({ GitPushHooksUnapprovedError: createFailure }),

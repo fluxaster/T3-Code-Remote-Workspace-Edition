@@ -1,4 +1,6 @@
 import {
+  isInteractionModeEscalation,
+  resolveInheritedRuntimeMode,
   type ModelSelection,
   OrchestratorMcpFailure,
   type OrchestratorMcpDelegateTaskInput,
@@ -13,24 +15,8 @@ import { ACP_SESSION_MODE_OPTION_ID } from "@t3tools/provider-acp/server/session
 import { SLASH_COMMAND_PATTERN } from "@t3tools/shared/model";
 import * as Effect from "effect/Effect";
 
-/** How much a runtime mode allows, narrowest first. */
-export function runtimeModeRank(mode: RuntimeMode): number {
-  switch (mode) {
-    case "approval-required":
-      return 0;
-    case "auto-accept-edits":
-      return 1;
-    case "auto":
-      return 2;
-    case "full-access":
-      return 3;
-  }
-}
-
-/** How much an interaction mode allows: plan, then default. */
-export function interactionModeRank(mode: ProviderInteractionMode): number {
-  return mode === "plan" ? 0 : 1;
-}
+// Peer handoff also imports this entry point.
+export { runtimeModeRank } from "@t3tools/contracts";
 
 /**
  * The mode a child runs at: the one asked for, never broader than its parent's.
@@ -45,33 +31,21 @@ export function resolveRuntimeMode(
     readonly supportedRuntimeModes: ReadonlyArray<RuntimeMode> | undefined;
   },
 ): Effect.Effect<RuntimeMode, OrchestratorMcpFailure> {
-  const inherited = requested === undefined || requested === "inherit";
-  const resolved = inherited ? parentMode : requested;
-  if (runtimeModeRank(resolved) > runtimeModeRank(parentMode)) {
-    return Effect.fail(
-      new OrchestratorMcpFailure({
-        code: "runtime_mode_escalation_denied",
-        message: `Child runtime mode ${resolved} is broader than parent mode ${parentMode}.`,
-      }),
-    );
-  }
-  const supported = target?.supportedRuntimeModes;
-  if (supported === undefined || supported.length === 0 || supported.includes(resolved)) {
-    return Effect.succeed(resolved);
-  }
-  if (!inherited) {
-    return Effect.fail(
-      new OrchestratorMcpFailure({
-        code: "invalid_request",
-        message: `Provider ${target?.modelSelection.instanceId} does not offer runtime mode ${resolved}, so it would run as approval-required. Use one of: ${supported.join(", ")}.`,
-      }),
-    );
-  }
-  return Effect.succeed(
-    supported
-      .filter((mode) => runtimeModeRank(mode) <= runtimeModeRank(resolved))
-      .toSorted((left, right) => runtimeModeRank(right) - runtimeModeRank(left))[0] ??
-      "approval-required",
+  const choice = resolveInheritedRuntimeMode({
+    callerMode: parentMode,
+    requestedMode: requested,
+    supportedRuntimeModes: target?.supportedRuntimeModes,
+  });
+  if (choice.ok) return Effect.succeed(choice.runtimeMode);
+  const unsupported = choice.reasonCode === "RUNTIME_MODE_UNSUPPORTED";
+  return Effect.fail(
+    new OrchestratorMcpFailure({
+      ...choice,
+      code: unsupported ? "invalid_request" : "runtime_mode_escalation_denied",
+      message: unsupported
+        ? `Provider ${target?.modelSelection.instanceId} does not offer runtime mode ${choice.requestedMode}. Supported modes: ${target?.supportedRuntimeModes?.join(", ")}.`
+        : `Child runtime mode ${choice.requestedMode} is broader than parent mode ${parentMode}.`,
+    }),
   );
 }
 
@@ -81,10 +55,16 @@ export function resolveInteractionMode(
   requested: OrchestratorMcpInteractionMode | undefined,
 ): Effect.Effect<ProviderInteractionMode, OrchestratorMcpFailure> {
   const resolved = requested === undefined || requested === "inherit" ? parentMode : requested;
-  return interactionModeRank(resolved) > interactionModeRank(parentMode)
+  return isInteractionModeEscalation(resolved, parentMode)
     ? Effect.fail(
         new OrchestratorMcpFailure({
           code: "interaction_mode_escalation_denied",
+          reasonCode: "INTERACTION_MODE_BLOCKED",
+          stage: "permission",
+          requestedMode: resolved,
+          effectiveCeiling: parentMode,
+          retryable: false,
+          commitState: "not_submitted",
           message: `Child interaction mode ${resolved} is broader than parent mode ${parentMode}.`,
         }),
       )
@@ -122,6 +102,10 @@ export function refuseAgentModePick(input: {
     : Effect.fail(
         new OrchestratorMcpFailure({
           code: "runtime_mode_escalation_denied",
+          reasonCode: "PERMISSION_ESCALATION_BLOCKED",
+          stage: "permission",
+          commitState: "not_submitted",
+          retryable: false,
           message: `Option ${pick.id} sets the agent's own mode, which T3 cannot hold to ${input.callerRuntimeMode}. Only a full-access caller may set it; leave it out.`,
         }),
       );

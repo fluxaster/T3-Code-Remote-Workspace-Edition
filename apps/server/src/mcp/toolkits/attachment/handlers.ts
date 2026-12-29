@@ -16,11 +16,13 @@ import * as Upload from "../../../assets/AttachmentUpload.ts";
 import * as Claims from "../../../orchestration-v2/AttachmentClaims.ts";
 import * as ThreadMessageIntake from "../../../orchestration-v2/ThreadMessageIntake.ts";
 import * as McpToolAccess from "../../McpToolAccess.ts";
+import { claimFailure, requireUploadOwner } from "../../TaskArtifactBridge.ts";
+import { conflict } from "../../CollaborationRequests.ts";
+import { stableCommandId } from "../../OrchestratorMcpService.ts";
 import {
   isThreadManagementError,
-  stableCommandId,
   threadManagementFailure,
-} from "../../OrchestratorMcpService.ts";
+} from "../../CollaborationErrorMapper.ts";
 import {
   assertSendableThread,
   dispatchFailure,
@@ -40,7 +42,7 @@ const attachmentSendIds = Effect.fn("mcp.attachmentSendIds")(function* (
     return { commandId, messageId: MessageId.make(commandId) };
   }
   const commandId = stableCommandId({
-    scope,
+    scope: McpInvocationContext.businessScope(scope),
     requestKey: input.clientRequestId,
     operation: "thread-send-attachments",
   });
@@ -123,7 +125,7 @@ export const layer = McpToolAccess.toLayer(
         (input) => [input.threadId],
         (input) =>
           Effect.gen(function* () {
-            const { caller, projection, scope } = yield* readThread(
+            const { caller, projection, scope, threads } = yield* readThread(
               input.threadId,
               ["messages"],
               input.attachments.every(Claims.attachmentIsPendingUpload)
@@ -145,6 +147,13 @@ export const layer = McpToolAccess.toLayer(
               projection.thread.id,
               input,
             );
+            if (
+              attachments.some(Claims.attachmentIsPendingUpload) &&
+              (input.clientRequestId === undefined ||
+                !(yield* threads.hasAcceptedReceipt(commandId).pipe(Effect.mapError(unavailable))))
+            ) {
+              yield* requireUploadOwner(uploadOwners, scope, attachments);
+            }
             const result = yield* sendToThread({
               retryable: input.clientRequestId !== undefined,
               projectId: projection.thread.projectId,
@@ -153,6 +162,7 @@ export const layer = McpToolAccess.toLayer(
               commandId,
               messageId,
               ...(caller === undefined ? {} : { senderThreadId: caller.id }),
+              ...(scope.client?.senderThread ? { linkedSender: scope.client.senderThread } : {}),
               text: input.message ?? "",
               attachments,
               mode: "auto",
@@ -162,15 +172,9 @@ export const layer = McpToolAccess.toLayer(
               Effect.mapError((error) => {
                 switch (error._tag) {
                   case "AttachmentSendConflictError":
-                    return new OrchestratorMcpFailure({
-                      code: "invalid_request",
-                      message: error.message,
-                    });
+                    return conflict();
                   case "AttachmentClaimError":
-                    return new OrchestratorMcpFailure({
-                      code: "orchestration_error",
-                      message: error.message,
-                    });
+                    return claimFailure(error);
                   default:
                     return isThreadManagementError(error)
                       ? threadManagementFailure(error)

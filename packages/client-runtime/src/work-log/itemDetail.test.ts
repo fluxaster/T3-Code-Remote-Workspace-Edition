@@ -19,6 +19,7 @@ import {
   turnItemHasDetail,
   turnItemNeedsDetailFetch,
   turnItemOutputImages,
+  turnItemOutputMedia,
   turnItemOutputText,
 } from "./itemDetail.ts";
 
@@ -295,6 +296,79 @@ describe("fileReadExcerpt", () => {
 });
 
 describe("tool image output parsing", () => {
+  it("keeps audio, video, resources and links in order without moving signed image indices", () => {
+    const item = toolItem({
+      content: [
+        { type: "text", text: "Review" },
+        { type: "image", mimeType: "image/png", data: "AA==" },
+        { type: "audio", mimeType: "audio/wav", data: "AQ==" },
+        { type: "video", mimeType: "video/mp4", data: "Ag==" },
+        {
+          type: "resource",
+          resource: { uri: "file:///report.pdf", mimeType: "application/pdf", blob: "Aw==" },
+        },
+        { type: "resource_link", uri: "https://example.test/demo.mp4", name: "Demo" },
+        { type: "image", mimeType: "image/png", data: "BA==" },
+      ],
+    });
+    const output = turnItemOutputMedia(item);
+    expect(output?.previews.map(({ block }) => block.type)).toEqual([
+      "image",
+      "audio",
+      "video",
+      "resource",
+      "resource_link",
+      "image",
+    ]);
+    expect(output?.previews.map(({ resource }) => resource?.index)).toEqual([
+      0,
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      1,
+    ]);
+    expect(output?.previews[1]?.block.data).toBe("AQ==");
+    expect(output?.previews[3]?.block.uri).toBe("file:///report.pdf");
+    expect(turnItemOutputText(item)).toContain("Review");
+    expect(turnItemOutputText(item)).not.toContain("AQ==");
+  });
+
+  it("keeps the original count after eight previews, including on a compact projection", () => {
+    const media = turnItemOutputMedia(
+      toolItem({
+        content: Array.from({ length: 11 }, () => ({ type: "image", mimeType: "image/png" })),
+      }),
+    );
+    expect(media?.previews).toHaveLength(8);
+    expect(media).toMatchObject({ totalMediaCount: 11, truncatedMediaCount: 3 });
+    expect(
+      turnItemOutputMedia(toolItem({ totalMediaCount: 11, mediaIndexOmitted: true })),
+    ).toMatchObject({ totalMediaCount: 11, previews: [] });
+  });
+
+  it("preserves renewable audio and video resources when a snapshot only carries their ids", () => {
+    const media = turnItemOutputMedia(
+      toolItem({
+        totalMediaCount: 2,
+        mediaIndex: [
+          { blockIndex: 3, type: "audio", mimeType: "audio/ogg", attachmentId: "clip" },
+          { blockIndex: 5, type: "video", mimeType: "video/mp4", attachmentId: "movie" },
+        ],
+      }),
+    );
+    expect(media?.previews).toMatchObject([
+      {
+        blockIndex: 3,
+        attachment: { _tag: "attachment", attachmentId: "clip", disposition: "inline" },
+      },
+      {
+        blockIndex: 5,
+        attachment: { _tag: "attachment", attachmentId: "movie", disposition: "inline" },
+      },
+    ]);
+  });
+
   it.each(["image-only", "summary", "json"] as const)(
     "keeps structured fields beside %s content",
     (shape) => {

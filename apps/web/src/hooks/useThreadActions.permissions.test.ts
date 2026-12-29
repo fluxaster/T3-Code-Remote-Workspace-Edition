@@ -23,6 +23,14 @@ import {
 const state = vi.hoisted(() => ({
   serverConfig: { shellThreadFamilies: false },
   familyLookupFails: false,
+  taskLookupFails: false,
+  tasks: [] as Array<{
+    threadId: ThreadId;
+    id: string;
+    childThreadId: string | null;
+    status: string;
+    remoteChild?: { environmentId: EnvironmentId; threadId: string };
+  }>,
   scopes: new Map<string, Set<string>>(),
   threads: [] as {
     environmentId: EnvironmentId;
@@ -102,32 +110,37 @@ vi.mock("../state/use-atom-command", () => ({
 }));
 vi.mock("../state/use-atom-query-runner", () => ({
   useAtomQueryRunner: (family: unknown) => async (environmentId: string) =>
-    family === "threadFamily"
-      ? state.familyLookupFails
-        ? AsyncResult.failure(Cause.fail(new Error("Family lookup failed")))
-        : AsyncResult.success({ threads: state.familyThreads })
-      : family === "worktreeThreadIds"
-        ? AsyncResult.success({ threadIds: state.worktreeThreadIds })
-        : family === "archivedShellSnapshot"
-          ? (() => {
-              state.onArchivedSnapshotRead?.();
-              return state.archivedSnapshotFails
-                ? AsyncResult.failure(Cause.fail(new Error("Archived snapshot lookup failed")))
-                : AsyncResult.success({
-                    threads: state.archivedThreads,
-                    projects: [...state.projects, ...state.archivedProjects],
-                  });
-            })()
-          : state.sessionLookupFails
-            ? AsyncResult.failure(Cause.fail(new Error("Session lookup failed")))
-            : AsyncResult.success({
-                authenticated: true,
-                scopes: [...(state.scopes.get(environmentId) ?? [])],
-                auth: { serverUpdateScope: "environment:maintain" },
-              }),
+    family === "threadTaskProjection"
+      ? state.taskLookupFails
+        ? AsyncResult.failure(Cause.fail(new Error("Task lookup failed")))
+        : AsyncResult.success({ thread: { title: "Thread" }, subagents: state.tasks })
+      : family === "threadFamily"
+        ? state.familyLookupFails
+          ? AsyncResult.failure(Cause.fail(new Error("Family lookup failed")))
+          : AsyncResult.success({ threads: state.familyThreads })
+        : family === "worktreeThreadIds"
+          ? AsyncResult.success({ threadIds: state.worktreeThreadIds })
+          : family === "archivedShellSnapshot"
+            ? (() => {
+                state.onArchivedSnapshotRead?.();
+                return state.archivedSnapshotFails
+                  ? AsyncResult.failure(Cause.fail(new Error("Archived snapshot lookup failed")))
+                  : AsyncResult.success({
+                      threads: state.archivedThreads,
+                      projects: [...state.projects, ...state.archivedProjects],
+                    });
+              })()
+            : state.sessionLookupFails
+              ? AsyncResult.failure(Cause.fail(new Error("Session lookup failed")))
+              : AsyncResult.success({
+                  authenticated: true,
+                  scopes: [...(state.scopes.get(environmentId) ?? [])],
+                  auth: { serverUpdateScope: "environment:maintain" },
+                }),
 }));
 vi.mock("../state/orchestration", () => ({
   orchestrationEnvironment: {
+    threadTaskProjection: "threadTaskProjection",
     archivedShellSnapshot: "archivedShellSnapshot",
     threadFamily: "threadFamily",
     worktreeThreadIds: "worktreeThreadIds",
@@ -337,6 +350,8 @@ function archivedShell(
 }
 
 beforeEach(() => {
+  state.tasks = [];
+  state.taskLookupFails = false;
   state.serverConfig.shellThreadFamilies = false;
   state.familyLookupFails = false;
   state.familyThreads = [];
@@ -382,6 +397,46 @@ describe("thread action permissions", () => {
     expect(state.requests).toEqual([]);
     expect(state.localEffects).toEqual([]);
   });
+
+  it.each(["archiveThread", "deleteThread"] as const)(
+    "propagates a failed task read without executing %s",
+    async (action) => {
+      state.scopes.get(secondary)!.add(AuthOrchestrationOperateScope);
+      state.taskLookupFails = true;
+      const result = await useThreadActions()[action](target);
+      expect(result._tag).toBe("Failure");
+      if (result._tag === "Failure")
+        expect(Cause.squash(result.cause)).toMatchObject({ message: "Task lookup failed" });
+      expect(state.confirm).not.toHaveBeenCalled();
+      expect(state.requests).toEqual([]);
+      expect(state.localEffects).toEqual([]);
+    },
+  );
+
+  it.each(["archiveThread", "deleteThread"] as const)(
+    "will not %s or stop a session after the user keeps its local and peer work",
+    async (action) => {
+      state.scopes.get(secondary)!.add(AuthOrchestrationOperateScope);
+      state.tasks = [
+        { id: "local", threadId: target.threadId, childThreadId: "child", status: "running" },
+        {
+          id: "remote",
+          threadId: target.threadId,
+          childThreadId: null,
+          status: "waiting",
+          remoteChild: { environmentId: primary, threadId: "child" },
+        },
+      ];
+      state.confirm.mockResolvedValue(false);
+      expect((await useThreadActions()[action](target))._tag).toBe("Failure");
+      expect(state.confirm.mock.calls[0]?.[0]).toContain("Local ×1 · Remote ×1");
+      expect(state.requests).toEqual([]);
+      expect(state.localEffects).toEqual([]);
+      state.confirm.mockResolvedValue(true);
+      expect((await useThreadActions()[action](target))._tag).toBe("Success");
+      expect(state.requests.length).toBeGreaterThan(0);
+    },
+  );
 
   it.each(operations)(
     "$name works after the target gains only task permission",

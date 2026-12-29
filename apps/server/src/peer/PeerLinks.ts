@@ -44,6 +44,7 @@ import * as ServerSecretStore from "../auth/ServerSecretStore.ts";
 import * as ServerEnvironment from "../environment/ServerEnvironment.ts";
 import * as ServerSettings from "../serverSettings.ts";
 import * as PeerNameLookup from "./PeerNameLookup.ts";
+import * as RemoteDelegationState from "./RemoteDelegationState.ts";
 
 const PeerHttpApi = HttpApi.make(EnvironmentHttpApi.identifier)
   .add(EnvironmentHttpApi.groups.metadata)
@@ -102,6 +103,8 @@ export class PeerLinks extends Context.Service<
   {
     /** Why links are off here, when a managed policy switches them off; links stay unlinkable. */
     readonly disabled?: string | undefined;
+    /** Uses this environment's durable peer database, even while a link is absent. */
+    readonly delegations?: RemoteDelegationState.Store;
     readonly link: (input: PeerLinkCreateInput) => Effect.Effect<PeerLink, PeerLinkError>;
     /**
      * Links like `link`, except that a machine whose link has not expired is
@@ -870,6 +873,7 @@ const make = Effect.gen(function* () {
 
   return PeerLinks.of({
     disabled,
+    delegations: yield* RemoteDelegationState.make,
     link,
     linkUnlessLinked,
     list,

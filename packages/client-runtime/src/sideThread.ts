@@ -1,4 +1,8 @@
-import type { OrchestrationV2AppThread, SideThreadOpenTarget } from "@t3tools/contracts";
+import {
+  isProviderNativeSubagentThread,
+  type OrchestrationV2AppThread,
+  type SideThreadOpenTarget,
+} from "@t3tools/contracts";
 import { msg, type M } from "gt-i18n";
 
 export const DEFAULT_SIDE_CHAT_TITLE = msg("Side chat");
@@ -25,11 +29,19 @@ export function sideThreadKindOf(
     | undefined,
 ): Exclude<SideThreadKind, "linked"> | null {
   if (!thread) return null;
+  if (
+    thread.creationSource !== undefined &&
+    isProviderNativeSubagentThread({
+      lineage: thread.lineage,
+      creationSource: thread.creationSource,
+    })
+  )
+    return "provider-subagent";
   if (thread.lineage.sideChat === true && thread.lineage.parentThreadId !== null) {
     return "side-chat";
   }
   if (thread.lineage.relationshipToParent !== "subagent") return null;
-  return thread.creationSource === "provider" ? "provider-subagent" : "subagent";
+  return "subagent";
 }
 
 export type SideThreadComposer =

@@ -782,6 +782,73 @@ function assistantMessage(updatedAt = "2026-06-20T00:00:03.000Z") {
 }
 
 describe("buildThreadFeed", () => {
+  it.each([
+    {
+      toolName: "workspace_delete",
+      input: { path: "tmp/out.txt" },
+      output: {},
+      label: "Delete file · tmp/out.txt",
+    },
+    {
+      toolName: "delegate_task",
+      input: { target: { driverKind: "codex", model: "small" } },
+      output: { executedModel: "actual", status: "waiting" },
+      label: "codex · actual · waiting",
+    },
+    {
+      toolName: "t3_thread_send",
+      input: { threadId: "destination" },
+      output: { delivery: "steered" },
+      label: "destination · steered",
+    },
+  ])(
+    "preserves the target of a single $toolName in the collapsed feed",
+    ({ toolName, input, output, label }) => {
+      const item: OrchestrationV2TurnItem = {
+        ...base("standalone", "2026-06-20T00:00:02.000Z", 1),
+        type: "dynamic_tool",
+        toolName: `mcp__t3-code__${toolName}`,
+        input,
+        output,
+      };
+      const rows = deriveThreadFeedPresentation(
+        buildThreadFeed([projected(item, 0)]),
+        null,
+        new Set([runId]),
+      );
+      const activity = rows.flatMap((entry) =>
+        entry.type === "activity-group" ? entry.activities : [],
+      )[0]!;
+      expect(activity.groupStandIn?.label).toContain(label);
+    },
+  );
+
+  it("retains an artifact-only reply when there is also prose in the run", () => {
+    const artifacts = [
+      {
+        artifactId: "recording",
+        name: "result.wav",
+        kind: "audio" as const,
+        mimeType: "audio/wav",
+        environmentId: EnvironmentId.make("media"),
+        sourceThreadId,
+        availability: "available" as const,
+      },
+    ];
+    const reply = {
+      ...assistantMessage("2026-06-20T00:00:04.000Z"),
+      text: "",
+      artifacts,
+      id: TurnItemId.make("audio"),
+      messageId: MessageId.make("reply-audio"),
+    };
+    const feed = buildThreadFeed([projected(assistantMessage(), 0), projected(reply, 1)]);
+    expect(feed.find((row) => row.id === reply.messageId)).toMatchObject({
+      type: "message",
+      message: { text: "", artifacts },
+    });
+  });
+
   it("hides a withdrawn reply after its replacement completes", () => {
     const reply = assistantMessage();
     const withdrawn: OrchestrationV2TurnItem = {
@@ -2810,7 +2877,7 @@ it("keeps contiguous mid-turn tool calls in one group across a non-zero command 
     "2026-06-20T00:00:01.000Z",
   );
   expect(activeFeed.filter((entry) => entry.type === "work-toggle")).toMatchObject([
-    { hiddenCount: 3, live: true },
+    { hiddenCount: 3, live: true, hasFailure: true, failedCount: 1 },
   ]);
 
   const completedFeed = buildThreadFeed([
@@ -2831,7 +2898,13 @@ it("keeps contiguous mid-turn tool calls in one group across a non-zero command 
     new Set([runId]),
   );
   expect(expandedCompleted.filter((entry) => entry.type === "work-toggle")).toMatchObject([
-    { hiddenCount: 3, expanded: false, hasFailure: false },
+    {
+      hiddenCount: 3,
+      expanded: false,
+      hasFailure: true,
+      failedCount: 1,
+      summary: expect.stringContaining("Failed ×1"),
+    },
   ]);
 });
 

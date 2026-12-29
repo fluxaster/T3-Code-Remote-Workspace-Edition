@@ -33,6 +33,7 @@ import type { OrchestratorV2Error } from "../orchestration-v2/Orchestrator.ts";
 import * as ThreadManagement from "../orchestration-v2/ThreadManagementService.ts";
 import * as PeerLinks from "../peer/PeerLinks.ts";
 import { resolveInteractionMode, resolveRuntimeMode } from "./delegatedTaskModes.ts";
+import { collaborationError, failure } from "./CollaborationErrorMapper.ts";
 import { fencingLinkOrigin } from "./linkOrigin.ts";
 import * as McpInvocationContext from "./McpInvocationContext.ts";
 
@@ -101,10 +102,10 @@ export const threadNotFound = Effect.fn("OrchestratorMcpService.threadNotFound")
   message: string,
 ) {
   if ((threadId as string) === (scope.environmentId as string)) {
-    return yield* new OrchestratorMcpFailure({
-      code: "thread_not_found",
-      message: `\`${threadId}\` is this environment's id, not a thread id. In \`t3-thread://v2/<environmentId>/<threadId>\`, pass the final segment as \`threadId\`.`,
-    });
+    return yield* failure(
+      "thread_not_found",
+      `\`${threadId}\` is this environment's id, not a thread id. In \`t3-thread://v2/<environmentId>/<threadId>\`, pass the final segment as \`threadId\`.`,
+    );
   }
   const peerLinks = yield* Effect.serviceOption(PeerLinks.PeerLinks);
   if (Option.isSome(peerLinks)) {
@@ -112,10 +113,10 @@ export const threadNotFound = Effect.fn("OrchestratorMcpService.threadNotFound")
       .get(EnvironmentId.make(threadId))
       .pipe(Effect.orElseSucceed(() => Option.none()));
     if (Option.isSome(linked)) {
-      return yield* new OrchestratorMcpFailure({
-        code: "thread_not_found",
-        message: `\`${threadId}\` is a linked environment's id, not a thread id. Pass it as \`environmentId\`, and pass the final segment of \`t3-thread://v2/<environmentId>/<threadId>\` as \`threadId\`.`,
-      });
+      return yield* failure(
+        "thread_not_found",
+        `\`${threadId}\` is a linked environment's id, not a thread id. Pass it as \`environmentId\`, and pass the final segment of \`t3-thread://v2/<environmentId>/<threadId>\` as \`threadId\`.`,
+      );
     }
   }
   let suggested: ThreadId | null = null;
@@ -127,10 +128,10 @@ export const threadNotFound = Effect.fn("OrchestratorMcpService.threadNotFound")
     }
   }
   if (suggested !== null && hasThreadLinks(threadId)) {
-    return yield* new OrchestratorMcpFailure({
-      code: "thread_not_found",
-      message: `\`${threadId}\` is a thread link, not a thread id. Pass \`${suggested}\` instead.`,
-    });
+    return yield* failure(
+      "thread_not_found",
+      `\`${threadId}\` is a thread link, not a thread id. Pass \`${suggested}\` instead.`,
+    );
   }
   const mcpHint = suggested === null ? "" : ` Did you mean \`${suggested}\`?`;
   const caller =
@@ -144,10 +145,7 @@ export const threadNotFound = Effect.fn("OrchestratorMcpService.threadNotFound")
     fencingLinkOrigin({ scope, caller: caller ?? undefined }) !== undefined
       ? ""
       : " Thread ids belong to one environment: for a thread on a linked one, find it with `t3_environment_links` and pass its `environmentId` to a tool that takes one.";
-  return yield* new OrchestratorMcpFailure({
-    code: "thread_not_found",
-    message: `${message}${mcpHint}${linksHint}`,
-  });
+  return yield* failure("thread_not_found", `${message}${mcpHint}${linksHint}`);
 });
 
 export const unavailable = () =>
@@ -161,26 +159,25 @@ export const dispatchFailure = (
 ) =>
   error._tag === "ThreadManagementProviderInstanceDisabledError" ||
   error._tag === "OrchestratorRuntimeModeAboveCeilingError" ||
-  error._tag === "OrchestratorProviderSelectionBusyError"
-    ? new OrchestratorMcpFailure({ code: "invalid_request", message: error.message })
+  error._tag === "OrchestratorProviderSelectionBusyError" ||
+  error._tag === "OrchestratorCommandIdConflictError"
+    ? collaborationError(error, "invalid_request", error.message)
     : error._tag === "OrchestratorSteerBlockedByQuestionError" ||
         error._tag === "OrchestratorSubagentThreadReadOnlyError" ||
         error._tag === "OrchestratorThreadMovedError"
-      ? new OrchestratorMcpFailure({ code: "thread_not_sendable", message: error.message })
-      : (error._tag === "OrchestratorDispatchError" ||
+      ? collaborationError(error, "thread_not_sendable", error.message)
+      : collaborationError(
+          error,
+          "orchestration_error",
+          (error._tag === "OrchestratorDispatchError" ||
             error._tag === "OrchestratorCommandRejectedError") &&
-          typeof error.cause === "string" &&
-          error.cause.length > 0
-        ? new OrchestratorMcpFailure({
-            code: "orchestration_error",
-            message: Array.from(error.cause).slice(0, 1000).join(""),
-          })
-        : error._tag === "OrchestratorCommandPreviouslyRejectedError"
-          ? new OrchestratorMcpFailure({
-              code: "orchestration_error",
-              message: Array.from(error.detail).slice(0, 1000).join(""),
-            })
-          : unavailable();
+            typeof error.cause === "string" &&
+            error.cause.length > 0
+            ? Array.from(error.cause).slice(0, 1000).join("")
+            : error._tag === "OrchestratorCommandPreviouslyRejectedError"
+              ? Array.from(error.detail).slice(0, 1000).join("")
+              : unavailable().message,
+        );
 
 export interface CallerLimits {
   readonly runtimeMode: RuntimeMode;
@@ -220,10 +217,7 @@ export const loadCaller = Effect.fn("mcp.loadCaller")(function* () {
     .getThreadShell(scope.thread.threadId)
     .pipe(Effect.mapError(unavailable));
   if (caller === null || caller.deletedAt !== null) {
-    return yield* new OrchestratorMcpFailure({
-      code: "thread_not_found",
-      message: "The calling thread was not found.",
-    });
+    return yield* failure("thread_not_found", "The calling thread was not found.");
   }
   return {
     scope,
@@ -259,6 +253,7 @@ export const assertTargetWithinLimits = (
           ? ` Because this session is attached to parent thread "${target.id}", ask the user to click "Send to parent" (回传主会话) in the top bar, or have the parent session read this thread with t3_thread_read.`
           : "";
       return new OrchestratorMcpFailure({
+        ...error,
         code: error.code,
         message: refusedByLinkAccess(client, target)
           ? `Thread "${target.id}" runs in ${target.runtimeMode}/${target.interactionMode}, above the environment link's approved ${limits.runtimeMode} access, not the caller's own mode. Link the environments again with broader access to allow this. This call does not create an approval request. Have the user act directly in the target thread through an authorized client.${attachedParentGuidance}`
@@ -276,6 +271,10 @@ export const assertSendableThread = (
     ? Effect.fail(
         new OrchestratorMcpFailure({
           code: "thread_not_sendable",
+          reasonCode: "THREAD_READ_ONLY",
+          commitState: "not_submitted",
+          retryable: false,
+          stage: "send",
           message: orchestratorMcpReadOnlySubagentSend({
             threadId: target.id,
             parentThreadId: target.lineage.parentThreadId,
@@ -380,10 +379,7 @@ export const readThread = Effect.fn("mcp.readThread")(function* <
     .pipe(
       Effect.mapError((error) =>
         error._tag === "ThreadManagementThreadNotFoundError"
-          ? new OrchestratorMcpFailure({
-              code: "thread_not_found",
-              message: "The thread was not found.",
-            })
+          ? failure("thread_not_found", "The thread was not found.")
           : unavailable(),
       ),
     );
@@ -410,7 +406,7 @@ export const validateThreadWaitTimeoutMs = (
     return Effect.fail(
       new OrchestratorMcpFailure({
         code: "invalid_request",
-        message: `timeoutMs (${timeoutMs}) exceeds the ${MAX_WAIT_TIMEOUT_MS} ms maximum for t3_thread_wait. Pass timeoutMs <= ${MAX_WAIT_TIMEOUT_MS} (default ${DEFAULT_WAIT_TIMEOUT_MS}) and call again on timeout.`,
+        message: `timeoutMs (${timeoutMs}) exceeds the ${MAX_WAIT_TIMEOUT_MS} ms maximum for t3_thread_wait. Pass timeoutMs <= ${MAX_WAIT_TIMEOUT_MS} (default ${DEFAULT_WAIT_TIMEOUT_MS}).`,
       }),
     );
   }

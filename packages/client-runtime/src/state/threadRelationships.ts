@@ -1,12 +1,66 @@
 import {
   isOrchestrationV2WorkActive,
   orchestrationV2SubagentDisplayStatus,
+  type EnvironmentId,
+  type ScopedThreadRef,
   type OrchestrationV2ThreadShell,
+  type OrchestrationV2Subagent,
   type ThreadId,
 } from "@t3tools/contracts";
 import * as DateTime from "effect/DateTime";
 
-import type { ThreadStructure } from "./models.ts";
+import type { EnvironmentThreadShell, ThreadStructure } from "./models.ts";
+import { scopedThreadKey } from "../environment/scoped.ts";
+import { resolveThreadActivityStatus } from "./threadStatus.ts";
+
+type ThreadLinks = Pick<
+  EnvironmentThreadShell,
+  "id" | "environmentId" | "lineage" | "forkedFrom" | "delegatedFrom" | "attachedParentThreadId"
+>;
+
+export function localThreadParents(
+  thread: Pick<ThreadLinks, "lineage" | "forkedFrom"> & {
+    readonly attachedParentThreadId?: ThreadId | null | undefined;
+  },
+) {
+  const parents = new Map<ThreadId, Exclude<ThreadRelationshipKind, "transfer">>();
+  if (thread.forkedFrom?.type === "run") parents.set(thread.forkedFrom.threadId, "fork");
+  if (thread.lineage.parentThreadId != null) {
+    parents.set(
+      thread.lineage.parentThreadId,
+      thread.lineage.relationshipToParent === "subagent" ? "subagent" : "fork",
+    );
+  }
+  if (thread.attachedParentThreadId && !parents.has(thread.attachedParentThreadId)) {
+    parents.set(thread.attachedParentThreadId, "parent");
+  }
+  return parents;
+}
+
+export function threadParentKeys(thread: ThreadLinks) {
+  const parents = new Set<string>();
+  if (thread.delegatedFrom) parents.add(scopedThreadKey(thread.delegatedFrom));
+  for (const threadId of localThreadParents(thread).keys()) {
+    parents.add(scopedThreadKey({ environmentId: thread.environmentId, threadId }));
+  }
+  parents.delete(scopedThreadKey({ environmentId: thread.environmentId, threadId: thread.id }));
+  return parents;
+}
+
+export function relatedThreadKind(
+  owner: ScopedThreadRef,
+  parents: ReadonlySet<string>,
+  candidate: ThreadLinks,
+) {
+  if (
+    parents.has(scopedThreadKey({ environmentId: candidate.environmentId, threadId: candidate.id }))
+  )
+    return "parent";
+  const candidateParents = threadParentKeys(candidate);
+  if (candidateParents.has(scopedThreadKey(owner))) return "child";
+  for (const parent of candidateParents) if (parents.has(parent)) return "sibling";
+  return null;
+}
 
 export type ThreadRelationshipKind = "parent" | "fork" | "subagent" | "transfer";
 
@@ -21,6 +75,7 @@ export interface ThreadRelationshipEdge {
   readonly targetThreadId: ThreadId;
   readonly kind: ThreadRelationshipKind;
   readonly status: string | null;
+  readonly pendingRequests?: OrchestrationV2Subagent["pendingRequests"];
 }
 
 export interface ThreadRelationshipGraph {
@@ -80,6 +135,7 @@ export function selectLatestSubagentsByChildThread<
 }
 
 export function deriveThreadRelationshipGraph(input: {
+  readonly environmentId?: EnvironmentId;
   readonly threads: ReadonlyArray<OrchestrationV2ThreadShell>;
   readonly projection: ThreadStructure | null;
 }): ThreadRelationshipGraph {
@@ -119,17 +175,19 @@ export function deriveThreadRelationshipGraph(input: {
       ? [...threads, { ...selectedThread, activityRunStatus: null, status: null }]
       : threads;
   for (const thread of lineageThreads) {
-    const parentThreadId =
-      thread.forkedFrom?.type === "run"
-        ? thread.forkedFrom.threadId
-        : thread.lineage.parentThreadId;
-    if (parentThreadId === null) continue;
-    addEdge({
-      sourceThreadId: parentThreadId,
-      targetThreadId: thread.id,
-      kind: thread.lineage.relationshipToParent === "subagent" ? "subagent" : "fork",
-      status: thread.activityRunStatus ?? thread.status,
-    });
+    const parents = localThreadParents(thread);
+    if (thread.delegatedFrom && thread.delegatedFrom.environmentId === input.environmentId) {
+      parents.set(thread.delegatedFrom.threadId, "subagent");
+    }
+    for (const [sourceThreadId, kind] of parents) {
+      if (sourceThreadId === thread.id) continue;
+      addEdge({
+        sourceThreadId,
+        targetThreadId: thread.id,
+        kind,
+        status: thread.activityRunStatus ?? thread.status,
+      });
+    }
   }
 
   if (input.projection !== null) {
@@ -141,6 +199,7 @@ export function deriveThreadRelationshipGraph(input: {
         sourceThreadId: ownerThreadId,
         targetThreadId: childThreadId,
         kind: "subagent",
+        ...(subagent.pendingRequests?.length ? { pendingRequests: subagent.pendingRequests } : {}),
         status:
           child?.activityRunStatus ??
           (child?.latestRunId != null && !isOrchestrationV2WorkActive(subagent.status)
@@ -196,12 +255,16 @@ export function isParentThreadRelationship(
 export function threadRelationshipRowStatus(
   graph: ThreadRelationshipGraph,
   row: Pick<ThreadRelationshipWalkRow, "threadId" | "edge">,
+  shell: OrchestrationV2ThreadShell | null | undefined = graph.nodes.get(row.threadId)?.thread,
 ): string | null {
-  if (row.edge.kind === "transfer" || row.threadId === row.edge.targetThreadId) {
-    return row.edge.status;
-  }
-  const thread = graph.nodes.get(row.threadId)?.thread;
-  return thread?.activityRunStatus ?? thread?.status ?? null;
+  if (row.edge.kind === "transfer") return row.edge.status;
+  const status =
+    row.threadId === row.edge.targetThreadId ? (row.edge.status ?? shell?.status) : shell?.status;
+  const pendingRequests =
+    row.threadId === row.edge.targetThreadId ? row.edge.pendingRequests : undefined;
+  return shell || status || pendingRequests
+    ? resolveThreadActivityStatus({ ...shell, status, pendingRequests })
+    : null;
 }
 
 function threadCreatedAtMillis(node: ThreadRelationshipNode | undefined): number | null {

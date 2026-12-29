@@ -5,6 +5,8 @@ import * as path from "node:path";
 import type { ClaudeFailureDiagnostics } from "../protocol/types.ts";
 import { ClaudeDiagnostics } from "./claudeDiagnostics.ts";
 import { guardChildPipes } from "./childPipes.ts";
+import { ChildStdin } from "./childStdin.ts";
+import { McpRouteTimeouts } from "../protocol/mcpHttp.ts";
 import { spawn, type ChildProcess } from "node:child_process";
 import type {
   ClientCapabilities,
@@ -25,7 +27,7 @@ import {
 import { terminateProxyProcessTree } from "./processTree.ts";
 import { buildRemoteWorkspacePrompt, mergeClaudePrompt } from "./claudeWorkspacePrompt.ts";
 import { readHostInstructionsFile } from "./workspacePrompt.ts";
-import { isAllowedMcpBridgeRouteId } from "../protocol/types.ts";
+import { isAllowedMcpBridgeRouteId, isLocalCustomMcpRouteId } from "../protocol/types.ts";
 import {
   commitClaudeChat,
   prepareAuthSnapshotSync,
@@ -35,7 +37,7 @@ import {
   resolveSessionWorkspaceLayout,
   type AuthSyncSnapshot,
 } from "./accountAuthSync.ts";
-import { writeWorkspaceOwnerMetadata } from "./claudeHistoryStore.ts";
+import { writeWorkspaceOwnerMetadata } from "./persistentWorkspace.ts";
 
 export interface ClaudeProxySessionOptions {
   hostId: string;
@@ -62,6 +64,7 @@ export interface ClaudeProxySessionOptions {
   mcpConnectionNonblocking?: "0" | "1";
   /** Allowlisted T3 loopback & local-* MCP routes (e.g. ["t3-code", "local-postgres"]) to expose in mcp-config.json */
   t3McpBridgeRoutes?: ReadonlyArray<string>;
+  t3McpTimeouts?: Readonly<Record<string, number>>;
   t3McpBaseUrl?: string;
   sharedSkills?: ReadonlyArray<SharedSkillRecord>;
   sharedMcps?: ReadonlyArray<SharedMcpServerRecord>;
@@ -401,6 +404,7 @@ function buildMinimalClaudeProxyEnv(
  */
 export class ClaudeProxySession {
   private readonly opts: ClaudeProxySessionOptions;
+  readonly mcpTimeouts: McpRouteTimeouts;
   private readonly purpose: SessionPurpose;
   private readonly enableWorkspaceTools: boolean;
   private readonly deviceSandboxParent: string;
@@ -414,6 +418,10 @@ export class ClaudeProxySession {
   private readonly remotePrompt: string;
   private authSnapshot: AuthSyncSnapshot | null = null;
   private proc: ChildProcess | null = null;
+  private readonly input = new ChildStdin(() => this.proc?.stdin);
+  checkStdin(line: string) {
+    return this.input.admission(line);
+  }
   private procExited = true;
   private processTreeCleaned = true;
   private treeKillConfirmed = true;
@@ -426,6 +434,7 @@ export class ClaudeProxySession {
   private lastSyncedCredSig = "";
 
   constructor(opts: ClaudeProxySessionOptions) {
+    this.mcpTimeouts = new McpRouteTimeouts(opts);
     this.opts = opts;
     this.purpose = opts.purpose ?? "chat";
     this.enableWorkspaceTools =
@@ -501,7 +510,7 @@ export class ClaudeProxySession {
 
   /** Unified MCP server builder for BOTH initial startup and dynamic `mcp_set_servers` (Fixes P2-14), deterministically ordered. */
   private buildEffectiveMcpServers(
-    dynamicT3Routes?: ReadonlyArray<string>,
+    dynamicRoutes?: ReadonlyMap<string, unknown>,
   ): Record<string, unknown> {
     const mcpServers: Record<string, unknown> = {};
     if (this.enableWorkspaceTools) {
@@ -511,29 +520,17 @@ export class ClaudeProxySession {
       return mcpServers;
     }
     if (this.opts.t3McpBaseUrl) {
-      const builtInRoutes = (dynamicT3Routes ?? this.opts.t3McpBridgeRoutes ?? [])
-        .filter((routeId) => routeId === "t3-code" || routeId === "t3-code-direct")
-        .slice()
-        .sort();
-      for (const routeId of builtInRoutes) {
+      const registered = this.opts.t3McpBridgeRoutes ?? [];
+      const activeRoutes = dynamicRoutes ? [...dynamicRoutes.keys()] : registered;
+      const builtIns = activeRoutes.filter(
+        (route) => route === "t3-code" || route === "t3-code-direct",
+      );
+      const local = registered.filter(isLocalCustomMcpRouteId);
+      for (const routeId of [...new Set([...builtIns, ...local])].sort()) {
+        this.mcpTimeouts.update(routeId, dynamicRoutes?.get(routeId));
         mcpServers[routeId] = {
           type: "http",
-          url: `${this.opts.t3McpBaseUrl}/${routeId}`,
-          headers: { "X-T3RW-Secret": this.opts.callbackSecret },
-        };
-      }
-      const localRoutes = (this.opts.t3McpBridgeRoutes ?? [])
-        .filter(
-          (routeId) =>
-            isAllowedMcpBridgeRouteId(routeId) &&
-            routeId !== "t3-code" &&
-            routeId !== "t3-code-direct",
-        )
-        .slice()
-        .sort();
-      for (const routeId of localRoutes) {
-        mcpServers[routeId] = {
-          type: "http",
+          timeout: this.mcpTimeouts.get(routeId),
           url: `${this.opts.t3McpBaseUrl}/${routeId}`,
           headers: { "X-T3RW-Secret": this.opts.callbackSecret },
         };
@@ -978,6 +975,7 @@ export class ClaudeProxySession {
     });
 
     proc.once("close", (code, signal) => {
+      this.input.close();
       this.procExited = true;
       resolveClosed();
       const reason = `claude exited (code=${code}, signal=${signal})`;
@@ -1014,18 +1012,19 @@ export class ClaudeProxySession {
             req.servers && typeof req.servers === "object" && !Array.isArray(req.servers)
               ? (req.servers as Record<string, unknown>)
               : {};
-          const dynamicT3Routes: string[] = [];
+          const dynamicRoutes = new Map<string, unknown>();
           for (const [name, spec] of Object.entries(incoming)) {
-            if (name !== "t3-code" && name !== "t3-code-direct") continue;
-            const route =
-              spec && typeof spec === "object" && !Array.isArray(spec)
-                ? (spec as Record<string, unknown>).__t3McpBridgeRoute
-                : undefined;
-            if (route === "t3-code" || route === "t3-code-direct") {
-              dynamicT3Routes.push(route);
-            }
+            if (
+              !isAllowedMcpBridgeRouteId(name) ||
+              !spec ||
+              typeof spec !== "object" ||
+              Array.isArray(spec)
+            )
+              continue;
+            const route = spec as Record<string, unknown>;
+            if (route.__t3McpBridgeRoute === name) dynamicRoutes.set(name, route.timeout);
           }
-          const safeServers = this.buildEffectiveMcpServers(dynamicT3Routes);
+          const safeServers = this.buildEffectiveMcpServers(dynamicRoutes);
           outLine = JSON.stringify({
             ...parsed,
             request: {
@@ -1039,15 +1038,11 @@ export class ClaudeProxySession {
       }
     }
     const payload = outLine.endsWith("\n") ? outLine : `${outLine}\n`;
-    this.proc.stdin.write(payload, "utf8");
+    this.input.write(payload);
   }
 
   endStdin(): void {
-    try {
-      this.proc?.stdin?.end();
-    } catch {
-      // ignore
-    }
+    this.input.end();
   }
 
   isExited(): boolean {
@@ -1129,6 +1124,7 @@ export class ClaudeProxySession {
 
   private async doClose(): Promise<void> {
     this.closed = true;
+    this.input.close();
     await this.credSyncInFlight?.catch(() => {});
     const proc = this.proc;
     if (!this.isExited()) {

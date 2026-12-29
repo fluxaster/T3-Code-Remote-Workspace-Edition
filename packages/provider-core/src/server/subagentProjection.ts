@@ -1,6 +1,10 @@
 import { graphemeSegmenter } from "./graphemes.ts";
 
 import type {
+  ChatAttachment,
+  CollaborationArtifacts,
+  CollaborationFailure,
+  EnvironmentId,
   EventId,
   MessageId,
   ModelSelection,
@@ -26,7 +30,13 @@ import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
 import * as Struct from "effect/Struct";
 import { derive } from "./IdAllocator.ts";
-import { isOrchestrationV2WorkActive, latestProviderTurnForAttempt } from "@t3tools/contracts";
+import { historicalArtifacts } from "./handoffBudget.ts";
+import {
+  isOrchestrationV2WorkActive,
+  latestProviderTurnForAttempt,
+  mergeCollaborationArtifacts,
+  providerFailureReasonCode,
+} from "@t3tools/contracts";
 
 function trimmed(value: string | null | undefined): string | undefined {
   const result = value?.trim();
@@ -125,6 +135,8 @@ export function makeSubagentConversationArtifacts(input: {
   readonly nativeItemRef: OrchestrationV2ProviderRef | null;
   readonly role: "user" | "assistant";
   readonly text: string;
+  readonly attachments?: ReadonlyArray<ChatAttachment>;
+  readonly artifacts?: CollaborationArtifacts;
   readonly workflowScript?: boolean;
   readonly ordinal: number;
   readonly now: DateTime.Utc;
@@ -147,7 +159,8 @@ export function makeSubagentConversationArtifacts(input: {
       ? { workflowScript: input.workflowScript }
       : {}),
     text: input.text,
-    attachments: [],
+    attachments: input.attachments ?? [],
+    ...(input.artifacts === undefined ? {} : { artifacts: input.artifacts }),
     streaming: false,
     createdAt: input.now,
     updatedAt: input.now,
@@ -169,6 +182,7 @@ export function makeSubagentConversationArtifacts(input: {
     updatedAt: input.now,
     messageId: input.messageId,
     text: input.text,
+    ...(input.artifacts === undefined ? {} : { artifacts: input.artifacts }),
   };
   const turnItem: OrchestrationV2TurnItem =
     input.role === "user"
@@ -180,11 +194,12 @@ export function makeSubagentConversationArtifacts(input: {
           ...(input.senderThreadId === undefined ? {} : { senderThreadId: input.senderThreadId }),
           ...(input.workflowScript === undefined ? {} : { workflowScript: input.workflowScript }),
           inputIntent: "turn_start",
-          attachments: [],
+          attachments: message.attachments,
         }
       : {
           ...base,
           type: "assistant_message",
+          ...(input.attachments === undefined ? {} : { attachments: input.attachments }),
           streaming: false,
         };
   return { message, turnItem };
@@ -219,6 +234,7 @@ export const PROVIDER_STOP_REASON_SIGNAL = "provider-stop-reason";
 /** Turn item types `subagentResultForRun` reads; load at least these for its projection. */
 export const SUBAGENT_RESULT_TURN_ITEM_TYPES = [
   "assistant_message",
+  "dynamic_tool",
   "error",
   "system_notice",
   "run_interrupt_result",
@@ -302,6 +318,7 @@ export function delegatedTaskReportRuns(
     .filter(
       (candidate) =>
         candidate.id !== run.id &&
+        candidate.threadId === run.threadId &&
         candidate.startedAt !== null &&
         candidate.status !== "rolled_back" &&
         !monitorRuns.has(candidate.id) &&
@@ -315,14 +332,19 @@ export function delegatedTaskReportRuns(
   return end === -1 ? earlier : earlier.slice(0, end);
 }
 
-/**
- * `runs` scopes where a run that completed without saying anything finds its report, see
- * `delegatedTaskReportRuns`. The projection must hold the assistant records of every run given.
- */
+type SubagentResultProjection = Pick<
+  OrchestrationV2ThreadProjection,
+  "messages" | "turnItems" | "providerTurns"
+> & {
+  readonly runs?: ReadonlyArray<OrchestrationV2Run>;
+  readonly thread?: Pick<OrchestrationV2AppThread, "id" | "limitRecovery">;
+  readonly environmentId?: EnvironmentId;
+  readonly taskId?: NodeId;
+};
+
+/** `runs` scopes where a silent completion can find an earlier report for the same task. */
 export function subagentResultForRun(
-  projection: Pick<OrchestrationV2ThreadProjection, "messages" | "turnItems" | "providerTurns"> & {
-    readonly runs?: ReadonlyArray<OrchestrationV2Run>;
-  },
+  projection: SubagentResultProjection,
   run: OrchestrationV2Run,
 ) {
   const result = resultOfRun(projection, run);
@@ -343,65 +365,158 @@ export function subagentResultForRun(
   return result;
 }
 
-function resultOfRun(
-  projection: Pick<OrchestrationV2ThreadProjection, "messages" | "turnItems" | "providerTurns">,
+type ErrorItem = Extract<OrchestrationV2TurnItem, { type: "error" }>;
+
+function incompleteResult(
+  status: OrchestrationV2Run["status"],
+  partialResultAvailable: boolean,
+  message?: string | null,
+): CollaborationFailure {
+  return {
+    reasonCode: "RESULT_INCOMPLETE",
+    message: trimmed(message) ?? `Child task ended with status ${status}.`,
+    stage: "execution",
+    commitState: "accepted",
+    retryable: false,
+    partialResultAvailable,
+  };
+}
+
+function resultFailure(
   run: OrchestrationV2Run,
-): {
-  readonly text: string;
-  readonly messageId: OrchestrationV2ConversationMessage["id"] | null;
-  readonly turnItemId: OrchestrationV2TurnItem["id"] | null;
-} {
-  const turnItem =
-    projection.turnItems
-      .filter(
-        (
-          candidate,
-        ): candidate is Extract<OrchestrationV2TurnItem, { readonly type: "assistant_message" }> =>
-          candidate.runId === run.id &&
-          candidate.type === "assistant_message" &&
-          candidate.text.trim().length > 0,
-      )
-      .toSorted((left, right) => right.ordinal - left.ordinal)[0] ?? null;
-  const messages = projection.messages.filter(
-    (candidate) =>
-      candidate.runId === run.id &&
-      candidate.role === "assistant" &&
-      candidate.text.trim().length > 0,
-  );
-  // Prefer turn item order; providers can finalize messages with identical timestamps.
-  const message =
-    messages.find((candidate) => candidate.id === turnItem?.messageId) ??
-    messages.toSorted(
+  error: ErrorItem | undefined,
+  partialResultAvailable: boolean,
+  thread: SubagentResultProjection["thread"],
+): CollaborationFailure | undefined {
+  const { status } = run;
+  if (status !== "failed" && status !== "cancelled" && status !== "interrupted") return undefined;
+  const recoveryReset =
+    thread?.id === run.threadId && thread.limitRecovery?.runId === run.id
+      ? thread.limitRecovery.resetAt
+      : undefined;
+  if (error === undefined) {
+    const incomplete = incompleteResult(status, partialResultAvailable);
+    return recoveryReset === undefined
+      ? incomplete
+      : {
+          ...incomplete,
+          reasonCode: "QUOTA_EXHAUSTED",
+          resetAt: recoveryReset,
+          retryable: true,
+        };
+  }
+  const failure = error.failure;
+  const reasonCode = providerFailureReasonCode(failure);
+  const resetAt =
+    failure.resetAt ??
+    (reasonCode === "QUOTA_EXHAUSTED" || reasonCode === "RATE_LIMITED" ? recoveryReset : undefined);
+  const retryAfterMs = failure.retryAfterMs ?? error.retry?.retryDelayMs;
+  return {
+    reasonCode,
+    message: failure.message,
+    stage: failure.stage ?? "execution",
+    commitState: failure.commitState ?? "accepted",
+    retryable: failure.retryable === true,
+    partialResultAvailable,
+    ...(resetAt === undefined ? {} : { resetAt }),
+    ...(retryAfterMs == null ? {} : { retryAfterMs }),
+    ...(failure.nextActions === undefined ? {} : { nextActions: failure.nextActions }),
+    ...(failure.requestedMode === undefined ? {} : { requestedMode: failure.requestedMode }),
+    ...(failure.effectiveCeiling === undefined
+      ? {}
+      : { effectiveCeiling: failure.effectiveCeiling }),
+    ...(failure.supportedRuntimeModes === undefined
+      ? {}
+      : { supportedRuntimeModes: failure.supportedRuntimeModes }),
+  };
+}
+
+function artifactSummary(artifacts: CollaborationArtifacts): string | undefined {
+  if (artifacts.length === 0) return undefined;
+  const names = artifacts.slice(0, 8).map((file) => file.name);
+  const label = artifacts.length === 1 ? "artifact" : "artifacts";
+  return `Produced ${artifacts.length} ${label}: ${names.join(", ")}${artifacts.length > names.length ? "…" : ""}`;
+}
+
+interface ReportSource {
+  readonly messageId: MessageId | null;
+  readonly turnItemId: TurnItemId | null;
+}
+
+function resultOfRun(projection: SubagentResultProjection, run: OrchestrationV2Run) {
+  const origin = {
+    environmentId: projection.environmentId,
+    taskId: run.delegatedTaskId ?? projection.taskId,
+  };
+  const messages = projection.messages
+    .filter(
+      (message) =>
+        message.threadId === run.threadId &&
+        message.runId === run.id &&
+        message.role === "assistant",
+    )
+    .toSorted(
       (left, right) =>
-        DateTime.toEpochMillis(right.updatedAt) - DateTime.toEpochMillis(left.updatedAt) ||
-        DateTime.toEpochMillis(right.createdAt) - DateTime.toEpochMillis(left.createdAt),
-    )[0] ??
-    null;
-  const failure =
-    run.status === "failed"
-      ? projection.turnItems
-          .filter((item) => item.runId === run.id && item.type === "error")
-          .toSorted((left, right) => right.ordinal - left.ordinal)[0]
-      : undefined;
-  const reportBeforeFailure =
-    failure !== undefined && turnItem !== null && turnItem.ordinal < failure.ordinal
-      ? (message?.text ?? turnItem.text)
-      : undefined;
-  const report = message?.text ?? turnItem?.text;
-  const text =
-    (failure?.type === "error"
-      ? reportBeforeFailure === undefined
-        ? failure.failure.message
-        : `${failure.failure.message}\n\nLast assistant message before the run failed:\n\n${reportBeforeFailure}`
-      : undefined) ??
-    withStopNotice(
-      projection,
-      run,
-      report ??
-        (run.status === "completed"
-          ? "Child task completed without an assistant result."
-          : `Child task ended with status ${run.status}.`),
+        DateTime.toEpochMillis(left.updatedAt) - DateTime.toEpochMillis(right.updatedAt) ||
+        DateTime.toEpochMillis(left.createdAt) - DateTime.toEpochMillis(right.createdAt),
     );
+  const items = projection.turnItems
+    .filter((item) => item.threadId === run.threadId && item.runId === run.id)
+    .toSorted((left, right) => left.ordinal - right.ordinal);
+  const reports = new Map<MessageId, ReportSource & { text: string }>();
+  const references: CollaborationArtifacts[number][] = [];
+  let mediaSource: ReportSource | undefined;
+  let error: ErrorItem | undefined;
+
+  for (const message of messages) {
+    const source = { messageId: message.id, turnItemId: null };
+    if (message.text.trim()) reports.set(message.id, { ...source, text: message.text });
+    const artifacts = historicalArtifacts(message, origin);
+    if (artifacts.length > 0) {
+      references.push(...artifacts);
+      mediaSource = source;
+    }
+  }
+  for (const item of items) {
+    if (item.type === "error") error = item;
+    if (item.type !== "assistant_message" && item.type !== "dynamic_tool") continue;
+    const source = {
+      messageId: item.type === "assistant_message" ? item.messageId : null,
+      turnItemId: item.id,
+    };
+    if (item.type === "assistant_message") {
+      // Item ordinals break ties when a provider finalizes multiple replies at the same instant.
+      const text = reports.get(item.messageId)?.text ?? item.text;
+      if (text.trim()) {
+        reports.delete(item.messageId);
+        reports.set(item.messageId, { ...source, text });
+      }
+    }
+    const artifacts = historicalArtifacts(item, origin);
+    if (artifacts.length > 0) {
+      references.push(...artifacts);
+      mediaSource = source;
+    }
+  }
+
+  const artifacts = mergeCollaborationArtifacts(references);
+  const parts = [...reports.values()];
+  const report = parts.at(-1);
+  const hasOutput = report !== undefined || artifacts.length > 0;
+  const failure = resultFailure(run, error, hasOutput, projection.thread);
+  const partial = (failure !== undefined && hasOutput) || artifacts.some((file) => file.partial);
+  const source = report ?? mediaSource;
+  const reportText = failure && report ? parts.map((part) => part.text).join("\n\n") : report?.text;
+  const text = withStopNotice(
+    projection,
+    run,
+    reportText ??
+      artifactSummary(artifacts) ??
+      failure?.message ??
+      (run.status === "completed"
+        ? "Child task completed without an assistant result."
+        : `Child task ended with status ${run.status}.`),
+  );
   const executedModel = latestProviderTurnForAttempt(
     projection.providerTurns,
     run.activeAttemptId,
@@ -411,8 +526,12 @@ function resultOfRun(
       executedModel === undefined
         ? text
         : withExecutedModelNote(text, run.modelSelection.model, executedModel),
-    messageId: failure === undefined ? (message?.id ?? turnItem?.messageId ?? null) : null,
-    turnItemId: failure?.id ?? turnItem?.id ?? null,
+    messageId: source?.messageId ?? null,
+    turnItemId:
+      source?.turnItemId ?? (source === undefined && failure ? (error?.id ?? null) : null),
+    artifacts,
+    partial,
+    ...(failure === undefined ? {} : { failure }),
   };
 }
 
@@ -506,6 +625,8 @@ export const endOrphanedNativeSubagent = Effect.fn("subagentProjection.endOrphan
     readonly status: "completed" | "failed" | "interrupted" | "cancelled";
     readonly completedAt?: DateTime.Utc;
     readonly result?: string | null;
+    readonly artifacts?: CollaborationArtifacts;
+    readonly failure?: CollaborationFailure;
     readonly now: DateTime.Utc;
     readonly emitted: ReadonlyArray<OrchestrationV2DomainEvent>;
     readonly allocateEventId: () => Effect.Effect<EventId, E>;
@@ -515,7 +636,8 @@ export const endOrphanedNativeSubagent = Effect.fn("subagentProjection.endOrphan
     if (subagent?.origin !== "provider_native") return [];
     const node = input.projection.nodes.find((entry) => entry.id === subagentId);
     const item = input.projection.turnItems.find(
-      (entry) => entry.type === "subagent" && entry.subagentId === subagentId,
+      (entry): entry is Extract<OrchestrationV2TurnItem, { type: "subagent" }> =>
+        entry.type === "subagent" && entry.subagentId === subagentId,
     );
     const scope = {
       threadId: subagent.threadId,
@@ -537,6 +659,32 @@ export const endOrphanedNativeSubagent = Effect.fn("subagentProjection.endOrphan
       });
       return events;
     }
+    // Background settlement can carry a stop reason or null after the native child reported work.
+    const artifacts = mergeCollaborationArtifacts([
+      ...(item?.artifacts ?? []),
+      ...(subagent.artifacts ?? []),
+      ...(input.artifacts ?? []),
+    ]);
+    const failure = input.failure ?? subagent.failure ?? item?.failure;
+    const report = [
+      subagent.result,
+      item?.result,
+      input.failure && input.result !== input.failure.message ? input.result : undefined,
+    ].find((value) => value?.trim());
+    const partial = status !== "completed" && (report != null || artifacts.length > 0);
+    const result = partial ? (report ?? artifactSummary(artifacts)) : input.result;
+    const resultError = partial
+      ? {
+          ...(failure ?? incompleteResult(status, true, input.result)),
+          partialResultAvailable: true,
+        }
+      : input.failure;
+    const outcome = {
+      ...(result === undefined ? {} : { result }),
+      ...(artifacts.length === 0 ? {} : { artifacts }),
+      ...(partial ? { partial: true } : {}),
+      ...(resultError === undefined ? {} : { failure: resultError }),
+    };
     if (
       isOrchestrationV2WorkActive(subagent.status) &&
       !writtenIds(input.emitted, "subagent.updated").has(subagentId)
@@ -551,7 +699,7 @@ export const endOrphanedNativeSubagent = Effect.fn("subagentProjection.endOrphan
           status,
           completedAt,
           updatedAt: now,
-          ...(input.result === undefined ? {} : { result: input.result }),
+          ...outcome,
         },
       });
     }
@@ -581,7 +729,7 @@ export const endOrphanedNativeSubagent = Effect.fn("subagentProjection.endOrphan
           status,
           completedAt,
           updatedAt: now,
-          ...(input.result === undefined ? {} : { result: input.result }),
+          ...outcome,
         },
       });
     }

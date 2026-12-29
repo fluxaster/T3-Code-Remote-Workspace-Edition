@@ -37,7 +37,12 @@ vi.mock("gt-react", async (importOriginal) => {
   const gt = await importOriginal<typeof import("gt-react")>();
   return { ...gt, useMessages: () => gt.mSource };
 });
-vi.mock("../state/use-atom-query-runner", () => ({ useAtomQueryRunner: () => vi.fn() }));
+vi.mock("../state/use-atom-query-runner", () => ({
+  useAtomQueryRunner: () => async () => ({
+    _tag: "Success",
+    value: { thread: { title: "Thread" }, subagents: [] },
+  }),
+}));
 vi.mock("../state/session", async (original) => ({
   ...(await original<typeof import("../state/session")>()),
   readEnvironmentScope: () => true,
@@ -85,6 +90,7 @@ vi.mock("../state/entities", async (original) => ({
   ...(await original<typeof import("../state/entities")>()),
   readEnvironmentServerConfigLoaded: () => true,
   readThreadShell: () => (shellLoaded.current ? threadShell : null),
+  readThreadShells: () => [],
   waitForThreadShell,
 }));
 vi.mock("../state/use-atom-command", () => ({
@@ -222,16 +228,18 @@ describe("archive navigation", () => {
         environmentId: target.environmentId,
         threadId: target.threadId,
       };
-      let finishArchive!: () => void;
-      commands.archive.mockReturnValue(
-        new Promise((resolve) => {
-          finishArchive = () => resolve({ _tag: "Success", value: undefined });
-        }),
-      );
+      const started = Promise.withResolvers<void>();
+      const finish = Promise.withResolvers<void>();
+      commands.archive.mockImplementationOnce(async () => {
+        started.resolve();
+        await finish.promise;
+        return { _tag: "Success", value: undefined };
+      });
       const archived = useThreadActions().archiveThread(target);
+      await started.promise;
       router.state.location.href = route.destination;
       for (const listener of router.history.listeners) listener({ action: { type: route.type } });
-      finishArchive();
+      finish.resolve();
       expect((await archived)._tag).toBe("Success");
       expect(useThreadUndoNotice.getState().notice).toMatchObject({ action: "Archived" });
       expect(router.state.location.href).toBe(route.expected);

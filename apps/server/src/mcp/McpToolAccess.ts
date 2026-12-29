@@ -1,5 +1,6 @@
 import {
   type EnvironmentId,
+  evaluatePermissionMonotonicity,
   type OrchestrationV2LinkOrigin,
   OrchestratorMcpEnvironmentTarget,
   OrchestratorMcpFailure,
@@ -26,6 +27,7 @@ import {
 } from "../orchestration-v2/DispatchModeLimit.ts";
 import * as PeerForwarding from "../peer/PeerForwarding.ts";
 import * as ToolFailures from "./ToolFailures.ts";
+import { collaborationError } from "./CollaborationErrorMapper.ts";
 import {
   assertFullAccessNamingLink,
   assertNotLinked,
@@ -70,11 +72,11 @@ type RemoteCheck<P> = (
 ) => Effect.Effect<unknown, OrchestratorMcpFailure, Effect.Services<typeof writingCaller>>;
 let remoteCheckOf: <Handler>(declaration: Declaration<Handler>) => RemoteCheck<never> | undefined;
 
-/** What a call answered in a linked environment does here before it returns. */
+/** Wrap the authorized peer call so preparations and waits share its lifetime. */
 type Forwarded<P, A, E, R> = (
   params: P,
   environmentId: EnvironmentId,
-  result: A,
+  send: (params: P) => Effect.Effect<A, OrchestratorMcpFailure>,
 ) => Effect.Effect<A, E, R>;
 let forwardedOf: <Handler>(
   declaration: Declaration<Handler>,
@@ -166,6 +168,21 @@ export const readsHistory = <P, A, E, R>(handle: (params: P) => Effect.Effect<A,
 
 export const readsAsCaller = <P, A, E, R>(handle: (params: P) => Effect.Effect<A, E, R>) =>
   declare((params: P) => requireThreadCaller.pipe(Effect.flatMap(() => handle(params))), undefined);
+
+export const delegates = <P, A, E, R>(handle: (params: P) => Effect.Effect<A, E, R>) =>
+  declare(
+    (params: P) =>
+      Effect.gen(function* () {
+        const scope = yield* requireThreadCaller;
+        const context = yield* readCaller();
+        if (context.caller && !McpInvocationContext.canDelegate(scope.thread, context.caller)) {
+          return yield* McpInvocationContext.nestedDelegation(scope.thread, context.caller);
+        }
+        yield* assertLiveCaller(context);
+        return yield* handle(params);
+      }),
+    undefined,
+  );
 
 export const actsAsCaller = <P, A, E, R>(
   handle: (params: P, activeRunId: RunId | null) => Effect.Effect<A, E, R>,
@@ -261,7 +278,7 @@ export const writesThreads = <P, A, E, R>(
           Effect.catch((error) =>
             Effect.flatMap(Ref.get(refused), (refusal) =>
               Effect.fail<E | OrchestratorMcpFailure>(
-                refusal === undefined ? error : escalationDenied(refusal),
+                refusal === undefined ? error : escalationDenied(refusal, caller.limits),
               ),
             ),
           ),
@@ -270,8 +287,9 @@ export const writesThreads = <P, A, E, R>(
     () => writingCaller,
   );
 
-const escalationDenied = (refusal: DispatchModeRefusal) =>
+const escalationDenied = (refusal: DispatchModeRefusal, limits: Caller["limits"]) =>
   new OrchestratorMcpFailure({
+    ...evaluatePermissionMonotonicity(limits, refusal),
     code:
       refusal.mode === "runtime"
         ? "runtime_mode_escalation_denied"
@@ -344,11 +362,7 @@ export const either = <P, A, E, R, A2, E2, R2>(
   );
 };
 
-/**
- * `declaration`, whose result from a linked environment then goes through
- * `forwarded` here, for what this environment records about the call.
- */
-export const afterForwarding = <P, A, E, R, E2, R2>(
+export const aroundForwarding = <P, A, E, R, E2, R2>(
   declaration: Declaration<(params: P) => Effect.Effect<A, E, R>>,
   forwarded: Forwarded<P, A, E2, R2>,
 ) =>
@@ -356,6 +370,14 @@ export const afterForwarding = <P, A, E, R, E2, R2>(
     checkedHandler(declaration) as (params: P) => Effect.Effect<A, E | E2, R | R2>,
     remoteCheckOf(declaration) as RemoteCheck<P> | undefined,
     forwarded,
+  );
+
+export const afterForwarding = <P, A, E, R, E2, R2>(
+  declaration: Declaration<(params: P) => Effect.Effect<A, E, R>>,
+  forwarded: (params: P, environmentId: EnvironmentId, result: A) => Effect.Effect<A, E2, R2>,
+) =>
+  aroundForwarding(declaration, (params, environmentId, send) =>
+    send(params).pipe(Effect.flatMap((result) => forwarded(params, environmentId, result))),
   );
 
 const fullAccessRequired =
@@ -498,14 +520,17 @@ const routed = Effect.fn("McpToolAccess.routed")(function* <Tools extends Record
         if (scope.linkedEnvironments === false) return yield* PeerForwarding.linkedEnvironmentsOff;
         yield* (remote as RemoteCheck<typeof params>)(params);
         if (Option.isNone(forwarding)) return yield* linksUnavailable;
-        const result = yield* forwarding.value.call(scope, tool, target, {
-          ...params,
-          environmentId,
-        });
-        return forwarded === undefined ? result : yield* forwarded(params, target, result);
+        const outgoing =
+          name === "t3_thread_send" || name === "t3_thread_transfer"
+            ? McpInvocationContext.businessScope(scope)
+            : scope;
+        const peer = forwarding.value;
+        const send = (args: object) =>
+          peer.call(outgoing, tool, target, { ...args, environmentId });
+        return yield* forwarded === undefined ? send(params) : forwarded(params, target, send);
       });
   }
-  // The MCP result of a declared failure is its message, so its code is noted here for analytics.
+  // Preserve typed failure details across the toolkit’s text-only error encoder.
   for (const [name, handle] of Object.entries(handlers)) {
     handlers[name] = (params: unknown) =>
       (handle as (params: unknown) => Effect.Effect<unknown, Tool.Failure<Tools[keyof Tools]>>)(
@@ -515,7 +540,11 @@ const routed = Effect.fn("McpToolAccess.routed")(function* <Tools extends Record
           Effect.fnUntraced(function* (error) {
             const failure = yield* ToolFailures.ToolCallFailure;
             const code = ToolFailures.declaredFailureCode(error);
-            if (failure !== undefined && code !== undefined) failure.code = code;
+            if (!failure) return;
+            if (code !== undefined) failure.code = code;
+            if (ToolFailures.isOrchestratorFailure(error)) {
+              failure.collaboration = collaborationError(error);
+            }
           }),
         ),
       );

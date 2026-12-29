@@ -325,6 +325,59 @@ describe("v2 thread shell lists", () => {
     registry.dispose();
   });
 
+  it("surfaces runless provider child questions and approvals on their busy owner", () => {
+    const { registry, threads, snapshotAtom } = makeHarness();
+    const root = {
+      ...v2ThreadShell,
+      status: "running" as const,
+      activityRunStatus: "running" as const,
+    };
+    const child = {
+      ...v2ThreadShell,
+      id: ThreadId.make("native"),
+      creationSource: "provider" as const,
+      activityRunStatus: null,
+      lineage: {
+        ...root.lineage,
+        parentThreadId: root.id,
+        relationshipToParent: "subagent" as const,
+      },
+    };
+    const parentRef = { environmentId, threadId: root.id };
+    const inputs = threads.childThreadInputsAtom(parentRef);
+    const dispose = registry.mount(inputs);
+    for (const kind of [
+      "user_input",
+      "command",
+      "file-read",
+      "file-change",
+      "mcp-elicitation",
+      "permission",
+    ] as const) {
+      const pendingRuntimeRequest = { id: RuntimeRequestId.make(kind), kind, createdAt: v2Now };
+      registry.set(snapshotAtom(environmentId), {
+        ...v2ShellSnapshot,
+        threads: [root, { ...child, pendingRuntimeRequest }],
+      });
+      expect(registry.get(inputs).map((row) => row.id)).toEqual([child.id]);
+      expect(registry.get(threads.threadShellAtom(parentRef))?.pendingSubagentRequest).toBe(
+        kind === "user_input" ? "user_input" : "approval",
+      );
+    }
+    for (const kind of ["auth_refresh", "dynamic_tool_call"] as const) {
+      const pendingRuntimeRequest = { id: RuntimeRequestId.make(kind), kind, createdAt: v2Now };
+      registry.set(snapshotAtom(environmentId), {
+        ...v2ShellSnapshot,
+        threads: [root, { ...child, pendingRuntimeRequest }],
+      });
+      expect(registry.get(inputs)).toHaveLength(0);
+    }
+    registry.set(snapshotAtom(environmentId), { ...v2ShellSnapshot, threads: [root, child] });
+    expect(registry.get(inputs)).toHaveLength(0);
+    dispose();
+    registry.dispose();
+  });
+
   it("flags a live subagent question once its coordinator stops without answering", () => {
     const { registry, threads, snapshotAtom } = makeHarness();
     const root = {

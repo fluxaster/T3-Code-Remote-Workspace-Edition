@@ -1275,6 +1275,115 @@ it.effect("settles only the stopped run's background work, once", () =>
   }).pipe(Effect.provide(layerTest)),
 );
 
+it.effect.each(["owned", "finished", "taken over", "reopened by user"] as const)(
+  "subagent.stop targets the bound child run when the task is %s",
+  (state) =>
+    Effect.gen(function* () {
+      const service = yield* Orchestrator.OrchestratorV2;
+      const threadId = ThreadId.make("thread:stop-parent");
+      const modes = {
+        modelSelection,
+        runtimeMode: "full-access",
+        interactionMode: "default",
+      } as const;
+      const user = { createdBy: "user", creationSource: "web" } as const;
+      yield* service.dispatch({
+        type: "thread.create",
+        commandId: CommandId.make("create-stop-parent"),
+        threadId,
+        projectId: ProjectId.make("project:stop"),
+        title: "Parent",
+        branch: null,
+        worktreePath: null,
+        ...modes,
+        ...user,
+      });
+      const message = {
+        type: "message.dispatch",
+        commandId: CommandId.make("start-stop-parent"),
+        threadId,
+        messageId: MessageId.make("message:stop-parent"),
+        text: "Review",
+        attachments: [],
+        dispatchMode: { type: "start_immediately" },
+        ...user,
+      } as const;
+      yield* service.dispatch(message);
+      const parent = (yield* service.getThreadRecords(threadId, ["runs"])).runs[0]!;
+      yield* service.dispatch({
+        type: "delegated_task.request",
+        commandId: CommandId.make("delegate-stop"),
+        parentThreadId: threadId,
+        parentRunId: parent.id,
+        parentNodeId: parent.rootNodeId!,
+        task: "Review the change",
+        completionWake: "always",
+        createdBy: "agent",
+        creationSource: "mcp",
+        ...modes,
+      });
+      const task = (yield* service.getThreadRecords(threadId, ["subagents"])).subagents[0]!;
+      const childId = task.childThreadId!;
+      const child = service.getThreadRecords(childId, ["runs", "turnItems"]);
+      const run = (yield* child).runs[0]!;
+      const stop = {
+        type: "subagent.stop",
+        commandId: CommandId.make("stop-task"),
+        threadId,
+        runId: parent.id,
+        subagentId: task.id,
+      } as const;
+      if (state === "owned") {
+        yield* service.dispatch(stop);
+        assert.equal((yield* child).runs[0]?.status, "interrupted");
+        assert.equal(
+          (yield* service.getThreadRecords(threadId, ["subagents"])).subagents[0]?.cancelledRunId,
+          run.id,
+        );
+        assert.isTrue((yield* service.dispatch(stop)).replayed);
+        assert.deepEqual((yield* service.getThreadRecords(threadId, ["runs"])).runs, [parent]);
+        return;
+      }
+      if (state !== "taken over") {
+        const now = yield* DateTime.now;
+        yield* (yield* EventSink.EventSinkV2).write({
+          events: [
+            {
+              type: "run.updated",
+              id: EventId.make("stop:finished"),
+              threadId: childId,
+              runId: run.id,
+              occurredAt: now,
+              payload: { ...run, status: "completed", completedAt: now },
+            },
+          ],
+        });
+        yield* service.recoverDelegatedTasks;
+      }
+      if (state !== "finished") {
+        yield* service.dispatch({
+          ...message,
+          commandId: CommandId.make("take-over"),
+          messageId: MessageId.make("message:take-over"),
+          threadId: childId,
+          takeOver: state === "taken over",
+        });
+      }
+      const before = yield* child;
+      if (state !== "finished") {
+        assert.notEqual(before.runs.at(-1)?.id, run.id);
+        assert.equal(before.runs.at(-1)?.ownership?.owner, "user");
+        if (state === "reopened by user") assert.equal(before.runs.at(-1)?.status, "starting");
+      }
+      const refused = yield* service.dispatch(stop).pipe(Effect.flip);
+      assert.include(refused, {
+        reasonCode: state === "finished" ? "TASK_ALREADY_FINISHED" : "TASK_OWNERSHIP_CHANGED",
+        commitState: "not_submitted",
+      });
+      assert.deepEqual(yield* child, before);
+    }).pipe(Effect.provide(layerTest)),
+);
+
 it.effect("wakes the parent once when its delegated task asks a question", () =>
   Effect.gen(function* () {
     const orchestrator = yield* Orchestrator.OrchestratorV2;
@@ -1583,8 +1692,9 @@ it.effect("wakes the parent once when its delegated task asks a question", () =>
       text: "Check the sources again",
       attachments: [],
       dispatchMode: { type: "start_immediately" },
-      createdBy: "user",
-      creationSource: "web",
+      senderThreadId: parentThreadId,
+      createdBy: "agent",
+      creationSource: "mcp",
     });
     const followup = (yield* projections.getThreadRecords(task.childThreadId!, ["runs"])).runs.find(
       (run) => run.userMessageId === "message:question-followup",
@@ -1784,8 +1894,9 @@ it.effect.each([false])("drops a stale question wake (missed terminal event: %s)
       text: "Capture another proof",
       attachments: [],
       dispatchMode: { type: "start_immediately" },
-      createdBy: "user",
-      creationSource: "web",
+      senderThreadId: parentThreadId,
+      createdBy: "agent",
+      creationSource: "mcp",
     });
     const followup = (yield* projections.getThreadRecords(task.childThreadId!, ["runs"])).runs.find(
       (run) => run.userMessageId === "message:stale-question-followup",
@@ -2277,7 +2388,7 @@ it.effect("records a new thread and delegates work without reading the parent's 
       ["completed", "claimed", "completed", "completed", [task.id]],
     );
 
-    // A person's follow-up to the finished child binds a new task to the parent's running run.
+    // A follow-up from the parent binds a new task to the parent's running run.
     yield* orchestrator
       .dispatch({
         type: "message.dispatch",
@@ -2287,8 +2398,9 @@ it.effect("records a new thread and delegates work without reading the parent's 
         text: "One more thing",
         attachments: [],
         dispatchMode: { type: "start_immediately" },
-        createdBy: "user",
-        creationSource: "web",
+        senderThreadId: parentThreadId,
+        createdBy: "agent",
+        creationSource: "mcp",
       })
       .pipe(Effect.withSpan("test.followUp"), recordStatements);
     const followedUp = yield* projections.getThreadRecords(parentThreadId, [

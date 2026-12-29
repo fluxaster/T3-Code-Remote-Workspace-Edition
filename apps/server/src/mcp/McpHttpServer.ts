@@ -718,7 +718,6 @@ const MAX_ARGUMENT_NAME_CHARS = 64;
 const advertisedArgumentsOnly = (tool: Tool.Any) => {
   const { properties } = advertisedJsonSchema(tool);
   const accepted = new Set(Predicate.isObject(properties) ? Object.keys(properties) : []);
-  const acceptedText = [...accepted].join(", ") || "none";
   return Schema.Record(Schema.String, Schema.Unknown).check(
     Schema.makeFilter((input) => {
       const unknown = Object.keys(input).filter((key) => !accepted.has(key));
@@ -728,7 +727,7 @@ const advertisedArgumentsOnly = (tool: Tool.Any) => {
         .map((key) => JSON.stringify(cutText(key, MAX_ARGUMENT_NAME_CHARS)));
       const more =
         unknown.length > named.length ? ` and ${unknown.length - named.length} more` : "";
-      return `Unknown argument${unknown.length === 1 ? "" : "s"} ${named.join(", ")}${more}. Accepted arguments: ${acceptedText}.`;
+      return `Unknown argument${unknown.length === 1 ? "" : "s"} ${named.join(", ")}${more}. Remove the unknown fields and retry.`;
     }),
   );
 };
@@ -1501,13 +1500,24 @@ const withClientInput = Effect.fn("McpHttpServer.withClientInput")(function* <A,
         ...options,
         handle: Effect.fnUntraced(function* (payload) {
           const request = yield* Ref.make<McpSchema.InputRequired | undefined>(undefined);
+          const failure: ToolFailures.CallFailure = (yield* ToolFailures.ToolCallFailure) ?? {};
           const exit = yield* options
             .handle(payload)
             .pipe(
               Effect.provideService(McpClientInput.McpClientInput, { request, sessions }),
+              Effect.provideService(ToolFailures.ToolCallFailure, failure),
               Effect.exit,
             );
-          return (yield* Ref.get(request)) ?? (yield* exit);
+          const result = (yield* Ref.get(request)) ?? (yield* exit);
+          if (!isCallToolResult(result) || !result.isError || !failure.collaboration) return result;
+          const details = Object.fromEntries(
+            Object.entries({
+              ...failure.collaboration,
+              message: failure.collaboration.message,
+            }).filter(([, value]) => value !== undefined),
+          );
+          // Older clients consume the toolkit's original text. Newer peers also read the typed fields.
+          return new McpSchema.CallToolResult({ ...result, structuredContent: details });
         }),
       });
     }),
@@ -1528,17 +1538,22 @@ const withAdvertisedSchemas = Effect.fn("McpHttpServer.withAdvertisedSchemas")(f
     ...server,
     addTool: Effect.fn("McpServer.addTool", { attributes: routineSpan })(function (options) {
       const tool = tools[options.tool.name];
-      return server.addTool(
-        tool === undefined
-          ? options
-          : {
-              ...options,
-              tool: new McpSchema.Tool({
-                ...options.tool,
-                inputSchema: advertisedJsonSchema(tool),
-              }),
-            },
-      );
+      if (tool === undefined) return server.addTool(options);
+      const inputSchema = advertisedJsonSchema(tool);
+      return server.addTool({
+        ...options,
+        tool: new McpSchema.Tool({ ...options.tool, inputSchema }),
+        handle: (payload) =>
+          options.handle(payload).pipe(
+            Effect.mapError((error) =>
+              isMcpInvalidParams(error)
+                ? new McpSchema.InvalidParams({
+                    message: conciseArgumentError(error.message, inputSchema),
+                  })
+                : error,
+            ),
+          ),
+      });
     }),
   });
   return yield* registration.pipe(Effect.provideService(McpServer.McpServer, advertisingServer));
@@ -1627,7 +1642,11 @@ export const layerPreviewToolkit = Layer.mergeAll(
 export const layerOrchestratorToolkit = servedToolkitRegistration(
   OrchestratorToolkit,
   OrchestratorHandlers.layer,
-).pipe(Layer.provide(OrchestratorMcpService.layer), Layer.provide(ThreadMetadataMcpService.layer));
+).pipe(
+  Layer.provide(OrchestratorMcpService.layer),
+  Layer.provide(ThreadMetadataMcpService.layer),
+  Layer.provide(PendingUploadOwners.layer),
+);
 
 export const layerThreadToolkit = servedToolkitRegistration(ThreadToolkit, ThreadHandlers.layer);
 const layerWorkflowToolkit = servedToolkitRegistration(WorkflowToolkit, WorkflowHandlers.layer);
@@ -1665,7 +1684,7 @@ const layerHomeWidgetToolkit = Layer.unwrap(
 export const layerProjectRegistration = servedToolkitRegistration(
   ProjectToolkit,
   ProjectHandlers.layer,
-);
+).pipe(Layer.provide(PendingUploadOwners.layer));
 
 // Reports may name any tool this server advertises, read when a report arrives.
 const layerFeedbackToolkit = servedToolkitRegistration(
@@ -1782,6 +1801,7 @@ const layerToolExposure = Layer.effect(
   McpToolExposure.McpToolExposure,
   Effect.gen(function* () {
     const server = yield* McpServer.McpServer;
+    const threads = yield* Effect.serviceOption(ThreadManagementService.ThreadManagementService);
     return McpToolExposure.make(
       () =>
         server.tools.map(({ tool, annotations }) => ({
@@ -1791,9 +1811,39 @@ const layerToolExposure = Layer.effect(
           isEnabled: () => isToolRegistrationEnabled(annotations),
         })),
       () => server.notifications["notifications/tools/list_changed"]({}),
+      Option.isSome(threads)
+        ? (id) => threads.value.getThreadShell(id).pipe(Effect.orDie)
+        : undefined,
     );
   }),
 );
+
+function conciseArgumentError(message: string, schema: unknown) {
+  const unknown = message.match(
+    /Unknown arguments? [^\n]{1,400}?\. Remove the unknown fields and retry\./,
+  );
+  if (unknown) return unknown[0];
+  if (!message.startsWith("Invalid parameters for tool")) return cutText(message, 400);
+  const properties =
+    Predicate.isObject(schema) && "properties" in schema ? schema.properties : undefined;
+  if (Predicate.isObject(properties)) {
+    const paths = new Set(Array.from(message.matchAll(/\["([^"]+)"\]/gu), (match) => match[1]));
+    const fields = Object.entries(properties).filter(([key]) => paths.has(key));
+    if (fields.length) {
+      return fields
+        .slice(0, MAX_NAMED_ARGUMENTS)
+        .map(([name, spec]) => {
+          const type =
+            Predicate.isObject(spec) && "type" in spec && typeof spec.type === "string"
+              ? spec.type
+              : undefined;
+          return `${name}: ${type ? `provide a value of type ${type}` : "check the field value and format"}.`;
+        })
+        .join(" ");
+    }
+  }
+  return "Check the required fields and their value types.";
+}
 
 const isMcpInternalError = Schema.is(McpSchema.InternalError);
 
@@ -1924,7 +1974,7 @@ const registerToolCall = Effect.fn("McpHttpServer.registerToolCall")(function* (
                         content: [
                           {
                             type: "text",
-                            text: `${error.message}\nExpected inputSchema: ${encodeJsonText(entry.tool.inputSchema)}`,
+                            text: conciseArgumentError(error.message, entry.tool.inputSchema),
                           },
                         ],
                       }),
@@ -1956,7 +2006,9 @@ const layerDeferredListing = McpServer.visibility(
     return Effect.fnUntraced(function* ({ method, target, headers }: McpServer.MiddlewareOptions) {
       if (method !== "tools/list") return true;
       const scope = yield* Effect.serviceOption(McpInvocationContext.McpInvocationContext);
-      const providerSessionId = Option.getOrUndefined(scope)?.thread?.providerSessionId;
+      const caller = Option.getOrUndefined(scope);
+      if (target === "delegate_task" && !(yield* exposure.listsDelegation(caller))) return false;
+      const providerSessionId = caller?.thread?.providerSessionId;
       if (
         providerSessionId !== undefined &&
         headers[MCP_DIRECT_TOOLS_HEADER]?.trim() === "1" &&

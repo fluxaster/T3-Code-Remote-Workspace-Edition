@@ -196,6 +196,7 @@ export function makeRevisionedAssetUrlFamily(
     target: AssetUrlTarget,
   ) => Atom.Atom<AsyncResult.AsyncResult<AssetCreateUrlResult, unknown>>,
   now: () => number = Date.now,
+  unchangedFile: "keep" | "replace" = "keep",
 ) {
   // Outside the nodes: a node is dropped once unmounted, and the next read of
   // its revision must still see the revisions minted since. Never pruned on
@@ -233,6 +234,7 @@ export function makeRevisionedAssetUrlFamily(
           shownUnder.set(get.registry, shownByResource);
         }
         const show = (value: AsyncResult.AsyncResult<AssetCreateUrlResult, unknown>) => {
+          if (unchangedFile === "replace") return value;
           const previous = shownByResource.get(resourceKey);
           const shown = previous === undefined ? value : keepUnchangedFile(previous, value, now());
           shownByResource.set(resourceKey, shown);

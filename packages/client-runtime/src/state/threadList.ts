@@ -17,6 +17,7 @@ import {
 } from "./threadSearch.ts";
 import { adjacentGroupMembers, placePinnedGroups } from "./threadGroups.ts";
 import { effectiveSnoozed } from "./threadSettled.ts";
+import { resolveThreadActivityStatus } from "./threadStatus.ts";
 import { isShownUnderParent, movedThreadCopyKeys } from "./threadShell.ts";
 import {
   sortActiveThreadsByOrderKey,
@@ -132,6 +133,8 @@ export function resolveThreadListSection(input: {
 export type PartitionableThread = Pick<
   EnvironmentThreadShell,
   | "archivedAt"
+  | "connectionPhase"
+  | "blockedOnThreadWait"
   | "createdAt"
   | "environmentId"
   | "handoff"
@@ -244,7 +247,8 @@ export function partitionThreadList<T extends PartitionableThread>(
         !isPinned &&
         workingShelfEnabled &&
         !thread.group &&
-        checkWorking(thread),
+        checkWorking(thread) &&
+        resolveThreadActivityStatus(thread) !== "offline",
     });
     pushToSection(section, thread, pinned, active, working, snoozed, settled);
   }

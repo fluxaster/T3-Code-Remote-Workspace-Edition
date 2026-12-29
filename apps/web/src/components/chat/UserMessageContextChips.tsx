@@ -239,7 +239,9 @@ function UserMessagePreviewAnnotationDetails(props: {
           aria-label={gt`Preview ${{ name: props.image.name }}`}
           onClick={() => {
             if (!props.image) return;
-            const preview = buildExpandedImagePreview([props.image], props.image.id);
+            const preview = buildExpandedImagePreview([props.image], props.image.id, {
+              environmentId: ctx.activeThreadEnvironmentId,
+            });
             if (preview) ctx.onImageExpand(preview);
           }}
         >

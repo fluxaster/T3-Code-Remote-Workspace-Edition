@@ -1,4 +1,4 @@
-import { assert, describe, it } from "@effect/vitest";
+import { assert, describe, expect, it } from "@effect/vitest";
 
 import {
   buildRuntimeInstructions,
@@ -6,6 +6,34 @@ import {
 } from "./runtimeInstructions.ts";
 
 describe("buildRuntimeInstructions", () => {
+  it("keeps runtime identity, media and optional feedback without tool restrictions", () => {
+    const runtime = buildRuntimeInstructions({ harness: "Codex" });
+    expect(Buffer.byteLength(runtime)).toBeLessThan(512);
+    expect(runtime).toMatchInlineSnapshot(`
+      "<runtime_info>In case you're asked: you are running in T3 Code through the Codex harness. Absolute Markdown links open files. Image syntax embeds images, video and audio.</runtime_info>
+
+      <pull_request_linking>
+      link_pull_request and link_pull_requests associate PR URLs with this thread. watch_pull_request and unwatch_pull_request manage check and review updates. link_issue associates an issue.
+      </pull_request_linking>"
+    `);
+    for (const agentFeedback of ["off", "on-request", "auto"] as const) {
+      const text = buildRuntimeInstructions({
+        harness: "Sample\nAgent",
+        model: "test",
+        modelName: "Test",
+        reasoningEffort: "high",
+        agentFeedback,
+      });
+      expect(text).toContain(
+        "Sample Agent harness, as Test (model slug: test) with high reasoning effort",
+      );
+      expect(text.includes("t3_feedback")).toBe(agentFeedback !== "off");
+      expect(text).not.toMatch(
+        /\b(?:never|must|forbidden|poll|polling|ceiling|escalation)\b|do not|don't|no subagents|no sleep/i,
+      );
+    }
+  });
+
   it("lists a multi-folder thread's folders and leaves single-folder text unchanged", () => {
     const base = { runtimeMode: "full-access", interactionMode: "default" } as const;
     const single = buildRuntimeInstructions({ harness: "Codex" });

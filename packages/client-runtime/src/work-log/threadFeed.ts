@@ -1,4 +1,5 @@
 import type { ThreadPendingApproval, ThreadPendingUserInput } from "../state/threadRequests.ts";
+import { hasReplyMedia } from "../state/forwardedReply.ts";
 import { getProjectionArrayReplacementIndex } from "../state/orchestrationV2Projection.ts";
 import type { ThreadHistoryRow } from "../state/threadHistoryMerge.ts";
 import { linkRequestTargetName } from "../linkRequest.ts";
@@ -42,6 +43,7 @@ import {
   workEntryFileLabel,
   resolveWorkEntryToolPresentation,
   summarizeToolGroup,
+  withToolFailures,
   toolGroupSummaryKind,
   workEntriesViewedImages,
   type ToolGroupSummaryKind,
@@ -155,6 +157,7 @@ export interface ThreadFeedMessage {
   readonly role: "user" | "assistant";
   readonly text: string;
   readonly attachments: ReadonlyArray<ChatAttachment>;
+  readonly artifacts?: import("@t3tools/contracts").CollaborationArtifacts | undefined;
   readonly mediaSizes?: import("@t3tools/contracts").OrchestrationV2MessageMediaSizes | undefined;
   readonly runId: RunId | null;
   readonly streaming: boolean;
@@ -178,6 +181,7 @@ export interface LocalThreadMessage {
   readonly text: string;
   readonly context?: OrchestrationMessageContext | undefined;
   readonly attachments?: ReadonlyArray<ChatAttachment> | undefined;
+  readonly artifacts?: ThreadFeedMessage["artifacts"];
   readonly streaming: boolean;
   readonly createdAt: string;
   readonly updatedAt: string;
@@ -285,6 +289,7 @@ type ThreadFeedEntryContent =
       readonly toolSourceKey?: string;
       readonly summaryToolIcon?: "browser" | "device" | "t3-code" | "pull-request";
       readonly hasFailure: boolean;
+      readonly failedCount: number;
       readonly live: boolean;
       readonly shimmer: boolean;
       readonly thought?: string;
@@ -1263,7 +1268,7 @@ function isEmptyMessage(entry: RawThreadFeedEntry): boolean {
   return (
     entry.type === "message" &&
     entry.message.text.trim().length === 0 &&
-    entry.message.attachments.length === 0
+    !hasReplyMedia(entry.message)
   );
 }
 
@@ -3250,7 +3255,7 @@ function appendToolGroupRows(
     groupId,
     hiddenCount: activities.length,
     expanded,
-    summary,
+    summary: live ? withToolFailures(summary, groupSummary.failedCount, resolve) : summary,
     summaryKind: toolGroupSummaryKind(
       (live ? [latestActivity] : activities).map((activity) => activity.workEntry),
     ),
@@ -3260,12 +3265,8 @@ function appendToolGroupRows(
     ...(summaryToolIcon ? { summaryToolIcon } : {}),
     ...(thought ? { thought } : {}),
     ...(streamingThoughtItemId !== undefined ? { streamingThoughtItemId } : {}),
-    hasFailure: (() => {
-      const lastToolLike = activities.findLast((activity) => activity.toolLike);
-      return (
-        lastToolLike !== undefined && workEntryDisplayIndicatesToolFailure(lastToolLike.workEntry)
-      );
-    })(),
+    hasFailure: groupSummary.hasFailure,
+    failedCount: groupSummary.failedCount,
     live,
     shimmer,
   });
@@ -3623,6 +3624,7 @@ export function buildThreadFeed(
           text: item.text,
           ...(item.type === "user_message" && item.context ? { context: item.context } : {}),
           attachments: item.attachments ?? [],
+          ...(item.artifacts ? { artifacts: item.artifacts } : {}),
           ...(item.type === "assistant_message" && item.mediaSizes
             ? { mediaSizes: item.mediaSizes }
             : {}),
@@ -3689,6 +3691,7 @@ export function buildThreadFeed(
         text: message.text,
         ...(message.context ? { context: message.context } : {}),
         attachments: message.attachments ?? [],
+        ...(message.artifacts ? { artifacts: message.artifacts } : {}),
         runId: null,
         streaming: message.streaming,
         visibility: "local",

@@ -21,6 +21,7 @@ interface Buffered {
   deliver: () => void;
   bytes: number;
   seq: number;
+  serverRequestId?: string;
 }
 
 /** A handle can be fully terminated before the awaiting caller gets to subscribe. */
@@ -73,7 +74,15 @@ export class ProxyEvents {
       return;
     }
     const bytes = Buffer.byteLength(JSON.stringify(args));
-    this.pending.push({ channel, bytes, seq, deliver: () => this.dispatch(channel, args) });
+    this.pending.push({
+      channel,
+      bytes,
+      seq,
+      deliver: () => this.dispatch(channel, args),
+      ...(channel === "serverRequest"
+        ? { serverRequestId: (args as Events["serverRequest"])[0].serverRequestId }
+        : {}),
+    });
     this.bytes += bytes;
     let dropped: number | undefined;
     while (this.pending.length > 2000 || this.bytes > MAX_WIRE_FRAME_BYTES) {
@@ -82,6 +91,11 @@ export class ProxyEvents {
       dropped = item.seq;
     }
     if (dropped !== undefined) this.reportGap(dropped + 1);
+  }
+
+  withdrawServerRequest(id: string): void {
+    const index = this.pending.findIndex((item) => item.serverRequestId === id);
+    if (index >= 0) this.bytes -= this.pending.splice(index, 1)[0]!.bytes;
   }
 
   terminate(info: ProxyExit): void {

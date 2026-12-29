@@ -13,7 +13,7 @@ export type {
 };
 import * as crypto from "node:crypto";
 import * as fs from "node:fs";
-import * as http from "node:http";
+import type { HostMcpStream } from "./mcpHttpStream.ts";
 import * as path from "node:path";
 import type { WebSocket } from "ws";
 import type { SequenceReplayBuffer, TrafficMeter } from "../protocol/codec.ts";
@@ -267,6 +267,7 @@ export interface PendingReverseRpc {
   opId: string;
   leaseId: string;
   isSideEffectFileOp?: boolean;
+  awaitingApproval?: boolean;
   resolve: (res: WorkspaceRpcResponse) => void;
   timer: NodeJS.Timeout;
 }
@@ -359,7 +360,9 @@ export interface ActiveLease {
   /** Exclusive login owner token when this lease is a remote client-initiated Agy login session */
   agyLoginOwner?: string;
   allowedMcpBridgeRoutes?: Set<string>;
+  mcpToolHeaders?: Map<string, import("../protocol/mcpHttp.ts").McpToolHeaders>;
   activeTurn?: ActiveTurnTracker;
+  settledRunnerTurns?: Map<string, import("./turnTypes.ts").RunnerSettlement>;
   claudeTracking?: ClaudeUsageTracking;
   claudeResumeId?: string;
   /** P1-02: Pending overlapping Codex turn/start tracker stored on lease so early turn/started claims the exact same tracker */
@@ -407,18 +410,7 @@ export interface ActiveLease {
   unattributedCodexTurnBuffer?: Map<string, BufferedCodexTurnSlot> | undefined;
 }
 
-export interface PendingT3McpStream {
-  leaseId: string;
-  leaseGeneration: number;
-  routeId: string;
-  res: http.ServerResponse;
-  state: "WAIT_HEAD" | "STREAMING" | "ENDED";
-  headersSent: boolean;
-  ended: boolean;
-  totalBytes: number;
-  timer: NodeJS.Timeout;
-  onClientClose: () => void;
-}
+export type PendingT3McpStream = HostMcpStream;
 
 export interface ClientConnection {
   connectionId: string;
@@ -437,7 +429,11 @@ export interface ClientConnection {
   pendingRpcs: Map<string, PendingReverseRpc>;
   pendingMediaAcks: Map<
     string,
-    { resolve: (ack: WorkspaceMediaAckMessage) => void; timer: NodeJS.Timeout }
+    {
+      resolve: (ack: WorkspaceMediaAckMessage) => void;
+      timer: NodeJS.Timeout;
+      awaitingApproval?: boolean;
+    }
   >;
   pendingHooks: Map<
     string,
@@ -507,6 +503,8 @@ export interface RemoteWorkspaceHostOptions {
   /** Optional explicit path to compiled hookBridge.js (defaults to sibling of mcpBridgeScriptPath) */
   hookBridgeScriptPath?: string;
   disconnectGraceMs?: number;
+  /** Request lifetime, including the time spent draining a slow HTTP consumer. */
+  mcpStreamTimeoutMs?: number;
   rpcTimeoutMs?: number;
   /** Max simultaneous live runners per device (protects 2.4GB VPS from OOM) */
   maxActiveRunnersPerDevice?: number;

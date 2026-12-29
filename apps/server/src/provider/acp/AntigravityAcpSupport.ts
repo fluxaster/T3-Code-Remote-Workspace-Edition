@@ -34,10 +34,17 @@ import {
   unknownRecord,
   type AcpRuntimePolicy,
 } from "@t3tools/provider-acp/server/clientPolicy";
-import { imageMimeTypeFromBytes } from "@t3tools/shared/image";
+import { GENERIC_MIME_TYPES } from "@t3tools/shared/image";
 import { T3_MCP_TOOL_NAMES } from "@t3tools/shared/t3McpToolPresentation";
 import packageJson from "../../../package.json" with { type: "json" };
 import { TOOL_CALL, TOOL_SEARCH } from "../../mcp/McpToolExposure.ts";
+import { resolveMediaMimeType } from "../../orchestration-v2/MediaDeliveryPlanner.ts";
+import {
+  REMOTE_ACP_FRAME_BYTES,
+  attachmentLink,
+  escapedJsonBytes,
+  type AcpAttachmentReference,
+} from "../../remote/remoteAcpFrame.ts";
 import { ANTIGRAVITY_PLUGIN_MANIFEST_PATHS } from "../Drivers/AntigravitySkills.ts";
 import {
   antigravityModelOptions,
@@ -204,9 +211,30 @@ export const makeAntigravityAcpRuntime = Effect.fn("makeAntigravityAcpRuntime")(
   const runtime = yield* Effect.service(AcpSessionRuntime.AcpSessionRuntime).pipe(
     Effect.provide(context),
   );
-  if (profileMcpNames.size === 0) return runtime;
+  // The adapter passes only negotiated prompt capabilities to the attachment builder.
+  // Annotate our copy per session so a local CLI keeps its full decoded-media budget.
+  const start = () =>
+    runtime.start().pipe(
+      Effect.map((started) => {
+        const init = started.initializeResult;
+        const capabilities = init.agentCapabilities;
+        const promptCapabilities: AntigravityPromptCapabilities = {
+          ...capabilities?.promptCapabilities,
+          transport: input.spawn.command === "remote-agy" ? "remote" : "local",
+        };
+        return {
+          ...started,
+          initializeResult: {
+            ...init,
+            agentCapabilities: { ...capabilities, promptCapabilities },
+          },
+        };
+      }),
+    );
+  if (profileMcpNames.size === 0) return { ...runtime, start };
   return {
     ...runtime,
+    start,
     newSession: (options) => runtime.newSession(options && withoutProfileMcp(options)),
     loadSession: (sessionId, options) =>
       runtime.loadSession(sessionId, options && withoutProfileMcp(options)),
@@ -442,157 +470,210 @@ const TEXT_FILE_EXTENSIONS = new Set([
   ".conf",
 ]);
 const ANTIGRAVITY_MAX_TEXT_ATTACHMENT_BYTES = 1024 * 1024;
-const MAX_TOTAL_ATTACHMENT_BYTES = PROVIDER_SEND_TURN_MAX_FILE_BYTES;
-// agy rejects a prompt whose decoded image and audio data exceeds 30 MiB (-32602).
 const ANTIGRAVITY_MAX_INLINE_MEDIA_BYTES = 30 * 1024 * 1024;
+// The uncompressed agy.stdio.in frame holds an escaped JSON-RPC line. Leave room
+// for the lease, request ID, runtime instructions and app context added after planning.
+const REMOTE_PROMPT_BYTES = REMOTE_ACP_FRAME_BYTES - 64 * 1024;
+
+type AntigravityPromptCapabilities = NonNullable<
+  EffectAcpSchema.AgentCapabilities["promptCapabilities"]
+> & { readonly transport?: "local" | "remote" };
+type Attachment = NonNullable<ProviderSendTurnInput["attachments"]>[number];
+type PromptBlock = EffectAcpSchema.ContentBlock;
+type InlineKind = "image" | "audio" | "text";
+interface PromptAttachment {
+  readonly id: string;
+  readonly filePath: string;
+  readonly reference: AcpAttachmentReference;
+}
+
+const readAttachment = Effect.fn("Antigravity.readAttachment")(function* (
+  filePath: string,
+  name: string,
+  bytesToRead: number,
+) {
+  const fs = yield* FileSystem.FileSystem;
+  return yield* fs.stream(filePath, { bytesToRead }).pipe(
+    Stream.runCollect,
+    Effect.map((chunks) => Buffer.concat(chunks)),
+    Effect.mapError(() =>
+      EffectAcpErrors.AcpRequestError.invalidParams(`Could not read attachment '${name}'.`),
+    ),
+  );
+});
+
+function inlineLimit(kind: InlineKind) {
+  switch (kind) {
+    case "image":
+      return PROVIDER_SEND_TURN_MAX_IMAGE_BYTES;
+    case "audio":
+      return ANTIGRAVITY_MAX_AUDIO_ATTACHMENT_BYTES;
+    case "text":
+      return ANTIGRAVITY_MAX_TEXT_ATTACHMENT_BYTES;
+  }
+}
+
+function textResource(file: AcpAttachmentReference, bytes: Buffer): PromptBlock | undefined {
+  const encoding =
+    bytes[0] === 0xff && bytes[1] === 0xfe
+      ? "UTF-16LE"
+      : bytes[0] === 0xfe && bytes[1] === 0xff
+        ? "UTF-16BE"
+        : "UTF-8";
+  const decoded = Option.liftThrowable((data: Uint8Array) =>
+    new TextDecoder(encoding, { fatal: true }).decode(data),
+  )(bytes);
+  if (Option.isNone(decoded) || decoded.value.includes("\0")) return undefined;
+  return {
+    type: "resource",
+    resource: { uri: file.uri, mimeType: file.mimeType, text: decoded.value },
+  };
+}
 
 export const buildAntigravityPrompt = Effect.fn("buildAntigravityPrompt")(function* (input: {
   readonly input: ProviderSendTurnInput["input"];
   readonly attachments: ProviderSendTurnInput["attachments"];
-  readonly resolveAttachmentPath: (
-    attachment: NonNullable<ProviderSendTurnInput["attachments"]>[number],
-  ) => string | null;
-  readonly promptCapabilities: EffectAcpSchema.AgentCapabilities["promptCapabilities"];
+  readonly resolveAttachmentPath: (attachment: Attachment) => string | null;
+  readonly promptCapabilities: AntigravityPromptCapabilities | undefined;
 }): Effect.fn.Return<
-  ReadonlyArray<EffectAcpSchema.ContentBlock>,
+  ReadonlyArray<PromptBlock>,
   EffectAcpErrors.AcpError,
   FileSystem.FileSystem | Path.Path
 > {
   const fileSystem = yield* FileSystem.FileSystem;
   const path = yield* Path.Path;
-  const blocks: Array<EffectAcpSchema.ContentBlock> = [];
+  const caps = input.promptCapabilities;
   const text = input.input?.trim();
-  if (text) blocks.push({ type: "text", text });
-  let totalBytes = 0;
-  let inlineMediaBytes = 0;
+  const leading: PromptBlock[] = text ? [{ type: "text", text }] : [];
+  const planned: Array<PromptBlock | undefined> = [];
+  const candidates: Array<{ file: PromptAttachment; index: number; kind: InlineKind }> = [];
 
+  // Inspect all uploads first. Only a short signature is needed to classify a generic upload.
   for (const attachment of input.attachments ?? []) {
-    const isPastedText =
-      attachment.type === "file" &&
-      "source" in attachment &&
-      attachment.source?._tag === "pasted-text";
-    // The text already carries the path; keep folded pastes lazy so agents can search without embedding the whole file.
-    const mimeType = attachment.mimeType.split(";", 1)[0]?.trim().toLowerCase() ?? "";
-    const image = attachment.type === "image" && IMAGE_MIME_TYPES.has(mimeType);
-    const audio = attachment.type === "file" && AUDIO_MIME_TYPES.has(mimeType);
-    const pdf = attachment.type === "file" && mimeType === "application/pdf";
-    const textFile =
-      attachment.type === "file" &&
-      (mimeType.startsWith("text/") ||
-        TEXT_MIME_TYPES.has(mimeType) ||
-        TEXT_FILE_EXTENSIONS.has(path.extname(attachment.name).toLowerCase()));
-    const isPathOnly =
-      (attachment.type === "image" && (!image || input.promptCapabilities?.image !== true)) ||
-      (attachment.type === "file" &&
-        (isPastedText ||
-          (audio
-            ? input.promptCapabilities?.audio !== true
-            : !(pdf || textFile) || input.promptCapabilities?.embeddedContext !== true)));
-    const attachmentPath = input.resolveAttachmentPath(attachment);
-    if (!attachmentPath) {
+    const filePath = input.resolveAttachmentPath(attachment);
+    if (!filePath) {
       return yield* EffectAcpErrors.AcpRequestError.invalidParams(
         `Invalid attachment '${attachment.name}'.`,
       );
     }
-    const info = yield* fileSystem
-      .stat(attachmentPath)
-      .pipe(
-        Effect.mapError(() =>
-          EffectAcpErrors.AcpRequestError.invalidParams(
-            `Could not read attachment '${attachment.name}'.`,
-          ),
-        ),
-      );
-    if (info.type !== "File") {
-      return yield* EffectAcpErrors.AcpRequestError.invalidParams(
+    const unreadable = () =>
+      EffectAcpErrors.AcpRequestError.invalidParams(
         `Could not read attachment '${attachment.name}'.`,
       );
-    }
-    if (isPathOnly) continue;
-    const size = Number(info.size);
-    const limit = image
-      ? PROVIDER_SEND_TURN_MAX_IMAGE_BYTES
-      : audio
-        ? ANTIGRAVITY_MAX_AUDIO_ATTACHMENT_BYTES
-        : pdf
-          ? MAX_TOTAL_ATTACHMENT_BYTES
-          : ANTIGRAVITY_MAX_TEXT_ATTACHMENT_BYTES;
+    const info = yield* fileSystem.stat(filePath).pipe(Effect.mapError(unreadable));
+    if (info.type !== "File") return yield* unreadable();
     if (
       attachment.type === "file" &&
-      (size > limit || totalBytes + size > MAX_TOTAL_ATTACHMENT_BYTES)
-    ) {
+      "source" in attachment &&
+      attachment.source?._tag === "pasted-text"
+    )
       continue;
-    }
-    // The prompt text already lists the path, so media past agy's budget stays path-only.
-    if (
-      (image || audio) &&
-      size <= limit &&
-      inlineMediaBytes + size > ANTIGRAVITY_MAX_INLINE_MEDIA_BYTES
-    ) {
-      continue;
-    }
-    totalBytes += size;
-    if (size > limit || totalBytes > MAX_TOTAL_ATTACHMENT_BYTES) {
-      return yield* EffectAcpErrors.AcpRequestError.invalidParams(
-        `Image '${attachment.name}' is too large. Antigravity accepts images up to 10 MiB and 50 MiB of native attachments per message.`,
-      );
-    }
-    const uri = yield* path.toFileUrl(attachmentPath).pipe(
-      Effect.map((url) => url.href),
-      Effect.mapError(() =>
-        EffectAcpErrors.AcpRequestError.invalidParams(`Invalid attachment '${attachment.name}'.`),
-      ),
-    );
-    if (pdf) {
-      blocks.push({ type: "resource_link", uri, name: attachment.name, mimeType, size });
-      continue;
-    }
-    const bytes = yield* fileSystem.stream(attachmentPath, { bytesToRead: limit + 1 }).pipe(
-      Stream.runCollect,
-      Effect.map((chunks) => Buffer.concat(chunks)),
-      Effect.mapError(() =>
-        EffectAcpErrors.AcpRequestError.invalidParams(
-          `Could not read attachment '${attachment.name}'.`,
-        ),
-      ),
-    );
-    totalBytes += bytes.length - size;
-    if (image || audio) inlineMediaBytes += bytes.length;
-    if (
-      bytes.length > limit ||
-      totalBytes > MAX_TOTAL_ATTACHMENT_BYTES ||
-      inlineMediaBytes > ANTIGRAVITY_MAX_INLINE_MEDIA_BYTES
-    ) {
-      return yield* EffectAcpErrors.AcpRequestError.invalidParams(
-        `Attachment '${attachment.name}' changed while being read and is too large.`,
-      );
-    }
-    if (image) {
-      blocks.push({
-        type: "image",
-        data: Buffer.from(bytes).toString("base64"),
-        mimeType: imageMimeTypeFromBytes(bytes) ?? mimeType,
-      });
-    } else if (audio) {
-      blocks.push({ type: "audio", data: Buffer.from(bytes).toString("base64"), mimeType });
-    } else {
-      const encoding =
-        bytes[0] === 0xff && bytes[1] === 0xfe
-          ? "UTF-16LE"
-          : bytes[0] === 0xfe && bytes[1] === 0xff
-            ? "UTF-16BE"
-            : "UTF-8";
-      const decoded = Option.liftThrowable((data: Uint8Array) =>
-        new TextDecoder(encoding, { fatal: true }).decode(data),
-      )(bytes);
-      // Other encodings and binary data stay path-only so the agent reads them with its own tools.
-      if (Option.isNone(decoded) || decoded.value.includes("\0")) {
-        totalBytes -= bytes.length;
-        continue;
+    const size = Number(info.size);
+    const declared = attachment.mimeType.split(";", 1)[0]!.trim().toLowerCase();
+    const extension = path.extname(attachment.name).toLowerCase();
+    const generic = !declared || GENERIC_MIME_TYPES.has(declared);
+    const needsSignature =
+      (generic && (caps !== undefined || !TEXT_FILE_EXTENSIONS.has(extension))) ||
+      (caps?.image === true &&
+        declared.startsWith("image/") &&
+        size <= PROVIDER_SEND_TURN_MAX_IMAGE_BYTES);
+    const header =
+      needsSignature && size > 0
+        ? yield* readAttachment(filePath, attachment.name, Math.min(32, size))
+        : new Uint8Array();
+    const mimeType = resolveMediaMimeType(attachment, header);
+    const kind: InlineKind | undefined = IMAGE_MIME_TYPES.has(mimeType)
+      ? "image"
+      : AUDIO_MIME_TYPES.has(mimeType)
+        ? "audio"
+        : mimeType.startsWith("text/") ||
+            TEXT_MIME_TYPES.has(mimeType) ||
+            (generic && mimeType === declared && TEXT_FILE_EXTENSIONS.has(extension))
+          ? "text"
+          : undefined;
+    const remote = caps?.transport === "remote";
+    const reference: AcpAttachmentReference = {
+      name: attachment.name,
+      environment: remote ? "workspace" : "local",
+      path: remote ? `@attachments/${path.basename(filePath)}` : filePath,
+      uri: remote
+        ? `workspace:/@attachments/${encodeURIComponent(path.basename(filePath))}`
+        : (yield* path.toFileUrl(filePath).pipe(Effect.mapError(unreadable))).href,
+      size,
+      mimeType,
+    };
+    const index = planned.length;
+    if (mimeType.startsWith("video/")) {
+      planned.push(attachmentLink(reference, "video"));
+    } else if (mimeType === "application/pdf") {
+      planned.push(attachmentLink(reference, "PDF"));
+    } else if (kind && (kind === "text" ? caps?.embeddedContext : caps?.[kind])) {
+      if (size > inlineLimit(kind)) {
+        planned.push(attachmentLink(reference, "file size limit"));
+      } else {
+        planned.push(attachmentLink(reference, "inline budget"));
+        candidates.push({ file: { id: attachment.id, filePath, reference }, index, kind });
       }
-      blocks.push({ type: "resource", resource: { uri, mimeType, text: decoded.value } });
+    } else if (!text || caps?.transport === "remote") {
+      planned.push(attachmentLink(reference, "workspace file"));
     }
   }
+
+  // Start with every reference accounted for. Prefer small native media, then text,
+  // breaking ties by upload ID; replacements stay in the original attachment slots.
+  const initial = [...leading, ...planned.filter((block) => block !== undefined)];
+  let frameRemaining =
+    caps?.transport === "local" ? Infinity : REMOTE_PROMPT_BYTES - escapedJsonBytes(initial);
+  let mediaRemaining = ANTIGRAVITY_MAX_INLINE_MEDIA_BYTES;
+  let totalRemaining = PROVIDER_SEND_TURN_MAX_FILE_BYTES;
+  candidates.sort(
+    (left, right) =>
+      Number(left.kind === "text") - Number(right.kind === "text") ||
+      left.file.reference.size - right.file.reference.size ||
+      left.file.id.localeCompare(right.file.id),
+  );
+  for (const { file, index, kind } of candidates) {
+    const { reference, filePath } = file;
+    const { size, mimeType, name } = reference;
+    if (size > totalRemaining || (kind !== "text" && size > mediaRemaining)) continue;
+    const allowance = frameRemaining + escapedJsonBytes(planned[index]);
+    const metadata =
+      reference.environment === "workspace"
+        ? { _meta: { t3: { delivery: "native_inline", ...reference } } }
+        : {};
+    const binaryBytes =
+      kind === "text"
+        ? 0
+        : escapedJsonBytes({ type: kind, data: "", mimeType, ...metadata }) +
+          4 * Math.ceil(size / 3);
+    if (binaryBytes > allowance) continue;
+    const bytes = yield* readAttachment(filePath, name, size + 1);
+    if (bytes.length !== size) {
+      return yield* EffectAcpErrors.AcpRequestError.invalidParams(
+        `Attachment '${name}' changed while being read.`,
+      );
+    }
+    const block =
+      kind === "text"
+        ? textResource(reference, bytes)
+        : ({ type: kind, data: bytes.toString("base64"), mimeType } as const);
+    if (!block) {
+      if (reference.environment === "workspace" || !text) {
+        planned[index] = attachmentLink(reference, "text encoding");
+      } else {
+        planned[index] = undefined;
+      }
+      continue;
+    }
+    const inline = { ...block, ...metadata };
+    const wireBytes = kind === "text" ? escapedJsonBytes(inline) : binaryBytes;
+    if (wireBytes > allowance) continue;
+    planned[index] = inline;
+    frameRemaining = allowance - wireBytes;
+    totalRemaining -= size;
+    if (kind !== "text") mediaRemaining -= size;
+  }
+  const blocks = [...leading, ...planned.filter((block) => block !== undefined)];
   if (blocks.length === 0) {
     return yield* EffectAcpErrors.AcpRequestError.invalidParams(
       "A turn requires text or supported attachments.",

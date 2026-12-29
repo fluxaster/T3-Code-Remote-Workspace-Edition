@@ -1,5 +1,5 @@
 import type { ClientCapabilities, WorkspaceRootDescriptor } from "../protocol/types.ts";
-import { instructionBody, projectInstructionBlock } from "./workspacePrompt.ts";
+import { instructionBody, projectInstructionBlock, workspaceRootFacts } from "./workspacePrompt.ts";
 
 export function buildRemoteWorkspacePrompt(opts: {
   clientCaps: ClientCapabilities;
@@ -8,7 +8,12 @@ export function buildRemoteWorkspacePrompt(opts: {
   const primary = opts.roots.find((root) => root.id === ".") ?? opts.roots[0];
   const project = primary?.clientDisplayPath || primary?.displayName || ".";
   const { platform, arch, defaultShell } = opts.clientCaps;
-  return `OS=${platform}/${arch}  defaultShell=${defaultShell}  projectDir=${project}`;
+  return [
+    `OS=${platform}/${arch}  defaultShell=${defaultShell}  projectDir=${project}`,
+    workspaceRootFacts(opts.roots),
+  ]
+    .filter(Boolean)
+    .join("\n");
 }
 
 /** Prefer explicit CLI text when a complete project or host instruction block also occurs there. */

@@ -364,7 +364,7 @@ it("keeps the report when a run queued behind it ends without assistant text", (
   }
 });
 
-it("exposes the provider failure rather than a progress message from the failed run", () => {
+it("preserves partial output and its source alongside the provider failure", () => {
   const { projection, run } = taskFixture();
   const failedRun = { ...run, status: "failed" as const };
   const artifacts = makeSubagentConversationArtifacts({
@@ -395,9 +395,12 @@ it("exposes the provider failure rather than a progress message from the failed 
     },
     failedRun,
   );
-  assert.equal(result.text, failure.message);
-  assert.equal(result.turnItemId, artifacts.turnItem.id);
-  assert.isNull(result.messageId);
+  assert.equal(result.text, artifacts.message.text);
+  assert.isTrue(result.partial);
+  assert.equal(result.failure?.message, failure.message);
+  assert.isTrue(result.failure?.partialResultAvailable);
+  assert.equal(result.messageId, artifacts.message.id);
+  assert.isNull(result.turnItemId);
 });
 
 it("orders a task's assistant messages by turn item, not by timestamps", () => {

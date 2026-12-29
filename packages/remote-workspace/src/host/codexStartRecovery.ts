@@ -11,6 +11,21 @@ export function hasCodexWork(turn?: {
   return Boolean(turn && (turn.totalTokens > 0 || turn.codexHasActualWorkEvidence));
 }
 
+/** Work alone cannot retire a lost start. Only complete a known turn whose
+ * usage has been observed on the event stream, never a historical sibling. */
+export function confirmsCodexTerminal(
+  nativeId: string | undefined,
+  found: { id: string; status: string },
+  turn?: { totalTokens: number; codexUsageFrameCount?: number },
+): boolean {
+  return (
+    found.id === nativeId &&
+    !!turn &&
+    (turn.totalTokens > 0 || !!turn.codexUsageFrameCount) &&
+    ["completed", "interrupted", "cancelled", "failed", "error"].includes(found.status)
+  );
+}
+
 type Submission = "not_submitted" | "submitted" | "outcome_unconfirmed";
 
 /** Keep the same evidence on the local error and its JSON-RPC data payload. */
@@ -50,14 +65,12 @@ export function codexOutcomeUnconfirmed(error: unknown): boolean {
 /** Probe a submitted turn without replaying the request. The deadline runs
  * independently of the probes, including when the transport stops replying. */
 export class CodexStartRecovery {
+  private readonly onStop?: (() => void) | undefined;
   private readonly timers: NodeJS.Timeout[] = [];
   private stopped = false;
 
-  constructor(
-    expire: () => void,
-    check?: () => Promise<void>,
-    private readonly onStop?: () => void,
-  ) {
+  constructor(expire: () => void, check?: () => Promise<void>, onStop?: (() => void) | undefined) {
+    this.onStop = onStop;
     if (check) {
       for (const delay of [15_000, 60_000]) {
         this.timers.push(

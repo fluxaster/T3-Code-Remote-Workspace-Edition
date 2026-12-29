@@ -1,5 +1,10 @@
 import {
-  isRuntimeModeAbove,
+  compareRuntimeModes,
+  compareInteractionModes,
+  evaluatePermissionMonotonicity,
+  intersectRuntimeModes,
+  resolveInheritedRuntimeMode,
+  type OrchestrationV2AppThread,
   type OrchestrationV2DomainEvent,
   type ProviderInteractionMode,
   type RuntimeMode,
@@ -28,17 +33,14 @@ export const DispatchModeLimit = Context.Reference<DispatchModeLimitValue | unde
   { defaultValue: () => undefined },
 );
 
-const interactionModeRank: Record<ProviderInteractionMode, number> = { plan: 0, default: 1 };
-
 export const exceededDispatchModeLimit = (
   limit: DispatchModes,
   modes: DispatchModes,
-): "runtime" | "interaction" | undefined =>
-  isRuntimeModeAbove(modes.runtimeMode, limit.runtimeMode)
-    ? "runtime"
-    : interactionModeRank[modes.interactionMode] > interactionModeRank[limit.interactionMode]
-      ? "interaction"
-      : undefined;
+): "runtime" | "interaction" | undefined => {
+  const decision = evaluatePermissionMonotonicity(limit, modes);
+  if (decision.ok) return undefined;
+  return decision.reasonCode === "PERMISSION_ESCALATION_BLOCKED" ? "runtime" : "interaction";
+};
 
 /** The administrator's `limits.maxRuntimeMode`, which applies to every caller, the user included. */
 export interface RuntimeModeCeiling {
@@ -50,12 +52,50 @@ export interface RuntimeModeCeiling {
 export const narrowToCeiling = <Limit extends DispatchModes>(
   limit: Limit | undefined,
   ceiling: RuntimeModeCeiling | undefined,
-): Limit | undefined =>
-  limit === undefined ||
-  ceiling === undefined ||
-  !isRuntimeModeAbove(limit.runtimeMode, ceiling.maxRuntimeMode)
-    ? limit
-    : { ...limit, runtimeMode: ceiling.maxRuntimeMode };
+): Limit | undefined => {
+  if (limit === undefined) return;
+  const runtimeMode = intersectRuntimeModes(limit.runtimeMode, ceiling?.maxRuntimeMode);
+  return runtimeMode === limit.runtimeMode ? limit : { ...limit, runtimeMode };
+};
+
+export function delegationPermission(
+  parent: Pick<OrchestrationV2AppThread, "linkOrigin" | keyof DispatchModes>,
+  requested: { readonly [Key in keyof DispatchModes]?: DispatchModes[Key] | undefined },
+  limit: DispatchModes | undefined,
+  ceiling: RuntimeModeCeiling | undefined,
+  started?: DispatchModes,
+) {
+  const access = parent.linkOrigin?.adopted ? undefined : parent.linkOrigin?.access;
+  if (access === "read-only") {
+    return {
+      ok: false,
+      reasonCode: "PERMISSION_ESCALATION_BLOCKED",
+      stage: "permission",
+      commitState: "not_submitted",
+      retryable: false,
+    } as const;
+  }
+  const resolved = resolveInheritedRuntimeMode({
+    callerMode: intersectRuntimeModes(parent.runtimeMode, started?.runtimeMode),
+    taskCeiling: limit?.runtimeMode,
+    peerCeiling: access,
+    organizationCeiling: ceiling?.maxRuntimeMode,
+    requestedMode: requested.runtimeMode,
+  });
+  if (!resolved.ok) return resolved;
+  let interactionMode = parent.interactionMode;
+  for (const candidate of [limit, started]) {
+    if (candidate && compareInteractionModes(candidate.interactionMode, interactionMode) < 0)
+      interactionMode = candidate.interactionMode;
+  }
+  return evaluatePermissionMonotonicity(
+    { runtimeMode: resolved.effectiveCeiling, interactionMode },
+    {
+      runtimeMode: resolved.runtimeMode,
+      interactionMode: requested.interactionMode ?? interactionMode,
+    },
+  );
+}
 
 export interface RuntimeModeCeilingRefusal {
   readonly threadId: ThreadId;
@@ -80,12 +120,12 @@ export const runtimeModeCeilingRefusal = (
     if (event.type === "thread.created" || event.type === "thread.runtime-mode-updated") {
       const { runtimeMode } = event.payload;
       planned.set(event.threadId, runtimeMode);
-      if (isRuntimeModeAbove(runtimeMode, maxRuntimeMode)) {
+      if (compareRuntimeModes(runtimeMode, maxRuntimeMode) > 0) {
         return { threadId: event.threadId, runtimeMode, refused: "mode" };
       }
     } else if (event.type === "run.created" || event.type === "run-attempt.created") {
       const runtimeMode = planned.get(event.threadId);
-      if (runtimeMode !== undefined && isRuntimeModeAbove(runtimeMode, maxRuntimeMode)) {
+      if (runtimeMode !== undefined && compareRuntimeModes(runtimeMode, maxRuntimeMode) > 0) {
         return { threadId: event.threadId, runtimeMode, refused: "turn" };
       }
     }

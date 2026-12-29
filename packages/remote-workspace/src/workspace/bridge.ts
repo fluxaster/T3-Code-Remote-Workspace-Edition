@@ -1,4 +1,7 @@
 import { optionalFields } from "../optionalFields.ts";
+import { allowedApprovalDecisions } from "../protocol/approval.ts";
+import { requestApproval, type ClientApprovalCallback, type ReportApproval } from "./approval.ts";
+export type { ClientApprovalCallback, ClientApprovalRequest } from "./approval.ts";
 import * as crypto from "node:crypto";
 import * as fs from "node:fs";
 import * as path from "node:path";
@@ -54,8 +57,9 @@ interface ActiveMediaTransfer {
   abortController: AbortController;
   fd: number | null;
   tmpPath: string;
-  finalPath: string;
-  normalizedPath: string;
+  destination: ReturnType<WorkspacePathMapper["resolve"]>;
+  runtimeMode: RuntimeMode;
+  filesystemScope: FilesystemScope;
   expectedBytes: number;
   writtenBytes: number;
   nextSeq: number;
@@ -176,21 +180,6 @@ function hashArgs(tool: string, args: Record<string, unknown>): string {
   const canonical = JSON.stringify(args, Object.keys(args).sort());
   return crypto.createHash("sha256").update(`${tool}:${canonical}`).digest("hex");
 }
-
-export type ClientApprovalCallback = (req: {
-  threadId: string;
-  leaseId: string;
-  leaseGeneration?: number;
-  opId?: string;
-  workspaceDir: string;
-  tool: WorkspaceToolName;
-  args: Record<string, unknown>;
-  clientDisplayPath?: string;
-  isOutsideWorkspace?: boolean;
-  canAcceptForSession?: boolean;
-  subagentThreadId?: string;
-  signal: AbortSignal;
-}) => Promise<"accept" | "acceptForSession" | "decline">;
 
 export interface BoundWorkspaceContext {
   workspaceId: string;
@@ -521,7 +510,10 @@ export class LocalWorkspaceBridge {
     );
   }
 
-  async handleRpc(req: WorkspaceRpcRequest): Promise<WorkspaceRpcResponse> {
+  async handleRpc(
+    req: WorkspaceRpcRequest,
+    reportApproval?: ReportApproval,
+  ): Promise<WorkspaceRpcResponse> {
     const started = Date.now();
     const ctx = this.contexts.get(req.threadId);
     if (!ctx || !this.assertStillBound(req, ctx)) {
@@ -668,9 +660,10 @@ export class LocalWorkspaceBridge {
         let outsideDisplayPath: string | undefined;
         for (const target of targetsToCheck) {
           try {
+            const opts = { requireWritable: FILE_EDIT_TOOLS.has(req.tool) };
             const resolvedP = target.entryMode
-              ? ctx.mapper.resolveEntry(target.raw)
-              : ctx.mapper.resolve(target.raw);
+              ? ctx.mapper.resolveEntry(target.raw, opts)
+              : ctx.mapper.resolve(target.raw, opts);
             preResolved.push({
               raw: target.raw,
               entryMode: target.entryMode,
@@ -752,20 +745,16 @@ export class LocalWorkspaceBridge {
             ctx.filesystemScope,
           )
         ) {
-          const isUnscopedDangerous =
-            req.tool === "workspace_exec" ||
-            req.tool === "workspace_delete" ||
-            (req.tool === "workspace_task_control" && req.args.action === "kill") ||
-            (req.tool === "workspace_move" && Boolean(req.args.overwrite));
-          const baseKey = isUnscopedDangerous
-            ? null
-            : req.tool === "workspace_move"
-              ? "workspace_move:no_overwrite"
-              : req.tool;
-          const approvalKey = baseKey === null || isOutsideWorkspace ? null : `inside:${baseKey}`;
-          const canAcceptForSession =
-            !isOutsideWorkspace && approvalKey !== null && !req.subagentThreadId;
-          const alreadyApproved = canAcceptForSession && ctx.sessionApprovedTools.has(approvalKey);
+          const allowedDecisions = allowedApprovalDecisions(
+            req.tool,
+            req.args,
+            isOutsideWorkspace || !!req.subagentThreadId,
+            req.allowedDecisions,
+          );
+          const approvalKey = allowedDecisions.includes("acceptForSession")
+            ? `inside:${req.tool === "workspace_move" ? "workspace_move:no_overwrite" : req.tool}`
+            : null;
+          const alreadyApproved = approvalKey !== null && ctx.sessionApprovedTools.has(approvalKey);
 
           if (!alreadyApproved) {
             if (req.silentIfApprovalRequired) {
@@ -779,41 +768,30 @@ export class LocalWorkspaceBridge {
                 durationMs: Date.now() - started,
               };
             }
-            if (!this.approvalCallback) {
-              return {
-                type: "ws.rpc.res",
-                rpcId: req.rpcId,
-                opId: req.opId,
-                ok: false,
-                errorCode: "PERMISSION_DENIED",
-                errorMessage: isOutsideWorkspace
-                  ? `Accessing path outside the current workspace (${outsideDisplayPath ?? targetsToCheck[0]?.raw ?? ""}) in "${ctx.runtimeMode}" mode requires explicit approval, but no approval handler is attached.`
-                  : ctx.filesystemScope === "workspace-only" && req.tool === "workspace_exec"
-                    ? `Running shell commands in strict "workspace-only" mode requires explicit per-call approval, but no approval handler is attached.`
-                    : `Runtime mode "${ctx.runtimeMode}" requires explicit approval for ${req.tool}, but no approval handler is attached on client.`,
-                durationMs: Date.now() - started,
-              };
-            }
-
             const primaryDisplay =
               outsideDisplayPath ??
               (targetsToCheck[0]
                 ? ctx.mapper.toClientDisplayPath(targetsToCheck[0].raw)
                 : undefined);
-            const decision = await this.approvalCallback({
-              threadId: req.threadId,
-              leaseId: req.leaseId,
-              leaseGeneration: req.leaseGeneration,
-              opId: req.opId,
-              workspaceDir: ctx.mapper.getPrimaryRoot().displayPath,
-              tool: req.tool,
-              args: req.args,
-              ...optionalFields({ clientDisplayPath: primaryDisplay }),
-              isOutsideWorkspace,
-              canAcceptForSession,
-              ...optionalFields({ subagentThreadId: req.subagentThreadId }),
-              signal: combinedSignal,
-            });
+            const approval = await requestApproval(
+              this.approvalCallback,
+              {
+                threadId: req.threadId,
+                leaseId: req.leaseId,
+                leaseGeneration: req.leaseGeneration,
+                opId: req.opId,
+                workspaceDir: ctx.mapper.getPrimaryRoot().displayPath,
+                tool: req.tool,
+                args: req.args,
+                ...optionalFields({ clientDisplayPath: primaryDisplay }),
+                isOutsideWorkspace,
+                allowedDecisions,
+                ...optionalFields({ subagentThreadId: req.subagentThreadId }),
+                signal: combinedSignal,
+              },
+              req.approvalTimeoutMs,
+              reportApproval,
+            );
 
             // CRITICAL POST-AWAIT REVALIDATION: if thread was closed/disconnected/revoked while awaiting approval, ABORT!
             if (!this.assertStillBound(req, ctx) || opCtrl.signal.aborted) {
@@ -822,7 +800,7 @@ export class LocalWorkspaceBridge {
                 rpcId: req.rpcId,
                 opId: req.opId,
                 ok: false,
-                errorCode: opCtrl.signal.aborted ? "EXEC_CANCELLED" : "LEASE_STALE",
+                errorCode: opCtrl.signal.aborted ? "APPROVAL_CANCELLED" : "LEASE_STALE",
                 errorMessage: opCtrl.signal.aborted
                   ? "Operation cancelled while awaiting approval"
                   : "Lease was closed or superseded while awaiting approval; operation aborted.",
@@ -830,14 +808,12 @@ export class LocalWorkspaceBridge {
               };
             }
 
-            if (decision === "decline") {
+            if (!approval.ok) {
               return {
                 type: "ws.rpc.res",
                 rpcId: req.rpcId,
                 opId: req.opId,
-                ok: false,
-                errorCode: "PERMISSION_DENIED",
-                errorMessage: `User declined ${req.tool} on client device`,
+                ...approval,
                 durationMs: Date.now() - started,
               };
             }
@@ -888,7 +864,7 @@ export class LocalWorkspaceBridge {
               }
             }
 
-            if (decision === "acceptForSession" && canAcceptForSession && approvalKey !== null) {
+            if (approval.decision === "acceptForSession" && approvalKey !== null) {
               ctx.sessionApprovedTools.add(approvalKey);
             }
           }
@@ -1284,7 +1260,10 @@ export class LocalWorkspaceBridge {
     }
   }
 
-  async handleMediaTransfer(msg: WorkspaceMediaTransferMessage): Promise<WorkspaceMediaAckMessage> {
+  async handleMediaTransfer(
+    msg: WorkspaceMediaTransferMessage,
+    reportApproval?: ReportApproval,
+  ): Promise<WorkspaceMediaAckMessage> {
     const { transferId, phase } = msg;
     if (phase === "abort") {
       this.cleanupMediaTransfer(transferId, msg.reason ?? "Aborted by host");
@@ -1341,7 +1320,7 @@ export class LocalWorkspaceBridge {
       }
       let resolved: ReturnType<WorkspacePathMapper["resolve"]>;
       try {
-        resolved = ctx.mapper.resolve(String(msg.path ?? ""));
+        resolved = ctx.mapper.resolve(String(msg.path ?? ""), { requireWritable: true });
       } catch (err: unknown) {
         return {
           type: "ws.media.ack",
@@ -1466,8 +1445,9 @@ export class LocalWorkspaceBridge {
         abortController: transferAbort,
         fd: null,
         tmpPath: "",
-        finalPath: resolved.nativePath,
-        normalizedPath: resolved.virtualPath,
+        destination: resolved,
+        runtimeMode: ctx.runtimeMode,
+        filesystemScope: ctx.filesystemScope,
         expectedBytes,
         writtenBytes: 0,
         nextSeq: 0,
@@ -1485,56 +1465,34 @@ export class LocalWorkspaceBridge {
         ctx.filesystemScope,
       );
       if (needsApproval) {
-        if (!this.approvalCallback) {
-          this.cleanupMediaTransfer(transferId, "No approval handler");
-          return {
-            type: "ws.media.ack",
-            transferId,
-            ok: false,
-            errorCode: "PERMISSION_DENIED",
-            errorMessage:
-              "Approval required to save media file, but no approval handler is registered.",
-          };
-        }
-        const combinedSignal =
-          typeof AbortSignal.any === "function"
-            ? AbortSignal.any([snapCtxAbort, transferAbort.signal])
-            : transferAbort.signal;
-        const onCtxAbort = () => {
-          if (!transferAbort.signal.aborted) transferAbort.abort(snapCtxAbort.reason);
-        };
-        if (snapCtxAbort.aborted) onCtxAbort();
-        else snapCtxAbort.addEventListener("abort", onCtxAbort, { once: true });
-
-        let decision: "accept" | "acceptForSession" | "decline";
-        try {
-          decision = await this.approvalCallback({
+        const approval = await requestApproval(
+          this.approvalCallback,
+          {
             threadId: ctx.threadId,
             leaseId: ctx.leaseId,
             leaseGeneration: snapLeaseGeneration,
+            ...optionalFields({ opId: mediaOpId }),
             workspaceDir: ctx.mapper.getPrimaryRoot().displayPath,
             tool: "workspace_save_media",
             args: { path: msg.path, expectedBytes, mimeType: msg.mimeType, overwrite },
             clientDisplayPath: resolved.nativePath,
             isOutsideWorkspace: !resolved.isInsideWorkspace,
-            canAcceptForSession: false,
-            signal: combinedSignal,
-          });
-        } catch (err: unknown) {
-          // Fixes P0-04: Never allow rejected approvalCallback promise to crash client process!
-          const wasAborted = entry.aborted || snapCtxAbort.aborted || transferAbort.signal.aborted;
-          this.cleanupMediaTransfer(transferId, "Approval callback failed");
-          return {
-            type: "ws.media.ack",
-            transferId,
-            ok: false,
-            errorCode: wasAborted ? "EXEC_CANCELLED" : "PERMISSION_DENIED",
-            errorMessage: err instanceof Error ? err.message : "Approval failed for media transfer",
-          };
-        } finally {
-          snapCtxAbort.removeEventListener("abort", onCtxAbort);
+            allowedDecisions: allowedApprovalDecisions(
+              "workspace_save_media",
+              {},
+              true,
+              msg.allowedDecisions,
+            ),
+            signal: AbortSignal.any([snapCtxAbort, transferAbort.signal]),
+          },
+          msg.approvalTimeoutMs ?? 55_000,
+          reportApproval,
+        );
+        if (!approval.ok) {
+          if (this.activeMediaTransfers.get(transferId) === entry)
+            this.cleanupMediaTransfer(transferId, approval.errorCode);
+          return { type: "ws.media.ack", transferId, ...approval };
         }
-
         const currentCtx = this.contexts.get(ctx.threadId);
         if (
           entry.aborted ||
@@ -1544,30 +1502,23 @@ export class LocalWorkspaceBridge {
           snapCtxAbort.aborted ||
           transferAbort.signal.aborted
         ) {
-          this.cleanupMediaTransfer(transferId, "Cancelled or lease stale during approval");
+          if (this.activeMediaTransfers.get(transferId) === entry) {
+            this.cleanupMediaTransfer(transferId, "Cancelled or lease stale during approval");
+          }
           return {
             type: "ws.media.ack",
             transferId,
             ok: false,
             errorCode:
-              entry.aborted || transferAbort.signal.aborted ? "EXEC_CANCELLED" : "LEASE_STALE",
+              entry.aborted || transferAbort.signal.aborted ? "APPROVAL_CANCELLED" : "LEASE_STALE",
             errorMessage:
               "Workspace lease changed or media transfer cancelled while awaiting approval.",
-          };
-        }
-        if (decision === "decline") {
-          this.cleanupMediaTransfer(transferId, "User declined");
-          return {
-            type: "ws.media.ack",
-            transferId,
-            ok: false,
-            errorCode: "PERMISSION_DENIED",
-            errorMessage: "User declined saving media file to workspace.",
           };
         }
       }
 
       try {
+        verifyMediaDestination(ctx, entry);
         const parentDir = path.dirname(resolved.nativePath);
         fs.mkdirSync(parentDir, { recursive: true });
         const tmpPath = path.join(
@@ -1590,7 +1541,7 @@ export class LocalWorkspaceBridge {
           type: "ws.media.ack",
           transferId,
           ok: false,
-          errorCode: "INTERNAL_ERROR",
+          errorCode: err instanceof WorkspacePathError ? err.code : "INTERNAL_ERROR",
           errorMessage: err instanceof Error ? err.message : String(err),
         };
       }
@@ -1749,18 +1700,19 @@ export class LocalWorkspaceBridge {
             type: "ws.media.ack",
             transferId,
             ok: false,
-            errorCode: "INTERNAL_ERROR",
+            errorCode: "MEDIA_CHECKSUM_MISMATCH",
             errorMessage: "Media transfer SHA-256 checksum mismatch",
           };
         }
         // Fixes P1-07: Atomic non-clobbering publish when overwrite=false!
-        publishMediaFileSync(tmpPath, tr.finalPath, tr.overwrite);
+        verifyMediaDestination(currentCtx, tr);
+        publishMediaFileSync(tmpPath, tr.destination.nativePath, tr.overwrite);
         const successAck: WorkspaceMediaAckMessage = {
           type: "ws.media.ack",
           transferId,
           ok: true,
-          path: tr.normalizedPath,
-          clientPath: tr.finalPath,
+          path: tr.destination.virtualPath,
+          clientPath: tr.destination.nativePath,
           bytes: tr.writtenBytes,
           sha256: digest,
         };
@@ -1785,14 +1737,16 @@ export class LocalWorkspaceBridge {
           transferId,
           ok: false,
           errorCode:
-            errCode === "EEXIST"
-              ? "VERSION_CONFLICT"
-              : errCode === "EISDIR"
-                ? "PATH_INVALID"
-                : "INTERNAL_ERROR",
+            err instanceof WorkspacePathError
+              ? err.code
+              : errCode === "EEXIST"
+                ? "VERSION_CONFLICT"
+                : errCode === "EISDIR"
+                  ? "PATH_INVALID"
+                  : "INTERNAL_ERROR",
           errorMessage:
             errCode === "EEXIST"
-              ? `Destination file already exists (${tr.normalizedPath})`
+              ? `Destination file already exists (${tr.destination.virtualPath})`
               : err instanceof Error
                 ? err.message
                 : String(err),
@@ -1808,4 +1762,14 @@ export class LocalWorkspaceBridge {
       errorMessage: `Unsupported media transfer phase: ${String(phase)}`,
     };
   }
+}
+
+function verifyMediaDestination(ctx: BoundWorkspaceContext, entry: ActiveMediaTransfer): void {
+  if (ctx.runtimeMode !== entry.runtimeMode || ctx.filesystemScope !== entry.filesystemScope) {
+    throw new WorkspacePathError(
+      "PATH_DENIED",
+      "Media destination policy changed. Select a writable path and retry.",
+    );
+  }
+  ctx.mapper.reverify(entry.destination, { requireWritable: true });
 }

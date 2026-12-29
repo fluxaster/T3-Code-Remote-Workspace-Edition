@@ -1,7 +1,9 @@
 import type { ToolActivityIcon, ToolActivitySource } from "@t3tools/contracts";
 import {
   isT3McpServerName,
+  isWorkspaceMcpServerName,
   resolveT3McpToolDefinition,
+  resolveWorkspaceToolId,
 } from "@t3tools/shared/t3McpToolPresentation";
 
 export function normalizeMcpText(value: unknown, maxLength = 160): string | undefined {
@@ -37,16 +39,26 @@ export function mcpToolPresentation(input: {
 } {
   const source =
     typeof input.source === "object" && input.source !== null ? input.source : undefined;
-  const qualified =
-    typeof input.toolName === "string" ? /^mcp__(.+?)__(.+)$/i.exec(input.toolName) : null;
+  const rawName = typeof input.toolName === "string" ? input.toolName.trim() : undefined;
+  const qualified = rawName ? /^mcp__(.+?)__(.+)$/i.exec(rawName) : null;
   const server = normalizeMcpText(input.serverName ?? qualified?.[1] ?? input.serverDisplayName);
-  const tool = normalizeMcpText(qualified?.[2] ?? input.toolName);
+  const tool = normalizeMcpText(qualified?.[2] ?? rawName);
+  const workspaceId = resolveWorkspaceToolId(rawName);
+  if (
+    workspaceId &&
+    (!server ||
+      isWorkspaceMcpServerName(server) ||
+      (input.serverName == null && rawName !== workspaceId))
+  )
+    return {};
   if (server && tool && resolveT3McpToolDefinition(`${server}.${tool}`)) return {};
   const title =
     normalizeMcpText(input.title) ??
     (server && tool ? normalizeMcpText(tool.replace(/[_-]+/gu, " ")) : undefined);
   // T3's own tools are never a third-party integration, even ones the summary registry lacks.
-  if (!server || isT3McpServerName(server)) return title ? { title } : {};
+  if (!server || (isT3McpServerName(server) && !isWorkspaceMcpServerName(server))) {
+    return title ? { title } : {};
+  }
   const name =
     normalizeMcpText(input.serverDisplayName) ??
     normalizeMcpText(source && Reflect.get(source, "name")) ??

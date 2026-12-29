@@ -1184,6 +1184,11 @@ describe("deriveMessagesTimelineRows", () => {
         turnDiffSummaries: [],
         supportsConversationRollback: false,
       });
+      if (!settled || expandedRunIds?.has(runId)) {
+        expect(
+          rows.find((row) => row.kind === (settled ? "work-toggle" : "work-live")),
+        ).toMatchObject({ failedCount: 1, hasFailure: true });
+      }
       return rows.flatMap((row, index) =>
         row.kind === "viewed-images"
           ? [{ after: rows[index - 1]?.kind, paths: row.images.map(({ path }) => path) }]

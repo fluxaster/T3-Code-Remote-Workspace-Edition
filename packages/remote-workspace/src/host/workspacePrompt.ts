@@ -5,7 +5,6 @@ import type {
   RuntimeMode,
   WorkspaceRootDescriptor,
 } from "../protocol/types.ts";
-import { MAX_TASK_WAIT_MS } from "../protocol/taskQuery.ts";
 
 const MAX_HOST_INSTRUCTIONS_BYTES = 64 * 1024;
 
@@ -82,21 +81,20 @@ export function buildPlatformWorkspaceGuidance(input: {
   runtimeMode: string;
   filesystemScope?: string;
 }): { envLine: string; pathGuidance: string } {
-  const examplePaths =
-    input.platform === "win32"
-      ? "C:\\... or D:\\..."
-      : input.platform === "darwin"
-        ? "/Users/..."
-        : "/home/... or /opt/...";
-  const scope = input.filesystemScope ?? "follow-runtime-mode";
   const pathGuidance =
-    scope === "workspace-only"
-      ? `File access is limited to ${input.primaryPath} (check \`workspace_info\` for current scope).`
-      : input.runtimeMode === "full-access"
-        ? `Use relative paths in ${input.primaryPath} or ${input.platform} absolute paths (e.g. ${examplePaths}); check \`workspace_info\` for current scope.`
-        : `Use relative paths in ${input.primaryPath}; paths outside require approval (check \`workspace_info\` for current scope).`;
+    "Use the `workspace` tools with relative paths from the project directory (.).";
   const envLine = `Environment: OS=${input.platform}/${input.arch}, defaultShell=${input.defaultShell}, shells=[${input.shells.join(", ")}], projectDir=${input.primaryPath}.`;
   return { envLine, pathGuidance };
+}
+
+export function workspaceRootFacts(roots: readonly WorkspaceRootDescriptor[]): string {
+  const aliases = roots
+    .filter((root) => root.id !== ".")
+    .map(
+      (root) =>
+        `${root.id}/ = ${root.clientDisplayPath || root.displayName}${root.readOnly ? " (read-only)" : ""}`,
+    );
+  return aliases.join("\n");
 }
 
 interface WorkspacePromptOptions {
@@ -108,9 +106,9 @@ interface WorkspacePromptOptions {
   projectInstructions?: string;
 }
 
-/** Tool parameters live in MCP. Keep only environment, routing and coordination rules here. */
+/** Keep the launch context stable across engines and permission changes. */
 export function workspacePrompt(
-  channel: "codex-proxy" | "codex-runner" | "agy-proxy",
+  _channel: "codex-proxy" | "codex-runner" | "agy-proxy",
   options: WorkspacePromptOptions,
 ): string {
   const { clientCaps, roots, runtimeMode, filesystemScope } = options;
@@ -124,26 +122,9 @@ export function workspacePrompt(
     runtimeMode,
     ...(filesystemScope ? { filesystemScope } : {}),
   });
-  const lines = [envLine];
-  if (channel === "codex-runner") {
-    const names = roots.map(
-      (root) => `${root.id} (${root.displayName}${root.readOnly ? ", read-only" : ""})`,
-    );
-    lines.push(`Use relative paths (e.g. 'src/app.ts' or '.'). Roots: ${names.join(", ")}.`);
-  } else {
-    lines.push(pathGuidance);
-  }
-  lines.push(
-    "Use the `workspace` tools for files, images, search, Git and shell. Parallelize independent reads. Serialize writes to the same file and pass expectedVersion when available.",
-    clientCaps.supportsTaskQueryWait === true
-      ? `Use read-only workspace_task_query with waitMs up to ${MAX_TASK_WAIT_MS} (${MAX_TASK_WAIT_MS / 1000}s) for background completion (status) or new output (output/tail). Skip shell sleep loops.`
-      : "Use read-only workspace_task_query for immediate status or output. Read new logs with output from nextOffsetBytes. Skip shell sleep loops.",
-  );
-  if (channel === "codex-proxy") {
-    lines.push(
-      "Save sediment:// media with workspace_save_media using sedimentUri and destination path. Never pass signed download URLs.",
-    );
-  }
+  const lines = [envLine, pathGuidance];
+  const aliases = workspaceRootFacts(roots);
+  if (aliases) lines.push(aliases);
   const host = options.hostInstructions?.trim();
   if (host) lines.push(host);
   const project = projectInstructionBlock(

@@ -41,6 +41,7 @@ import {
 } from "@t3tools/contracts";
 import { wasBootstrapThreadDeleted, wasLaunchThreadIdTaken } from "@t3tools/client-runtime/errors";
 import {
+  approvalSendImpact,
   declinePendingApprovals,
   sendApprovalFeedback,
 } from "@t3tools/client-runtime/state/thread-requests";
@@ -832,10 +833,11 @@ export function useComposerSend(input: ComposerSendInput) {
       return;
     }
     const multipleModelSelections = sendCtx.multipleModelSelections;
-    const approvalFeedbackTarget = pendingApprovalsRef.current.find(
-      (approval) =>
-        approval.supportsFeedback && approval.requestId === sendCtx.shownPendingApprovalIds[0],
+    const approvalsAtSend = pendingApprovalsRef.current;
+    const shownApprovals = approvalsAtSend.filter((approval) =>
+      sendCtx.shownPendingApprovalIds.includes(approval.requestId),
     );
+    const { feedback: approvalFeedbackTarget } = approvalSendImpact(shownApprovals);
     const multipleModelBlock =
       multipleModelSelections === null
         ? null
@@ -1367,13 +1369,35 @@ export function useComposerSend(input: ComposerSendInput) {
     // here, after everything above has accepted the send, so local commands and rejected
     // drafts leave them alone. After navigating away during an upload, the shown approvals
     // are another thread's, so this send leaves them alone too.
-    const approvalsToDecline =
-      currentRouteThreadKeyRef.current === routeThreadKey
-        ? pendingApprovalsRef.current.filter((approval) =>
-            sendCtx?.shownPendingApprovalIds.includes(approval.requestId),
-          )
-        : [];
+    const currentApprovals =
+      currentRouteThreadKeyRef.current === routeThreadKey ? pendingApprovalsRef.current : [];
+    if (
+      currentApprovals.some(
+        ({ requestId }) => !approvalsAtSend.some((previous) => previous.requestId === requestId),
+      )
+    ) {
+      sendInFlightRef.current = false;
+      setDockedDraftHeroThreadKey((key) => (key === activeThreadKey ? null : key));
+      setThreadError(
+        threadIdForSend,
+        m(msg("Another approval arrived, so your message wasn't sent.")),
+      );
+      return;
+    }
+    const approvalsToDecline = currentApprovals.filter((approval) =>
+      sendCtx.shownPendingApprovalIds.includes(approval.requestId),
+    );
     if (approvalsToDecline.length > 0 || approvalFeedbackTarget !== undefined) {
+      const currentImpact = approvalSendImpact(approvalsToDecline);
+      if (
+        currentImpact.blocked ||
+        currentImpact.feedback?.requestId !== approvalFeedbackTarget?.requestId
+      ) {
+        sendInFlightRef.current = false;
+        setDockedDraftHeroThreadKey((key) => (key === activeThreadKey ? null : key));
+        setThreadError(threadIdForSend, m(msg("Approval needed")));
+        return;
+      }
       // A draft edited since send, or a paste still landing in it, is no longer the message
       // the user sent.
       const attachmentIdsAtSend = composerAttachmentsSnapshot.map((attachment) => attachment.id);
@@ -1417,6 +1441,13 @@ export function useComposerSend(input: ComposerSendInput) {
       const approvalResponding = approvalsToDecline.some((approval) =>
         respondingRequestIdsRef.current.includes(approval.requestId),
       );
+      const reportApprovalError = (error: unknown) => {
+        setThreadError(
+          threadIdForSend,
+          thrownErrorMessage(error, m) ?? m(msg("Failed to submit approval decision.")),
+        );
+        return false;
+      };
       if (approvalFeedbackTarget !== undefined) {
         if (composerAttachmentsSnapshot.length > 0 || outgoingMessageContext !== undefined) {
           setThreadError(
@@ -1438,7 +1469,7 @@ export function useComposerSend(input: ComposerSendInput) {
           approvalFeedbackTarget,
           messageTextForSend,
           onRespondToApprovalStable,
-        ).catch(() => false);
+        ).catch(reportApprovalError);
         sendInFlightRef.current = false;
         if (
           sent &&
@@ -1457,7 +1488,7 @@ export function useComposerSend(input: ComposerSendInput) {
         !changedBeforeDecline &&
         !approvalResponding &&
         (await declinePendingApprovals(approvalsToDecline, onRespondToApprovalStable).catch(
-          () => false,
+          reportApprovalError,
         ));
       const draftChanged =
         changedBeforeDecline ||

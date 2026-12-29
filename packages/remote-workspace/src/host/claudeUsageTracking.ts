@@ -421,6 +421,7 @@ const UNCLAIMED_INPUT_TTL_MS = 120_000;
 export class ClaudeUsageTracking {
   private readonly queue: QueuedInput[] = [];
   private active?: QueuedInput;
+  private readonly reservations = new Map<QueuedInput, () => void>();
   private readonly expired = new Map<string, QueuedInput>();
   private readonly reply = new Map<string, readonly string[]>();
   private readonly seen = new Set<string>();
@@ -452,7 +453,21 @@ export class ClaudeUsageTracking {
     return this.queue[0];
   }
 
-  enqueue(input: ClaudeInput, capture: boolean, admission?: "running" | (() => void)): boolean {
+  private release(input: QueuedInput): void {
+    this.reservations.get(input)?.();
+    this.reservations.delete(input);
+  }
+
+  releaseWaiting(): void {
+    for (const input of this.reservations.keys()) this.release(input);
+  }
+
+  enqueue(
+    input: ClaudeInput,
+    capture: boolean,
+    admission?: "running" | (() => void),
+    reserveWaiting?: () => () => void,
+  ): boolean {
     this.expireWaiting(input.arrivedAtMs);
     if (input.uuid && this.hasInput(input.uuid)) return false;
     if (this.queue.length >= 1024) throw new Error("Claude input queue capacity exceeded");
@@ -465,6 +480,8 @@ export class ClaudeUsageTracking {
     if (admission) {
       if (typeof admission === "function") admission();
       this.active = queued;
+    } else if (reserveWaiting) {
+      this.reservations.set(queued, reserveWaiting());
     }
     this.queue.push(queued);
     return true;
@@ -478,6 +495,7 @@ export class ClaudeUsageTracking {
         typeof entry.state === "object" &&
         now >= entry.state.expiresAtMs
       ) {
+        this.release(entry);
         this.queue.splice(index, 1);
         if (entry.uuid) {
           this.expired.set(entry.uuid, entry);
@@ -575,6 +593,7 @@ export class ClaudeUsageTracking {
         delete this.active;
         removed = "active";
       }
+      this.release(input);
       this.queue.splice(this.queue.indexOf(input), 1);
       remember(this.seen, "input:" + input.uuid);
       removed ||= "waiting";
@@ -602,6 +621,7 @@ export class ClaudeUsageTracking {
 
   private activate(input: QueuedInput | undefined): ClaudeInput | undefined {
     if (input) {
+      this.release(input);
       input.state = "observed";
       this.active = input;
     }
@@ -631,6 +651,7 @@ export class ClaudeUsageTracking {
       claimed.push({ input, calls: settled });
       active = remaining;
     }
+    this.releaseWaiting();
     this.queue.length = 0;
     this.expired.clear();
     this.reply.clear();
@@ -707,6 +728,7 @@ export class ClaudeUsageTracking {
         this.reply.delete(agent);
     }
     for (const input of selected) {
+      this.release(input);
       if (input.uuid) remember(this.seen, "input:" + input.uuid);
       this.queue.splice(this.queue.indexOf(input), 1);
     }

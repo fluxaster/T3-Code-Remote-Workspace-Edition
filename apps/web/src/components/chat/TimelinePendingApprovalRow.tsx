@@ -114,6 +114,7 @@ export const TimelinePendingApprovalRow = memo(function TimelinePendingApprovalR
               isResponding={respondingRequestIds.includes(approval.requestId)}
               canRespond={canRespond}
               options={approval.options}
+              allowedDecisions={approval.allowedDecisions}
               onRespondToApproval={onRespondToApproval}
             />
           </div>

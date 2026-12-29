@@ -1,4 +1,5 @@
 import * as DateTime from "effect/DateTime";
+import { hasReplyMedia } from "@t3tools/client-runtime/state/cross-thread-targets";
 import { type M, mSource, msg, plural, part } from "gt-react";
 import {
   selectRetainedTurnFoldAssistantIds,
@@ -38,6 +39,7 @@ import {
   normalizeCompactToolLabel,
   resolveWorkEntryToolPresentation,
   summarizeToolGroup,
+  toolGroupFailures,
   toolGroupAction,
   workEntryFileAction,
   workEntryFileLabel,
@@ -613,6 +615,8 @@ type MessagesTimelineRowContent =
     }
   | {
       kind: "work-live";
+      failedCount: number;
+      hasFailure: boolean;
       id: string;
       createdAt: string;
       entry: WorkLogEntry;
@@ -632,6 +636,8 @@ type MessagesTimelineRowContent =
     }
   | {
       kind: "thinking";
+      failedCount?: number;
+      hasFailure?: boolean;
       id: string;
       createdAt: string | null;
       /** Replaces "Thinking" while the run has done nothing since launching children that still run. */
@@ -641,6 +647,7 @@ type MessagesTimelineRowContent =
     }
   | {
       kind: "work-toggle";
+      failedCount: number;
       id: string;
       createdAt: string;
       runId?: RunId | null;
@@ -1153,7 +1160,7 @@ function isBlankSettledReply(message: ChatMessage): boolean {
   return (
     message.role === "assistant" &&
     !message.streaming &&
-    (message.attachments?.length ?? 0) === 0 &&
+    !hasReplyMedia(message) &&
     !/\S/.test(message.text)
   );
 }
@@ -2250,6 +2257,7 @@ export function deriveMessagesTimelineRows(
     activeWorkAnchor && latestVisibleToolEntry && !latestToolFailed
       ? (() => {
           const groupId = workGroupId(activeWorkAnchor.id);
+          const groupedEntries = visibleActiveToolEntries.map((entry) => entry.entry);
           return {
             kind: "work-live" as const,
             id: latestToolKeepsActivityLive
@@ -2257,7 +2265,8 @@ export function deriveMessagesTimelineRows(
               : `work-live:${activeWorkAnchor.id}`,
             createdAt: activeWorkAnchor.createdAt,
             entry: (latestRunningToolEntry ?? latestVisibleToolEntry).entry,
-            groupedEntries: visibleActiveToolEntries.map((entry) => entry.entry),
+            groupedEntries,
+            ...toolGroupFailures(groupedEntries),
             groupId,
             expanded: input.expandedWorkGroupIds?.has(groupId) ?? false,
             active: latestToolKeepsActivityLive,
@@ -2609,6 +2618,7 @@ export function deriveMessagesTimelineRows(
             createdAt: timelineEntry.createdAt,
             entry: latestActiveToolEntry,
             groupedEntries: visibleGroupedEntries,
+            ...toolGroupFailures(visibleGroupedEntries),
             groupId,
             expanded,
             active: true,
@@ -2657,7 +2667,7 @@ export function deriveMessagesTimelineRows(
           const groupToolIcon =
             primarySourceIcon ??
             visibleGroupedEntries.findLast((entry) => entry.toolIcon !== undefined)?.toolIcon;
-          const latestToolEntry = visibleGroupedEntries.findLast(workLogEntryIsToolLike);
+          const groupSummary = summarizeToolGroup(visibleGroupedEntries, resolve, input.locale);
           const singleEntry =
             visibleGroupedEntries.length === 1 ? (visibleGroupedEntries[0] ?? null) : null;
           nextRows.push({
@@ -2672,14 +2682,13 @@ export function deriveMessagesTimelineRows(
             summary:
               singleEntry !== null && !workLogEntryIsToolLike(singleEntry)
                 ? singleEntry.label
-                : summarizeToolGroup(visibleGroupedEntries, resolve, input.locale).summary,
+                : groupSummary.summary,
             summaryKind,
             ...(groupToolSurface ? { toolSurface: groupToolSurface } : {}),
             ...(groupToolIcon ? { toolIcon: groupToolIcon } : {}),
             ...(primarySourceKey ? { toolSourceKey: primarySourceKey } : {}),
-            hasFailure:
-              latestToolEntry !== undefined &&
-              workEntryDisplayIndicatesToolFailure(latestToolEntry),
+            hasFailure: groupSummary.hasFailure,
+            failedCount: groupSummary.failedCount,
           });
           if (expanded) {
             nextRows.push(
@@ -2930,6 +2939,7 @@ export function deriveMessagesTimelineRows(
       const groupedEntries = visibleActiveToolEntries.map((entry) => entry.entry);
       nextRows.push({
         kind: "thinking",
+        ...toolGroupFailures(groupedEntries),
         id: LIVE_ACTIVITY_ROW_ID,
         createdAt: input.activeTurnStartedAt ?? null,
         groupId,
@@ -3338,6 +3348,7 @@ function isRowUnchanged(a: MessagesTimelineRow, b: MessagesTimelineRow): boolean
       return (
         a.createdAt === bt.createdAt &&
         a.groupId === bt.groupId &&
+        a.failedCount === bt.failedCount &&
         a.expanded === bt.expanded &&
         a.label === bt.label
       );
@@ -3449,6 +3460,7 @@ function isRowUnchanged(a: MessagesTimelineRow, b: MessagesTimelineRow): boolean
         a.groupId === bw.groupId &&
         a.expanded === bw.expanded &&
         a.active === bw.active &&
+        a.failedCount === bw.failedCount &&
         Equal.equals(a.entry, bw.entry) &&
         sameWorkEntries(a.groupedEntries, bw.groupedEntries)
       );
@@ -3466,7 +3478,8 @@ function isRowUnchanged(a: MessagesTimelineRow, b: MessagesTimelineRow): boolean
         a.summaryKind === bw.summaryKind &&
         a.toolSurface === bw.toolSurface &&
         Equal.equals(a.toolIcon, bw.toolIcon) &&
-        a.hasFailure === bw.hasFailure
+        a.hasFailure === bw.hasFailure &&
+        a.failedCount === bw.failedCount
       );
     }
 

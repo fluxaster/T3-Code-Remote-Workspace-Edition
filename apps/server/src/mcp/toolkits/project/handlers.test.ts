@@ -3,8 +3,14 @@ import * as NodeFSP from "node:fs/promises";
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import { expect, it } from "@effect/vitest";
 import {
+  AuthSessionId,
+  CommandId,
+  EnvironmentAuthenticatedAuth,
+  EnvironmentAuthenticatedPrincipal,
+  EnvironmentHttpApi,
   EnvironmentId,
   EventId,
+  NodeId,
   ProjectId,
   ProviderDriverKind,
   ProviderInstanceId,
@@ -17,16 +23,25 @@ import {
 } from "@t3tools/contracts";
 import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
+import * as Etag from "effect/http/Etag";
+import * as HttpPlatform from "effect/http/HttpPlatform";
+import * as HttpRouter from "effect/http/HttpRouter";
+import * as HttpApi from "effect/http-api/HttpApi";
+import * as HttpApiBuilder from "effect/http-api/HttpApiBuilder";
 import * as Layer from "effect/Layer";
 import * as Path from "effect/Path";
 import * as Stream from "effect/Stream";
 
 import * as McpToolkitSupport from "../../../../testkit/McpToolkitSupport.ts";
+import { EventSinkV2 } from "../../../orchestration-v2/EventSink.ts";
 import { OrchestratorRuntimeModeAboveCeilingError } from "../../../orchestration-v2/Orchestrator.ts";
 import * as ProjectStore from "../../../orchestration-v2/ProjectStore.ts";
 import * as ThreadImportService from "../../../orchestration-v2/ThreadImportService.ts";
 import * as ThreadLaunch from "../../../orchestration-v2/ThreadLaunchService.ts";
 import * as ThreadManagement from "../../../orchestration-v2/ThreadManagementService.ts";
+import * as RemoteDelegationState from "../../../peer/RemoteDelegationState.ts";
+import * as ProjectHttp from "../../../project/http.ts";
+import { ServerRuntimeStartup } from "../../../serverRuntimeStartup.ts";
 import * as ManagedProjectFolders from "../../../project/ManagedProjectFolders.ts";
 import * as Project from "../../../project/ProjectService.ts";
 import * as DocumentText from "../../../provider/DocumentText.ts";
@@ -1041,6 +1056,113 @@ it.effect("a client launches with the fallback for an exhausted default", () =>
       expect(launched[0]?.modelSelection).toEqual(fallbackModel);
     }),
   ),
+);
+
+it.effect(
+  "force deletion reports a pending peer launch through MCP and HTTP until stop is confirmed",
+  () =>
+    Effect.scoped(
+      Effect.gen(function* () {
+        const { projectId, built, call, modelSelection } = yield* clientLaunchHarness({
+          runtimeModeCeiling: "full-access",
+          launched: [],
+        });
+        const parentThreadId = ThreadId.make("thread:pending-peer");
+        const { thread } = idleThreadProjection(liveThreadShell(parentThreadId));
+        const sink = yield* EventSinkV2.pipe(Effect.provideContext(built));
+        yield* sink.write({
+          events: [
+            {
+              id: EventId.make("pending-peer-parent"),
+              type: "thread.created",
+              threadId: parentThreadId,
+              occurredAt: thread.createdAt,
+              payload: { ...thread, projectId },
+            },
+          ],
+        });
+        const store = yield* RemoteDelegationState.make.pipe(Effect.provideContext(built));
+        let { intent } = yield* store.begin({
+          operationId: "launch",
+          commandId: CommandId.make("launch"),
+          parentThreadId,
+          parentRunId: RunId.make("parent"),
+          parentNodeId: NodeId.make("root"),
+          providerInstanceId: thread.providerInstanceId,
+          targetEnvironmentId: EnvironmentId.make("peer"),
+          projectId,
+          requestDigest: "digest",
+          requestNamespace: "client",
+          clientRequestId: "launch",
+          task: "Review",
+          childTitle: "Review",
+          label: "Peer",
+          modelSelection,
+          completionWake: "always",
+        });
+        class ProjectApi extends HttpApi.make("environment").add(
+          EnvironmentHttpApi.groups.projects,
+        ) {}
+        const routes = HttpApiBuilder.layer(ProjectApi).pipe(
+          Layer.provide(ProjectHttp.layer),
+          Layer.provide(
+            Layer.succeed(ServerRuntimeStartup, {
+              awaitCommandReady: Effect.void,
+              markHttpListening: Effect.void,
+              enqueueCommand: (command) => command,
+            }),
+          ),
+          Layer.provide(
+            Layer.succeed(EnvironmentAuthenticatedAuth, (effect) =>
+              Effect.provideService(effect, EnvironmentAuthenticatedPrincipal, {
+                sessionId: AuthSessionId.make("project-test"),
+                subject: "test",
+                method: "bearer-access-token",
+                scopes: new Set(["orchestration:operate"] as const),
+              }),
+            ),
+          ),
+          Layer.provide(HttpPlatform.layer),
+          Layer.provide(Etag.layerWeak),
+          Layer.provide(Layer.succeedContext(built)),
+        );
+        const { handler, dispose } = HttpRouter.toWebHandler(routes, { disableLogger: true });
+        yield* Effect.addFinalizer(() => Effect.promise(dispose));
+        const input = { projectId, force: true };
+        const expected = {
+          reasonCode: "TARGET_BUSY",
+          commitState: "not_submitted",
+          retryable: true,
+        };
+        const projects = yield* Project.ProjectService.pipe(Effect.provideContext(built));
+        const command = { ...input, commandId: CommandId.make("force-delete") };
+        for (const remoteStopState of ["not_requested", "unconfirmed", "rejected"] as const) {
+          if (remoteStopState !== "not_requested")
+            intent = yield* store.updateIntent(intent, {
+              state: "cancel_requested",
+              remoteStopState,
+            });
+          expect(yield* projects.delete(command).pipe(Effect.flip)).toMatchObject({
+            _tag: "TaskPolicyError",
+            ...expected,
+          });
+          expect((yield* call("t3_project_delete", input)).at(-1)?.result).toMatchObject(expected);
+          const response = yield* Effect.promise(() =>
+            handler(
+              new Request("http://localhost/api/projects/mutate", {
+                method: "POST",
+                headers: { "content-type": "application/json" },
+                body: JSON.stringify({ ...command, type: "project.delete" }),
+              }),
+            ),
+          );
+          expect(response.status).toBe(400);
+          expect(yield* Effect.promise(() => response.json())).toMatchObject(expected);
+        }
+        yield* store.updateIntent(intent, { remoteStopState: "confirmed" });
+        expect((yield* projects.delete(command)).deletedAt).not.toBeNull();
+      }),
+    ),
 );
 
 it.effect("an agent cannot delete the built-in scratch project, even with force", () =>

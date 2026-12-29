@@ -1,5 +1,6 @@
 import {
   isProviderSendTurnSupportedImageMimeType,
+  PROVIDER_SEND_TURN_MAX_ATTACHMENTS,
   PROVIDER_SEND_TURN_MAX_IMAGE_BYTES,
 } from "@t3tools/contracts";
 import * as Predicate from "effect/Predicate";
@@ -15,6 +16,7 @@ import {
   readMcpAppReference,
   type McpAppReference,
 } from "./mcpApp.ts";
+import { mediaMimeType } from "./mediaPreview.ts";
 import { resolveT3McpToolId } from "./t3McpToolPresentation.ts";
 
 export const SEND_TO_USER_TOOL_NAME = "send_to_user";
@@ -23,6 +25,8 @@ const HOME_WIDGET_SET_TOOL_NAME = "t3_widget_set";
 export const SEND_TO_USER_MAX_LENGTH = 4_000;
 
 const MAX_PARSED_BYTES = 16_384;
+// A text-only MCP result can include a long command log before its task identifiers.
+const MAX_CORRELATION_JSON_LENGTH = 1024 * 1024;
 const MAX_METADATA_BYTES = 8_192;
 const MAX_ID_LENGTH = 256;
 const MAX_THREADS = 100;
@@ -40,20 +44,31 @@ interface ResultReadBudget {
   remainingBytes: number;
   remainingNodes: number;
   exceeded: boolean;
+  allowLargeObject?: boolean;
 }
 
 interface ResultEnvelope {
   data?: Record<PropertyKey, unknown>;
   failed: boolean;
+  identifiers?: ResultIdentifiers;
 }
 
-interface CompactToolOutput {
+const RESULT_ID_KEYS = [
+  "threadId",
+  "messageId",
+  "taskId",
+  "scheduledTaskId",
+  "subagentId",
+  "opId",
+] as const;
+type ResultIdentifiers = Partial<Record<(typeof RESULT_ID_KEYS)[number] | "status", string>>;
+
+interface CompactToolOutput extends ResultIdentifiers {
   isError?: true;
-  threadId?: string;
-  messageId?: string;
-  taskId?: string;
-  scheduledTaskId?: string;
-  status?: "rolled_back";
+  totalMediaCount?: number;
+  truncatedMediaCount?: number;
+  mediaIndex?: ReadonlyArray<ToolOutputMediaMetadata>;
+  mediaIndexOmitted?: true;
   htmlRender?: HtmlRenderReference;
   [MCP_APP_OUTPUT_KEY]?: McpAppReference;
   thread?: { threadId: string; title?: string; link?: string };
@@ -68,35 +83,90 @@ interface CompactToolOutput {
   homeWidgetId?: string;
 }
 
+function resultFailed(value: Record<PropertyKey, unknown>): boolean {
+  return (
+    value.isError === true ||
+    value.is_error === true ||
+    value._tag === "OrchestratorMcpFailure" ||
+    value.error != null
+  );
+}
+
+function resultIdentifiers(data: Record<PropertyKey, unknown>) {
+  const fields: ResultIdentifiers = {};
+  for (const key of RESULT_ID_KEYS) {
+    const id = boundedId(data[key]);
+    if (id !== undefined) fields[key] = id;
+  }
+  if (typeof data.status === "string" && /^[a-z][a-z0-9_-]{0,63}$/i.test(data.status)) {
+    fields.status = data.status;
+  }
+  return fields;
+}
+
+function standaloneIdentifiers(data: Record<PropertyKey, unknown>) {
+  const ids = resultIdentifiers(data);
+  // Batch creation counts are meaningful only with the complete threads array.
+  if (Array.isArray(data.threads)) {
+    delete ids.threadId;
+    delete ids.status;
+  }
+  return ids;
+}
+
+function parseResultJson(value: string): unknown {
+  try {
+    return JSON.parse(value);
+  } catch {
+    return undefined;
+  }
+}
+
+function nonEmptyStructuredContent(value: unknown): unknown {
+  if (typeof value === "string" && !value.trim()) return undefined;
+  if (Array.isArray(value) && value.length === 0) return undefined;
+  if (Predicate.isObject(value) && Object.keys(value).length === 0) return undefined;
+  return value;
+}
+
 function readResult(value: unknown, budget: ResultReadBudget, depth = 0): ResultEnvelope {
   if (depth > MAX_ENVELOPE_DEPTH || budget.remainingNodes-- <= 0) {
     budget.exceeded = true;
     return { failed: false };
   }
   if (typeof value === "string") {
-    if (value.length > budget.remainingBytes) {
-      budget.exceeded = true;
-      return { failed: false };
-    }
-    const bytes = NON_ASCII.test(value) ? encoder.encode(value).byteLength : value.length;
+    const bytes =
+      value.length <= budget.remainingBytes && NON_ASCII.test(value)
+        ? encoder.encode(value).byteLength
+        : value.length;
     if (bytes > budget.remainingBytes) {
+      // Only one oversized object, never recursively interpreting its log or resource bodies.
+      if (
+        budget.allowLargeObject &&
+        depth < MAX_ENVELOPE_DEPTH &&
+        bytes > MAX_PARSED_BYTES &&
+        value.length <= MAX_CORRELATION_JSON_LENGTH &&
+        /^[\t\n\r ]*\{/.test(value)
+      ) {
+        budget.allowLargeObject = false;
+        const parsed = parseResultJson(value);
+        if (Predicate.isObject(parsed)) {
+          return { identifiers: standaloneIdentifiers(parsed), failed: resultFailed(parsed) };
+        }
+      }
       budget.exceeded = true;
       return { failed: false };
     }
     budget.remainingBytes -= bytes;
     if (!JSON_ENVELOPE_START.test(value)) return { failed: false };
-    try {
-      return readResult(JSON.parse(value), budget, depth + 1);
-    } catch {
-      return { failed: false };
-    }
+    return readResult(parseResultJson(value), budget, depth + 1);
   }
   if (Array.isArray(value)) {
     if (value.length > MAX_CONTENT_BLOCKS) {
       budget.exceeded = true;
       return { failed: false };
     }
-    let data: ResultEnvelope["data"];
+    let first: ResultEnvelope | undefined;
     let failed = false;
     for (const block of value) {
       const text = Predicate.isObject(block) ? block.text : undefined;
@@ -105,27 +175,29 @@ function readResult(value: unknown, budget: ResultReadBudget, depth = 0): Result
         budget,
         depth + 1,
       );
-      data ??= result.data;
+      if (result.data || result.identifiers) first ??= result;
       failed ||= result.failed;
       if (budget.exceeded) break;
     }
-    return { ...(data === undefined ? {} : { data }), failed };
+    return { ...first, failed };
   }
   if (!Predicate.isObject(value)) return { failed: false };
-  const failed =
-    value.isError === true ||
-    value.is_error === true ||
-    value._tag === "OrchestratorMcpFailure" ||
-    value.error != null;
+  const failed = resultFailed(value);
   const terminal = typeof value.output === "string" ? value.output : "";
   const marker = terminal.indexOf(TERMINAL_OUTPUT_MARKER);
   const content =
-    value.structuredContent ??
+    nonEmptyStructuredContent(value.structuredContent) ??
     value.content ??
+    (value.type === "text" ? value.text : undefined) ??
     (marker === -1 ? undefined : terminal.slice(marker + TERMINAL_OUTPUT_MARKER.length));
   if (content !== undefined) {
     const nested = readResult(content, budget, depth + 1);
-    return { ...nested, failed: failed || nested.failed };
+    const ids = standaloneIdentifiers(value);
+    return {
+      ...nested,
+      ...(Object.keys(ids).length ? { identifiers: { ...nested.identifiers, ...ids } } : {}),
+      failed: failed || nested.failed,
+    };
   }
   return { data: value, failed };
 }
@@ -162,16 +234,31 @@ export function compactDynamicToolOutput(
     remainingBytes: readsThread ? 128 * 1024 : MAX_PARSED_BYTES,
     remainingNodes: MAX_ENVELOPE_NODES,
     exceeded: false,
+    allowLargeObject: true,
   };
   const result = readResult(value, budget);
-  const output: CompactToolOutput = result.failed ? { isError: true } : {};
   const data = budget.exceeded ? undefined : result.data;
-  if (data !== undefined) {
-    for (const key of ["threadId", "messageId", "taskId", "scheduledTaskId"] as const) {
-      const id = boundedId(data[key]);
-      if (id !== undefined) output[key] = id;
+  const output: CompactToolOutput = {
+    ...(data && resultIdentifiers(data)),
+    ...result.identifiers,
+  };
+  if (result.failed) output.isError = true;
+  if (
+    Array.isArray(value) ||
+    (Predicate.isObject(value) &&
+      (value.content !== undefined ||
+        value.type !== undefined ||
+        value.totalMediaCount !== undefined))
+  ) {
+    const media = collectMedia(value, 0, MAX_METADATA_BYTES);
+    if (media.totalMediaCount > 0) {
+      output.totalMediaCount = media.totalMediaCount;
+      output.truncatedMediaCount = media.truncatedMediaCount;
+      if (media.mediaIndexOmitted) output.mediaIndexOmitted = true;
+      else output.mediaIndex = media.mediaIndex;
     }
-    if (data.status === "rolled_back") output.status = "rolled_back";
+  }
+  if (data !== undefined) {
     for (const key of ["linkedCount", "unlinkedCount"] as const) {
       const count = data[key];
       if (typeof count === "number" && Number.isSafeInteger(count)) output[key] = count;
@@ -253,9 +340,16 @@ export function compactDynamicToolOutput(
   if (!oversized()) {
     return output;
   }
-  delete output.threads;
-  delete output.threadId;
-  delete output.status;
+  if (output.mediaIndex) {
+    delete output.mediaIndex;
+    output.mediaIndexOmitted = true;
+    if (!oversized()) return output;
+  }
+  if (output.threads) {
+    delete output.threads;
+    delete output.threadId;
+    delete output.status;
+  }
   delete output.guides;
   delete output.checks;
   const app = output[MCP_APP_OUTPUT_KEY];
@@ -401,69 +495,359 @@ export interface ToolOutputImage {
   readonly data?: string;
 }
 
-/** Raster types only, so agent SVG/HTML cannot be served inline. */
-export function readToolOutputImage(block: unknown): ToolOutputImage | null {
-  if (!Predicate.isObject(block) || block.type !== "image") return null;
-  const source = Predicate.isObject(block.source) ? block.source : undefined;
-  if (source !== undefined && source.type !== "base64") return null;
-  const mimeType = source === undefined ? block.mimeType : source.media_type;
-  const data = source === undefined ? block.data : source.data;
-  if (typeof mimeType !== "string" || !isProviderSendTurnSupportedImageMimeType(mimeType)) {
-    return null;
+const MEDIA_ID_KEYS = ["id", "attachmentId", "artifactId"] as const;
+type MediaIds = Partial<Record<(typeof MEDIA_ID_KEYS)[number], string>>;
+
+export interface ToolOutputMedia extends Readonly<MediaIds> {
+  readonly type: "image" | "audio" | "video" | "resource" | "resource_link";
+  readonly kind: "image" | "audio" | "video" | "document" | "text";
+  readonly mimeType?: string;
+  readonly uri?: string;
+  readonly name?: string;
+  readonly title?: string;
+  readonly description?: string;
+  readonly sizeBytes?: number;
+  readonly data?: string;
+  readonly text?: string;
+}
+
+export interface ToolOutputMediaMetadata extends Omit<ToolOutputMedia, "data" | "text"> {
+  /** Position in the original content, including intervening text blocks. */
+  readonly blockIndex: number;
+}
+
+export interface ToolOutputMediaResult {
+  readonly previews: ReadonlyArray<ToolOutputMedia>;
+  readonly mediaIndex: ReadonlyArray<ToolOutputMediaMetadata>;
+  readonly totalMediaCount: number;
+  readonly truncatedMediaCount: number;
+  /** A compact snapshot without the index still carries the original counts. */
+  readonly mediaIndexOmitted?: true;
+}
+
+function normalizedMimeType(value: unknown): string | undefined {
+  return typeof value === "string"
+    ? value.split(";", 1)[0]?.trim().toLowerCase() || undefined
+    : undefined;
+}
+
+function resourceMimeType(path: unknown): string | undefined {
+  if (typeof path !== "string" || !path) return undefined;
+  return /\.pdf(?:[?#]|$)/i.test(path) ? "application/pdf" : (mediaMimeType(path) ?? undefined);
+}
+
+function resourceMediaKind(
+  mimeType: string | undefined,
+  hasText: boolean,
+): ToolOutputMedia["kind"] {
+  if (mimeType?.startsWith("image/")) return "image";
+  if (mimeType?.startsWith("audio/")) return "audio";
+  if (mimeType?.startsWith("video/")) return "video";
+  return hasText || mimeType?.startsWith("text/") ? "text" : "document";
+}
+
+function mediaDetails(
+  block: Record<PropertyKey, unknown>,
+  source: Record<PropertyKey, unknown> = block,
+) {
+  const identifiers: MediaIds = {};
+  for (const key of MEDIA_ID_KEYS) {
+    const id = boundedId(source[key] ?? block[key]);
+    if (id !== undefined) identifiers[key] = id;
   }
-  const image = { mimeType: mimeType.toLowerCase() };
-  return typeof data === "string" ? { ...image, data } : image;
+  const name = source.name ?? block.name;
+  const title = source.title ?? block.title;
+  const description = source.description ?? block.description;
+  const size = source.sizeBytes ?? source.size ?? block.sizeBytes ?? block.size;
+  return {
+    ...identifiers,
+    ...(typeof name === "string" ? { name } : {}),
+    ...(typeof title === "string" ? { title } : {}),
+    ...(typeof description === "string" ? { description } : {}),
+    ...(typeof size === "number" && Number.isSafeInteger(size) && size >= 0
+      ? { sizeBytes: size }
+      : {}),
+  };
+}
+
+/** Resource URIs identify content. Resolving or loading one is up to the caller. */
+export function readToolOutputMedia(block: unknown): ToolOutputMedia | null {
+  if (!Predicate.isObject(block)) return null;
+  const type = block.type;
+  if (type === "image" || type === "audio" || type === "video") {
+    const source = Predicate.isObject(block.source) ? block.source : undefined;
+    if (source !== undefined && source.type !== "base64") return null;
+    const mimeType = normalizedMimeType(source === undefined ? block.mimeType : source.media_type);
+    if (!mimeType?.startsWith(`${type}/`)) return null;
+    const data = source === undefined ? (block.data ?? block.blob) : source.data;
+    return {
+      type,
+      kind: type,
+      mimeType,
+      ...mediaDetails(block, source),
+      ...(typeof data === "string" ? { data } : {}),
+    };
+  }
+  if (type !== "resource" && type !== "resource_link") return null;
+  const resource = type === "resource" ? block.resource : block;
+  if (!Predicate.isObject(resource)) return null;
+  const uri = typeof resource.uri === "string" ? resource.uri.trim() : undefined;
+  const data = type === "resource" && typeof resource.blob === "string" ? resource.blob : undefined;
+  const text = type === "resource" && typeof resource.text === "string" ? resource.text : undefined;
+  if (
+    !uri &&
+    data === undefined &&
+    text === undefined &&
+    (type === "resource_link" || !normalizedMimeType(resource.mimeType))
+  )
+    return null;
+  const details = mediaDetails(block, resource);
+  const mimeType =
+    normalizedMimeType(resource.mimeType ?? block.mimeType) ??
+    (text !== undefined ? "text/plain" : (resourceMimeType(uri) ?? resourceMimeType(details.name)));
+  return {
+    type,
+    kind: resourceMediaKind(mimeType, text !== undefined || resource.kind === "text"),
+    ...(mimeType ? { mimeType } : {}),
+    ...(uri ? { uri } : {}),
+    ...details,
+    ...(data === undefined ? {} : { data }),
+    ...(text === undefined ? {} : { text }),
+  };
+}
+
+/** Only byte-backed raster images and their markers belong to the inline image asset index. */
+function isInlineImage(media: ToolOutputMedia | null): media is ToolOutputMedia & ToolOutputImage {
+  return (
+    media?.kind === "image" &&
+    media.type !== "resource_link" &&
+    media.text === undefined &&
+    media.mimeType !== undefined &&
+    isProviderSendTurnSupportedImageMimeType(media.mimeType)
+  );
+}
+
+export function readToolOutputImage(block: unknown): ToolOutputImage | null {
+  const media = readToolOutputMedia(block);
+  if (!isInlineImage(media)) return null;
+  const image = { mimeType: media.mimeType };
+  return media.data === undefined ? image : { ...image, data: media.data };
 }
 
 function outputBlocks(value: unknown): ReadonlyArray<unknown> {
   if (Array.isArray(value)) return value;
-  if (Predicate.isObject(value) && Array.isArray(value.content)) return value.content;
+  if (Predicate.isObject(value)) {
+    if (Array.isArray(value.content)) return value.content;
+    if (Predicate.isObject(value.content) && value.content.type !== undefined)
+      return [value.content];
+  }
   return [value];
 }
 
 export const MAX_TOOL_OUTPUT_IMAGES = 8;
 
+function mediaMetadata(media: ToolOutputMedia, blockIndex: number): ToolOutputMediaMetadata {
+  const { data: _data, text: _text, ...metadata } = media;
+  return { blockIndex, ...metadata };
+}
+
+function omittedMediaIndex(count: number): ToolOutputMediaResult {
+  return {
+    totalMediaCount: count,
+    truncatedMediaCount: Math.max(0, count - MAX_TOOL_OUTPUT_IMAGES),
+    mediaIndexOmitted: true,
+    mediaIndex: [],
+    previews: [],
+  };
+}
+
+function collectMedia(
+  value: unknown,
+  offset: number,
+  maxIndexBytes?: number,
+): ToolOutputMediaResult {
+  const record = Predicate.isObject(value) && value.content === undefined ? value : undefined;
+  const count = record?.totalMediaCount;
+  const projected = typeof count === "number" && Number.isSafeInteger(count) && count > 0;
+  if (projected && record?.mediaIndexOmitted === true) return omittedMediaIndex(count);
+
+  // Compact outputs may be projected again. Re-read only known fields and original positions.
+  const retained =
+    projected && Array.isArray(record?.mediaIndex)
+      ? { count, blocks: record.mediaIndex }
+      : undefined;
+  const blocks = retained?.blocks ?? outputBlocks(value);
+  const mediaIndex: ToolOutputMediaMetadata[] = [];
+  const previews: ToolOutputMedia[] = [];
+  let totalMediaCount = 0;
+  let remaining = maxIndexBytes;
+  for (let index = 0; index < blocks.length; index++) {
+    const block: unknown = blocks[index];
+    let blockIndex = index;
+    let source = block;
+    if (retained) {
+      if (
+        !Predicate.isObject(block) ||
+        typeof block.blockIndex !== "number" ||
+        !Number.isSafeInteger(block.blockIndex) ||
+        block.blockIndex <= (mediaIndex.at(-1)?.blockIndex ?? -1)
+      ) {
+        return omittedMediaIndex(retained.count);
+      }
+      blockIndex = block.blockIndex;
+      if (block.type === "resource") source = { type: "resource", resource: block };
+    }
+    const media = readToolOutputMedia(source);
+    if (!media) continue;
+    if (
+      remaining === undefined &&
+      totalMediaCount >= offset &&
+      previews.length < MAX_TOOL_OUTPUT_IMAGES
+    ) {
+      previews.push(media);
+    }
+    totalMediaCount++;
+    if (remaining === 0) continue;
+    const metadata = mediaMetadata(media, blockIndex);
+    // Keep counting when the complete index will not fit in the snapshot.
+    if (remaining !== undefined) {
+      const available = remaining;
+      const tooLong = Object.values(metadata).some(
+        (field) => typeof field === "string" && field.length > available,
+      );
+      if (tooLong) {
+        remaining = 0;
+        continue;
+      }
+      remaining = Math.max(0, remaining - encoder.encode(JSON.stringify(metadata)).byteLength - 1);
+      if (!remaining) continue;
+    }
+    mediaIndex.push(metadata);
+  }
+  if (retained && totalMediaCount !== retained.count) return omittedMediaIndex(retained.count);
+  if (remaining === 0) return omittedMediaIndex(totalMediaCount);
+  return {
+    previews,
+    mediaIndex,
+    totalMediaCount,
+    truncatedMediaCount: Math.max(0, totalMediaCount - offset - MAX_TOOL_OUTPUT_IMAGES),
+  };
+}
+
+/** The preview window can advance without changing the indices of the original blocks. */
+export function toolOutputMedia(value: unknown, offset = 0): ToolOutputMediaResult {
+  if (!Number.isSafeInteger(offset) || offset < 0) throw new RangeError("Invalid media offset");
+  return collectMedia(value, offset);
+}
+
 export const MAX_TOOL_OUTPUT_IMAGE_BASE64_LENGTH =
   Math.ceil(PROVIDER_SEND_TURN_MAX_IMAGE_BYTES / 3) * 4;
 
+function* inlineImageEntries(value: unknown) {
+  for (const block of outputBlocks(value)) {
+    const image = readToolOutputImage(block);
+    if (!image) continue;
+    const resource =
+      Predicate.isObject(block) && block.type === "resource" ? block.resource : undefined;
+    const owner = Predicate.isObject(resource) && resource.type === "image" ? resource : block;
+    yield { owner, image };
+  }
+}
+
+/** Storage checks owners by identity. Keep later pages within the original eight-image byte budget. */
 export function toolOutputImageBlocks(value: unknown): ReadonlyArray<unknown> {
   const blocks: unknown[] = [];
-  for (const block of outputBlocks(value)) {
-    if (readToolOutputImage(block) === null) continue;
-    blocks.push(block);
-    if (blocks.length === MAX_TOOL_OUTPUT_IMAGES) break;
+  let remaining = MAX_TOOL_OUTPUT_IMAGES * MAX_TOOL_OUTPUT_IMAGE_BASE64_LENGTH;
+  for (const { owner, image } of inlineImageEntries(value)) {
+    const length = image.data?.length ?? 0;
+    if (blocks.length >= MAX_TOOL_OUTPUT_IMAGES && (length === 0 || length > remaining)) continue;
+    blocks.push(owner);
+    remaining -= Math.min(length, MAX_TOOL_OUTPUT_IMAGE_BASE64_LENGTH);
+    if (blocks.length === PROVIDER_SEND_TURN_MAX_ATTACHMENTS || remaining <= 0) break;
   }
   return blocks;
 }
 
 /** Order defines the shared tool-output-image asset index. */
 export function toolOutputImages(value: unknown): ReadonlyArray<ToolOutputImage> {
-  return toolOutputImageBlocks(value).flatMap((block) => readToolOutputImage(block) ?? []);
+  const previews: ToolOutputImage[] = [];
+  for (const { image } of inlineImageEntries(value)) {
+    previews.push(image);
+    if (previews.length === MAX_TOOL_OUTPUT_IMAGES) break;
+  }
+  return previews;
+}
+
+// Storage retains bytes by the identity of the exact `type: "image"` object that owns them.
+// Mark the blob owner without copying its bytes or changing the outer MCP resource block.
+function markEmbeddedImage(block: unknown): unknown {
+  if (
+    !Predicate.isObject(block) ||
+    block.type !== "resource" ||
+    !Predicate.isObject(block.resource)
+  ) {
+    return block;
+  }
+  const resource = block.resource;
+  if (typeof resource.blob !== "string" || resource.type !== undefined) return block;
+  const image = readToolOutputImage(block);
+  if (image === null) return block;
+  return {
+    ...block,
+    resource: { ...resource, type: "image", mimeType: resource.mimeType ?? image.mimeType },
+  };
+}
+
+function mcpContentBlocks(content: unknown): unknown {
+  if (!Array.isArray(content)) return markEmbeddedImage(content);
+  let marked: unknown[] | undefined;
+  for (let index = 0; index < content.length; index++) {
+    const block = markEmbeddedImage(content[index]);
+    if (block !== content[index]) {
+      marked ??= content.slice();
+      marked[index] = block;
+    }
+  }
+  return marked ?? content;
 }
 
 export function mcpToolResultOutput(result: {
   readonly content?: unknown;
   readonly structuredContent?: unknown;
 }): unknown {
-  const structuredContent =
-    (Array.isArray(result.structuredContent) || Predicate.isObject(result.structuredContent)) &&
-    Object.keys(result.structuredContent).length === 0
-      ? undefined
-      : result.structuredContent;
-  if (structuredContent != null && toolOutputImages(result.content).length > 0) {
-    return { content: result.content, structuredContent };
+  const structuredContent = nonEmptyStructuredContent(result.structuredContent);
+  const content = mcpContentBlocks(result.content);
+  if (
+    structuredContent != null &&
+    outputBlocks(content).some((block) => readToolOutputMedia(block) !== null)
+  ) {
+    return { content, structuredContent };
   }
-  return structuredContent ?? result.content;
+  return structuredContent ?? content;
 }
 
 export function omitToolOutputImageData(value: unknown): unknown {
   const omit = (block: unknown) => {
-    const image = readToolOutputImage(block);
-    return image?.data === undefined ? block : { type: "image", mimeType: image.mimeType };
+    const media = readToolOutputMedia(block);
+    if (!isInlineImage(media) || media.data === undefined) return block;
+    if (
+      Predicate.isObject(block) &&
+      block.type === "resource" &&
+      Predicate.isObject(block.resource)
+    ) {
+      const { blob: _blob, ...resource } = block.resource;
+      return { ...block, resource };
+    }
+    const { data: _data, kind: _kind, ...marker } = media;
+    return marker;
   };
   if (Array.isArray(value)) return value.map(omit);
   if (Predicate.isObject(value) && Array.isArray(value.content)) {
     return { ...value, content: value.content.map(omit) };
+  }
+  if (Predicate.isObject(value) && Predicate.isObject(value.content)) {
+    const content = omit(value.content);
+    if (content !== value.content) return { ...value, content };
   }
   return omit(value);
 }

@@ -133,7 +133,7 @@ function AudioChip(props: AudioPreviewProps) {
   const open = props.onOpen ?? (props.failed ? props.onRetry : undefined);
   const toggle = () => {
     if (props.failed) {
-      open?.();
+      (props.onRetry ?? open)?.();
       return;
     }
     const element = audio.current;
@@ -291,7 +291,7 @@ function AudioChip(props: AudioPreviewProps) {
     );
   }
   const actionLabel = props.failed
-    ? props.onOpen
+    ? props.onOpen && !props.onRetry
       ? gt`Audio unavailable. Open ${{ name: props.name }}`
       : gt`Audio unavailable. Retry ${{ name: props.name }}`
     : loading

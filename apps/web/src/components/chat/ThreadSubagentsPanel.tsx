@@ -7,6 +7,11 @@ import {
   type SideThreadOpenIntent,
 } from "@t3tools/client-runtime/side-thread";
 import { threadKey } from "@t3tools/client-runtime/state/entities";
+import { canReceiveCrossThreadMessage } from "@t3tools/client-runtime/state/cross-thread-targets";
+import {
+  resolveThreadActivityStatus,
+  subagentActivityStatus,
+} from "@t3tools/client-runtime/state/thread-status";
 import {
   formatSubagentDisplayTitle,
   resolveSubagentMetadata,
@@ -24,7 +29,7 @@ import {
   deriveThreadSubagentsOverview,
   type ThreadSubagentOverviewRow,
 } from "@t3tools/client-runtime/state/thread-subagents";
-import { subagentRequest, threadFamilyRead } from "@t3tools/client-runtime/state/threads";
+import { threadFamilyRead } from "@t3tools/client-runtime/state/threads";
 import {
   AuthOrchestrationOperateScope,
   type OrchestrationV2Subagent,
@@ -90,6 +95,7 @@ import { AgentElapsed, WorkflowMemberElapsed } from "./AgentElapsed";
 import { SubagentTooltipContent } from "./SubagentTooltipContent";
 import { phaseElapsed } from "./ThreadLineageWorkflowRow";
 import { ThreadRelationshipIcon, threadRelationshipStatusLabel } from "./ThreadRelationshipIcon";
+import { PeerTaskActions } from "./PeerTaskActions";
 import { EnvironmentSubagentAvatar } from "./V2LifecycleRow";
 import {
   resolvePanelSubagentStopTarget,
@@ -356,12 +362,14 @@ function RemoteSubagentRow(props: {
 }) {
   const ctx = use(PanelCtx)!;
   const gt = useGT();
+  const m = useMessages();
   const trigger = useSideThreadTrigger();
   const { row, subagent } = props;
   const { remoteChild } = subagent;
   const childRef = scopeThreadRef(remoteChild.environmentId, remoteChild.threadId);
   const childShell = useQuietThreadShell(childRef);
   const connected = useEnvironmentConnected(remoteChild.environmentId);
+  const activity = subagentActivityStatus(subagent, childShell, connected);
   const titles = useEnvironmentQuery(
     connected && childShell === null
       ? orchestrationEnvironment.threadTitles({
@@ -408,6 +416,11 @@ function RemoteSubagentRow(props: {
           <SubagentRowTrailing
             status={row.status}
             active={row.active}
+            attention={
+              activity === "offline" || activity === "queued" || activity.startsWith("waiting_")
+                ? threadRelationshipStatusLabel(activity, m)
+                : null
+            }
             timing={toSubagentElapsedInput(row)}
           />
         }
@@ -425,6 +438,18 @@ function RemoteSubagentRow(props: {
         }
         updatedAt={!row.active && row.updatedAt ? DateTime.formatIso(row.updatedAt) : null}
         triggerProps={opener ? trigger(opener.open, { panel: opener.mode === "linked" }) : null}
+        actions={
+          opener ? (
+            <PeerTaskActions
+              task={subagent}
+              shell={childShell}
+              owner={scopeThreadRef(ctx.threadRef.environmentId, subagent.threadId)}
+              connected={connected && opener.mode === "direct"}
+              title={title}
+              open={() => opener.open("main")}
+            />
+          ) : null
+        }
         tooltip={
           <TooltipPopup side="left">
             <span className="block font-medium">{title}</span>
@@ -497,13 +522,15 @@ function SubagentRowItem(props: {
       ? childShell.branch
       : null;
   const failed = status === "failed";
-  const attentionKind = childShell === null ? null : subagentRequest(childShell);
+  const activity = rawSubagent
+    ? subagentActivityStatus(rawSubagent, childShell, true)
+    : childShell
+      ? resolveThreadActivityStatus(childShell)
+      : null;
   const attention =
-    attentionKind === "approval"
-      ? gt`Needs approval`
-      : attentionKind === "user_input"
-        ? gt`Needs input`
-        : null;
+    activity?.startsWith("waiting_") || activity === "queued"
+      ? threadRelationshipStatusLabel(activity, m)
+      : null;
   const preview = formatCompactPreview(
     (subagent ? subagentDetailPreview(subagent) : null) ??
       (childShell?.latestVisibleMessage?.role === "assistant"
@@ -515,7 +542,7 @@ function SubagentRowItem(props: {
   // A parked agent is idle but alive; only its label and hover read as waiting.
   const shownStatus = status === "idle" && rawSubagent?.parked === true ? "waiting" : status;
   const stopTarget = resolvePanelSubagentStopTarget({
-    subagent: rawSubagent ?? subagent,
+    subagent: rawSubagent,
     childThreadId,
     childThread: childShell,
     active,
@@ -710,6 +737,7 @@ function SubagentRowItem(props: {
                 driver={driver}
                 elapsed={hasElapsed ? <AgentElapsed agent={timing} /> : null}
                 status={shownStatus}
+                statusLabel={attention ?? undefined}
                 result={subagent.result}
                 progress={subagent.progress}
                 parentThread={ctx.currentThread ?? undefined}
@@ -777,7 +805,15 @@ function SubagentRowItem(props: {
               ) : null}
               {childThreadId !== null ? (
                 <RowActionButton
-                  label={gt`Open in main view`}
+                  label={
+                    rawSubagent?.origin === "app_owned" &&
+                    rawSubagent.ownership?.owner !== "user" &&
+                    ctx.canOperate &&
+                    childShell !== null &&
+                    canReceiveCrossThreadMessage(childShell)
+                      ? gt`Resume thread`
+                      : gt`Open source session`
+                  }
                   onClick={() => ctx.openInMain(childThreadId)}
                 >
                   <ArrowUpRightIcon aria-hidden className="size-3.5" />

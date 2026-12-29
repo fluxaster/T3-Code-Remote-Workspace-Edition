@@ -472,7 +472,7 @@ it.effect("saves the uncapped screenshot while the agent sees the capped one", (
   ).pipe(Effect.provide(layerTest)),
 );
 
-it.effect("keeps screenshot results only for provider instances that recover them", () =>
+it.effect("indexes screenshot metadata and keeps image bytes only for recovering providers", () =>
   Effect.scoped(
     Effect.gen(function* () {
       const sessions = yield* McpProviderSessions.McpProviderSessions;
@@ -485,7 +485,13 @@ it.effect("keeps screenshot results only for provider instances that recover the
       const args = { tabId: alternateTabId, includeImage: true };
 
       yield* callSnapshot(args);
-      expect(yield* sessions.takeToolResult(threadId, "preview_snapshot", args)).toBeUndefined();
+      const indexed = yield* sessions.takeToolResult(threadId, "preview_snapshot", args);
+      expect(indexed).toMatchObject({
+        totalMediaCount: 1,
+        mediaIndex: [{ kind: "image", mimeType: "image/png" }],
+      });
+      expect(indexed).not.toHaveProperty("content");
+      expect(JSON.stringify(indexed)).not.toContain(png);
 
       yield* sessions.recoversToolResultImages(invocation.thread.providerInstanceId);
       yield* callSnapshot(args);
@@ -587,6 +593,10 @@ it.effect("decodes a JSON-stringified delegate target as the same object", () =>
     for (const invalidTarget of ["{model:", '{"model":42}']) {
       const error = yield* Effect.flip(callTool("delegate_task", { task, target: invalidTarget }));
       expect(error).toBeInstanceOf(McpSchema.InvalidParams);
+      expect(error.message).toContain("target");
+      expect(error.message).not.toContain(invalidTarget);
+      expect(error.message).not.toContain("attachments");
+      expect(error.message.length).toBeLessThan(240);
     }
     expect(calls).toHaveLength(2);
     expect(calls[0]).toEqual({
@@ -831,6 +841,9 @@ it.effect(
         expect(yield* answer("decline", "state-1")).toMatchObject({
           structuredContent: { answer: "declined" },
         });
+        expect(yield* answer("cancel", "state-1")).toMatchObject({
+          structuredContent: { answer: "cancelled" },
+        });
         // An answer given for another state is not an answer to this question.
         expect(yield* answer("accept", "state-0")).toMatchObject({ resultType: "input_required" });
         expect(yield* call({})).toMatchObject({ structuredContent: { answer: "unavailable" } });
@@ -838,7 +851,7 @@ it.effect(
         expect(yield* call({ elicitation: { url: {} } })).toMatchObject({
           structuredContent: { answer: "unavailable" },
         });
-        expect(runs).toBe(6);
+        expect(runs).toBe(7);
       }),
     ).pipe(Effect.provide(NodeHttpServer.layerTest)),
 );
@@ -1815,21 +1828,27 @@ it.effect("lists optional tools to a deferring client only after tool_search loa
     Effect.gen(function* () {
       const registryContext = yield* Layer.build(layerSessionRegistry);
       const registry = Context.get(registryContext, McpSessionRegistry.McpSessionRegistry);
-      const issueFor = (name: string) =>
+      const issueFor = (name: string, subagent = false) =>
         registry
           .issue({
             threadId: ThreadId.make(`thread-${name}`),
-            providerInstanceId: ProviderInstanceId.make("copilot"),
+            providerInstanceId: ProviderInstanceId.make("codex"),
+            subagent,
             capabilities: new Set(["orchestration", "device"]),
           })
           .pipe(Effect.map((issued) => issued.config.authorizationHeader.slice("Bearer ".length)));
       const deferringToken = yield* issueFor("deferringToken");
       const proxyToken = yield* issueFor("proxyToken");
       const otherToken = yield* issueFor("otherToken");
+      const childToken = yield* issueFor("childToken", true);
       const tool = (name: string, description: string) =>
         Tool.make(name, {
           description,
           parameters: Schema.Struct({ url: Schema.optional(Schema.String) }),
+          dependencies: [
+            McpInvocationContext.McpInvocationContext,
+            ThreadManagementService.ThreadManagementService,
+          ],
           success: Schema.Struct({ ok: Schema.Boolean }),
           failure: OrchestratorMcpFailure,
           failureMode: "return",
@@ -1857,7 +1876,10 @@ it.effect("lists optional tools to a deferring client only after tool_search loa
         failureMode: "return",
       });
       const OptionalToolkit = Toolkit.make(
-        tool("delegate_task", "Delegates a task."),
+        tool("delegate_task", "Delegates a task.").annotate(
+          McpSchema.EnabledWhen,
+          McpInvocationContext.hiddenFromOutsideClients,
+        ),
         tool("preview_open", "Opens a browser preview."),
         tool("schedule_task", "Schedules a task."),
         oversizedTool,
@@ -1905,7 +1927,7 @@ it.effect("lists optional tools to a deferring client only after tool_search loa
           McpHttpServer.toolkitRegistration(
             OptionalToolkit,
             McpToolAccess.toLayer(OptionalToolkit, {
-              delegate_task: reads,
+              delegate_task: McpToolAccess.delegates(() => Effect.succeed({ ok: true })),
               preview_open: reads,
               schedule_task: reads,
               oversized_budget_tool: reads,
@@ -1999,6 +2021,26 @@ it.effect("lists optional tools to a deferring client only after tool_search loa
       const deferring = yield* session(deferringToken, "deferred");
       const proxying = yield* session(proxyToken, "deferred-proxy");
       const other = yield* session(otherToken);
+      const child = yield* session(childToken, "deferred-proxy");
+      expect(yield* child.listed).toEqual(["tool_call", "tool_search"]);
+      expect(
+        (yield* child.call("tool_search", { query: "delegate_task" })).result?.structuredContent,
+      ).toEqual({ tools: [] });
+      for (const response of [
+        yield* child.call("delegate_task", {}),
+        yield* child.call("tool_call", { name: "delegate_task", arguments: {} }),
+      ]) {
+        expect(response.result, response.error?.message).toMatchObject({
+          isError: true,
+          structuredContent: {
+            code: "capability_denied",
+            reasonCode: "NESTED_SUBAGENT_NOT_ALLOWED",
+            parentThreadId: "thread-childToken",
+            commitState: "not_submitted",
+            nextActions: expect.any(Array),
+          },
+        });
+      }
       expect(yield* deferring.listed).toEqual(["delegate_task", "tool_search"]);
       expect(yield* proxying.listed).toEqual(["delegate_task", "tool_call", "tool_search"]);
       expect(yield* other.listed).toEqual([
@@ -2073,7 +2115,7 @@ it.effect("lists optional tools to a deferring client only after tool_search loa
         },
       ]);
 
-      // tool_call invokes optional tools, preserves image content, blocks disabled/meta tools, and returns schema on bad args.
+      // tool_call invokes optional tools, preserves image content, blocks disabled/meta tools, and names the field on bad args.
       expect(
         (yield* proxying.call("tool_call", { name: "schedule_task", arguments: {} })).result
           ?.structuredContent,
@@ -2109,7 +2151,8 @@ it.effect("lists optional tools to a deferring client only after tool_search loa
         arguments: { url: 123 },
       });
       expect(badArgs.result?.isError).toBe(true);
-      expect(badArgs.result?.content?.[0]?.text).toContain("Expected inputSchema:");
+      expect(badArgs.result?.content?.[0]?.text).toContain("url");
+      expect(badArgs.result?.content?.[0]?.text).not.toContain("inputSchema");
       expect(yield* other.listed).toEqual([
         "delegate_task",
         "device_close",

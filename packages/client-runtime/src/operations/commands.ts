@@ -4,6 +4,7 @@ import { remapComposerContextAttachments } from "@t3tools/shared/composerContext
 import {
   type ThreadLinkedPullRequest,
   CommandId,
+  type ScopedThreadRef,
   CheckpointId,
   CheckpointScopeId,
   ORCHESTRATION_V2_WS_METHODS,
@@ -59,6 +60,8 @@ import {
 } from "../rpc/client.ts";
 import type { RpcSession } from "../rpc/session.ts";
 import { findRevertCheckpoint } from "../state/threadCheckpoints.ts";
+import { resolveActiveThreadRun } from "../state/threadWorkflows.ts";
+import { parentTaskIsActive, stillOwnsSubagentTask } from "../state/threadTaskActivity.ts";
 
 interface CommandMetadata {
   readonly commandId?: CommandId;
@@ -258,6 +261,8 @@ export interface StartThreadTurnInput
 export interface InterruptThreadTurnInput extends ThreadCommandInput {
   readonly runId?: RunId;
   readonly subagentId?: NodeId;
+  readonly taskGeneration?: number;
+  readonly peerTaskOwner?: ScopedThreadRef;
   readonly turnId?: string;
 }
 
@@ -1147,43 +1152,111 @@ export const startThreadTurn = Effect.fn("EnvironmentCommands.startThreadTurn")(
   );
 });
 
+function unsupportedSubagentStop(error: unknown): boolean {
+  if (
+    !error ||
+    typeof error !== "object" ||
+    !("commandType" in error) ||
+    error.commandType !== "subagent.stop"
+  )
+    return false;
+  const reason =
+    "detail" in error && typeof error.detail === "string"
+      ? error.detail
+      : "message" in error
+        ? error.message
+        : null;
+  if (typeof reason !== "string") return false;
+  const text = reason.trim().toLowerCase().replace(/['"`]/g, "").replace(/[.!]$/, "");
+  return (
+    /^(unknown|unsupported|unrecognized) (command|method)( type)?:? subagent\.stop$/.test(text) ||
+    /^(command )?subagent\.stop (is )?(not supported|unsupported|not implemented)$/.test(text) ||
+    /^(the )?server does not support subagent\.stop$/.test(text)
+  );
+}
+
+const stopSubagentTask = Effect.fn("EnvironmentCommands.stopSubagentTask")(function* (
+  input: InterruptThreadTurnInput,
+  subagentId: NodeId,
+) {
+  const readTask = () => getProjection(input.threadId, { fields: ["subagents"], subagentId });
+  const projection = yield* readTask();
+  const task = projection.subagents.find((agent) => agent.id === subagentId);
+  if (
+    task?.runId == null ||
+    task.threadId !== input.threadId ||
+    (input.runId !== undefined && task.runId !== input.runId) ||
+    (input.taskGeneration !== undefined && input.taskGeneration !== task.ownership?.generation) ||
+    !parentTaskIsActive(task) ||
+    task.remoteChild !== undefined
+  ) {
+    return yield* Effect.fail({ _tag: "SubagentTaskChanged" as const, subagentId });
+  }
+  const stopped = yield* Effect.result(
+    dispatch({
+      type: "subagent.stop",
+      commandId: yield* allocateCommandId(input),
+      threadId: input.threadId,
+      runId: task.runId,
+      subagentId,
+    }),
+  );
+  if (stopped._tag === "Success") return stopped.success;
+  if (
+    task.origin !== "app_owned" ||
+    task.childThreadId === null ||
+    !unsupportedSubagentStop(stopped.failure)
+  )
+    return yield* stopped.failure;
+
+  // A thread can outlive its delegation. Even after rechecking both ends, only
+  // interrupt the identified run so a concurrent takeover cannot be stopped.
+  const latest = (yield* readTask()).subagents.find((agent) => agent.id === subagentId);
+  if (!stillOwnsSubagentTask(task, latest)) return yield* stopped.failure;
+  const child = yield* getProjection(task.childThreadId, { fields: ["runs"] });
+  const run = resolveActiveThreadRun(child);
+  if (
+    child.thread.id !== task.childThreadId ||
+    child.thread.lineage.parentThreadId !== input.threadId ||
+    run?.threadId !== task.childThreadId ||
+    run.delegatedTaskId !== subagentId
+  ) {
+    return yield* stopped.failure;
+  }
+  return yield* dispatch({
+    type: "run.interrupt",
+    commandId: yield* allocateCommandId({}),
+    threadId: task.childThreadId,
+    runId: run.id,
+  });
+});
+
 export const interruptThreadTurn = Effect.fn("EnvironmentCommands.interruptThreadTurn")(function* (
   input: InterruptThreadTurnInput,
 ) {
-  let threadId = input.threadId;
-  if (input.subagentId !== undefined) {
-    const projection = yield* getProjection(input.threadId, {
-      fields: ["subagents"],
-      subagentId: input.subagentId,
-    });
-    const subagent = projection.subagents.find((agent) => agent.id === input.subagentId);
-    if (subagent?.origin === "app_owned" && subagent.childThreadId !== null) {
-      // The parent ends the task even when its child lost track of it. Older
-      // servers reject this for app-owned tasks, so the child stop below still runs.
-      if (subagent.runId !== null) {
-        yield* dispatch({
-          type: "subagent.stop",
-          commandId: yield* allocateCommandId({}),
-          threadId: input.threadId,
-          runId: subagent.runId,
-          subagentId: subagent.id,
-        }).pipe(Effect.ignore);
-      }
-      threadId = subagent.childThreadId;
-    } else {
-      if (subagent?.runId == null) return { sequence: 0 };
-      return yield* dispatch({
-        type: "subagent.stop",
-        commandId: yield* allocateCommandId(input),
-        threadId: input.threadId,
-        runId: subagent.runId,
-        subagentId: subagent.id,
-      });
+  const { threadId, peerTaskOwner } = input;
+  if (input.subagentId !== undefined) return yield* stopSubagentTask(input, input.subagentId);
+  if (peerTaskOwner !== undefined) {
+    const peer = yield* getProjection(threadId, { fields: ["runs"] });
+    const active = resolveActiveThreadRun(peer);
+    if (
+      peer.thread.id !== threadId ||
+      !active ||
+      active.id !== input.runId ||
+      active.threadId !== threadId ||
+      peer.thread.delegatedFrom?.environmentId !== peerTaskOwner.environmentId ||
+      peer.thread.delegatedFrom.threadId !== peerTaskOwner.threadId
+    ) {
+      return yield* Effect.fail({ _tag: "SubagentTaskChanged" as const, threadId });
     }
+    return yield* dispatch({
+      type: "run.interrupt",
+      commandId: yield* allocateCommandId(input),
+      threadId,
+      runId: active.id,
+    });
   }
-  // A run named by the caller belongs to the parent, not the rerouted child.
-  let runId =
-    threadId === input.threadId ? (input.runId ?? (input.turnId as RunId | undefined)) : undefined;
+  let runId = input.runId ?? (input.turnId as RunId | undefined);
   if (runId === undefined) {
     const config = yield* getInitialServerConfig();
     if (config.environment.capabilities.threadStop === true) {

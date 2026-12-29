@@ -5,8 +5,12 @@ import {
   type ProviderApprovalOption,
   type RuntimeRequestId,
 } from "@t3tools/contracts";
-import { PROJECT_APPROVAL_LABEL } from "@t3tools/client-runtime/state/thread-requests";
-import { msg, useGT, useMessages } from "gt-react";
+import {
+  approvalSendImpact,
+  PROJECT_APPROVAL_LABEL,
+  type ThreadPendingApproval,
+} from "@t3tools/client-runtime/state/thread-requests";
+import { msg, T, useGT, useMessages } from "gt-react";
 import { memo } from "react";
 import { EllipsisIcon, TriangleAlertIcon } from "lucide-react";
 import { Button } from "../ui/button";
@@ -23,10 +27,40 @@ interface ComposerPendingApprovalActionsProps {
   canRespond: boolean;
   disabled?: boolean;
   options?: ReadonlyArray<ProviderApprovalOption> | undefined;
+  allowedDecisions?: ReadonlyArray<ProviderApprovalDecision> | undefined;
   onRespondToApproval: (
     requestId: RuntimeRequestId,
     decision: ProviderApprovalDecision,
   ) => Promise<unknown>;
+}
+
+export function ComposerApprovalImpact({
+  approvals,
+}: {
+  approvals: readonly ThreadPendingApproval[];
+}) {
+  const gt = useGT();
+  const { affected, feedback, blocked } = approvalSendImpact(approvals);
+  if (!affected.length) return null;
+  return (
+    <div
+      role="status"
+      className="mb-1 flex flex-wrap items-center gap-x-2 gap-y-1 px-1 text-xs text-warning"
+    >
+      <span className="font-medium">
+        {gt`Approval needed`} · {affected.length}
+      </span>
+      <span>
+        {blocked ? (
+          <T>Open approval</T>
+        ) : feedback ? (
+          gt`Send feedback to decline this request`
+        ) : (
+          gt`Send a message to decline and redirect the agent`
+        )}
+      </span>
+    </div>
+  );
 }
 
 const DEFAULT_APPROVAL_OPTIONS = [
@@ -52,24 +86,38 @@ export const ComposerPendingApprovalActions = memo(function ComposerPendingAppro
   canRespond,
   disabled = false,
   options: providerOptions,
+  allowedDecisions,
   onRespondToApproval,
 }: ComposerPendingApprovalActionsProps) {
   const gt = useGT();
   const m = useMessages();
   const canRememberApproval = useEnvironmentScope(environmentId, AuthSettingsWriteScope);
   // Provider options carry server-authored labels; only the built-in defaults are translated.
-  const options: ReadonlyArray<ProviderApprovalOption> =
-    providerOptions ??
-    DEFAULT_APPROVAL_OPTIONS.map((option) => ({ ...option, label: m(option.label) }));
+  const options: ReadonlyArray<ProviderApprovalOption> = (
+    providerOptions ?? [
+      ...DEFAULT_APPROVAL_OPTIONS.map((option) => ({ ...option, label: m(option.label) })),
+      ...(allowedDecisions?.includes("acceptAlways")
+        ? [
+            {
+              decision: "acceptAlways" as const,
+              label: m(PROJECT_APPROVAL_LABEL),
+              scope: "project" as const,
+            },
+          ]
+        : []),
+    ]
+  ).filter(
+    (option: ProviderApprovalOption) =>
+      (allowedDecisions === undefined || allowedDecisions.includes(option.decision)) &&
+      ((option.scope !== "project" && option.decision !== "acceptAlways") || canRememberApproval),
+  );
+  if (!options.length)
+    return <span role="status" className="text-muted-foreground">{gt`Unavailable`}</span>;
   const primaryOptions = options.filter(
-    (option) => option.decision === "decline" || option.decision === "accept",
-  );
-  const moreOptions = options.filter(
     (option) =>
-      option.decision !== "decline" &&
-      option.decision !== "accept" &&
-      (option.scope !== "project" || canRememberApproval),
+      options.length === 1 || option.decision === "decline" || option.decision === "accept",
   );
+  const moreOptions = options.filter((option) => !primaryOptions.includes(option));
 
   return (
     <>

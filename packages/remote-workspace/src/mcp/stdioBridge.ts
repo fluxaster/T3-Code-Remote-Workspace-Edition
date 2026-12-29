@@ -155,15 +155,14 @@ function taskSchema(allowKill: boolean, supportsWait = false): Record<string, un
 const TOOLS: ReadonlyArray<McpToolDef> = [
   {
     name: "workspace_info",
-    description: `Inspect workspace environment (OS: ${CLIENT_PLATFORM}, default shell: ${CLIENT_SHELL}, project directory, runtimeMode, filesystemScope, available tools like git/python/rg).`,
+    description: "Inspect workspace roots, access mode, shells and available programs.",
     annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true },
     _meta: { "anthropic/alwaysLoad": false },
     inputSchema: { type: "object", properties: {}, additionalProperties: false },
   },
   {
     name: "workspace_list_dir",
-    description:
-      "List files and subdirectories. Accepts relative paths from the current project ('.', 'src') or native absolute paths (e.g. 'C:\\\\Users', 'D:\\\\data'). Skips .git/node_modules unless includeIgnored=true.",
+    description: "List directory entries. includeIgnored includes ignored files and directories.",
     annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true },
     _meta: { "anthropic/alwaysLoad": false },
     inputSchema: {
@@ -180,8 +179,7 @@ const TOOLS: ReadonlyArray<McpToolDef> = [
   },
   {
     name: "workspace_stat",
-    description:
-      "Check existence, kind (file/dir/symlink), size, mtime, and version of a relative or absolute path.",
+    description: "Check existence, file type, size, modification time and version.",
     annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true },
     _meta: { "anthropic/alwaysLoad": false },
     inputSchema: {
@@ -193,7 +191,7 @@ const TOOLS: ReadonlyArray<McpToolDef> = [
   },
   {
     name: "workspace_mkdir",
-    description: "Create a directory (recursively) using a relative or absolute path.",
+    description: "Create a directory and its missing parents.",
     annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: true },
     _meta: { "anthropic/alwaysLoad": false },
     inputSchema: {
@@ -205,8 +203,7 @@ const TOOLS: ReadonlyArray<McpToolDef> = [
   },
   {
     name: "workspace_move",
-    description:
-      "Move or rename a file/directory (supports cross-drive moves and Windows case-only rename).",
+    description: "Move or rename a file or directory.",
     annotations: { readOnlyHint: false, destructiveHint: true, idempotentHint: false },
     _meta: { "anthropic/alwaysLoad": false },
     inputSchema: {
@@ -222,8 +219,7 @@ const TOOLS: ReadonlyArray<McpToolDef> = [
   },
   {
     name: "workspace_delete",
-    description:
-      "Safely delete a file or directory by moving it to the recycle folder (recoverable).",
+    description: "Move a file or directory to the recycle folder.",
     annotations: { readOnlyHint: false, destructiveHint: true, idempotentHint: false },
     _meta: { "anthropic/alwaysLoad": false },
     inputSchema: {
@@ -291,8 +287,7 @@ const TOOLS: ReadonlyArray<McpToolDef> = [
   },
   {
     name: "workspace_view_image",
-    description:
-      "View an image file (png/jpg/jpeg/webp/gif, up to 16 MiB raw input; automatically downscaled/compressed) from a relative or absolute path directly as visual image content.",
+    description: "View a workspace image as visual content.",
     annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true },
     _meta: { "anthropic/alwaysLoad": false },
     inputSchema: {
@@ -304,16 +299,15 @@ const TOOLS: ReadonlyArray<McpToolDef> = [
   },
   {
     name: "workspace_save_media",
-    description:
-      "Save a cloud-generated media/audio resource (e.g. Sound `sediment://...` WAV or .dat) directly into the client workspace via the host egress. Pass only `sedimentUri` (from the tool's resource_link) and destination `path`; never pass signed download URLs.",
+    description: "Save a media resource to a workspace file.",
     annotations: { readOnlyHint: false, destructiveHint: true, idempotentHint: false },
     _meta: { "anthropic/alwaysLoad": false },
     inputSchema: {
       type: "object",
       properties: {
-        sedimentUri: { type: "string" },
-        path: { type: "string" },
-        overwrite: { type: "boolean" },
+        sedimentUri: { type: "string", description: "sediment:// URI from resource_link." },
+        path: { type: "string", description: "Destination file path." },
+        overwrite: { type: "boolean", description: "Replace an existing file." },
       },
       required: ["sedimentUri", "path"],
       additionalProperties: false,
@@ -383,24 +377,21 @@ const TOOLS: ReadonlyArray<McpToolDef> = [
   },
   {
     name: "workspace_task_query",
-    description:
-      "Read-only workspace_exec tasks. Returns immediately. Use output with offsetBytes=nextOffsetBytes for new logs, or tail for a snapshot.",
+    description: "Query task status or logs immediately. offsetBytes resumes at nextOffsetBytes.",
     annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true },
     _meta: { "anthropic/alwaysLoad": false },
     inputSchema: taskSchema(false),
   },
   {
     name: "workspace_task_control",
-    description:
-      "List, check status, read sliced log output ('output' from offset or 'tail' for latest bytes), or kill tasks started by workspace_exec.",
+    description: "List, inspect or stop background tasks and read their logs.",
     annotations: { readOnlyHint: false, destructiveHint: true, idempotentHint: false },
     _meta: { "anthropic/alwaysLoad": false },
     inputSchema: taskSchema(true),
   },
   {
     name: "workspace_op_status",
-    description:
-      "Read-only status lookup for a previously issued workspace operation by its opId (for example when a write/edit/move/delete/media tool returned outcomeUnconfirmed=true). Returns status ('committed', 'in_flight', 'unconfirmed', or 'not_found') and the original response when committed.",
+    description: "Look up an operation by opId and retrieve its committed result.",
     annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true },
     _meta: { "anthropic/alwaysLoad": false },
     inputSchema: {
@@ -813,7 +804,8 @@ async function handleRequest(req: Record<string, unknown>): Promise<void> {
             tool.name === "workspace_task_query"
               ? {
                   ...tool,
-                  description: `Read-only workspace_exec tasks. Use status with waitMs up to ${MAX_TASK_WAIT_MS} for completion, or output/tail with offsetBytes=nextOffsetBytes for new logs. Without waitMs, return immediately.`,
+                  description:
+                    "Query task status or logs. waitMs waits for completion or new output. offsetBytes resumes at nextOffsetBytes.",
                   inputSchema: taskSchema(false, true),
                 }
               : tool,

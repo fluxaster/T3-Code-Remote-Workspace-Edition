@@ -32,6 +32,9 @@ export interface DeliveryHost {
 /** Use one sequence space from process creation through the terminal ACK.
  * Opening is private until policy is rechecked and the open ACK is sent. */
 export class HostProxyDelivery {
+  private readonly host: DeliveryHost;
+  private readonly leaseId: string;
+  private readonly destroy: (lease: ActiveLease, flushStatus?: "interrupted" | "error") => void;
   readonly buffer = new SequenceReplayBuffer<ProxyReplayFrame>(2000, MAX_WIRE_FRAME_BYTES);
   private activated = false;
   private ended = false;
@@ -39,10 +42,14 @@ export class HostProxyDelivery {
   private meterBytes = 0;
 
   constructor(
-    private readonly host: DeliveryHost,
-    private readonly leaseId: string,
-    private readonly destroy: (lease: ActiveLease, flushStatus?: "interrupted" | "error") => void,
-  ) {}
+    host: DeliveryHost,
+    leaseId: string,
+    destroy: (lease: ActiveLease, flushStatus?: "interrupted" | "error") => void,
+  ) {
+    this.host = host;
+    this.leaseId = leaseId;
+    this.destroy = destroy;
+  }
 
   checkOpening(): void {
     if (this.buffer.sinceWithMeta(0).gapDetected) {

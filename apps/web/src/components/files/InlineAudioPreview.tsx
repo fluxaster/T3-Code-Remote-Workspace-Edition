@@ -1,7 +1,7 @@
 import type { AssetResource, EnvironmentId } from "@t3tools/contracts";
 import { use, useEffect, useRef, useState } from "react";
 
-import { useAssetUrlState } from "~/assets/assetUrls";
+import { useRetryableAssetUrl } from "~/assets/useRetryableAssetUrl";
 
 import { WorkspaceMutationIdContext } from "../chat/ChatMarkdownMedia";
 
@@ -27,7 +27,7 @@ export function InlineAudioPreview(props: {
   const threadWorkspaceMutationId = use(WorkspaceMutationIdContext);
   const workspaceMutationId = props.workspaceMutationId ?? threadWorkspaceMutationId;
   const resource = props.resource;
-  const asset = useAssetUrlState(
+  const asset = useRetryableAssetUrl(
     visible ? (props.environmentId ?? null) : null,
     visible ? (resource ?? null) : null,
     // Its own revision, so opening the file preview still re-mints and the chip sees a file
@@ -39,18 +39,20 @@ export function InlineAudioPreview(props: {
       ? JSON.stringify(["inline-audio", workspaceMutationId])
       : undefined,
   );
-  const fileRevision = asset._tag === "Success" ? asset.fileRevision : undefined;
+  const { fileRevision } = asset;
   // A replaced file gets a new revision; it goes in the URL since two mints in the same
   // millisecond sign identical URLs.
-  const src = !visible
-    ? undefined
-    : asset._tag !== "Success"
-      ? props.src
-      : fileRevision === undefined
-        ? asset.url
-        : `${asset.url}${asset.url.includes("?") ? "&" : "?"}file-revision=${encodeURIComponent(fileRevision)}`;
+  const src =
+    !visible || asset.retrying
+      ? undefined
+      : asset.url === null
+        ? props.src
+        : fileRevision === undefined
+          ? asset.url
+          : `${asset.url}${asset.url.includes("?") ? "&" : "?"}file-revision=${encodeURIComponent(fileRevision)}`;
   const source = useVoiceSource(props.name, props.voiceDuration, props.file, src);
-  const failed = asset._tag === "Failure" || (source.url !== undefined && failedSrc === source.url);
+  const failed =
+    !asset.retrying && (asset.failed || (source.url !== undefined && failedSrc === source.url));
 
   // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- IntersectionObserver defers loading the audio until the element scrolls into view
   useEffect(() => {
@@ -89,9 +91,21 @@ export function InlineAudioPreview(props: {
         }
         failed={failed}
         onOpen={props.onOpen}
-        onRetry={() => setFailedSrc(null)}
+        {...(asset.retry || !resource
+          ? {
+              onRetry: () => {
+                if (asset.retry) void asset.retry();
+                setFailedSrc(null);
+              },
+            }
+          : {})}
         onError={() => setFailedSrc(source.url ?? null)}
       />
+      {asset.error && failed ? (
+        <span role="alert" className="text-xs text-destructive">
+          {asset.error}
+        </span>
+      ) : null}
     </span>
   );
 }

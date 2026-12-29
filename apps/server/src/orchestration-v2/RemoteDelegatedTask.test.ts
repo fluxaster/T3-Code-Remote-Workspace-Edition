@@ -231,12 +231,32 @@ it.layer(layerTest)("a delegated task in a linked environment", (it) => {
       const index = yield* (yield* ProjectionStore.ProjectionStoreV2).listActiveShellIndex();
       assert.isTrue(index.find((entry) => entry.id === parent.threadId)?.hasRemoteTasks);
       assert.isFalse(index.find((entry) => entry.id === other.threadId)?.hasRemoteTasks);
-      // Nothing here can cancel the task there, so it must not block archiving.
-      yield* orchestrator.dispatch({
-        type: "thread.archive",
+      const archive = {
+        type: "thread.archive" as const,
         commandId: CommandId.make("command:archive:records"),
         threadId: parent.threadId,
+      };
+      const refused = yield* orchestrator.dispatch(archive).pipe(Effect.flip);
+      assert.include(refused, {
+        _tag: "TaskPolicyError",
+        reasonCode: "TARGET_BUSY",
+        stage: "thread.archive",
+        commitState: "not_submitted",
+        taskId: task!.id,
       });
+      const blocked = yield* orchestrator.getThreadProjection(parent.threadId);
+      assert.isNull(blocked.thread.archivedAt);
+      assert.deepEqual(blocked.subagents, projection.subagents);
+      yield* orchestrator.dispatch({
+        type: "delegated_task.remote.complete",
+        commandId: CommandId.make("command:complete:records"),
+        parentThreadId: parent.threadId,
+        taskId: task!.id,
+        status: "completed",
+        result: "Suite passed.",
+        stoppedThere: "ran-out",
+      });
+      yield* orchestrator.dispatch(archive);
       const archived = yield* orchestrator.getThreadProjection(parent.threadId);
       assert.isNotNull(archived.thread.archivedAt);
       assert.equal(archived.runs[0]?.delegatedCompletion?.disposition, "disposed");

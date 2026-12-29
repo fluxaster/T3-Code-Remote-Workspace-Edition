@@ -1,5 +1,5 @@
 import * as Layer from "effect/Layer";
-import * as DocumentText from "../../provider/DocumentText.ts";
+import { estimateClaudePdfPages, planClaudeContent } from "../MediaDeliveryPlanner.ts";
 import {
   compactDynamicToolOutput,
   mcpToolResultOutput,
@@ -7,6 +7,7 @@ import {
 } from "@t3tools/shared/toolOutput";
 import {
   createRemoteClaudeSpawnProcess,
+  type ClaudePermissionOptions,
   runRemoteClaudeHistoryOp,
   runRemoteClaudeHistoryJson,
 } from "./RemoteClaudeProcess.ts";
@@ -66,7 +67,6 @@ import {
   isUnusedClaudeCompaction,
 } from "./claudePreparedCompaction.ts";
 
-import { imageMimeTypeFromBytes } from "@t3tools/shared/image";
 import { viewedImagePreviewPath } from "@t3tools/shared/mediaPreview";
 import { pastedUrl } from "@t3tools/shared/oauthCallback";
 import {
@@ -149,8 +149,8 @@ import {
 } from "@t3tools/shared/claudeCompaction";
 import {
   type AgentFeedbackMode,
+  isDelegatedAppThread,
   type ChatAttachment,
-  PROVIDER_SEND_TURN_MAX_FILE_BYTES,
   ClaudeSettings,
   TrimmedNonEmptyString,
   isCompactionCommandMessage,
@@ -224,7 +224,6 @@ import * as Stream from "effect/Stream";
 import * as ChildProcess from "effect/process/ChildProcess";
 import * as ChildProcessSpawner from "effect/process/ChildProcessSpawner";
 
-import { resolveAttachmentPath } from "../../attachmentStore.ts";
 import { snapshotMcpApp } from "../../mcpApps/McpAppSnapshot.ts";
 import {
   claudeProgramReader,
@@ -289,11 +288,6 @@ import {
 import type { ManagedServerProvider } from "@t3tools/provider-core/server/snapshot";
 import type { ClaudeUsageSession } from "../../provider/Drivers/ClaudeUsageSession.ts";
 import { claudeUsageLimitResetAt, describeClaudeUsageLimit } from "./ClaudeUsageNotes.ts";
-import {
-  T3_CODE_BROWSER_TOOL_INSTRUCTIONS,
-  T3_CODE_DEVICE_TOOL_INSTRUCTIONS_WITH_TOOL_SEARCH,
-  t3CodeOrchestrationInstructions,
-} from "@t3tools/provider-core/server/orchestrationInstructions";
 import { buildRuntimeInstructions } from "@t3tools/provider-core/server/runtimeInstructions";
 import {
   mcpToolPresentation,
@@ -309,7 +303,6 @@ import {
   providerProcessExitGuidance,
 } from "@t3tools/provider-core/server/failure";
 import { turnScopedSelectionTransition } from "@t3tools/provider-core/server/selectionTransition";
-import { providerMessageTextWithAttachmentPaths } from "@t3tools/provider-core/server/attachmentPrompt";
 import * as ProviderAdapter from "@t3tools/provider-core/server/ProviderAdapter";
 import {
   ProviderAdapterDriverCreateError,
@@ -833,7 +826,7 @@ export class ClaudeCodeStartupExitError extends Schema.TaggedError<ClaudeCodeSta
 
 class ClaudeMcpRegistrationTimeoutError extends Schema.TaggedError<ClaudeMcpRegistrationTimeoutError>()(
   "ClaudeMcpRegistrationTimeoutError",
-  { phase: Schema.Literals(["initialize", "setMcpServers"]) },
+  { phase: Schema.Literals(["initialize", "applyFlagSettings", "setMcpServers"]) },
 ) {
   override get message(): string {
     return this.phase === "initialize"
@@ -1894,19 +1887,23 @@ export const makeClaudeQueryRunner = (
           Effect.tap((queryRuntime) =>
             restore(
               Effect.gen(function* () {
-                if (mcpServers !== undefined) {
-                  const timedOut = (phase: ClaudeMcpRegistrationTimeoutError["phase"]) => () =>
-                    Effect.logWarning("orchestration-v2.claude-mcp-registration-timeout", {
-                      threadId: input.threadId,
-                      providerSessionId: input.providerSessionId,
-                      phase,
-                    }).pipe(
-                      Effect.andThen(
-                        Effect.fail(
-                          queryRunnerError(new ClaudeMcpRegistrationTimeoutError({ phase }), phase),
-                        ),
+                const policy =
+                  input.remoteClaude && isRemoteExecution(input.remoteClaude)
+                    ? remoteT3McpPolicy(input.options)
+                    : undefined;
+                const timedOut = (phase: ClaudeMcpRegistrationTimeoutError["phase"]) => () =>
+                  Effect.logWarning("orchestration-v2.claude-mcp-registration-timeout", {
+                    threadId: input.threadId,
+                    providerSessionId: input.providerSessionId,
+                    phase,
+                  }).pipe(
+                    Effect.andThen(
+                      Effect.fail(
+                        queryRunnerError(new ClaudeMcpRegistrationTimeoutError({ phase }), phase),
                       ),
-                    );
+                    ),
+                  );
+                if (mcpServers !== undefined || policy) {
                   // The SDK leaves query() boot unbounded, and it takes about a minute on a host
                   // with CPUs 12x oversubscribed, so it gets its own, longer deadline.
                   yield* Effect.promise(() =>
@@ -1917,6 +1914,19 @@ export const makeClaudeQueryRunner = (
                       orElse: timedOut("initialize"),
                     }),
                   );
+                  if (policy) {
+                    yield* Effect.tryPromise({
+                      try: () => queryRuntime.applyFlagSettings(policy),
+                      catch: (cause) => queryRunnerError(cause, "applyFlagSettings"),
+                    }).pipe(
+                      Effect.timeoutOrElse({
+                        duration: CLAUDE_MCP_REGISTRATION_TIMEOUT,
+                        orElse: timedOut("applyFlagSettings"),
+                      }),
+                    );
+                  }
+                }
+                if (mcpServers !== undefined) {
                   const onStartupPhase = input.onStartupPhase ?? (() => Effect.void);
                   yield* onStartupPhase("mcp");
                   // Errors and mcp_status can echo headers; log only server names.
@@ -2613,25 +2623,11 @@ function splitClaudeSleepTimerSteps(tail: string): string[] | undefined {
 
 const LISTED_BACKGROUND_TASK_IDS_MAX = 256;
 
-// Claude Code defers most MCP tools behind ToolSearch, and the system prompt tells it when
-// to reach for t3_background_wait.
-const CLAUDE_BACKGROUND_WAIT_INSTRUCTIONS = `
-
-### Background work you wait on
-
-To wait for a background command or Monitor, call \`t3_background_wait\` with \`taskIds: ["<id>"]\` before ending your turn. If only the user can end it (a sign-in), add \`needsUserAction: true\`. Do not mark work you leave running, or PRs.
-`;
-
-// Claude 5.1+ returns text written before a tool call as a progress update, which the API
-// returns only as a summary.
-const CLAUDE_SEND_TO_USER_INSTRUCTIONS = `
-### Text the user must read mid-turn
-
-Text you write before a tool call may reach the user only as a one-line summary. When the user must read something in full before your turn ends, such as a draft, a code block, or what a question you're about to ask refers to, send it with \`send_to_user\`. Put everything else in your final reply.
-`;
-
-// Claude reads a CLAUDE.md that names a missing browser CLI as the user asking for it, and installs it.
-const CLAUDE_BROWSER_INSTRUCTIONS = `${T3_CODE_BROWSER_TOOL_INSTRUCTIONS.trim()} A browser tool that project docs name but that is not installed is no reason to switch: use preview, and do not install it.`;
+const CLAUDE_T3_TOOL_HINTS = [
+  "Use `delegate_task` for another provider or worktree. `orchestrator_capabilities` lists delegation options.",
+  "To wait for a background command or Monitor, call `t3_background_wait` with its task IDs.",
+  "`send_to_user` delivers full text during a turn when progress updates are summarized.",
+].join(" ");
 
 // Native subagents start from their task, not this session's system prompt.
 const subagentInstructions =
@@ -2773,14 +2769,20 @@ export function makeClaudeQueryOptions(input: {
               : { ENABLE_TOOL_SEARCH: input.toolSearchOverride }),
           },
         } as ClaudeSdkSettings);
-  const browserInstructions =
-    input.mcpServers !== undefined && input.browserToolsAvailable === true;
-  const deviceInstructions = input.mcpServers !== undefined && input.deviceToolsAvailable === true;
+  const hasT3 = input.mcpServers?.[CLAUDE_T3_MCP_SERVER] !== undefined;
+  const browserInstructions = hasT3 && input.browserToolsAvailable === true;
+  const tools = [
+    browserInstructions && "preview_status",
+    hasT3 && input.deviceToolsAvailable && "device_list",
+  ].filter(Boolean);
+  const toolHint = tools.length
+    ? `ToolSearch can load ${tools.map((name) => `mcp__t3-code__${name}`).join(", ")}.`
+    : "";
   const environment =
     input.claudeInChrome === true && browserInstructions && input.environment !== undefined
       ? { ...input.environment, CLAUDE_CODE_ENABLE_CFC: "1" }
       : input.environment;
-  const agentFeedback = input.mcpServers === undefined ? "off" : (input.agentFeedback ?? "off");
+  const agentFeedback = hasT3 ? (input.agentFeedback ?? "off") : "off";
   const options: ClaudeAgentSdkQueryOptions = {
     model: compiledSelection.apiModelId,
     // T3 names threads; a supplied title skips Claude's redundant naming request.
@@ -2836,44 +2838,22 @@ export function makeClaudeQueryOptions(input: {
       append: [
         buildRuntimeInstructions({
           harness: "Claude Code",
+          pullRequestLinking: false,
           agentFeedback,
           runtimePolicy: { cwd: input.cwd, workspace: input.workspace },
-        }) +
-          (input.mcpServers?.[CLAUDE_T3_MCP_SERVER] === undefined
-            ? ""
-            : t3CodeOrchestrationInstructions({
-                widgetRouting: input.homeWidgetsAvailable === true,
-              }) +
-              CLAUDE_BACKGROUND_WAIT_INSTRUCTIONS +
-              CLAUDE_SEND_TO_USER_INSTRUCTIONS +
-              (browserInstructions ? `\n${CLAUDE_BROWSER_INSTRUCTIONS}\n` : "") +
-              (deviceInstructions
-                ? `\n${T3_CODE_DEVICE_TOOL_INSTRUCTIONS_WITH_TOOL_SEARCH}\n`
-                : "")),
+        }),
+        ...(hasT3 ? [CLAUDE_T3_TOOL_HINTS] : []),
+        ...(hasT3 && input.homeWidgetsAvailable
+          ? ["t3_widget_set manages Home Screen widgets."]
+          : []),
+        ...(toolHint ? [toolHint] : []),
         ...launchAppendSystemPrompt,
       ].join("\n\n"),
     },
-    ...(deviceInstructions || browserInstructions || input.onStop !== undefined
+    ...(toolHint || input.onStop !== undefined
       ? {
           hooks: {
-            ...(deviceInstructions || browserInstructions
-              ? {
-                  SubagentStart: [
-                    {
-                      hooks: [
-                        subagentInstructions(
-                          [
-                            ...(browserInstructions ? [CLAUDE_BROWSER_INSTRUCTIONS] : []),
-                            ...(deviceInstructions
-                              ? [T3_CODE_DEVICE_TOOL_INSTRUCTIONS_WITH_TOOL_SEARCH]
-                              : []),
-                          ].join("\n\n"),
-                        ),
-                      ],
-                    },
-                  ],
-                }
-              : {}),
+            ...(toolHint ? { SubagentStart: [{ hooks: [subagentInstructions(toolHint)] }] } : {}),
             ...(input.onStop === undefined ? {} : { Stop: [{ hooks: [input.onStop] }] }),
           },
         }
@@ -2963,11 +2943,25 @@ export const CLAUDE_READ_ONLY_T3_MCP_ALLOWED_TOOLS: ReadonlyArray<string> = [
 // The name this adapter registers T3's MCP server under, and so the one Claude gives for it.
 const CLAUDE_T3_MCP_SERVER = "t3-code";
 
-// request_secret can wait an hour; exceed Claude's default 60 s timeout.
+// request_secret can wait an hour. Both ends of the workspace bridge allow 65 minutes.
 export const CLAUDE_T3_MCP_TOOL_TIMEOUT_MS = 65 * 60 * 1_000;
 
-// allowedTools pre-approves calls; tools controls availability. Pre-approve T3 tools for headless modes,
-// limited to annotated read-only tools in read-only sandboxes.
+// The proxy replaces CLI permission flags. Restore thread restrictions before the first prompt.
+function remoteT3McpPolicy(options: ClaudeAgentSdkQueryOptions): ClaudeFlagSettings | undefined {
+  const t3 = options.mcpServers?.[CLAUDE_T3_MCP_SERVER];
+  const deny = options.disallowedTools;
+  if (t3?.type !== "http") return deny?.length ? { permissions: { deny } } : undefined;
+  const allow = options.allowedTools?.filter(
+    (tool) =>
+      tool === CLAUDE_T3_MCP_TOOL_WILDCARD || CLAUDE_READ_ONLY_T3_MCP_ALLOWED_TOOLS.includes(tool),
+  );
+  return {
+    ...(allow?.length || deny?.length
+      ? { permissions: { ...(allow?.length && { allow }), ...(deny?.length && { deny }) } }
+      : {}),
+    env: { MCP_TOOL_TIMEOUT: String(t3.timeout ?? CLAUDE_T3_MCP_TOOL_TIMEOUT_MS) },
+  };
+}
 
 export function claudeMcpQueryOverrides(input: {
   readonly mcpSession: McpProviderSession.McpProviderSessionConfig | undefined;
@@ -3434,21 +3428,6 @@ const resolveClaudeRollbackResumeSessionAt = Effect.fn(
 type ClaudeUserContent = SDKUserMessage["message"]["content"];
 type ClaudeUserContentBlock = Exclude<ClaudeUserContent, string>[number];
 
-const SUPPORTED_CLAUDE_IMAGE_MIME_TYPES = [
-  "image/gif",
-  "image/jpeg",
-  "image/png",
-  "image/webp",
-] as const;
-type SupportedClaudeImageMimeType = (typeof SUPPORTED_CLAUDE_IMAGE_MIME_TYPES)[number];
-const supportedClaudeImageMimeTypes = new Set<string>(SUPPORTED_CLAUDE_IMAGE_MIME_TYPES);
-
-function isSupportedClaudeImageMimeType(
-  mimeType: string,
-): mimeType is SupportedClaudeImageMimeType {
-  return supportedClaudeImageMimeTypes.has(mimeType);
-}
-
 export function makeClaudeUserMessage(input: {
   readonly text: string;
   readonly priority?: SDKUserMessage["priority"];
@@ -3484,96 +3463,6 @@ export function makeClaudeUserMessage(input: {
     ...(input.uuid === undefined ? {} : { uuid: input.uuid }),
   };
 }
-
-// Never decode streams just to enforce a provider limit. Only accept an explicit,
-// uncompressed page tree whose /Count agrees with the visible page objects.
-const estimateClaudePdfPages = (bytes: Buffer): number | null => {
-  if (bytes.length > 20 * 1024 * 1024 || bytes.subarray(0, 5).toString() !== "%PDF-") return null;
-  if (!bytes.subarray(-1024).includes("%%EOF")) return null;
-  let pages = 0;
-  let count = 0;
-  let catalog = false;
-  let pageTree = false;
-  let previous = "";
-  const delimiter = (byte: number) =>
-    byte <= 32 || "()<>[]{}/%".includes(String.fromCharCode(byte));
-  for (let i = 0; i < bytes.length;) {
-    const byte = bytes[i]!;
-    if (byte === 37) {
-      while (i < bytes.length && bytes[i] !== 10 && bytes[i] !== 13) i++;
-      continue;
-    }
-    if (byte <= 32) {
-      i++;
-      continue;
-    }
-    if (previous === "/Type" && byte !== 47) return null;
-    if (previous === "/Kids") {
-      if (byte !== 91) return null;
-      previous = "";
-    }
-    if (byte === 40) {
-      let depth = 1;
-      for (i++; i < bytes.length && depth > 0; i++) {
-        if (bytes[i] === 92) i++;
-        else if (bytes[i] === 40) depth++;
-        else if (bytes[i] === 41) depth--;
-      }
-      if (depth !== 0) return null;
-      previous = "";
-      continue;
-    }
-    if (byte === 60 && bytes[i + 1] !== 60) {
-      i = bytes.indexOf(62, i + 1);
-      if (i < 0) return null;
-      i++;
-      previous = "";
-      continue;
-    }
-    if (byte === 60 && bytes[i + 1] === 60) {
-      i += 2;
-      previous = "";
-      continue;
-    }
-    if (delimiter(byte) && byte !== 47) {
-      i++;
-      continue;
-    }
-    const start = i++;
-    while (i < bytes.length && !delimiter(bytes[i]!)) i++;
-    if (i - start > 64) return null;
-    const token = bytes.toString("latin1", start, i);
-    if (token.includes("#") || ["/ObjStm", "/XRef", "/Encrypt", "/Prev"].includes(token))
-      return null;
-    if (token === "stream") {
-      i = bytes.indexOf("endstream", i);
-      if (i < 0) return null;
-      i += 9;
-      previous = "";
-      continue;
-    }
-    if (previous === "/Type") {
-      if (token === "/Page") pages++;
-      if (token === "/Catalog") catalog = true;
-      if (token === "/Pages") pageTree = true;
-    }
-    if (previous === "/Count") {
-      if (!/^[1-9]\d{0,8}$/.test(token)) return null;
-      let next = i;
-      while (next < bytes.length) {
-        if (bytes[next]! <= 32) next++;
-        else if (bytes[next] === 37) {
-          while (next < bytes.length && bytes[next] !== 10 && bytes[next] !== 13) next++;
-        } else break;
-      }
-      // A second scalar is an indirect reference, not a direct page count.
-      if (next < bytes.length && !delimiter(bytes[next]!)) return null;
-      count = Math.max(count, Number(token));
-    }
-    previous = token;
-  }
-  return catalog && pageTree && pages > 0 && count === pages ? pages : null;
-};
 
 const NEWLINE = new Uint8Array([0x0a]);
 
@@ -3632,6 +3521,12 @@ const reserveClaudePdfBudget = (
       pages: 0,
       bytes: 0,
       delivered: false,
+      reserve(bytes: number, pages = 0) {
+        budget.pending.bytes += bytes;
+        budget.pending.pages += pages;
+        this.bytes += bytes;
+        this.pages += pages;
+      },
       refunded: false,
       commit() {
         if (this.delivered) return;
@@ -3676,43 +3571,6 @@ const unseenClaudeAppContext = (
   return appContext.filter((entry) => seen?.get(entry.key) !== digests.get(entry.key));
 };
 
-// MCP app notes are app-written, so they go as quoted user input like Codex's untrusted context.
-// A slash command runs only when it opens a plain-text prompt; its note waits for the next turn.
-// Returns `message` itself when it adds nothing.
-const withClaudeAppContext = (
-  message: SDKUserMessage,
-  appContext: ClaudeAppContext,
-  reservation: Effect.Success<ReturnType<typeof reserveClaudePdfBudget>>,
-): SDKUserMessage => {
-  const content = message.message.content;
-  if (
-    appContext.length === 0 ||
-    (!message.client_composed && typeof content === "string" && SLASH_COMMAND_PATTERN.test(content))
-  ) {
-    return message;
-  }
-  const contextBlocks = appContext.map((entry) => {
-    const updatedAt = entry.updatedAt === undefined ? "" : ` updated_at="${entry.updatedAt}"`;
-    return {
-      type: "text" as const,
-      text: `<external_${entry.key}${updatedAt}>${entry.text}</external_${entry.key}>`,
-    };
-  });
-  const bytes = Buffer.byteLength(encodeClaudeJson(contextBlocks));
-  reservation.budget.pending.bytes += bytes;
-  reservation.bytes += bytes;
-  return {
-    ...message,
-    message: {
-      ...message.message,
-      content: [
-        ...contextBlocks,
-        ...(typeof content === "string" ? [{ type: "text" as const, text: content }] : content),
-      ],
-    },
-  };
-};
-
 const makeClaudeUserMessageWithAttachments = Effect.fnUntraced(function* (input: {
   readonly text: string;
   readonly attachments: ReadonlyArray<ChatAttachment>;
@@ -3723,186 +3581,44 @@ const makeClaudeUserMessageWithAttachments = Effect.fnUntraced(function* (input:
   readonly pdfReservation: Effect.Success<ReturnType<typeof reserveClaudePdfBudget>>;
   readonly skills?: ReadonlyMap<string, ClaudeSkillTarget>;
   readonly skillMentionsFrom?: number;
+  readonly remote: boolean;
+  readonly appContext: ClaudeAppContext;
+  readonly clientComposed?: boolean;
 }) {
-  if (input.attachments.length === 0) {
-    const message = makeClaudeUserMessage({
-      text: input.text,
-      ...(input.skills === undefined ? {} : { skills: input.skills }),
-      ...(input.skillMentionsFrom === undefined
-        ? {}
-        : { skillMentionsFrom: input.skillMentionsFrom }),
-      ...(input.priority === undefined ? {} : { priority: input.priority }),
-      ...(input.uuid === undefined ? {} : { uuid: input.uuid }),
-    });
-    const bytes = Buffer.byteLength(encodeClaudeJson(message.message.content));
-    input.pdfReservation.budget.pending.bytes += bytes;
-    input.pdfReservation.bytes += bytes;
-    return message;
-  }
-
-  const textWithAttachmentPaths = yield* providerMessageTextWithAttachmentPaths({
-    text: input.text,
-    attachments: input.attachments,
-    resolveExtractedTextPath: (path) =>
-      DocumentText.resolveExtractedTextPath(path).pipe(
-        Effect.provideService(FileSystem.FileSystem, input.fileSystem),
-      ),
-    resolveAttachmentPath: (attachment) =>
-      resolveAttachmentPath({ attachmentsDir: input.attachmentsDir, attachment }),
-  });
-
-  const dispatch =
-    input.skills === undefined
-      ? undefined
-      : planClaudeSkillDispatch(textWithAttachmentPaths, input.skills, input.skillMentionsFrom);
-  const content: Array<ClaudeUserContentBlock> = [];
-  // Base64 adds a third to the payload. Leave room below Anthropic's 32 MB
-  // request limit for text, instructions, and SDK framing. The SDK does not
-  // expose document/context-window capabilities, so use the 100-page limit
-  // that also applies to models with less than a 1M-token context window.
-  if (dispatch?.leadingText !== undefined) {
-    content.push({ type: "text", text: dispatch.leadingText });
-  }
-
-  // Reserve all text and actual image bytes before considering any document,
-  // including images that follow it in attachment order.
-  const images = new Map<number, ClaudeUserContentBlock>();
-  const textBytes = Buffer.byteLength(
-    encodeClaudeJson(
-      dispatch
-        ? [
-            ...(dispatch.leadingText === undefined
-              ? []
-              : [{ type: "text", text: dispatch.leadingText }]),
-            { type: "text", text: dispatch.commandText },
-          ]
-        : [{ type: "text", text: textWithAttachmentPaths }],
-    ),
-  );
-  input.pdfReservation.budget.pending.bytes += textBytes;
-  input.pdfReservation.bytes += textBytes;
-  for (const [index, attachment] of input.attachments.entries()) {
-    if (attachment.type !== "image") continue;
-    if (!isSupportedClaudeImageMimeType(attachment.mimeType)) {
-      return yield* new ProviderAdapter.ProviderAdapterProtocolError({
-        driver: CLAUDE_PROVIDER,
-        detail: `Unsupported Claude image attachment type '${attachment.mimeType}'`,
-      });
-    }
-    const attachmentPath = resolveAttachmentPath({
-      attachmentsDir: input.attachmentsDir,
-      attachment,
-    });
-    if (attachmentPath === null) {
-      return yield* new ProviderAdapter.ProviderAdapterProtocolError({
-        driver: CLAUDE_PROVIDER,
-        detail: `Invalid attachment id '${attachment.id}'`,
-      });
-    }
-    const bytes = yield* input.fileSystem.readFile(attachmentPath).pipe(
-      Effect.mapError(
-        (cause) =>
-          new ProviderAdapter.ProviderAdapterProtocolError({
-            driver: CLAUDE_PROVIDER,
-            detail: `Failed to read attachment '${attachment.id}'`,
-            reason: "attachment_unreadable",
-            payload: cause,
-          }),
-      ),
-    );
-    const retainedBytes = 4 * Math.ceil(bytes.length / 3) + 128;
-    if (retainedBytes > input.pdfReservation.budget.remainingBytes) continue;
-    input.pdfReservation.budget.pending.bytes += retainedBytes;
-    input.pdfReservation.bytes += retainedBytes;
-    const sniffedMimeType = imageMimeTypeFromBytes(bytes);
-    const block: ClaudeUserContentBlock = {
-      type: "image",
-      source: {
-        type: "base64",
-        media_type:
-          sniffedMimeType !== null && isSupportedClaudeImageMimeType(sniffedMimeType)
-            ? sniffedMimeType
-            : attachment.mimeType,
-        data: Buffer.from(bytes).toString("base64"),
-      },
+  const plain =
+    input.attachments.length === 0 ? makeClaudeUserMessage(input).message.content : undefined;
+  // Slash commands need the opening text position. App notes wait for the next prompt.
+  const deferContext =
+    !input.clientComposed && typeof plain === "string" && SLASH_COMMAND_PATTERN.test(plain);
+  const contextBlocks = (deferContext ? [] : input.appContext).map((entry) => {
+    const updatedAt = entry.updatedAt === undefined ? "" : ` updated_at="${entry.updatedAt}"`;
+    return {
+      type: "text" as const,
+      text: `<external_${entry.key}${updatedAt}>${entry.text}</external_${entry.key}>`,
     };
-    images.set(index, block);
+  });
+  const appContextSent = contextBlocks.length > 0;
+  let content: ClaudeUserContent;
+  if (plain === undefined) {
+    content = yield* planClaudeContent({ ...input, contextBlocks });
+  } else {
+    content = appContextSent
+      ? [
+          ...contextBlocks,
+          ...(typeof plain === "string" ? [{ type: "text" as const, text: plain }] : plain),
+        ]
+      : plain;
+    input.pdfReservation.reserve(Buffer.byteLength(encodeClaudeJson(content)));
   }
-  for (const [index, attachment] of input.attachments.entries()) {
-    if (attachment.type === "file") {
-      if (
-        input.pdfReservation.budget.remainingPages <= 0 ||
-        attachment.mimeType.toLowerCase().split(";", 1)[0]?.trim() !== "application/pdf" ||
-        ("source" in attachment && attachment.source?._tag === "pasted-text")
-      )
-        continue;
-      const attachmentPath = resolveAttachmentPath({
-        attachmentsDir: input.attachmentsDir,
-        attachment,
-      });
-      if (attachmentPath === null) continue;
-      const remainingBytes = Math.min(
-        PROVIDER_SEND_TURN_MAX_FILE_BYTES,
-        20 * 1024 * 1024,
-        Math.floor(((input.pdfReservation.budget.remainingBytes - 1024) * 3) / 4),
-      );
-      const info = yield* input.fileSystem
-        .stat(attachmentPath)
-        .pipe(Effect.orElseSucceed(() => null));
-      if (info?.type !== "File" || Number(info.size) > remainingBytes || remainingBytes <= 0)
-        continue;
-      const bytes = yield* input.fileSystem
-        .stream(attachmentPath, { bytesToRead: remainingBytes + 1 })
-        .pipe(
-          Stream.runCollect,
-          Effect.map((chunks) => Buffer.concat(chunks)),
-          Effect.orElseSucceed(() => null),
-        );
-      if (bytes === null || bytes.length > remainingBytes) continue;
-      const pageCount = estimateClaudePdfPages(bytes);
-      if (pageCount === null) {
-        yield* Effect.logDebug("Claude PDF page count is unknown; keeping attachment path-only.");
-        continue;
-      }
-      const retainedBytes = 4 * Math.ceil(bytes.length / 3) + 128;
-      if (
-        pageCount <= 0 ||
-        pageCount > input.pdfReservation.budget.remainingPages ||
-        retainedBytes > input.pdfReservation.budget.remainingBytes
-      )
-        continue;
-      input.pdfReservation.budget.pending.pages += pageCount;
-      input.pdfReservation.pages += pageCount;
-      const block: ClaudeUserContentBlock = {
-        type: "document",
-        source: { type: "base64", media_type: "application/pdf", data: bytes.toString("base64") },
-      };
-      input.pdfReservation.budget.pending.bytes += retainedBytes;
-      input.pdfReservation.bytes += retainedBytes;
-      content.push(block);
-      continue;
-    }
-    const image = images.get(index);
-    if (image !== undefined) content.push(image);
-  }
-
-  // Images must precede the command block for skill expansion.
-  if (dispatch) {
-    content.push({ type: "text", text: dispatch.commandText });
-  } else if (textWithAttachmentPaths.length > 0) {
-    content.push({ type: "text", text: textWithAttachmentPaths });
-  }
-
-  return {
+  const userMessage: SDKUserMessage = {
     type: "user",
-    message: {
-      role: "user",
-      content,
-    },
+    message: { role: "user", content },
     parent_tool_use_id: null,
     ...(input.priority === undefined ? {} : { priority: input.priority }),
     ...(input.uuid === undefined ? {} : { uuid: input.uuid }),
-  } satisfies SDKUserMessage;
+    ...(input.clientComposed ? { client_composed: true } : {}),
+  };
+  return { userMessage, appContextSent };
 });
 
 export function isClaudePromptUuid(value: string): value is NonNullable<SDKUserMessage["uuid"]> {
@@ -4031,7 +3747,10 @@ function permissionModeForClaudeRuntimePolicy(
   }
 }
 
+const delegationTools = ["Agent", "Task"];
+
 export interface ClaudeRuntimeQueryPolicy {
+  readonly disallowedTools?: readonly string[];
   readonly permissionMode: PermissionMode;
   readonly tools?: ClaudeAgentSdkQueryTools;
   readonly allowedTools?: ReadonlyArray<string>;
@@ -4203,6 +3922,7 @@ function claudeRuntimeQueryPolicyKey(policy: ClaudeRuntimeQueryPolicy): string {
   return JSON.stringify({
     permissionMode: policy.permissionMode,
     tools: policy.tools,
+    disallowedTools: policy.disallowedTools,
     allowedTools: policy.allowedTools,
     allowDangerouslySkipPermissions: policy.allowDangerouslySkipPermissions,
     installPermissionCallback: policy.installPermissionCallback,
@@ -5066,11 +4786,6 @@ function parentToolUseIdFromSdkMessage(message: SDKMessage): string | null {
     : null;
 }
 
-const CLAUDE_NO_STANDING_GRANT_OPTIONS = [
-  { decision: "decline", label: "Decline" },
-  { decision: "accept", label: "Approve" },
-] satisfies ReadonlyArray<ProviderApprovalOption>;
-
 export function claudeApprovalPresentation(input: {
   readonly permissionMode: PermissionMode;
   readonly prompt: string;
@@ -5100,7 +4815,11 @@ export function claudeApprovalPresentation(input: {
     ...(reason === "" || reason === input.prompt ? {} : { reason }),
     ...(fullAccessOverride === undefined ? {} : { fullAccessOverride }),
     ...(input.callbackOptions.suppressAlwaysAllowRule === true
-      ? { options: CLAUDE_NO_STANDING_GRANT_OPTIONS }
+      ? {
+          options: CLAUDE_APPROVAL_OPTIONS.filter(
+            ({ decision }) => decision === "accept" || decision === "decline",
+          ),
+        }
       : {}),
   };
 }
@@ -5135,17 +4854,25 @@ export function permissionResultFromDecision(input: {
     };
   }
 
+  if (input.decision !== "decline") {
+    return {
+      behavior: "deny",
+      message:
+        input.decision === "cancel"
+          ? "Tool execution cancelled."
+          : "Unsupported approval decision.",
+      toolUseID: input.toolUseID,
+      interrupt: true,
+    };
+  }
   const feedback = input.feedback?.trim();
   return {
     behavior: "deny",
     message: feedback
       ? `The user declined this tool call and said:\n${feedback}`
-      : input.decision === "cancel"
-        ? "User cancelled tool execution."
-        : "User declined tool execution.",
+      : "User declined tool execution.",
     toolUseID: input.toolUseID,
     decisionClassification: "user_reject",
-    ...(input.decision === "cancel" ? { interrupt: true } : {}),
   };
 }
 
@@ -5170,24 +4897,35 @@ function toSessionPermissionUpdates(
   ];
 }
 
-const awaitClaudeApprovalDecision = Effect.fn("awaitClaudeApprovalDecision")(function* (
-  decision: Deferred.Deferred<ClaudeApprovalResponse>,
+// Only the app can supply a decision. A closed SDK callback withdraws the request.
+const awaitClaudeReply = Effect.fn("ClaudeAdapter.awaitReply")(function* <A>(
+  reply: Deferred.Deferred<A>,
   signal: AbortSignal,
 ) {
-  const cancellation = Effect.callback<ClaudeApprovalResponse>((resume) => {
-    const abort = () => resume(Effect.succeed({ decision: "cancel" }));
+  const withdrawn = Effect.callback<undefined>((resume) => {
+    const abort = () => resume(Effect.undefined);
     signal.addEventListener("abort", abort, { once: true });
-    if (signal.aborted) {
-      abort();
-    }
+    if (signal.aborted) abort();
     return Effect.sync(() => signal.removeEventListener("abort", abort));
   });
-  return yield* Effect.raceFirst(Deferred.await(decision), cancellation);
+  return yield* Effect.raceFirst(Deferred.await(reply), withdrawn);
 });
+
+function withdrawnToolRequest({ signal, toolUseID }: Parameters<CanUseTool>[2]): PermissionResult {
+  const reason = signal.reason instanceof Error ? signal.reason.message : signal.reason;
+  const message =
+    typeof reason === "string" ? NodeUtil.stripVTControlCharacters(reason).trim() : "";
+  return {
+    behavior: "deny",
+    toolUseID,
+    interrupt: true,
+    message: message || "Claude withdrew the tool request.",
+  };
+}
 
 // MCP servers such as Computer Use ask on every call and expect the client to
 // remember a session grant, as Codex does. The CLI drops a reply's `_meta.persist`.
-const CLAUDE_MCP_ELICITATION_OPTIONS: ReadonlyArray<ProviderApprovalOption> = [
+const CLAUDE_APPROVAL_OPTIONS: ReadonlyArray<ProviderApprovalOption> = [
   { decision: "cancel", label: "Cancel" },
   { decision: "decline", label: "Decline" },
   { decision: "acceptForSession", label: "Always allow this session" },
@@ -5248,19 +4986,6 @@ export function claudeMcpElicitationAcceptance(
   }
   return { action: "accept", content };
 }
-
-const awaitClaudeUserInputAnswers = Effect.fn("awaitClaudeUserInputAnswers")(function* (
-  answers: Deferred.Deferred<ProviderUserInputAnswers>,
-  signal: AbortSignal,
-) {
-  const cancellation = Effect.callback<ProviderUserInputAnswers>((resume) => {
-    const abort = () => resume(Effect.succeed({}));
-    signal.addEventListener("abort", abort, { once: true });
-    if (signal.aborted) abort();
-    return Effect.sync(() => signal.removeEventListener("abort", abort));
-  });
-  return yield* Effect.raceFirst(Deferred.await(answers), cancellation);
-});
 
 /** Exclude CLI-internal "[ede_diagnostic] ..." telemetry from error banners. */
 function resultUserFacingError(result: SDKResultMessage): string | undefined {
@@ -6457,7 +6182,6 @@ export const makeClaudeAdapter = Effect.fn("makeClaudeAdapter")(function* (
       );
   // `onElicitation` shows T3 Code's own requests and passes on the person's answer to each.
   yield* mcpSessions.showsApprovalRequests(adapterOptions.instanceId);
-  const spawner = yield* ChildProcessSpawner.ChildProcessSpawner;
   const serverSettings = yield* Effect.serviceOption(ServerSettings.ServerSettingsService);
   const remoteWorkspace = Option.getOrUndefined(serverSettings)?.remoteWorkspace;
   const { attachmentsDir, fileSystem, path, random, idAllocator, queryRunner } = adapterOptions;
@@ -6792,11 +6516,10 @@ export const makeClaudeAdapter = Effect.fn("makeClaudeAdapter")(function* (
         const promptSuggestionsEnabled = input.promptSuggestions ?? Effect.succeed(false);
         const backgroundCompactionEnabled = input.backgroundCompaction ?? Effect.succeed(false);
         const sessionScope = yield* Effect.scope;
+        const remote = isRemoteExecution(adapterOptions.settings);
         const sessionRemoteWorkspace =
           remoteWorkspace ??
-          (isRemoteExecution(adapterOptions.settings)
-            ? yield* makeScopedRemoteWorkspaceRuntime(undefined)
-            : undefined);
+          (remote ? yield* makeScopedRemoteWorkspaceRuntime(undefined) : undefined);
         const now = yield* DateTime.now;
         const session = providerSession({
           providerSessionId: input.providerSessionId,
@@ -10638,6 +10361,7 @@ export const makeClaudeAdapter = Effect.fn("makeClaudeAdapter")(function* (
           readonly appName?: string;
           readonly pushHooks?: ProviderApprovalPushHooks | undefined;
           readonly options?: ReadonlyArray<ProviderApprovalOption>;
+          readonly allowedDecisions?: ClaudePermissionOptions["allowedDecisions"];
           readonly presentation?: ReturnType<typeof claudeApprovalPresentation>;
 
           readonly questions?: ReadonlyArray<OrchestrationV2UserInputQuestion>;
@@ -10687,10 +10411,17 @@ export const makeClaudeAdapter = Effect.fn("makeClaudeAdapter")(function* (
             startedAt: createdAt,
             completedAt: null,
           };
+          const { allowedDecisions } = input;
+          const choices = input.presentation?.options ?? input.options ?? CLAUDE_APPROVAL_OPTIONS;
+          const options =
+            allowedDecisions?.flatMap((decision) =>
+              choices.filter((option) => option.decision === decision),
+            ) ?? input.options;
           const request: OrchestrationV2RuntimeRequest = {
             id: requestId,
             nodeId,
             providerTurnId: input.context.providerTurnId,
+            ...(allowedDecisions === undefined ? {} : { allowedDecisions }),
             nativeRequestRef: {
               driver: CLAUDE_PROVIDER,
               nativeId: input.nativeRequestId,
@@ -10731,8 +10462,8 @@ export const makeClaudeAdapter = Effect.fn("makeClaudeAdapter")(function* (
                   ...(input.prompt === undefined ? {} : { prompt: input.prompt }),
                   ...(input.appName === undefined ? {} : { appName: input.appName }),
                   ...(input.pushHooks === undefined ? {} : { pushHooks: input.pushHooks }),
-                  ...(input.options === undefined ? {} : { options: input.options }),
                   ...input.presentation,
+                  ...(options === undefined ? {} : { options }),
                 }
               : {
                   type: "user_input_request" as const,
@@ -10774,6 +10505,38 @@ export const makeClaudeAdapter = Effect.fn("makeClaudeAdapter")(function* (
               }),
             ],
             { concurrency: 1 },
+          );
+        });
+
+        const requestClaudeReply = Effect.fnUntraced(function* <A>(
+          artifacts: Effect.Success<ReturnType<typeof buildApprovalRequestArtifacts>>,
+          pending: PendingClaudeRuntimeRequest,
+          reply: Effect.Effect<A>,
+        ) {
+          const { request, node, turnItem } = artifacts;
+          const id = String(request.id);
+          yield* Ref.update(pendingRuntimeRequests, (current) => new Map(current).set(id, pending));
+          return yield* Effect.gen(function* () {
+            yield* emitProviderEvent({ type: "node.updated", driver: CLAUDE_PROVIDER, node });
+            yield* emitProviderEvent({
+              type: "runtime_request.updated",
+              driver: CLAUDE_PROVIDER,
+              runtimeRequest: request,
+            });
+            yield* emitProviderEvent({
+              type: "turn_item.updated",
+              driver: CLAUDE_PROVIDER,
+              turnItem,
+            });
+            return yield* reply;
+          }).pipe(
+            Effect.ensuring(
+              Ref.update(pendingRuntimeRequests, (current) => {
+                const updated = new Map(current);
+                updated.delete(id);
+                return updated;
+              }),
+            ),
           );
         });
 
@@ -14642,9 +14405,10 @@ export const makeClaudeAdapter = Effect.fn("makeClaudeAdapter")(function* (
         const canUseToolEffect = Effect.fn("ClaudeAdapter.canUseTool")(function* (
           toolName: Parameters<CanUseTool>[0],
           toolInput: Parameters<CanUseTool>[1],
-          callbackOptions: Parameters<CanUseTool>[2],
+          callbackOptions: ClaudePermissionOptions,
           options?: { readonly startToolCall?: boolean },
         ) {
+          if (callbackOptions.signal.aborted) return withdrawnToolRequest(callbackOptions);
           const context = yield* Ref.get(activeTurn);
           if (context === null) {
             return {
@@ -14657,8 +14421,26 @@ export const makeClaudeAdapter = Effect.fn("makeClaudeAdapter")(function* (
           const nativeRequestId = callbackOptions.toolUseID;
           const nativeToolInput = claudeNativeToolInputFromRecord(toolInput);
           const heldForEcho = context.heldRootFrames.length > 0;
-          const startToolCall = toolName !== "Agent" && options?.startToolCall !== false;
-          if (toolName === "Agent") {
+          const delegates = delegationTools.includes(toolName);
+          const startToolCall = !delegates && options?.startToolCall !== false;
+          if (delegates) {
+            const thread = context.input.appThread;
+            if (isDelegatedAppThread(thread) || callbackOptions.agentID !== undefined) {
+              const reasonCode = "NESTED_SUBAGENT_NOT_ALLOWED";
+              const parentThreadId =
+                thread.delegatedFrom?.threadId ?? thread.lineage.parentThreadId ?? thread.id;
+              return {
+                behavior: "deny" as const,
+                toolUseID: nativeRequestId,
+                reasonCode,
+                message: encodeClaudeJson({
+                  reasonCode,
+                  parentThreadId,
+                  parentEnvironmentId: thread.delegatedFrom?.environmentId,
+                  message: "Ask the original parent thread to coordinate this work.",
+                }),
+              };
+            }
             rememberClaudeSubagentLaunch(
               modelCatalog,
               context,
@@ -14709,60 +14491,23 @@ export const makeClaudeAdapter = Effect.fn("makeClaudeAdapter")(function* (
               questions,
             });
             const answers = yield* Deferred.make<ProviderUserInputAnswers, never>();
-            yield* Ref.update(pendingRuntimeRequests, (current) => {
-              const updated = new Map(current);
-              updated.set(String(artifacts.request.id), {
-                type: "user_input",
-                answers,
-              });
-              return updated;
-            });
-            yield* Effect.all(
-              [
-                emitProviderEvent({
-                  type: "node.updated",
-                  driver: CLAUDE_PROVIDER,
-                  node: artifacts.node,
-                }),
-                emitProviderEvent({
-                  type: "runtime_request.updated",
-                  driver: CLAUDE_PROVIDER,
-                  runtimeRequest: artifacts.request,
-                }),
-                emitProviderEvent({
-                  type: "turn_item.updated",
-                  driver: CLAUDE_PROVIDER,
-                  turnItem: artifacts.turnItem,
-                }),
-              ],
-              { concurrency: 1 },
+            const resolvedAnswers = yield* requestClaudeReply(
+              artifacts,
+              { type: "user_input", answers },
+              awaitClaudeReply(answers, callbackOptions.signal),
             );
-            const resolvedAnswers = yield* awaitClaudeUserInputAnswers(
-              answers,
-              callbackOptions.signal,
-            ).pipe(
-              Effect.ensuring(
-                Ref.update(pendingRuntimeRequests, (current) => {
-                  const updated = new Map(current);
-                  updated.delete(String(artifacts.request.id));
-                  return updated;
-                }),
-              ),
-            );
-            if (!(yield* Deferred.isDone(answers))) yield* cancelWithdrawnRequest(artifacts);
-            return callbackOptions.signal.aborted
-              ? ({
-                  behavior: "deny",
-                  message: "User cancelled tool execution.",
-                } satisfies PermissionResult)
-              : ({
-                  behavior: "allow",
-                  updatedInput: {
-                    questions: toolInput.questions,
-                    answers: claudeSdkUserInputAnswers(resolvedAnswers),
-                  },
-                  toolUseID: callbackOptions.toolUseID,
-                } satisfies PermissionResult);
+            if (resolvedAnswers === undefined) {
+              yield* cancelWithdrawnRequest(artifacts);
+              return withdrawnToolRequest(callbackOptions);
+            }
+            return {
+              behavior: "allow",
+              updatedInput: {
+                questions: toolInput.questions,
+                answers: claudeSdkUserInputAnswers(resolvedAnswers),
+              },
+              toolUseID: callbackOptions.toolUseID,
+            } satisfies PermissionResult;
           }
 
           if (toolName === "ExitPlanMode") {
@@ -14797,7 +14542,7 @@ export const makeClaudeAdapter = Effect.fn("makeClaudeAdapter")(function* (
             } satisfies PermissionResult;
           }
 
-          if (!requiresClaudeApproval(context)) {
+          if (!requiresClaudeApproval(context) && callbackOptions.allowedDecisions === undefined) {
             return {
               behavior: "allow",
               updatedInput: toolInput,
@@ -14842,6 +14587,7 @@ export const makeClaudeAdapter = Effect.fn("makeClaudeAdapter")(function* (
             nativeRequestId,
             requestKind,
             prompt,
+            allowedDecisions: callbackOptions.allowedDecisions,
             presentation: claudeApprovalPresentation({
               permissionMode: context.queryPolicy.permissionMode,
               prompt,
@@ -14849,49 +14595,15 @@ export const makeClaudeAdapter = Effect.fn("makeClaudeAdapter")(function* (
             }),
           });
           const decision = yield* Deferred.make<ClaudeApprovalResponse, never>();
-          yield* Ref.update(pendingRuntimeRequests, (current) => {
-            const updated = new Map(current);
-            updated.set(String(artifacts.request.id), {
-              type: "approval",
-              requestKind,
-              decision,
-            });
-            return updated;
-          });
-          yield* Effect.all(
-            [
-              emitProviderEvent({
-                type: "node.updated",
-                driver: CLAUDE_PROVIDER,
-                node: artifacts.node,
-              }),
-              emitProviderEvent({
-                type: "runtime_request.updated",
-                driver: CLAUDE_PROVIDER,
-                runtimeRequest: artifacts.request,
-              }),
-              emitProviderEvent({
-                type: "turn_item.updated",
-                driver: CLAUDE_PROVIDER,
-                turnItem: artifacts.turnItem,
-              }),
-            ],
-            { concurrency: 1 },
+          const resolvedDecision = yield* requestClaudeReply(
+            artifacts,
+            { type: "approval", requestKind, decision },
+            awaitClaudeReply(decision, callbackOptions.signal),
           );
-
-          const resolvedDecision = yield* awaitClaudeApprovalDecision(
-            decision,
-            callbackOptions.signal,
-          ).pipe(
-            Effect.ensuring(
-              Ref.update(pendingRuntimeRequests, (current) => {
-                const updated = new Map(current);
-                updated.delete(String(artifacts.request.id));
-                return updated;
-              }),
-            ),
-          );
-          if (!(yield* Deferred.isDone(decision))) yield* cancelWithdrawnRequest(artifacts);
+          if (resolvedDecision === undefined) {
+            yield* cancelWithdrawnRequest(artifacts);
+            return withdrawnToolRequest(callbackOptions);
+          }
 
           return permissionResultFromDecision({
             toolName,
@@ -14968,79 +14680,17 @@ export const makeClaudeAdapter = Effect.fn("makeClaudeAdapter")(function* (
               ? { appName: request.displayName ?? request.title ?? request.serverName }
               : { pushHooks: ownRequest.pushHooks }),
             options: sessionGrantOffered
-              ? CLAUDE_MCP_ELICITATION_OPTIONS
-              : CLAUDE_MCP_ELICITATION_OPTIONS.filter(
-                  (option) => option.decision !== "acceptForSession",
-                ),
+              ? CLAUDE_APPROVAL_OPTIONS
+              : CLAUDE_APPROVAL_OPTIONS.filter((option) => option.decision !== "acceptForSession"),
           });
           const decision = yield* Deferred.make<ClaudeApprovalResponse>();
-          yield* Ref.update(pendingRuntimeRequests, (current) => {
-            const updated = new Map(current);
-            updated.set(String(artifacts.request.id), {
-              type: "approval",
-              requestKind: "mcp-elicitation",
-              decision,
-            });
-            return updated;
-          });
-          yield* Effect.all(
-            [
-              emitProviderEvent({
-                type: "node.updated",
-                driver: CLAUDE_PROVIDER,
-                node: artifacts.node,
-              }),
-              emitProviderEvent({
-                type: "runtime_request.updated",
-                driver: CLAUDE_PROVIDER,
-                runtimeRequest: artifacts.request,
-              }),
-              emitProviderEvent({
-                type: "turn_item.updated",
-                driver: CLAUDE_PROVIDER,
-                turnItem: artifacts.turnItem,
-              }),
-            ],
-            { concurrency: 1 },
+          const response = yield* requestClaudeReply(
+            artifacts,
+            { type: "approval", requestKind: "mcp-elicitation", decision },
+            awaitClaudeReply(decision, callbackOptions.signal),
           );
-
-          // Closing the query aborts the signal, so a stopped session settles
-          // this as cancel and a late response finds no pending request.
-          const { decision: resolved } = yield* awaitClaudeApprovalDecision(
-            decision,
-            callbackOptions.signal,
-          ).pipe(
-            Effect.ensuring(
-              Ref.update(pendingRuntimeRequests, (current) => {
-                const updated = new Map(current);
-                updated.delete(String(artifacts.request.id));
-                return updated;
-              }),
-            ),
-          );
-          if (resolved === "cancel" && callbackOptions.signal.aborted) {
-            const now = yield* DateTime.now;
-            yield* emitProviderEvent({
-              type: "node.updated",
-              driver: CLAUDE_PROVIDER,
-              node: { ...artifacts.node, status: "cancelled", completedAt: now },
-            });
-            yield* emitProviderEvent({
-              type: "turn_item.updated",
-              driver: CLAUDE_PROVIDER,
-              turnItem: {
-                ...artifacts.turnItem,
-                status: "cancelled",
-                completedAt: now,
-                updatedAt: now,
-              },
-            });
-            yield* emitProviderEvent({
-              type: "runtime_request.updated",
-              driver: CLAUDE_PROVIDER,
-              runtimeRequest: { ...artifacts.request, status: "cancelled", resolvedAt: now },
-            });
-          }
+          if (response === undefined) yield* cancelWithdrawnRequest(artifacts);
+          const resolved = response?.decision ?? "cancel";
           // The person's answer in the app is what T3 Code's own request goes by, so it is
           // left with the request before the CLI carries a reply back.
           if (ownRequest !== undefined) {
@@ -15421,8 +15071,11 @@ export const makeClaudeAdapter = Effect.fn("makeClaudeAdapter")(function* (
         const openQuery = Effect.fnUntraced(function* (
           turnInput: ProviderAdapter.ProviderAdapterTurnInput,
           nativeThreadId: string,
-          queryPolicy: Effect.Success<ReturnType<typeof queryPolicyForTurn>>,
+          policy: ClaudeRuntimeQueryPolicy,
         ) {
+          const queryPolicy = isDelegatedAppThread(turnInput.appThread)
+            ? { ...policy, disallowedTools: delegationTools }
+            : policy;
           const mcpSession = yield* mcpSessions.read(turnInput.threadId);
           // Claude Code defers its goal Stop hook only for its own background tasks, so a goal
           // re-prompts in a loop while T3 work that will wake this thread is still running.
@@ -15471,6 +15124,7 @@ export const makeClaudeAdapter = Effect.fn("makeClaudeAdapter")(function* (
             existing !== null &&
             existing.nativeThreadId === nativeThreadId &&
             !existing.stopping &&
+            existing.queryPolicy.disallowedTools === queryPolicy.disallowedTools &&
             isClaudeProviderContinuationTurn(turnInput)
           ) {
             const continuationSelection = compileClaudeModelSelection(
@@ -15744,6 +15398,7 @@ export const makeClaudeAdapter = Effect.fn("makeClaudeAdapter")(function* (
               shouldResume,
             ),
             tools: queryPolicy.tools ?? CLAUDE_CODE_PRESET_TOOLS,
+            ...(queryPolicy.disallowedTools && { disallowedTools: queryPolicy.disallowedTools }),
             ...(mcpOverrides.allowedTools === undefined
               ? {}
               : { allowedTools: mcpOverrides.allowedTools }),
@@ -15773,23 +15428,16 @@ export const makeClaudeAdapter = Effect.fn("makeClaudeAdapter")(function* (
           });
           let effectiveAutoCompactWindow: string | undefined;
           const usageSession = yield* adapterOptions.openUsageSession ?? Effect.undefined;
-          if (isRemoteExecution(adapterOptions.settings)) {
-            const t3McpTargets: Record<string, { url: string; headers?: Record<string, string> }> =
-              {};
-            if (mcpOverrides.mcpServers) {
-              for (const [name, cfg] of Object.entries(mcpOverrides.mcpServers)) {
-                if (name !== "t3-code" && name !== "t3-code-direct") continue;
-                if (cfg && typeof cfg === "object" && "type" in cfg && cfg.type === "http") {
-                  const httpCfg = cfg as { url?: unknown; headers?: Record<string, string> };
-                  if (typeof httpCfg.url === "string" && httpCfg.url.trim()) {
-                    t3McpTargets[name] = {
-                      url: httpCfg.url,
-                      ...(httpCfg.headers ? { headers: httpCfg.headers } : {}),
-                    };
-                  }
-                }
-              }
-            }
+          if (remote) {
+            const t3McpTargets = Object.fromEntries(
+              Object.entries(mcpOverrides.mcpServers ?? {}).flatMap(([name, server]) =>
+                (name === CLAUDE_T3_MCP_SERVER || name === "t3-code-direct") &&
+                server.type === "http" &&
+                server.url.trim()
+                  ? [[name, server] as const]
+                  : [],
+              ),
+            );
             queryOptions.spawnClaudeCodeProcess = createRemoteClaudeSpawnProcess({
               remoteWorkspace: sessionRemoteWorkspace!,
               ...(usageSession
@@ -15837,9 +15485,7 @@ export const makeClaudeAdapter = Effect.fn("makeClaudeAdapter")(function* (
                   providerSessionId: input.providerSessionId,
                   options: queryOptions,
                   ...(turnInput.resume ? { resume: true } : {}),
-                  ...(isRemoteExecution(adapterOptions.settings)
-                    ? { remoteClaude: adapterOptions.settings }
-                    : {}),
+                  ...(remote ? { remoteClaude: adapterOptions.settings } : {}),
                   onStartupPhase: (phase) => reportStartupPhase(phase ?? openPhase),
                 })
                 .pipe(
@@ -16229,6 +15875,8 @@ export const makeClaudeAdapter = Effect.fn("makeClaudeAdapter")(function* (
                     }
                   : yield* makeClaudeUserMessageWithAttachments({
                       text: promptText,
+                      remote,
+                      appContext: unseenClaudeAppContext(appContext, delivered),
                       // Mentions in inline handoff history are history, not this turn's skill.
                       ...(turnInput.inlineContextLength === undefined
                         ? {}
@@ -16245,17 +15893,10 @@ export const makeClaudeAdapter = Effect.fn("makeClaudeAdapter")(function* (
                       ...(skills === undefined ? {} : { skills }),
                       uuid: promptUuid,
                     }).pipe(
-                      Effect.map((message) => {
-                        const withContext = withClaudeAppContext(
-                          message,
-                          unseenClaudeAppContext(appContext, delivered),
-                          pdfReservation,
-                        );
-                        appContextSent = withContext !== message;
-                        return withContext;
+                      Effect.map((prepared) => {
+                        appContextSent = prepared.appContextSent;
+                        return prepared.userMessage;
                       }),
-                      Effect.provideService(ChildProcessSpawner.ChildProcessSpawner, spawner),
-                      Effect.provideService(Path.Path, path),
                     );
             const [querySession] = yield* Effect.all(
               [
@@ -16849,8 +16490,15 @@ export const makeClaudeAdapter = Effect.fn("makeClaudeAdapter")(function* (
                 )
               ).promptEffort,
             );
-            const prompt = yield* makeClaudeUserMessageWithAttachments({
+            const appContext = turnInput.appContext ?? [];
+            const seenAppContext =
+              currentTurn.appContextOffered ?? deliveredAppContext.get(existing.nativeThreadId);
+            const { userMessage, appContextSent } = yield* makeClaudeUserMessageWithAttachments({
               text: promptText,
+              remote,
+              appContext: unseenClaudeAppContext(appContext, seenAppContext),
+              // A second slash in the first word identifies a path, so send it literally.
+              clientComposed: /^\/[^\s/]*\//u.test(promptText),
               attachments: turnInput.message.attachments,
               // "now" can interrupt a reply or a tool that cannot move to the background.
               priority: "next",
@@ -16858,29 +16506,13 @@ export const makeClaudeAdapter = Effect.fn("makeClaudeAdapter")(function* (
               attachmentsDir,
               fileSystem,
               pdfReservation,
-            }).pipe(
-              Effect.provideService(ChildProcessSpawner.ChildProcessSpawner, spawner),
-              Effect.provideService(Path.Path, path),
-            );
-            // Claude holds slash-prefixed prompts for a separate turn even at "next" priority.
-            // A second slash in the first word identifies a path, so send it literally.
-            const steerMessage: SDKUserMessage = /^\/[^\s/]*\//u.test(promptText)
-              ? { ...prompt, client_composed: true }
-              : prompt;
-            // Notes this turn's prompt or an earlier steer already carried are not sent again.
-            const appContext = turnInput.appContext ?? [];
-            const seenAppContext =
-              currentTurn.appContextOffered ?? deliveredAppContext.get(existing.nativeThreadId);
-            const userMessage = withClaudeAppContext(
-              steerMessage,
-              unseenClaudeAppContext(appContext, seenAppContext),
-              pdfReservation,
-            );
+            });
             // `offer` may call this twice; a second call must not restore notes compaction cleared.
             let offerCommitted = false;
             const appContextBefore = currentTurn.appContextOffered;
-            const appContextOffered =
-              userMessage === steerMessage ? undefined : claudeAppContextDigests(appContext);
+            const appContextOffered = appContextSent
+              ? claudeAppContextDigests(appContext)
+              : undefined;
             const commitOffer = () => {
               if (offerCommitted) return;
               offerCommitted = true;

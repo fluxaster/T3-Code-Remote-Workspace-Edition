@@ -1,6 +1,7 @@
 import { describe, expect, it, vi } from "vite-plus/test";
 
 import type * as EffectAcpSchema from "effect-acp/compat";
+import { toolOutputImages } from "@t3tools/shared/toolOutput";
 
 import {
   decideToolCallUpdateEmission,
@@ -1225,7 +1226,48 @@ describe("AcpRuntimeModel", () => {
     expect(state!.output.slice(-projectedChars)).toBe(full.slice(-projectedChars));
   });
 
-  it("projects binary ACP content without retaining encoded payloads", () => {
+  it("preserves content-only image and audio blocks in the adapter's output order", () => {
+    const image = {
+      type: "image",
+      mimeType: "image/png",
+      data: "iVBORw0KGgo=",
+      uri: "file:///workspace/plot.png",
+    } as const;
+    const audio = { type: "audio", mimeType: "audio/wav", data: "UklGRgAAAABXQVZF" } as const;
+    const text = { type: "content", content: { type: "text", text: "Caption" } } as const;
+    const parsed = parseSessionUpdateEvent({
+      sessionId: "session-1",
+      update: {
+        sessionUpdate: "tool_call_update",
+        toolCallId: "media",
+        status: "completed",
+        content: [{ type: "content", content: image }, text, { type: "content", content: audio }],
+      },
+    });
+    const event = parsed.events[0];
+    if (event?._tag !== "ToolCallUpdated") throw new Error("Missing tool update");
+    const output = event.toolCall.data.rawOutput ?? event.toolCall.data.content;
+    expect(output).toEqual([image, text, audio]);
+    expect(toolOutputImages(output)).toEqual([{ mimeType: image.mimeType, data: image.data }]);
+    expect(event.toolCall.detail).not.toContain(image.data);
+    expect(event.toolCall.detail).not.toContain(audio.data);
+    const previous = { ...event.toolCall, status: "inProgress" as const };
+    const next = {
+      ...previous,
+      data: { ...previous.data, content: [image, text, { ...audio, data: "UklGRgEAAABXQVZF" }] },
+    };
+    expect(toolCallVisibleOutputChanged(previous, next)).toBe(true);
+    expect(
+      decideToolCallUpdateEmission({
+        previous,
+        next,
+        lastEmittedDetailLength: toolCallProgressLength(previous),
+        skippedSinceEmit: 0,
+      }).emit,
+    ).toBe(true);
+  });
+
+  it("keeps encoded payloads out of display text and discards malformed media", () => {
     const encodedPayload = "sensitive-base64-payload";
     const binary = acpContentBlockDisplayText({
       type: "resource",

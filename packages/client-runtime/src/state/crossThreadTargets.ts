@@ -1,12 +1,22 @@
 import {
+  evaluatePermissionMonotonicity,
   isProviderNativeSubagentThread,
   type EnvironmentId,
+  type OrchestrationV2ThreadShell,
   type ProjectId,
   type ThreadId,
 } from "@t3tools/contracts";
 import { foldSearchText } from "@t3tools/shared/path";
-import { scopedProjectKey, scopeProjectRef } from "../environment/scoped.ts";
+import { scopedProjectKey, scopeProjectRef, scopedThreadKey } from "../environment/scoped.ts";
+import { relatedThreadKind, threadParentKeys } from "./threadRelationships.ts";
 import type { EnvironmentProject, EnvironmentThreadShell } from "./models.ts";
+export {
+  CROSS_THREAD_REPLY_SUMMARY_LIMIT,
+  extractLatestAssistantConclusion,
+  hasReplyMedia,
+  resolveCrossThreadReplyBody,
+  truncateCrossThreadText,
+} from "./forwardedReply.ts";
 
 type Target = Pick<
   EnvironmentThreadShell,
@@ -22,18 +32,44 @@ type Target = Pick<
   | "source"
   | "handoff"
   | "lineage"
+  | "forkedFrom"
+  | "delegatedFrom"
+  | "modelSelection"
 >;
 type Project = Pick<EnvironmentProject, "id" | "environmentId" | "title" | "workspaceRoot">;
 
-export function canReceiveCrossThreadMessage(thread: Target) {
+export function canReceiveCrossThreadMessage(thread: Target | OrchestrationV2ThreadShell) {
   return (
     !thread.deletedAt &&
     !thread.archivedAt &&
     !thread.lineage.workflowStep &&
-    !isProviderNativeSubagentThread(thread.source) &&
+    !isProviderNativeSubagentThread("source" in thread ? thread.source : thread) &&
     thread.handoff?.state !== "departed" &&
     thread.handoff?.state !== "departing"
   );
+}
+
+type Modes = Pick<EnvironmentThreadShell, "runtimeMode" | "interactionMode">;
+
+export function crossThreadForwardBlock(
+  source: Modes | null | undefined,
+  target: Modes,
+  pending?: Modes | undefined,
+) {
+  if (!source) return "missing-source";
+  const check = evaluatePermissionMonotonicity(source, target);
+  if (!check.ok) return check.reasonCode;
+  if (pending) {
+    const replay = evaluatePermissionMonotonicity(source, pending);
+    if (!replay.ok) return replay.reasonCode;
+    if (
+      pending.runtimeMode !== target.runtimeMode ||
+      pending.interactionMode !== target.interactionMode
+    ) {
+      return "target-changed";
+    }
+  }
+  return null;
 }
 
 export function selectCrossThreadTargetGroups<T extends Target>(input: {
@@ -47,11 +83,17 @@ export function selectCrossThreadTargetGroups<T extends Target>(input: {
   readonly otherLimit?: number;
 }) {
   const { environmentId, currentThreadId } = input;
-  const currentProjectId =
-    input.currentProjectId ??
-    input.threads.find(
-      (thread) => thread.id === currentThreadId && thread.environmentId === environmentId,
-    )?.projectId;
+  const current = input.threads.find(
+    (thread) => thread.id === currentThreadId && thread.environmentId === environmentId,
+  );
+  const currentProjectId = input.currentProjectId ?? current?.projectId;
+  const owner = { environmentId, threadId: currentThreadId };
+  const parentKeys = current ? threadParentKeys(current) : new Set<string>();
+  if (input.currentAttachedParentThreadId) {
+    parentKeys.add(
+      scopedThreadKey({ environmentId, threadId: input.currentAttachedParentThreadId }),
+    );
+  }
   const projects = new Map(
     input.projects?.map((project) => [
       scopedProjectKey(scopeProjectRef(project.environmentId, project.id)),
@@ -64,32 +106,46 @@ export function selectCrossThreadTargetGroups<T extends Target>(input: {
   const eligible = input.threads
     .filter((thread) => {
       if (
-        thread.id === currentThreadId ||
-        thread.environmentId !== environmentId ||
+        (thread.id === currentThreadId && thread.environmentId === environmentId) ||
         !canReceiveCrossThreadMessage(thread)
       )
         return false;
       if (!query) return true;
       const project = projectFor(thread);
-      return [thread.title, project?.title, project?.workspaceRoot, thread.worktreePath].some(
-        (value) => value && foldSearchText(value.replaceAll("\\", "/")).includes(query),
-      );
+      return [
+        thread.title,
+        project?.title,
+        project?.workspaceRoot,
+        thread.worktreePath,
+        thread.modelSelection.model,
+        thread.modelSelection.instanceId,
+        thread.environmentId,
+      ].some((value) => value && foldSearchText(value.replaceAll("\\", "/")).includes(query));
     })
     .sort(
       (left, right) =>
-        right.updatedAt.localeCompare(left.updatedAt) || left.id.localeCompare(right.id),
+        right.updatedAt.localeCompare(left.updatedAt) ||
+        left.environmentId.localeCompare(right.environmentId) ||
+        left.id.localeCompare(right.id),
     );
-  const parent =
-    eligible.find((thread) => thread.id === input.currentAttachedParentThreadId) ?? null;
+  const parents: T[] = [];
   const children: T[] = [];
+  const siblings: T[] = [];
   const currentProject: T[] = [];
   const byProject = new Map<
     ProjectId,
     { readonly project: Project | undefined; readonly threads: T[] }
   >();
+  const seen = new Set<string>();
   for (const thread of eligible) {
-    if (thread === parent) continue;
-    if (thread.attachedParentThreadId === currentThreadId) children.push(thread);
+    const key = scopedThreadKey({ environmentId: thread.environmentId, threadId: thread.id });
+    if (seen.has(key)) continue;
+    seen.add(key);
+    const relation = relatedThreadKind(owner, parentKeys, thread);
+    if (relation === "parent") parents.push(thread);
+    else if (relation === "child") children.push(thread);
+    else if (relation === "sibling") siblings.push(thread);
+    else if (thread.environmentId !== environmentId) continue;
     else if (thread.projectId === currentProjectId) currentProject.push(thread);
     else {
       const existing = byProject.get(thread.projectId);
@@ -97,7 +153,7 @@ export function selectCrossThreadTargetGroups<T extends Target>(input: {
       else byProject.set(thread.projectId, { project: projectFor(thread), threads: [thread] });
     }
   }
-  const limit = Math.max(0, input.otherLimit ?? 20);
+  const limit = Math.max(0, input.otherLimit ?? (query ? Infinity : 20));
   let remaining = limit - currentProject.length;
   const otherProjects = [];
   for (const [projectId, group] of byProject) {
@@ -106,7 +162,14 @@ export function selectCrossThreadTargetGroups<T extends Target>(input: {
     remaining -= threads.length;
     otherProjects.push({ projectId, project: group.project, threads });
   }
-  return { parent, children, currentProject: currentProject.slice(0, limit), otherProjects };
+  return {
+    parent: parents[0] ?? null,
+    parents,
+    children,
+    siblings,
+    currentProject: currentProject.slice(0, limit),
+    otherProjects,
+  };
 }
 
 export function targetProjectLabel(project: Project | undefined, thread: Target) {

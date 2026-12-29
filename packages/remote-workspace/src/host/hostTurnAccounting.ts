@@ -3,6 +3,8 @@ import { newTurn, rememberCodexTurn, type TurnSettlement } from "./turnState.ts"
 import * as crypto from "node:crypto";
 import type { AgentEventPayload } from "../protocol/types.ts";
 import type { AdminStore } from "./adminStore.ts";
+import type { BillableUsage } from "./usageLedgerJournal.ts";
+import type { RunnerSettlement } from "./turnTypes.ts";
 import { addRpcInterval, claudeAgentId, settleRpcTime } from "./turnPerformance.ts";
 import {
   ClaudeCalls,
@@ -12,6 +14,7 @@ import {
   type ClaudeInput,
 } from "./claudeUsageTracking.ts";
 import { withCallPricing } from "./pricing.ts";
+import { claudeBaselineKeys } from "./persistentWorkspace.ts";
 import type { ProviderLimitsProber } from "./providerLimits.ts";
 import {
   MAX_TURN_ITEMS,
@@ -59,8 +62,12 @@ function assignClaudeInputs(turn: ActiveTurnTracker, inputs: ClaudeInput[]): voi
 }
 
 export class HostTurnAccounting {
+  private readonly host: HostTurnAccountingHost;
   private readonly agy = new AgyTurnAccounting(this);
-  constructor(private readonly host: HostTurnAccountingHost) {}
+
+  constructor(host: HostTurnAccountingHost) {
+    this.host = host;
+  }
 
   createTurnTracker(
     lease: ActiveLease,
@@ -77,7 +84,7 @@ export class HostTurnAccounting {
     }
     // P1-05: Snapshot privacy switch at turn creation — never buffer text when recording is off!
     const captureTranscript = this.host.adminStore.getSwitches().recordConversationTranscripts;
-    const billableTurnId = `bt_${crypto.randomBytes(6).toString("hex")}`;
+    const billableTurnId = `bt_${crypto.randomBytes(16).toString("hex")}`;
     const keyId = lease.keyId ?? `dev_${lease.clientId}`;
     // P0-R5-01: When starting a client-initiated turn, fail immediately if inflight marker cannot be persisted!
     if (requireInflightMarker) {
@@ -254,9 +261,9 @@ export class HostTurnAccounting {
     explicitTurn?: ActiveTurnTracker,
   ): void {
     const turn = explicitTurn ?? lease.activeTurn;
-    if (turn?.flushed) return;
+    if (!turn || turn.flushed) return;
     if (
-      turn?.endReason === "superseded" &&
+      turn.endReason === "superseded" &&
       status === "interrupted" &&
       !override &&
       retainAgyPrompt(lease, turn)
@@ -266,7 +273,7 @@ export class HostTurnAccounting {
       (status === "interrupted" || status === "error") &&
       !override &&
       !explicitTurn &&
-      turn?.claudeCalls &&
+      turn.claudeCalls &&
       lease.claudeTracking
     ) {
       const { active, claimed } = lease.claudeTracking.interrupt(turn.claudeCalls);
@@ -287,70 +294,67 @@ export class HostTurnAccounting {
         this.flushLeaseTurn(lease, status, undefined, part);
       }
     }
-    turn?.codexStartRecovery?.stop();
-    if (turn) turn.flushed = true;
+    turn.codexStartRecovery?.stop();
+    turn.flushed = true;
     const now = Date.now();
-    const inputTokens = Math.max(0, Math.floor(override?.inputTokens ?? turn?.inputTokens ?? 0));
-    const outputTokens = Math.max(0, Math.floor(override?.outputTokens ?? turn?.outputTokens ?? 0));
-    const cachedTokens = Math.max(0, Math.floor(override?.cachedTokens ?? turn?.cachedTokens ?? 0));
+    const inputTokens = Math.max(0, Math.floor(override?.inputTokens ?? turn.inputTokens));
+    const outputTokens = Math.max(0, Math.floor(override?.outputTokens ?? turn.outputTokens));
+    const cachedTokens = Math.max(0, Math.floor(override?.cachedTokens ?? turn.cachedTokens));
     const cacheWriteTokens = Math.max(
       0,
-      Math.floor(override?.cacheWriteTokens ?? turn?.cacheWriteTokens ?? 0),
+      Math.floor(override?.cacheWriteTokens ?? turn.cacheWriteTokens),
     );
     const cacheWrite1hTokens = Math.min(
       cacheWriteTokens,
-      Math.max(0, Math.floor(override?.cacheWrite1hTokens ?? turn?.cacheWrite1hTokens ?? 0)),
+      Math.max(0, Math.floor(override?.cacheWrite1hTokens ?? turn.cacheWrite1hTokens)),
     );
-    const totalTokens = Math.max(
-      0,
-      Math.floor(override?.totalTokens ?? turn?.totalTokens ?? inputTokens + outputTokens),
-    );
-    const model = override?.model || turn?.model || lease.engine;
+    const totalTokens = Math.max(0, Math.floor(override?.totalTokens ?? turn.totalTokens));
+    const model = override?.model || turn.model || lease.engine;
     let breakdown = override?.modelUsageBreakdown;
-    if (!breakdown && turn?.codexPricingCalls && inputTokens + outputTokens > 0) {
+    if (!breakdown && turn.codexPricingCalls && inputTokens + outputTokens > 0) {
       const totals = { model, inputTokens, outputTokens, cachedTokens };
       breakdown = turn.codexPricingCalls.breakdown(totals);
     }
-    if (!breakdown && turn?.claudeCalls && !override) {
+    if (!breakdown && turn.claudeCalls && !override) {
       const calls = turn.claudeCalls.parts();
       breakdown = withCallPricing("claude", calls, calls);
     }
     const captureAllowed = Boolean(
-      turn?.captureTranscript && this.host.adminStore.getSwitches().recordConversationTranscripts,
+      turn.captureTranscript && this.host.adminStore.getSwitches().recordConversationTranscripts,
     );
-    const promptText = captureAllowed ? (turn?.prompt ?? "") : "";
+    const promptText = captureAllowed ? turn.prompt : "";
     let assembledResponse = "";
     if (captureAllowed) {
-      if (turn?.claudeCalls) {
+      if (turn.claudeCalls) {
         assembledResponse = turn.claudeCalls.transcript.text;
-      } else if (turn && turn.itemTexts.size > 0) {
+      } else if (turn.itemTexts.size > 0) {
         assembledResponse = [...turn.itemTexts.values()].join("\n\n");
-      } else if (turn && turn.responseParts.length > 0) {
+      } else if (turn.responseParts.length > 0) {
         assembledResponse = turn.responseParts.join("");
       }
       if (override?.responseText && !assembledResponse) {
         assembledResponse = override.responseText;
       }
     }
-    const durationMs = turn ? Math.max(0, now - turn.startedAtMs) : 0;
-    const timingQuality = !turn ? "unavailable" : turn.timingPartial ? "partial" : "observed";
-    const toolsUsed = turn ? [...turn.tools] : [];
+    const durationMs = Math.max(0, now - turn.startedAtMs);
+    const timingQuality = turn.timingPartial ? "partial" : "observed";
+    const toolsUsed = [...turn.tools];
     const { toolRpcWallMs, unfinishedRpcCount, unfinishedRpcSumMs } = settleRpcTime(turn, now);
-    const toolRpcCount = (turn?.toolRpcCount ?? 0) + unfinishedRpcCount;
-    const toolRpcSumMs = (turn?.toolRpcSumMs ?? 0) + unfinishedRpcSumMs;
-    const toolClientExecMs = turn?.toolClientExecMs ?? 0;
-    const toolTransportMs = turn?.toolTransportMs ?? 0;
-    const toolPayloadBytes = turn?.toolPayloadBytes ?? 0;
+    const toolRpcCount = turn.toolRpcCount + unfinishedRpcCount;
+    const toolRpcSumMs = turn.toolRpcSumMs + unfinishedRpcSumMs;
+    const toolClientExecMs = turn.toolClientExecMs;
+    const toolTransportMs = turn.toolTransportMs;
+    const toolPayloadBytes = turn.toolPayloadBytes;
     const stepSamples =
-      override?.stepSamples ?? turn?.claudeCalls?.steps.samples() ?? turn?.codexSteps?.samples();
+      override?.stepSamples ?? turn.claudeCalls?.steps.samples() ?? turn.codexSteps?.samples();
     const endReason =
       override?.endReason ??
-      turn?.endReason ??
+      turn.endReason ??
       (status === "ok" ? "completed" : status === "error" ? "provider_error" : "unknown");
     if (lease.activeTurn === turn) {
       delete lease.activeTurn;
     }
-    if (turn?.agySessionId) releaseAgyPrompt(lease, turn);
+    if (turn.agySessionId) releaseAgyPrompt(lease, turn);
     if (
       lease.activeTurn === undefined &&
       lease.agyActiveTurnsBySession &&
@@ -364,55 +368,61 @@ export class HostTurnAccounting {
       }
     }
 
-    if (!turn && totalTokens === 0 && !assembledResponse) return;
-
     const keyId = lease.keyId ?? `dev_${lease.clientId}`;
     this.host.limitsProber.markAccountActivity(lease.engine, lease.accountId);
     let recordedUsage: { id: string; day: string } | null = null;
+    const usage: BillableUsage = {
+      keyId,
+      keyName: lease.keyName,
+      clientId: lease.clientId,
+      deviceName: lease.deviceName,
+      clientIp: lease.clientIp,
+      engine: lease.engine,
+      accountId: lease.accountId,
+      model,
+      threadId: lease.threadId,
+      leaseId: lease.leaseId,
+      inputTokens,
+      outputTokens,
+      cachedTokens,
+      ...(cacheWriteTokens > 0 ? { cacheWriteTokens } : {}),
+      ...(cacheWrite1hTokens > 0 ? { cacheWrite1hTokens } : {}),
+      ...(breakdown?.length ? { modelUsageBreakdown: breakdown } : {}),
+      totalTokens,
+      ...(turn.contextTokens !== undefined ? { contextTokens: turn.contextTokens } : {}),
+      durationMs,
+      ...(toolRpcCount > 0
+        ? {
+            toolRpcCount,
+            toolRpcWallMs,
+            toolRpcSumMs,
+            toolClientExecMs,
+            toolTransportMs,
+            toolPayloadBytes,
+          }
+        : {}),
+      status,
+      endReason,
+      unfinishedRpcCount,
+      timingQuality,
+      ...optionalFields({
+        stepSamples,
+        mainUsage: override?.mainUsage,
+        usageScope: override?.usageScope,
+        claudeCheckpoint: override?.checkpoint,
+        codexCheckpoints: turn.codexCheckpoints,
+      }),
+      ...(turn.billableTurnId ? { billableTurnId: turn.billableTurnId } : {}),
+    };
+    if (lease.engine === "codex" && endReason === "unreconciled" && turn.billableTurnId) {
+      this.host.adminStore.markTurnUnreconciled(
+        turn.billableTurnId,
+        totalTokens > 0 ? usage : undefined,
+      );
+      return;
+    }
     try {
-      const rec = this.host.adminStore.recordUsage({
-        keyId,
-        keyName: lease.keyName,
-        clientId: lease.clientId,
-        deviceName: lease.deviceName,
-        clientIp: lease.clientIp,
-        engine: lease.engine,
-        accountId: lease.accountId,
-        model,
-        threadId: lease.threadId,
-        leaseId: lease.leaseId,
-        inputTokens,
-        outputTokens,
-        cachedTokens,
-        ...(cacheWriteTokens > 0 ? { cacheWriteTokens } : {}),
-        ...(cacheWrite1hTokens > 0 ? { cacheWrite1hTokens } : {}),
-        ...(breakdown?.length ? { modelUsageBreakdown: breakdown } : {}),
-        totalTokens,
-        ...(turn?.contextTokens !== undefined ? { contextTokens: turn.contextTokens } : {}),
-        durationMs,
-        ...(toolRpcCount > 0
-          ? {
-              toolRpcCount,
-              toolRpcWallMs,
-              toolRpcSumMs,
-              toolClientExecMs,
-              toolTransportMs,
-              toolPayloadBytes,
-            }
-          : {}),
-        status,
-        endReason,
-        unfinishedRpcCount,
-        timingQuality,
-        ...optionalFields({
-          stepSamples,
-          mainUsage: override?.mainUsage,
-          usageScope: override?.usageScope,
-          claudeCheckpoint: override?.checkpoint,
-          codexCheckpoints: turn?.codexCheckpoints,
-        }),
-        ...(turn?.billableTurnId ? { billableTurnId: turn.billableTurnId } : {}),
-      });
+      const rec = this.host.adminStore.recordUsage(usage);
       if (rec) recordedUsage = { id: rec.id, day: rec.day };
     } catch (err) {
       // P1-R3-01: Preserve pre-generated usageRecordId & day even when ledger write threw so late amendments still link!
@@ -430,9 +440,19 @@ export class HostTurnAccounting {
       // Non-fatal persistence error should never break engine event forwarding (P1-09);
       // inflight marker & idempotent pending delta (with targetCommitSeq + turnId + usageRecord) remain on disk!
     }
+    if (turn.logicalTurnId !== undefined) {
+      (lease.settledRunnerTurns ??= new Map()).set(turn.logicalTurnId, {
+        keyId,
+        day: recordedUsage?.day ?? new Date(now).toISOString().slice(0, 10),
+        recordId: recordedUsage?.id ?? null,
+        inputTokens,
+        outputTokens,
+        cachedTokens,
+      });
+    }
     // P1-11 + P1-03 + P1-R2-02 + P1-R2-03: Remember recently settled Codex turns INDEPENDENT of `recordUsageMetrics`,
     // record settled nativeTurnId to block duplicate turn/started & turn/completed, and snapshot cumulative boundaries!
-    if (lease.engine === "codex" && turn) {
+    if (lease.engine === "codex") {
       const threadId =
         turn.primaryThreadId ||
         lease.codexProxy?.primaryProviderThreadId ||
@@ -448,12 +468,11 @@ export class HostTurnAccounting {
         now,
       );
     }
-    if (turn?.codexCheckpoints) this.host.syncCodexMirror(Object.keys(turn.codexCheckpoints));
+    if (turn.codexCheckpoints) this.host.syncCodexMirror(Object.keys(turn.codexCheckpoints));
     try {
       // P2-R9-01: Pass authentic responsePreview and explicit `truncated` boolean (no space padding!)
       const isResponseTruncated = Boolean(
         captureAllowed &&
-        turn &&
         (turn.claudeCalls?.transcript.truncated ||
           turn.itemCountOverflow ||
           turn.itemTruncatedIds?.size),
@@ -481,7 +500,7 @@ export class HostTurnAccounting {
         ...(cacheWriteTokens > 0 ? { cacheWriteTokens } : {}),
         ...(cacheWrite1hTokens > 0 ? { cacheWrite1hTokens } : {}),
         totalTokens,
-        ...(turn?.contextTokens !== undefined ? { contextTokens: turn.contextTokens } : {}),
+        ...(turn.contextTokens !== undefined ? { contextTokens: turn.contextTokens } : {}),
         durationMs,
         ...(toolRpcCount > 0
           ? {
@@ -514,6 +533,7 @@ export class HostTurnAccounting {
       input,
       capture,
       !lease.activeTurn || lease.activeTurn.flushed ? start : undefined,
+      () => this.host.adminStore.reserveQueuedTurn(lease.keyId ?? `dev_${lease.clientId}`),
     );
   }
 
@@ -571,13 +591,11 @@ export class HostTurnAccounting {
         ? frame.session_id
         : (tracking.sessionId ?? lease.claudeResumeId);
     if (session && !claudeAgentId(frame) && tracking.sessionId !== session) {
-      const key = crypto
-        .createHash("sha256")
-        .update(
-          JSON.stringify([lease.deviceId, lease.stableWorkspaceKey, lease.accountId, session]),
-        )
-        .digest("hex");
-      tracking.setSession(session, key, this.host.adminStore.getClaudeBaseline(key));
+      const { key, legacy } = claudeBaselineKeys(lease, session);
+      const baseline = this.host.adminStore.getClaudeBaseline(key, legacy);
+      tracking.setSession(session, key, baseline);
+      if (baseline && baseline.key !== key)
+        this.host.adminStore.migrateClaudeBaseline(baseline.key, key);
     }
     if (
       frame.type === "assistant" ||
@@ -668,24 +686,61 @@ export class HostTurnAccounting {
     return this.agy.observeAndRewriteAgyStdoutLine(lease, line);
   }
 
-  observeRunnerEvent(lease: ActiveLease, event: AgentEventPayload): void {
+  private amendRunnerUsage(
+    receipt: RunnerSettlement,
+    usage: Extract<AgentEventPayload, { kind: "turn.completed" }>["usage"],
+  ) {
+    if (!usage) return;
+    const inputTokens = usage.inputTokens ?? receipt.inputTokens;
+    const outputTokens = usage.outputTokens ?? receipt.outputTokens;
+    const cachedTokens = usage.cachedInputTokens ?? receipt.cachedTokens;
+    // Replays are absolute snapshots. An older or identical snapshot cannot
+    // undo an applied amendment, even if another turn has since started.
     if (
-      "turnId" in event &&
-      lease.activeTurn?.logicalTurnId &&
-      event.turnId !== lease.activeTurn.logicalTurnId
+      ![inputTokens, outputTokens, cachedTokens].every(Number.isSafeInteger) ||
+      inputTokens < receipt.inputTokens ||
+      outputTokens < receipt.outputTokens ||
+      cachedTokens < receipt.cachedTokens
     )
       return;
+    const deltaInputTokens = inputTokens - receipt.inputTokens;
+    const deltaOutputTokens = outputTokens - receipt.outputTokens;
+    const deltaCachedTokens = cachedTokens - receipt.cachedTokens;
+    if (!deltaInputTokens && !deltaOutputTokens && !deltaCachedTokens) return;
+    const { keyId, day, recordId } = receipt;
+    const result = this.host.adminStore.amendUsageRecord({
+      keyId,
+      day,
+      recordId,
+      deltaInputTokens,
+      deltaOutputTokens,
+      deltaCachedTokens,
+      deltaTotalTokens: deltaInputTokens + deltaOutputTokens,
+    });
+    if (result.ok) Object.assign(receipt, { inputTokens, outputTokens, cachedTokens });
+  }
+
+  observeRunnerEvent(lease: ActiveLease, event: AgentEventPayload): void {
     if ("subagentThreadId" in event && event.subagentThreadId) {
       // Do not overwrite main turn text or prematurely settle on subagent events!
       return;
     }
+    if (!("turnId" in event)) return;
+    const settled = lease.settledRunnerTurns?.get(event.turnId);
+    if (settled) {
+      if (event.kind === "turn.completed") this.amendRunnerUsage(settled, event.usage);
+      return;
+    }
+    // Admission owns tracker creation. An event alone cannot reserve capacity.
+    const active = lease.activeTurn;
+    if (!active || active.flushed) return;
+    active.logicalTurnId ??= event.turnId;
+    if (active.logicalTurnId !== event.turnId) return;
     if (event.kind === "message.delta") {
       this.appendLeaseResponse(lease, event.delta, event.itemId);
       return;
     }
     if (event.kind === "message.completed") {
-      if (!lease.activeTurn)
-        this.startLeaseTurn(lease, "", lease.engine, undefined, undefined, undefined, false);
       this.setLeaseItemText(lease, event.itemId || "msg", event.text);
       return;
     }
@@ -694,18 +749,6 @@ export class HostTurnAccounting {
       return;
     }
     if (event.kind === "turn.completed") {
-      if (
-        event.endReason === "unreconciled" &&
-        lease.activeTurn &&
-        !lease.activeTurn.totalTokens &&
-        !event.usage
-      ) {
-        const turn = lease.activeTurn;
-        turn.codexStartRecovery?.stop();
-        if (turn.billableTurnId) this.host.adminStore.markTurnUnreconciled(turn.billableTurnId);
-        delete lease.activeTurn;
-        return;
-      }
       const status: "ok" | "error" | "interrupted" =
         event.status === "interrupted" ? "interrupted" : event.status === "failed" ? "error" : "ok";
       const breakdown = event.usage?.modelUsageBreakdown;
@@ -719,9 +762,9 @@ export class HostTurnAccounting {
           usageScope: event.usage?.usageScope,
           mainUsage: event.usage?.mainUsage,
         }),
-        inputTokens: event.usage?.inputTokens ?? 0,
-        outputTokens: event.usage?.outputTokens ?? 0,
-        cachedTokens: event.usage?.cachedInputTokens ?? 0,
+        inputTokens: event.usage?.inputTokens ?? active.inputTokens,
+        outputTokens: event.usage?.outputTokens ?? active.outputTokens,
+        cachedTokens: event.usage?.cachedInputTokens ?? active.cachedTokens,
         ...(event.usage?.cacheWriteTokens
           ? { cacheWriteTokens: event.usage.cacheWriteTokens }
           : {}),

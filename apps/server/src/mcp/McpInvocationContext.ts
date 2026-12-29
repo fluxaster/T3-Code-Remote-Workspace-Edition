@@ -1,6 +1,11 @@
 import {
+  canonicalJsonDigest,
   type AgentFeedbackMode,
   type AuthMcpClientAccess,
+  intersectRuntimeModes,
+  isDelegatedAppThread,
+  type OrchestrationV2AppThread,
+  type OrchestrationV2ThreadShell,
   type EnvironmentId,
   McpCapabilityUnavailableError,
   OrchestratorMcpFailure,
@@ -16,6 +21,7 @@ import type * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
 import * as Fiber from "effect/Fiber";
 import type { McpToolExposureMode } from "@t3tools/provider-core/server/mcpSession";
+import { hasPendingBackgroundSubagent } from "@t3tools/shared/orchestrationV2PendingBackgroundWork";
 import { formatThreadLink, hostedThreadLink } from "@t3tools/shared/threadLinks";
 
 const ALL_MCP_CAPABILITIES = [
@@ -35,6 +41,45 @@ export interface McpThreadCaller {
   readonly providerInstanceId: ProviderInstanceId;
   /** A delegated child task; its parent owns the work it hands back. */
   readonly subagent?: boolean;
+}
+
+type DelegatingThread = Pick<OrchestrationV2AppThread, "lineage" | "delegatedFrom"> &
+  Partial<Pick<OrchestrationV2ThreadShell, "activeRunId" | "pendingBackgroundTasks">>;
+
+export function canDelegate(caller: McpThreadCaller | undefined, thread?: DelegatingThread) {
+  if (caller === undefined || caller.subagent) return false;
+  if (thread === undefined) return true;
+  return (
+    !isDelegatedAppThread(thread) &&
+    !(
+      thread.activeRunId === null &&
+      hasPendingBackgroundSubagent(thread.pendingBackgroundTasks, caller.providerInstanceId)
+    )
+  );
+}
+
+export function nestedDelegation(caller: McpThreadCaller, thread: DelegatingThread) {
+  const parentThreadId =
+    thread.delegatedFrom?.threadId ??
+    (isDelegatedAppThread(thread) ? thread.lineage.parentThreadId : null) ??
+    caller.threadId;
+  const parentEnvironmentId = thread.delegatedFrom?.environmentId;
+  const ref = parentEnvironmentId ? `${parentEnvironmentId}/${parentThreadId}` : parentThreadId;
+  return Object.assign(
+    new OrchestratorMcpFailure({
+      code: "capability_denied",
+      reasonCode: "NESTED_SUBAGENT_NOT_ALLOWED",
+      stage: "delegation.identity",
+      commitState: "not_submitted",
+      retryable: false,
+      message: `Ask parent thread ${ref} to delegate this work.`,
+      nextActions: [
+        `Send the request to parent thread ${ref} with t3_thread_send.`,
+        "Continue in this thread.",
+      ],
+    }),
+    { parentThreadId, parentEnvironmentId },
+  );
 }
 
 export interface McpClientCaller {
@@ -95,14 +140,6 @@ export interface ClientModes {
   readonly interactionMode: ProviderInteractionMode;
 }
 
-const runtimeModeRank: Record<RuntimeMode, number> = {
-  "approval-required": 0,
-  "auto-accept-edits": 1,
-  auto: 2,
-  "full-access": 3,
-};
-const interactionModeRank: Record<ProviderInteractionMode, number> = { plan: 0, default: 1 };
-
 /**
  * The modes a client caller's writes are capped at: what it was approved
  * with, narrowed by what it asked for on this request. A read-only client
@@ -118,14 +155,8 @@ export const clientModeCeiling = (client: McpClientCaller | undefined): ClientMo
   const asked = client?.narrowedTo;
   if (asked === undefined) return approved;
   return {
-    runtimeMode:
-      runtimeModeRank[asked.runtimeMode] < runtimeModeRank[approved.runtimeMode]
-        ? asked.runtimeMode
-        : approved.runtimeMode,
-    interactionMode:
-      interactionModeRank[asked.interactionMode] < interactionModeRank[approved.interactionMode]
-        ? asked.interactionMode
-        : approved.interactionMode,
+    runtimeMode: intersectRuntimeModes(approved.runtimeMode, asked.runtimeMode),
+    interactionMode: asked.interactionMode,
   };
 };
 
@@ -146,10 +177,7 @@ export const withRuntimeModeCeiling = (
     client: {
       ...scope.client,
       narrowedTo: {
-        runtimeMode:
-          asked !== undefined && runtimeModeRank[asked.runtimeMode] < runtimeModeRank[ceiling]
-            ? asked.runtimeMode
-            : ceiling,
+        runtimeMode: intersectRuntimeModes(ceiling, asked?.runtimeMode),
         interactionMode: asked?.interactionMode ?? "default",
       },
     },
@@ -207,6 +235,19 @@ export class McpInvocationContext extends Context.Service<
   McpInvocationContext,
   McpInvocationScope
 >()("t3/mcp/McpInvocationContext") {}
+
+// Provider sessions rotate within a thread. Linked callers share one grant but have distinct senders.
+export function businessScope<S extends McpInvocationScope>(scope: S): S {
+  if (scope.thread) {
+    return { ...scope, requestNamespace: `thread:${scope.thread.threadId}` };
+  }
+  const sender = scope.client?.senderThread;
+  if (!sender) return scope;
+  return {
+    ...scope,
+    requestNamespace: `linked:${canonicalJsonDigest([scope.client?.sessionId, sender.environmentId, sender.threadId])}`,
+  };
+}
 
 export const pendingUploadOwner = (scope: McpInvocationScope): string =>
   scope.thread?.threadId ?? scope.requestNamespace;

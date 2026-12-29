@@ -283,6 +283,7 @@ export function GuestPendingMessages({
     const preview = buildExpandedImagePreview(
       images.map((image) => ({ ...image, previewUrl: imageUrlById.get(image.id) ?? "" })),
       attachment.id,
+      { environmentId: threadRef.environmentId },
     );
     if (preview) onImageExpand(preview);
   };

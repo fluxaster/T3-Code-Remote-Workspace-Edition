@@ -1,6 +1,5 @@
 // oxlint-disable effecttsgo/node-builtin-import -- workflow fixtures use files and the fake Claude CLI uses Node streams
 import * as NodeEvents from "node:events";
-import * as NodeFS from "node:fs";
 import * as NodePath from "node:path";
 import * as NodeStream from "node:stream";
 
@@ -52,13 +51,9 @@ import type * as ProviderContinuationRequests from "@t3tools/provider-core/serve
 import * as ProviderEventLoggers from "@t3tools/provider-core/server/ProviderEventLoggers";
 import { makeProviderFailure } from "@t3tools/provider-core/server/failure";
 import type * as McpProviderSession from "@t3tools/provider-core/server/mcpSession";
-import {
-  T3_CODE_BROWSER_TOOL_INSTRUCTIONS,
-  T3_CODE_DEVICE_TOOL_INSTRUCTIONS_WITH_TOOL_SEARCH,
-} from "@t3tools/provider-core/server/orchestrationInstructions";
 import * as AdapterHarness from "@t3tools/provider-testing/adapterHarness";
 import * as HostProcess from "@t3tools/shared/HostProcess";
-import { symlinksSupported } from "@t3tools/shared/testing/symlinks";
+import { directoryLinksSupported, linkTestDirectory } from "@t3tools/shared/testing/symlinks";
 import { formatClaudeResumeCompactionQuestion } from "@t3tools/shared/claudeCompaction";
 import { backgroundWorkHoldsCompletion } from "@t3tools/shared/orchestrationV2PendingBackgroundWork";
 import { mcpAppFromToolItem, toolOutputImages } from "@t3tools/shared/toolOutput";
@@ -104,6 +99,8 @@ import * as ProviderInstallationGate from "../../provider/ProviderInstallationGa
 import { withInlineContext } from "../ContextHandoffDelivery.ts";
 import { WorkflowAgentTranscriptReadObserver } from "../workflowAgentTranscript.ts";
 import * as ClaudeAdapter from "./ClaudeAdapter.ts";
+import { claudeApprovalHandler } from "./RemoteClaudeProcess.ts";
+import { RemoteApprovalError } from "../../remote/remoteApprovalOutcome.ts";
 import {
   ClaudeSdkFrames,
   claudeRunnerError,
@@ -120,8 +117,20 @@ import {
 } from "./claudePreparedCompaction.ts";
 
 const layerAdapterTest = AdapterHarness.testLayer();
+const isRemoteApprovalError = Schema.is(RemoteApprovalError);
+const sdkRunner = ClaudeAdapter.ClaudeAgentSdkQueryRunner.pipe(
+  Effect.provide(ClaudeAdapter.layerQueryRunner.pipe(Layer.provide(PortScanner.layerTest))),
+  Effect.provideService(
+    ProviderEventLoggers.ProviderEventLoggers,
+    ProviderEventLoggers.NoOpProviderEventLoggers,
+  ),
+);
 
 const DEFAULT_CLAUDE_SETTINGS = Schema.decodeSync(ClaudeSettings)({});
+const REMOTE_CLAUDE_SETTINGS = Schema.decodeSync(ClaudeSettings)({
+  remoteExecutionMode: "remote",
+  remoteSyncLocalSkills: false,
+});
 const AUTO_COMPACT_CLAUDE_SETTINGS = Schema.decodeSync(ClaudeSettings)({
   autoCompactWindow: "300000",
 });
@@ -936,6 +945,8 @@ describe("ClaudeAdapter query policy, launch args, MCP config & redaction", () =
     assert.include(systemPrompt.append ?? "", "Use `delegate_task`");
     assert.include(systemPrompt.append ?? "", "call `t3_background_wait`");
     assert.notInclude(systemPrompt.append ?? "", "## T3 Code devices");
+    assert.notInclude(systemPrompt.append ?? "", "Start no subagents");
+    assert.notInclude(systemPrompt.append ?? "", "Never switch unasked");
 
     const logged = ClaudeAdapter.loggedClaudeQueryOptions(options);
     assert.equal(logged.hasMcpServers, true);
@@ -944,92 +955,48 @@ describe("ClaudeAdapter query policy, launch args, MCP config & redaction", () =
     assert.notInclude(encodeJsonString(logged), "secret-settings-key");
   });
 
-  it("gives native subagents browser and device blocks only with the corresponding access", async () => {
-    const NOT_INSTALLED_BROWSER_RULE =
-      "A browser tool that project docs name but that is not installed is no reason to switch: use preview, and do not install it.";
-    const subagentContext = (input: {
-      readonly mcp: boolean;
-      readonly deviceToolsAvailable: boolean;
-      readonly browserToolsAvailable?: boolean;
-      readonly agentFeedback?: "off" | "on-request" | "auto";
-    }) => {
-      const opts = ClaudeAdapter.makeClaudeQueryOptions({
-        modelSelection: {
-          instanceId: ClaudeAdapter.CLAUDE_DEFAULT_INSTANCE_ID,
-          model: "claude-opus-5-5",
-        },
+  it.each([
+    { mcp: false, browser: true, device: true },
+    { mcp: true, browser: false, device: false },
+    { mcp: true, browser: true, device: false },
+    { mcp: true, browser: false, device: true },
+    { mcp: true, browser: true, device: true },
+  ])(
+    "limits native subagent hints to available tools (MCP=$mcp browser=$browser device=$device)",
+    async ({ mcp, browser, device }) => {
+      const options = ClaudeAdapter.makeClaudeQueryOptions({
+        modelSelection: CLAUDE_TEST_MODEL_SELECTION,
         nativeThreadId: "native-thread-claude-devices",
         resume: false,
         cwd: "/workspace",
-        ...(input.mcp
-          ? { mcpServers: { "t3-code": { type: "http" as const, url: "http://127.0.0.1/mcp" } } }
-          : {}),
-        deviceToolsAvailable: input.deviceToolsAvailable,
-        browserToolsAvailable: input.browserToolsAvailable ?? false,
-        agentFeedback: input.agentFeedback ?? "off",
+        ...(mcp ? { mcpServers: T3_MCP_SERVERS } : {}),
+        deviceToolsAvailable: device,
+        browserToolsAvailable: browser,
+        agentFeedback: "auto",
         environment: {},
       });
-      return Promise.all(
-        (opts.hooks?.SubagentStart ?? []).flatMap((matcher) =>
-          matcher.hooks.map((hook) =>
-            hook(
-              {
-                hook_event_name: "SubagentStart",
-                agent_id: "agent-1",
-                agent_type: "general-purpose",
-                session_id: "native-thread-claude-devices",
-                transcript_path: "/transcript.jsonl",
-                cwd: "/workspace",
-              },
-              undefined,
-              { signal: new AbortController().signal },
-            ),
-          ),
-        ),
-      );
-    };
-    assert.deepEqual(await subagentContext({ mcp: true, deviceToolsAvailable: true }), [
-      {
-        hookSpecificOutput: {
-          hookEventName: "SubagentStart",
-          additionalContext: T3_CODE_DEVICE_TOOL_INSTRUCTIONS_WITH_TOOL_SEARCH,
+      const hooks = options.hooks?.SubagentStart?.flatMap((matcher) => matcher.hooks) ?? [];
+      assert.lengthOf(hooks, mcp && (browser || device) ? 1 : 0);
+      if (!hooks.length) return;
+      const result = await hooks[0]!(
+        {
+          hook_event_name: "SubagentStart",
+          agent_id: "agent-1",
+          agent_type: "general-purpose",
+          session_id: "native-thread-claude-devices",
+          transcript_path: "/transcript.jsonl",
+          cwd: "/workspace",
         },
-      },
-    ]);
-    for (const deviceToolsAvailable of [false, true]) {
-      assert.deepEqual(
-        await subagentContext({ mcp: true, deviceToolsAvailable, browserToolsAvailable: true }),
-        [
-          {
-            hookSpecificOutput: {
-              hookEventName: "SubagentStart",
-              additionalContext: [
-                `${T3_CODE_BROWSER_TOOL_INSTRUCTIONS.trim()} ${NOT_INSTALLED_BROWSER_RULE}`,
-                ...(deviceToolsAvailable
-                  ? [T3_CODE_DEVICE_TOOL_INSTRUCTIONS_WITH_TOOL_SEARCH]
-                  : []),
-              ].join("\n\n"),
-            },
-          },
-        ],
+        undefined,
+        { signal: new AbortController().signal },
       );
-    }
-    assert.deepEqual(await subagentContext({ mcp: true, deviceToolsAvailable: false }), []);
-    assert.deepEqual(
-      await subagentContext({
-        mcp: false,
-        deviceToolsAvailable: true,
-        browserToolsAvailable: true,
-      }),
-      [],
-    );
-    assert.notInclude(
-      encodeJsonString(
-        await subagentContext({ mcp: true, deviceToolsAvailable: true, agentFeedback: "auto" }),
-      ),
-      "t3_feedback",
-    );
-  });
+      const context = encodeJsonString(result);
+      assert.include(context, "SubagentStart");
+      assert.equal(context.includes("mcp__t3-code__preview_status"), browser);
+      assert.equal(context.includes("mcp__t3-code__device_list"), device);
+      assert.notMatch(context, /never|do not|start no subagents|t3_feedback/i);
+    },
+  );
 
   it.effect(
     "sends append launch arguments after T3 instructions and merges --settings with user tools",
@@ -1194,96 +1161,114 @@ describe("ClaudeAdapter query policy, launch args, MCP config & redaction", () =
       }).pipe(Effect.provide(layerAdapterTest)),
   );
 
-  it.effect("sends MCP servers over stdin and title via initialize, not argv or env", () =>
-    Effect.gen(function* () {
-      const spawns: Array<SpawnOptions> = [];
-      const controlRequests: Array<object> = [];
-      const spawn = (options: SpawnOptions): SpawnedProcess => {
-        spawns.push(options);
-        const stdin = new NodeStream.PassThrough();
-        const stdout = new NodeStream.PassThrough();
-        const child = Object.assign(new NodeEvents.EventEmitter(), {
-          stdin,
-          stdout,
-          killed: false,
-          exitCode: null as number | null,
-          kill: () => {
+  it.effect.each(["local", "remote-read", "remote-write", "remote-child"] as const)(
+    "sends MCP policy and servers over stdin and title via initialize (%s)",
+    (mode) =>
+      Effect.gen(function* () {
+        const spawns: Array<SpawnOptions> = [];
+        const controlRequests: Array<object> = [];
+        const spawn = (options: SpawnOptions): SpawnedProcess => {
+          spawns.push(options);
+          const stdin = new NodeStream.PassThrough();
+          const stdout = new NodeStream.PassThrough();
+          const child = Object.assign(new NodeEvents.EventEmitter(), {
+            stdin,
+            stdout,
+            killed: false,
+            exitCode: null as number | null,
+            kill: () => {
+              stdout.end();
+              child.emit("exit", null, "SIGTERM");
+              return true;
+            },
+          });
+          let pending = "";
+          stdin.on("data", (chunk: Buffer) => {
+            pending += chunk.toString("utf8");
+            for (let end = pending.indexOf("\n"); end >= 0; end = pending.indexOf("\n")) {
+              const frame = JSON.parse(pending.slice(0, end));
+              pending = pending.slice(end + 1);
+              if (frame.type !== "control_request") continue;
+              controlRequests.push(frame.request);
+              const setServers = frame.request.subtype === "mcp_set_servers";
+              stdout.write(
+                `${JSON.stringify({
+                  type: "control_response",
+                  response: {
+                    subtype: "success",
+                    request_id: frame.request_id,
+                    response: setServers ? { added: [], removed: [], errors: {} } : {},
+                  },
+                })}\n`,
+              );
+            }
+          });
+          stdin.on("end", () => {
             stdout.end();
-            child.emit("exit", null, "SIGTERM");
-            return true;
+            child.emit("exit", 0, null);
+          });
+          return child;
+        };
+        const t3McpServer = T3_MCP_SERVERS["t3-code"];
+        const remote = mode !== "local";
+        const readOnlySandbox = mode === "remote-read";
+        const overrides = ClaudeAdapter.claudeMcpQueryOverrides({
+          mcpSession: makeMcpSession(ThreadId.make("thread-claude-mcp-channel")),
+          readOnlySandbox,
+          allowedTools: ["Read"],
+        });
+        const runner = yield* sdkRunner;
+        const session = yield* runner.open({
+          threadId: ThreadId.make("thread-claude-mcp-channel"),
+          providerSessionId: ProviderSessionId.make("provider-session-claude-mcp-channel"),
+          ...(remote ? { remoteClaude: REMOTE_CLAUDE_SETTINGS } : {}),
+          options: {
+            ...ClaudeAdapter.makeClaudeQueryOptions({
+              modelSelection: CLAUDE_TEST_MODEL_SELECTION,
+              nativeThreadId: "native-thread-claude-mcp-channel",
+              ...(mode === "remote-child" ? { disallowedTools: ["Agent", "Task"] } : {}),
+              title: "Existing T3 title",
+              resume: false,
+              cwd: null,
+              environment: { PATH: "/usr/bin" },
+              ...overrides,
+            }),
+            pathToClaudeCodeExecutable: "/opt/claude/cli.js",
+            spawnClaudeCodeProcess: spawn,
           },
         });
-        let pending = "";
-        stdin.on("data", (chunk: Buffer) => {
-          pending += chunk.toString("utf8");
-          for (let end = pending.indexOf("\n"); end >= 0; end = pending.indexOf("\n")) {
-            const frame = JSON.parse(pending.slice(0, end));
-            pending = pending.slice(end + 1);
-            if (frame.type !== "control_request") continue;
-            controlRequests.push(frame.request);
-            const setServers = frame.request.subtype === "mcp_set_servers";
-            stdout.write(
-              `${JSON.stringify({
-                type: "control_response",
-                response: {
-                  subtype: "success",
-                  request_id: frame.request_id,
-                  response: setServers ? { added: [], removed: [], errors: {} } : {},
-                },
-              })}\n`,
-            );
-          }
+        yield* session.close;
+        assert.deepInclude(controlRequests, {
+          subtype: "mcp_set_servers",
+          servers: { "t3-code": t3McpServer },
         });
-        stdin.on("end", () => {
-          stdout.end();
-          child.emit("exit", 0, null);
-        });
-        return child;
-      };
-      const t3McpServer = {
-        type: "http" as const,
-        url: "http://127.0.0.1:43123/mcp",
-        headers: { Authorization: "Bearer dummy-mcp-credential" },
-      };
-      const runner = yield* ClaudeAdapter.ClaudeAgentSdkQueryRunner;
-      const session = yield* runner.open({
-        threadId: ThreadId.make("thread-claude-mcp-channel"),
-        providerSessionId: ProviderSessionId.make("provider-session-claude-mcp-channel"),
-        options: {
-          ...ClaudeAdapter.makeClaudeQueryOptions({
-            modelSelection: CLAUDE_TEST_MODEL_SELECTION,
-            nativeThreadId: "native-thread-claude-mcp-channel",
-            title: "Existing T3 title",
-            resume: false,
-            cwd: null,
-            environment: { PATH: "/usr/bin" },
-            mcpServers: { "t3-code": t3McpServer },
-          }),
-          pathToClaudeCodeExecutable: "/opt/claude/cli.js",
-          spawnClaudeCodeProcess: spawn,
-        },
-      });
-      yield* session.close;
-      assert.deepInclude(controlRequests, {
-        subtype: "mcp_set_servers",
-        servers: { "t3-code": t3McpServer },
-      });
-      assert.deepInclude(
-        controlRequests.find((r) => Reflect.get(r, "subtype") === "initialize"),
-        { title: "Existing T3 title" },
-      );
-      const spawned = encodeJsonString(spawns);
-      assert.notInclude(spawned, "--title");
-      assert.notInclude(spawned, "--mcp-config");
-      assert.notInclude(spawned, "dummy-mcp-credential");
-    }).pipe(
-      Effect.provide(ClaudeAdapter.layerQueryRunner.pipe(Layer.provide(PortScanner.layerTest))),
-      Effect.provideService(
-        ProviderEventLoggers.ProviderEventLoggers,
-        ProviderEventLoggers.NoOpProviderEventLoggers,
-      ),
-      Effect.provide(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer)),
-    ),
+        assert.deepInclude(
+          controlRequests.find((r) => Reflect.get(r, "subtype") === "initialize"),
+          { title: "Existing T3 title" },
+        );
+        const methods = controlRequests.map((request) => Reflect.get(request, "subtype"));
+        const policyIndex = methods.indexOf("apply_flag_settings");
+        if (remote) {
+          const allow = readOnlySandbox
+            ? ClaudeAdapter.CLAUDE_READ_ONLY_T3_MCP_ALLOWED_TOOLS
+            : [ClaudeAdapter.CLAUDE_T3_MCP_TOOL_WILDCARD];
+          assert.isBelow(policyIndex, methods.indexOf("mcp_set_servers"));
+          assert.deepEqual(controlRequests[policyIndex], {
+            subtype: "apply_flag_settings",
+            settings: {
+              permissions: {
+                allow,
+                ...(mode === "remote-child" ? { deny: ["Agent", "Task"] } : {}),
+              },
+              env: { MCP_TOOL_TIMEOUT: "3900000" },
+            },
+          });
+        } else assert.equal(policyIndex, -1);
+        const spawned = encodeJsonString(spawns);
+        assert.notInclude(spawned, "--title");
+        assert.notInclude(spawned, "--mcp-config");
+        assert.notInclude(spawned, t3McpServer.headers.Authorization);
+      }).pipe(Effect.provide(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer))),
   );
 
   it.effect.each([
@@ -1558,6 +1543,69 @@ describe("ClaudeAdapter query policy, launch args, MCP config & redaction", () =
 });
 
 describe("ClaudeAdapter approvals, permissions, settings restrictions & plan mode", () => {
+  it.effect.each(["cancel", "decline", "accept", "acceptForSession"] as const)(
+    "preserves remote Claude choices and distinguishes %s from a missing active turn",
+    (decision) =>
+      Effect.gen(function* () {
+        const h = yield* makeClaudeHarness({ runtimePolicy: { runtimeMode: "approval-required" } });
+        yield* h.startTurn("Run the workspace command.");
+        const canUseTool = h.claude.latestOptions()?.canUseTool;
+        assert.isDefined(canUseTool);
+        const signal = yield* Effect.abortSignal;
+        const approve = claudeApprovalHandler(canUseTool!, signal);
+        const remember = decision === "acceptForSession";
+        const choices = remember
+          ? (["accept", "acceptForSession", "decline"] as const)
+          : (["accept", "decline"] as const);
+        const ask = () =>
+          approve({
+            threadId: h.threadId,
+            leaseId: "lease",
+            workspaceDir: "/workspace",
+            tool: remember ? "workspace_write_file" : "workspace_exec",
+            args: { command: "echo check" },
+            allowedDecisions: choices,
+            signal,
+          });
+        const askEffect = Effect.tryPromise({
+          try: ask,
+          catch: (error) => {
+            if (isRemoteApprovalError(error)) return error;
+            throw error;
+          },
+        });
+        const response = yield* askEffect.pipe(Effect.result, Effect.forkScoped);
+        const request = yield* h.harness.awaitRequest();
+        assert.deepPropertyVal(request, "allowedDecisions", choices);
+        const { turnItem } = yield* h.harness.awaitEventOf(
+          "turn_item.updated",
+          (event) =>
+            event.turnItem.type === "approval_request" && event.turnItem.requestId === request.id,
+        );
+        assert.deepInclude(turnItem, {
+          options: [
+            { decision: "accept", label: "Approve" },
+            ...(remember
+              ? [{ decision: "acceptForSession" as const, label: "Always allow this session" }]
+              : []),
+            { decision: "decline", label: "Decline" },
+          ],
+        });
+        yield* h.runtime.respondToRuntimeRequest({ requestId: request.id, decision });
+        const result = yield* Fiber.join(response);
+        if (decision === "cancel") {
+          assert.equal(result._tag, "Failure");
+          if (result._tag === "Failure")
+            assert.propertyVal(result.failure, "code", "APPROVAL_CANCELLED");
+        } else {
+          assert.include(result, { success: decision });
+        }
+        yield* h.finishTurn();
+        const unavailable = yield* Effect.flip(askEffect);
+        assert.propertyVal(unavailable, "code", "APPROVAL_UNAVAILABLE");
+      }).pipe(Effect.provide(layerAdapterTest)),
+  );
+
   it("marks asks that full access could not auto-allow and strips ANSI from the CLI's reason", () => {
     const presentation = ClaudeAdapter.claudeApprovalPresentation({
       permissionMode: "bypassPermissions",
@@ -1607,6 +1655,15 @@ describe("ClaudeAdapter approvals, permissions, settings restrictions & plan mod
         "The user declined this tool call and said:\nUse the dry-run flag first.",
       );
     }
+
+    const cancelled = ClaudeAdapter.permissionResultFromDecision({
+      toolName: "Bash",
+      toolUseID: "cancelled-build",
+      toolInput: {},
+      decision: "cancel",
+    });
+    assert.deepInclude(cancelled, { behavior: "deny", interrupt: true });
+    assert.isUndefined(cancelled.decisionClassification);
 
     const scoped = ClaudeAdapter.permissionResultFromDecision({
       toolName: "Bash",
@@ -2477,10 +2534,16 @@ describe("ClaudeAdapter approvals, permissions, settings restrictions & plan mod
       const pending = yield* h.harness.awaitRequest();
       assert.equal(pending.status, "pending");
 
-      withdrawal.abort();
+      withdrawal.abort(new Error("Provider disconnected."));
       yield* h.claude.emit(F.result({ result: "Done.", userMessageUuid: h.claude.promptUuid(0) }));
       yield* h.awaitTerminal(1);
-      assert.equal((yield* Fiber.join(perm))?.behavior, "deny");
+      const result = yield* Fiber.join(perm);
+      assert.deepInclude(result, {
+        behavior: "deny",
+        message: "Provider disconnected.",
+        interrupt: true,
+      });
+      assert.isUndefined(result?.decisionClassification);
 
       const beforeTerminal = h.harness.events().slice(
         0,
@@ -2516,6 +2579,35 @@ describe("ClaudeAdapter attachments, native fork & background compaction", () =>
     Buffer.from(
       `%PDF-1.7\n1 0 obj << /Type /Catalog /Pages 2 0 R >> endobj\n2 0 obj << /Type /Pages /Count ${count} >> endobj\n${Array.from({ length: count }, (_, i) => `${i + 3} 0 obj << /Type /Page /Parent 2 0 R >> endobj`).join("\n")}\n%%EOF`,
     );
+
+  it.effect("applies the remote frame limit on both initial sends and steering", () =>
+    Effect.gen(function* () {
+      const fs = yield* FileSystem.FileSystem;
+      const h = yield* makeClaudeHarness({ settings: REMOTE_CLAUDE_SETTINGS });
+      const image = ChatImageAttachment.make({
+        type: "image",
+        id: "diagram",
+        name: "diagram.png",
+        mimeType: "image/png",
+        sizeBytes: 6 * 1024 * 1024,
+      });
+      const path = NodePath.join(h.attachmentsDir, attachmentRelativePath(image)!);
+      yield* fs.writeFile(path, Buffer.from("89504e470d0a1a0a", "hex"));
+      yield* fs.truncate(path, image.sizeBytes);
+      const input = { attachments: [image, image] };
+      const turn = yield* h.startTurn("Compare.", input);
+      yield* h.steerTurn(turn, "Again.", input);
+      assert.lengthOf(h.claude.offers(), 2);
+      for (const { message } of h.claude.offers()) {
+        if (typeof message.content === "string") assert.fail("Expected a native image block.");
+        assert.deepEqual(
+          message.content.map((block) => block.type),
+          ["image", "text"],
+        );
+        assert.include(encodeJsonString(message.content.at(-1)), "@attachments/diagram.png");
+      }
+    }).pipe(Effect.provide(layerAdapterTest)),
+  );
 
   it.effect.each([
     {
@@ -2593,7 +2685,7 @@ describe("ClaudeAdapter attachments, native fork & background compaction", () =>
             "thread-claude-attachments-abcdefab-1234-1234-1234-123456789abc",
           ),
           name: "requirements.pdf",
-          mimeType: "application/pdf",
+          mimeType: ultrathink ? "application/octet-stream" : "application/pdf",
           sizeBytes: 4,
         });
         const imagePath = path.join(h.attachmentsDir, attachmentRelativePath(image)!);
@@ -2926,19 +3018,7 @@ describe("ClaudeAdapter attachments, native fork & background compaction", () =>
           .map((entry) => encodeJsonString(entry))
           .join("\n"),
       );
-      const realRunner = yield* ClaudeAdapter.ClaudeAgentSdkQueryRunner.pipe(
-        Effect.provide(
-          ClaudeAdapter.layerQueryRunner.pipe(
-            Layer.provide(PortScanner.layerTest),
-            Layer.provide(
-              Layer.succeed(
-                ProviderEventLoggers.ProviderEventLoggers,
-                ProviderEventLoggers.NoOpProviderEventLoggers,
-              ),
-            ),
-          ),
-        ),
-      );
+      const realRunner = yield* sdkRunner;
       const h = yield* makeClaudeHarness({
         environment: { CLAUDE_CONFIG_DIR: configDir },
         query: { onForkSession: realRunner.forkSession },
@@ -3403,19 +3483,7 @@ describe("ClaudeAdapter attachments, native fork & background compaction", () =>
         ];
         yield* fileSystem.writeFileString(sourcePath, `${beforeCut[0]}\n`);
 
-        const realRunner = yield* ClaudeAdapter.ClaudeAgentSdkQueryRunner.pipe(
-          Effect.provide(
-            ClaudeAdapter.layerQueryRunner.pipe(
-              Layer.provide(PortScanner.layerTest),
-              Layer.provide(
-                Layer.succeed(
-                  ProviderEventLoggers.ProviderEventLoggers,
-                  ProviderEventLoggers.NoOpProviderEventLoggers,
-                ),
-              ),
-            ),
-          ),
-        );
+        const realRunner = yield* sdkRunner;
         yield* fileSystem.writeFileString(
           NodePath.join(configDir, "settings.json"),
           '{"precomputeCompactionEnabled":false}',
@@ -3768,19 +3836,7 @@ describe("ClaudeAdapter attachments, native fork & background compaction", () =>
       ];
       yield* fileSystem.writeFileString(sourcePath, `${transcript[0]}\n`);
 
-      const realRunner = yield* ClaudeAdapter.ClaudeAgentSdkQueryRunner.pipe(
-        Effect.provide(
-          ClaudeAdapter.layerQueryRunner.pipe(
-            Layer.provide(PortScanner.layerTest),
-            Layer.provide(
-              Layer.succeed(
-                ProviderEventLoggers.ProviderEventLoggers,
-                ProviderEventLoggers.NoOpProviderEventLoggers,
-              ),
-            ),
-          ),
-        ),
-      );
+      const realRunner = yield* sdkRunner;
       const h = yield* makeClaudeHarness({
         environment: { CLAUDE_CONFIG_DIR: configDir },
         backgroundCompaction: true,
@@ -3880,19 +3936,7 @@ describe("ClaudeAdapter attachments, native fork & background compaction", () =>
         entry(2, "assistant", [{ type: "text", text: "It is a small CLI." }]),
       ];
       yield* fileSystem.writeFileString(sourcePath, `${transcript[0]}\n`);
-      const realRunner = yield* ClaudeAdapter.ClaudeAgentSdkQueryRunner.pipe(
-        Effect.provide(
-          ClaudeAdapter.layerQueryRunner.pipe(
-            Layer.provide(PortScanner.layerTest),
-            Layer.provide(
-              Layer.succeed(
-                ProviderEventLoggers.ProviderEventLoggers,
-                ProviderEventLoggers.NoOpProviderEventLoggers,
-              ),
-            ),
-          ),
-        ),
-      );
+      const realRunner = yield* sdkRunner;
       let copyPath: string | undefined;
       const notification =
         "<task-notification>\n<task-id>bg-build</task-id>\n<status>stopped</status>\n" +
@@ -4019,6 +4063,10 @@ describe("ClaudeAdapter skills, steering & model/selection updates", () => {
         mimeType: "application/pdf",
         sizeBytes: 4,
       });
+      yield* fs.writeFileString(
+        path.join(h.attachmentsDir, attachmentRelativePath(attachment)!),
+        "test",
+      );
       yield* h.startTurn("$interrogate then $review then $implement the fixes", {
         attachments: [attachment],
       });
@@ -4536,20 +4584,24 @@ describe("ClaudeAdapter skills, steering & model/selection updates", () => {
     }).pipe(Effect.provide(layerAdapterTest)),
   );
 
-  it.effect.skipIf(!symlinksSupported)(
+  it.effect.skipIf(!directoryLinksSupported)(
     "restarts after a Claude Code binary update only when the model changes",
     () =>
       Effect.gen(function* () {
         const fileSystem = yield* FileSystem.FileSystem;
         const root = yield* fileSystem.makeTempDirectoryScoped({ prefix: "claude-program-" });
-        const link = NodePath.join(root, "claude");
-        const install = (version: string) => {
-          const file = NodePath.join(root, version);
-          NodeFS.writeFileSync(file, "#!/bin/sh\n", { mode: 0o755 });
-          NodeFS.rmSync(link, { force: true });
-          NodeFS.symlinkSync(file, link);
-        };
-        install("1.0.0");
+        const link = NodePath.join(root, "current");
+        const program = (yield* HostProcess.Platform) === "win32" ? "claude.exe" : "claude";
+        const install = Effect.fnUntraced(function* (version: string) {
+          const dir = NodePath.join(root, version);
+          yield* fileSystem.makeDirectory(dir);
+          yield* fileSystem.writeFileString(NodePath.join(dir, program), "#!/bin/sh\n", {
+            mode: 0o755,
+          });
+          yield* fileSystem.remove(link, { force: true });
+          yield* linkTestDirectory(fileSystem, dir, link);
+        });
+        yield* install("1.0.0");
 
         const opus: ModelSelection = {
           instanceId: ClaudeAdapter.CLAUDE_DEFAULT_INSTANCE_ID,
@@ -4557,12 +4609,12 @@ describe("ClaudeAdapter skills, steering & model/selection updates", () => {
         };
         const sonnet: ModelSelection = { ...opus, model: "claude-sonnet-4-6" };
         const h = yield* makeClaudeHarness({
-          settings: { ...DEFAULT_CLAUDE_SETTINGS, binaryPath: link },
+          settings: { ...DEFAULT_CLAUDE_SETTINGS, binaryPath: NodePath.join(link, program) },
           modelSelection: opus,
         });
         yield* h.startTurn("One", { modelSelection: opus });
         yield* h.finishTurn();
-        install("1.0.1");
+        yield* install("1.0.1");
         yield* h.startTurn("Two", { modelSelection: opus });
         yield* h.finishTurn();
         assert.equal(h.claude.processCount(), 1);
@@ -9984,7 +10036,69 @@ describe("ClaudeAdapter subagents, workflows & native goals", () => {
       }).pipe(Effect.provide(layerAdapterTest)),
   );
 
-  it.effect("keeps a nested subagent's launch in order while the root turn is idle", () =>
+  it.effect.each(["subagent", "peer", "native"] as const)(
+    "blocks Agent and Task before approval for a %s child, including full access",
+    (source) =>
+      Effect.gen(function* () {
+        const h = yield* makeClaudeHarness({ runtimePolicy: { runtimeMode: "full-access" } });
+        const parentThreadId = ThreadId.make("parent");
+        const environmentId = EnvironmentId.make("parent-env");
+        yield* h.startTurn("Check the change.", {
+          appThread:
+            source === "peer"
+              ? { delegatedFrom: { threadId: parentThreadId, environmentId, title: "Parent" } }
+              : source === "subagent"
+                ? {
+                    lineage: {
+                      parentThreadId,
+                      rootThreadId: parentThreadId,
+                      relationshipToParent: "subagent",
+                    },
+                  }
+                : {},
+        });
+        const options = h.claude.latestOptions();
+        assert.deepEqual(
+          options?.disallowedTools,
+          source === "native" ? undefined : ["Agent", "Task"],
+        );
+        assert.notInclude(
+          encodeJsonString(options?.systemPrompt ?? ""),
+          "NESTED_SUBAGENT_NOT_ALLOWED",
+        );
+        for (const toolName of ["Agent", "Task"]) {
+          const denied = yield* h.claude.requestToolPermission({
+            toolName,
+            toolInput: { prompt: "Delegate again." },
+            ...(source === "native" ? { agentID: "agent-child" } : {}),
+          });
+          assert.propertyVal(denied, "reasonCode", "NESTED_SUBAGENT_NOT_ALLOWED");
+          if (denied?.behavior !== "deny") assert.fail("Expected a denial");
+          assert.match(denied.message, /parent thread/);
+          assert.include(denied.message, source === "native" ? h.threadId : parentThreadId);
+          if (source === "peer") assert.include(denied.message, environmentId);
+        }
+        assert.isEmpty(h.harness.eventsOf("runtime_request.updated"));
+        assert.isEmpty(h.harness.eventsOf("subagent.updated"));
+        yield* h.finishTurn();
+        if (source !== "native") {
+          yield* h.startTurn("Coordinate from the root.");
+          assert.isUndefined(h.claude.latestOptions()?.disallowedTools);
+          const decision = yield* h.claude
+            .requestToolPermission({
+              toolName: "Agent",
+              toolInput: { prompt: "Run one check." },
+            })
+            .pipe(Effect.forkScoped);
+          const request = yield* h.harness.awaitRequest();
+          yield* h.runtime.respondToRuntimeRequest({ requestId: request.id, decision: "accept" });
+          assert.equal((yield* Fiber.join(decision))?.behavior, "allow");
+          yield* h.finishTurn();
+        }
+      }).pipe(Effect.provide(layerAdapterTest)),
+  );
+
+  it.effect("keeps historical nested Agent events readable while the root turn is idle", () =>
     Effect.gen(function* () {
       const OUTER_TASK = "task-idle-outer";
       const OUTER_TOOL = "toolu-idle-outer";

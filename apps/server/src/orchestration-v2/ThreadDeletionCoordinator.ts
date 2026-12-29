@@ -1,6 +1,7 @@
 import {
   CommandId,
   isListedThreadLineage,
+  ORCHESTRATION_V2_HANDOFF_BLOCKING_RUN_STATUSES,
   type OrchestrationV2AppThread,
   type OrchestrationV2Command,
   type OrchestrationV2DomainEvent,
@@ -9,10 +10,16 @@ import {
 import type * as IdAllocator from "@t3tools/provider-core/server/IdAllocator";
 import type * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
+import type * as SqlClient from "effect/sql/SqlClient";
 
 import type { ProjectionStoreV2 } from "./ProjectionStore.ts";
 import type { ThreadCommandExecutor } from "./ThreadCommandExecutor.ts";
 import { planThreadDeletion } from "./ThreadDeletion.ts";
+import {
+  blocksParentRemoval,
+  parentRemovalFailure,
+  TaskPolicyError,
+} from "./TaskOwnershipPolicy.ts";
 
 type Delete = Extract<OrchestrationV2Command, { type: "thread.delete" }>;
 
@@ -20,7 +27,46 @@ export function createThreadDeletionCoordinator(
   projections: ProjectionStoreV2["Service"],
   locks: ThreadCommandExecutor["Service"],
   idAllocator: IdAllocator.IdAllocatorV2["Service"],
+  sql?: SqlClient.SqlClient,
 ) {
+  const checkLaunches = Effect.fn("ThreadDeletion.checkLaunches")(function* (
+    parentThreadId: ThreadId,
+    operation: "archive" | "delete",
+  ) {
+    if (!sql) return;
+    const pending = yield* Effect.gen(function* () {
+      // Peer storage is created lazily on the first link operation.
+      const tables =
+        yield* sql`SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'peer_delegation_intents'`;
+      if (!tables.length) return false;
+      const rows = yield* sql`SELECT 1 FROM peer_delegation_intents
+        WHERE parent_thread_id = ${parentThreadId} AND state <> 'registered'
+          AND remote_stop_state <> 'confirmed' LIMIT 1`;
+      return rows.length > 0;
+    }).pipe(
+      Effect.mapError(
+        (cause) =>
+          new TaskPolicyError({
+            parentThreadId,
+            cause,
+            reasonCode: "HISTORY_PERSISTENCE_DEGRADED",
+            stage: `thread.${operation}`,
+            message: "Unable to verify pending peer launches.",
+            commitState: "not_submitted",
+            retryable: true,
+          }),
+      ),
+    );
+    if (pending)
+      return yield* new TaskPolicyError({
+        parentThreadId,
+        reasonCode: "TARGET_BUSY",
+        stage: `thread.${operation}`,
+        message: "A linked task is awaiting registration or stop confirmation.",
+        commitState: "not_submitted",
+        retryable: true,
+      });
+  });
   const liveSideChats = Effect.fn("ThreadDeletion.liveSideChats")(function* (threadId: ThreadId) {
     const { contextTransfers } = yield* projections
       .getThreadRecords(threadId, ["contextTransfers"])
@@ -118,6 +164,19 @@ export function createThreadDeletionCoordinator(
           ],
           { recentCommandRuns: { keepRunIds: [] }, runtimeRequestStatuses: ["pending"] },
         );
+        yield* checkLaunches(threadId, "delete");
+        const blocking = projection.subagents.find(blocksParentRemoval);
+        if (blocking) return yield* parentRemovalFailure(blocking, "delete");
+        // A takeover ends the delegation, but the child is still in the deletion cascade.
+        for (const task of projection.subagents) {
+          const childId = task.childThreadId;
+          if (childId === null || task.ownership?.owner !== "user" || !cascade.includes(childId))
+            continue;
+          const child = yield* projections.getThreadRecords(childId, ["runs"], {
+            runStatuses: ORCHESTRATION_V2_HANDOFF_BLOCKING_RUN_STATUSES,
+          });
+          if (child.runs.length) return yield* parentRemovalFailure(task, "delete");
+        }
         return yield* planThreadDeletion({
           command:
             threadId === command.threadId
@@ -182,5 +241,5 @@ export function createThreadDeletionCoordinator(
       },
     };
   });
-  return { withParticipants, plan };
+  return { withParticipants, plan, checkLaunches };
 }

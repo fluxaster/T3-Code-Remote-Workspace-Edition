@@ -10,6 +10,7 @@ import * as Exit from "effect/Exit";
 import * as Layer from "effect/Layer";
 import * as Metric from "effect/Metric";
 import * as Option from "effect/Option";
+import * as Predicate from "effect/Predicate";
 import * as Schedule from "effect/Schedule";
 import * as Schema from "effect/Schema";
 import * as Semaphore from "effect/Semaphore";
@@ -39,6 +40,61 @@ import { continueRestartedRun } from "./RestartContinuation.ts";
 
 const isProviderTurnControlError = Schema.is(ProviderTurnControlService.ProviderTurnControlError);
 
+const refusalCodes = new Set([
+  "RUNNER_LIMIT_REACHED",
+  "HOST_CAPACITY_REACHED",
+  "DEVICE_CAPACITY_REACHED",
+  "MCP_STREAM_LIMIT_REACHED",
+  "PERMISSION_ESCALATION_BLOCKED",
+  "INTERACTION_MODE_BLOCKED",
+  "RUNTIME_MODE_UNSUPPORTED",
+  "NESTED_SUBAGENT_NOT_ALLOWED",
+  "PERMISSION_DENIED",
+  "THREAD_READ_ONLY",
+  "APPROVAL_REJECTED",
+]);
+
+// Host errors cross adapter and session wrappers. Older transports kept the code only in text.
+function refusalCode(error: unknown): string | undefined {
+  const seen = new Set<unknown>();
+  const pending = [error];
+  let denied = false;
+  while (pending.length > 0) {
+    const value = pending.pop();
+    if (seen.has(value)) continue;
+    seen.add(value);
+    if (typeof value === "string") {
+      const code = value.match(/\b[A-Z]+(?:_[A-Z]+)+\b/g)?.find((entry) => refusalCodes.has(entry));
+      if (code !== undefined) return code;
+    } else if (Predicate.isObject(value)) {
+      if (value._tag === "OrchestratorThreadAboveModeLimitError")
+        return value.mode === "interaction"
+          ? "INTERACTION_MODE_BLOCKED"
+          : "PERMISSION_ESCALATION_BLOCKED";
+      if (
+        value._tag === "OrchestratorRuntimeModeAboveCeilingError" ||
+        value._tag === "RuntimePolicyAboveCeilingError"
+      )
+        return "PERMISSION_ESCALATION_BLOCKED";
+      if (value.retryable === false && value.class === "permission_error") denied = true;
+      pending.push(
+        value.message,
+        value.reason,
+        value.error,
+        value.failure,
+        value.data,
+        value.cause,
+        value.code,
+        value.reasonCode,
+      );
+    }
+  }
+  return denied ? "PERMISSION_DENIED" : undefined;
+}
+
+const refusalForCause = (cause: Cause.Cause<unknown>) =>
+  refusalCode(Option.getOrElse(Cause.findErrorOption(cause), () => Cause.squash(cause)));
+
 export class OrchestrationEffectExecutionError extends Schema.TaggedError<OrchestrationEffectExecutionError>()(
   "OrchestrationEffectExecutionError",
   {
@@ -46,7 +102,11 @@ export class OrchestrationEffectExecutionError extends Schema.TaggedError<Orches
     effectType: Schema.String,
     cause: Schema.optional(Schema.Defect()),
   },
-) {}
+) {
+  get reasonCode() {
+    return refusalCode(this.cause);
+  }
+}
 
 const isOrchestrationEffectExecutionError = Schema.is(OrchestrationEffectExecutionError);
 
@@ -133,7 +193,8 @@ export const layerExecutor: Layer.Layer<
     ) =>
       providerTurnStart.start({ threadId: effect.threadId, runId, willRetry, launchSlot }).pipe(
         Effect.catchCauseIf(
-          (cause) => !willRetry && !Cause.hasInterruptsOnly(cause),
+          (cause) =>
+            !Cause.hasInterruptsOnly(cause) && (!willRetry || refusalForCause(cause) !== undefined),
           (cause) =>
             Effect.logWarning(
               "Last run start attempt failed",
@@ -152,12 +213,29 @@ export const layerExecutor: Layer.Layer<
                   ) {
                     return Effect.failCause(cause);
                   }
-                  return providerTurnStart.failStartingRun({
+                  const code = refusalForCause(cause);
+                  const settle = providerTurnStart.failStartingRun({
                     threadId: effect.threadId,
                     runId,
                     attemptId: failure.attemptId,
                     rootNodeId: failure.rootNodeId,
+                    ...(code === undefined ? {} : { message: code }),
                   });
+                  if (code === undefined) return settle;
+                  // A lock while recording a refusal must never cause another provider launch.
+                  return settle.pipe(
+                    retryWhileLocked,
+                    Effect.mapError(
+                      (recordFailure) =>
+                        new ProviderTurnStartService.ProviderTurnStartError({
+                          runId,
+                          attemptId: failure.attemptId,
+                          rootNodeId: failure.rootNodeId,
+                          cause: { reasonCode: code, recordFailure },
+                        }),
+                    ),
+                    Effect.andThen(Effect.failCause(cause)),
+                  );
                 }),
               ),
             ),
@@ -179,8 +257,8 @@ export const layerExecutor: Layer.Layer<
             }).pipe(
               Effect.provideService(ThreadManagementService.ThreadManagementService, threads),
               Effect.provideService(ServerSettings.ServerSettingsService, settings),
-              Effect.tapError(() =>
-                willRetry
+              Effect.tapError((error) =>
+                willRetry && refusalCode(error) === undefined
                   ? Effect.void
                   : threads.recoverDelegatedTask(effect.threadId, { sourceRunId }),
               ),
@@ -542,6 +620,7 @@ export const layerExecutor: Layer.Layer<
               );
           case "runtime-request.respond": {
             const requestId = effect.request.requestId;
+            const approval = effect.request.decision !== undefined;
             return runtimeRequests
               .respond({
                 threadId: effect.threadId,
@@ -559,16 +638,20 @@ export const layerExecutor: Layer.Layer<
               })
               .pipe(
                 Effect.tapCause((cause) =>
-                  willRetry || Cause.hasInterruptsOnly(cause)
+                  Cause.hasInterruptsOnly(cause) ||
+                  (!approval && willRetry && refusalForCause(cause) === undefined)
                     ? Effect.void
                     : threads
                         .dispatch({
                           type: "runtime-request.delivery.fail",
-                          commandId: CommandId.make(`${effect.commandId}:delivery-failed`),
+                          commandId: CommandId.make(
+                            `${effect.commandId}:delivery-failed:${requestId}`,
+                          ),
                           threadId: effect.threadId,
                           requestId,
                         })
                         .pipe(
+                          retryWhileLocked,
                           Effect.catchCause((recordCause) =>
                             Effect.logWarning("Failed to record answer delivery failure", {
                               effectId: effect.id,
@@ -758,6 +841,7 @@ export const layerExecutor: Layer.Layer<
               .stopDelegatedTasks({
                 threadId: effect.threadId,
                 commandId: effect.commandId,
+                committedStop: true,
                 reason: effect.request.reason,
               })
               .pipe(
@@ -812,10 +896,18 @@ const isOrchestrationEffectWorkerError = Schema.is(OrchestrationEffectWorkerErro
 
 // Only the claiming worker settles its row, and a running row blocks every later effect on its
 // thread until the server restarts. onError masks interruption, so retries must restore it.
-const isLockTimeout = (error: EffectOutbox.EffectOutboxError) =>
-  SqlError.isSqlError(error.cause) && error.cause.reason._tag === "LockTimeoutError";
+function isLockTimeout(error: unknown): boolean {
+  const seen = new Set<unknown>();
+  let current = error;
+  while (Predicate.isObject(current) && !seen.has(current)) {
+    if (SqlError.isSqlError(current)) return current.reason._tag === "LockTimeoutError";
+    seen.add(current);
+    current = current.cause;
+  }
+  return false;
+}
 const lockRetrySchedule = Schedule.spaced(Duration.millis(100));
-const retryWhileLocked = <A>(settlement: Effect.Effect<A, EffectOutbox.EffectOutboxError>) =>
+const retryWhileLocked = <A, E>(settlement: Effect.Effect<A, E>) =>
   Effect.interruptible(
     // oxlint-disable-next-line t3code/no-unbounded-retry -- an unsettled row blocks its thread until restart, so this waits out the lock
     Effect.retry(settlement, { schedule: lockRetrySchedule, while: isLockTimeout }),
@@ -1039,8 +1131,16 @@ export const layerWithOptions = (
             }).pipe(Effect.onError((cause) => recoverPostSuccessSettlement(effect, cause)));
           }
 
-          const error = Cause.pretty(exit.cause);
-          const nonRetryable = isNonRetryableProviderTurnControlFailure(effect.request.type, error);
+          const refusal = refusalForCause(exit.cause);
+          const error = refusal ?? Cause.pretty(exit.cause);
+          const alreadyStopped = isNonRetryableProviderTurnControlFailure(
+            effect.request.type,
+            error,
+          );
+          const nonRetryable =
+            refusal !== undefined ||
+            (effect.request.type === "runtime-request.respond" &&
+              effect.request.decision !== undefined);
           if (effect.request.type !== "provider-runtime.continue") {
             yield* Effect.logWarning("Orchestration effect execution failed", {
               effectId: effect.id,
@@ -1058,15 +1158,16 @@ export const layerWithOptions = (
               errorTag:
                 failure?.cause == null ? causeErrorTag(exit.cause) : errorTag(failure.cause),
               attemptCount: effect.attemptCount,
-              willRetry: effect.attemptCount < maxAttempts,
+              willRetry: !nonRetryable && effect.attemptCount < maxAttempts,
             });
           }
-          const updated = nonRetryable
+          const updated = alreadyStopped
             ? yield* outbox
                 .succeed({ effectId: effect.id, workerId })
                 .pipe(Effect.onError((cause) => terminalizeClaim(effect, cause)))
-            : effect.attemptCount >= maxAttempts &&
-                (!ownsStartingRun(effect.request) || cannotSettleRun(exit.cause))
+            : nonRetryable ||
+                (effect.attemptCount >= maxAttempts &&
+                  (!ownsStartingRun(effect.request) || cannotSettleRun(exit.cause)))
               ? yield* outbox
                   .fail({ effectId: effect.id, workerId, error })
                   .pipe(Effect.onError((cause) => terminalizeClaim(effect, cause)))

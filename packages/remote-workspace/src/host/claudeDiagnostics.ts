@@ -2,12 +2,15 @@ import type { ClaudeFailureDiagnostics } from "../protocol/types.ts";
 import { redactSecrets } from "./accountAuthSync.ts";
 
 export class ClaudeDiagnostics {
+  private readonly paths: readonly string[];
   stage: ClaudeFailureDiagnostics["stage"] = "process_creation";
   private tail = "";
   private result: Omit<ClaudeFailureDiagnostics, "stage"> = {};
   resultFailed = false;
 
-  constructor(private readonly paths: readonly string[]) {}
+  constructor(paths: readonly string[]) {
+    this.paths = paths;
+  }
 
   clean(value: string): string {
     let safe = redactSecrets(value);

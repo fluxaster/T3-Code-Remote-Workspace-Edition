@@ -1,4 +1,13 @@
-import { resolveThreadConnectionStatus, type EnvironmentThreadShell } from "./models.ts";
+import {
+  isApprovalRequestKind,
+  resolveThreadConnectionStatus,
+  type EnvironmentThreadShell,
+} from "./models.ts";
+import type { OrchestrationV2Subagent, OrchestrationV2ThreadShell } from "@t3tools/contracts";
+import {
+  backgroundWorkHoldsCompletion,
+  backgroundWorkNeedsUserAction,
+} from "@t3tools/shared/orchestrationV2PendingBackgroundWork";
 import { hasUnseenRunFailure } from "./threadSettled.ts";
 
 export type ThreadListStatus =
@@ -68,18 +77,95 @@ export function waitsOnlyOnUserAction(
   );
 }
 
-export function resolveThreadRequest(thread: ThreadListStatusInput) {
-  if (thread.hasPendingApprovals || thread.pendingSubagentRequest === "approval") {
+export type ThreadActivityStatus =
+  | "waiting_approval"
+  | "waiting_input"
+  | "waiting_child"
+  | "queued"
+  | "working"
+  | "completed"
+  | "failed"
+  | "stopped"
+  | "offline"
+  | "idle";
+
+type ThreadActivityInput = {
+  readonly [Key in keyof ThreadListStatusInput]?: ThreadListStatusInput[Key] | undefined;
+} & {
+  readonly latestRun?: EnvironmentThreadShell["latestRun"];
+  readonly status?: string | null | undefined;
+  readonly activityRunStatus?: string | null | undefined;
+  readonly pendingRuntimeRequest?: OrchestrationV2ThreadShell["pendingRuntimeRequest"] | undefined;
+  readonly pendingRequests?: OrchestrationV2Subagent["pendingRequests"];
+};
+
+export function resolveThreadRequest(thread: ThreadActivityInput) {
+  const kind = (thread.pendingRuntimeRequest ?? thread.source?.pendingRuntimeRequest)?.kind;
+  let question = false;
+  for (const request of thread.pendingRequests ?? []) {
+    if (request.status && request.status !== "pending") continue;
+    if (request.kind === "approval") return "approval";
+    question = true;
+  }
+  if (
+    isApprovalRequestKind(kind) ||
+    thread.hasPendingApprovals ||
+    thread.pendingSubagentRequest === "approval"
+  )
     return "approval";
-  }
-  if (thread.hasPendingUserInput || thread.pendingSubagentRequest === "user_input") {
-    return waitsOnlyOnUserAction(thread) ? "action" : "input";
-  }
-  // A guest is waiting on the owner; the agent's own requests come first.
-  if ((thread.pendingGuestMessageCount ?? 0) > 0) {
-    return "request";
-  }
+  if (question || kind === "user_input" || thread.pendingSubagentRequest === "user_input")
+    return "input";
+  if (backgroundWorkNeedsUserAction(thread.pendingBackgroundTasks ?? [])) return "action";
+  if (thread.hasPendingUserInput) return "input";
+  if ((thread.pendingGuestMessageCount ?? 0) > 0) return "request";
   return null;
+}
+
+export function subagentActivityStatus(
+  task: Pick<OrchestrationV2Subagent, "status" | "pendingRequests">,
+  shell: ThreadActivityInput | null,
+  connected: boolean,
+) {
+  return resolveThreadActivityStatus({
+    ...shell,
+    status: task.status,
+    pendingRequests: task.pendingRequests,
+    connectionPhase: connected ? shell?.connectionPhase : "offline",
+  });
+}
+
+export function resolveThreadActivityStatus(thread: ThreadActivityInput): ThreadActivityStatus {
+  const request = resolveThreadRequest(thread);
+  if (request) return request === "approval" ? "waiting_approval" : "waiting_input";
+  const status =
+    thread.activityRunStatus ?? thread.runtime?.status ?? thread.status ?? thread.latestRun?.status;
+  if (status === "failed" || status === "error") return "failed";
+  const waitingForChild =
+    thread.blockedOnThreadWait ||
+    thread.pendingBackgroundTasks?.some((task) => task.kind === "subagent");
+  const queued = status === "queued" || status === "pending";
+  const working =
+    thread.remoteWorking ||
+    status === "preparing" ||
+    status === "starting" ||
+    status === "running" ||
+    status === "in_progress" ||
+    status === "waiting" ||
+    backgroundWorkHoldsCompletion(thread.pendingBackgroundTasks ?? []);
+  if (
+    thread.connectionPhase &&
+    thread.connectionPhase !== "connected" &&
+    (working || queued || waitingForChild || status == null)
+  )
+    return "offline";
+  if (waitingForChild) return "waiting_child";
+  if (queued) return "queued";
+  if (working) return "working";
+  if (status === "cancelled" || status === "interrupted" || status === "rolled_back")
+    return "stopped";
+  if (status === "completed" || (status === "idle" && thread.latestRun?.status === "completed"))
+    return "completed";
+  return "idle";
 }
 
 export function resolveThreadListStatus(thread: ThreadListStatusInput): ThreadListStatus {
@@ -87,26 +173,21 @@ export function resolveThreadListStatus(thread: ThreadListStatusInput): ThreadLi
   if (request) return request;
   const connectionStatus = resolveThreadConnectionStatus(thread);
   if (connectionStatus !== null) return connectionStatus;
-  if (thread.runtime?.status === "running" && thread.blockedOnThreadWait === true) {
-    return "waiting";
+  if (thread.runtime?.status === "preparing") return "preparing";
+  if (thread.runtime?.status === "idle") return "waiting";
+  switch (resolveThreadActivityStatus(thread)) {
+    case "waiting_child":
+      return "waiting";
+    case "working":
+    case "queued":
+      return "working";
+    case "offline":
+      return "offline";
+    case "failed":
+      return thread.runtime?.lastErrorClass === "usage_limit" ? "limited" : "failed";
+    default:
+      return "ready";
   }
-  if (thread.runtime?.status === "preparing") {
-    return "preparing";
-  }
-  if (
-    thread.runtime !== null &&
-    ["queued", "starting", "running", "waiting"].includes(thread.runtime.status)
-  ) {
-    return "working";
-  }
-  if (thread.runtime?.status === "idle") {
-    return "waiting";
-  }
-  if (thread.remoteWorking) return "working";
-  if (thread.runtime?.status === "failed") {
-    return thread.runtime.lastErrorClass === "usage_limit" ? "limited" : "failed";
-  }
-  return "ready";
 }
 
 /** Row status: a failure the user has already opened settles to ready, like Done. */

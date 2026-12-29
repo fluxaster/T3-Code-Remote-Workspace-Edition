@@ -582,7 +582,30 @@ describe("orchestrator MCP toolkit", () => {
           hasPendingChildRuns: false,
           latestTerminalRunId: queuedFollowup.runId,
           latestTerminalStatus: "completed",
-          latestTerminalSummary: result,
+          latestTerminalSummary: expect.stringMatching(/^Long delegated/),
+        });
+        expect(finalStatus.latestTerminalSummary?.length).toBeLessThan(result.length);
+        expect(finalStatus.nextCursor).toBe(finalStatus.latestTerminalSummary!.length);
+        expect(
+          Buffer.byteLength(JSON.stringify(finalStatusCall.structuredContent)),
+        ).toBeLessThanOrEqual(8_000);
+        const summary = yield* invoke("task_status", {
+          taskId: queuedFollowup.taskId,
+          view: "summary",
+        });
+        const preview = yield* decodeDelegateTaskResult(summary.structuredContent).pipe(
+          Effect.orDie,
+        );
+        expect(preview.resultId).toBeDefined();
+        expect(preview.nextCursor).toBeGreaterThan(0);
+        const tail = yield* invoke("task_status", {
+          taskId: queuedFollowup.taskId,
+          resultId: preview.resultId,
+          cursor: result.length - 3,
+        });
+        expect(tail.structuredContent).toMatchObject({
+          summary: result.slice(-3),
+          nextCursor: null,
         });
         const followupTransfer = finishedParent.contextTransfers.find(
           (transfer) =>
@@ -694,7 +717,8 @@ describe("orchestrator MCP toolkit", () => {
           limit: 100,
         }).pipe(Effect.withTracer(tracer));
         expect(read.isError).not.toBe(true);
-        expect(transferReads.length).toBeGreaterThan(0);
+        // Plain reads do not trigger completion-acknowledgement transfer lookups (P1-03).
+        expect(transferReads).toHaveLength(0);
         const firstPage = yield* decodeThreadRead(read.structuredContent);
         const finalItem = firstPage.items.find((item) => item.text === result.slice(0, 500));
         expect(finalItem).toBeDefined();
@@ -703,6 +727,11 @@ describe("orchestrator MCP toolkit", () => {
             threadId: delegated.childThreadId,
             itemId: finalItem!.itemId,
             textOffset: result.length,
+          });
+          yield* invoke("t3_thread_read", {
+            threadId: delegated.childThreadId,
+            itemId: finalItem!.itemId,
+            textOffset: result.length - 3,
           });
         } else {
           expect(read.structuredContent).toEqual(parentlessRead.structuredContent);
@@ -726,6 +755,25 @@ describe("orchestrator MCP toolkit", () => {
           nextTextOffset = nextPage.items[0]?.nextTextOffset ?? null;
         }
         expect(text).toBe(result);
+        // Plain reads do not implicitly acknowledge completion delivery until explicit task_status ack.
+        const beforeAck = yield* orchestrator.getThreadProjection(parentThreadId);
+        expect(
+          beforeAck.subagents.find((task) => task.id === queuedFollowup.taskId)?.completionDelivery
+            ?.state,
+        ).toBe("claimed");
+        const statusBeforeAck = yield* invoke("task_status", {
+          taskId: queuedFollowup.taskId,
+          view: "summary",
+        }).pipe(Effect.withTracer(tracer));
+        expect(statusBeforeAck.isError).not.toBe(true);
+        const resultId = (statusBeforeAck.structuredContent as { resultId?: string }).resultId;
+        expect(resultId).toBeTruthy();
+        const acknowledgedStatus = yield* invoke("task_status", {
+          taskId: queuedFollowup.taskId,
+          resultId,
+          acknowledge: true,
+        }).pipe(Effect.withTracer(tracer));
+        expect(acknowledgedStatus.isError).not.toBe(true);
         // The acknowledgement reads the task and its spawning run by id, not the parent's history.
         expect(acknowledgementReads.length).toBeGreaterThan(0);
         expect(

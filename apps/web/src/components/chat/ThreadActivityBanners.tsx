@@ -6,7 +6,7 @@ import type {
   ProviderDriverKind,
   ThreadId,
 } from "@t3tools/contracts";
-import type { EnvironmentThreadShell, ThreadStructure } from "@t3tools/client-runtime/state/shell";
+import type { ThreadStructure } from "@t3tools/client-runtime/state/shell";
 import {
   sideThreadOpenIntentOf,
   type SideThreadOpenIntent,
@@ -18,7 +18,7 @@ import {
   providerGoalControls,
   type RunStopPresentation,
 } from "@t3tools/client-runtime/state/thread-execution";
-import { childThreadInputsTitle } from "@t3tools/client-runtime/state/threads";
+import type { ChildThreadRequests } from "@t3tools/client-runtime/state/thread-requests";
 import { commandDisplayText } from "@t3tools/client-runtime/work-log/command-label";
 import * as DateTime from "effect/DateTime";
 import { mSource, msg, T, Var } from "gt-react";
@@ -56,11 +56,21 @@ export function extensionStatusBannerItem(
   };
 }
 
-/** Subagents and side chats waiting on the user, unless the parent is itself waiting on them. */
+export function childRequestCounts(
+  { approvalCount, questionCount }: ChildThreadRequests,
+  resolve: MessageResolver,
+) {
+  return [
+    approvalCount > 0 ? `${resolve(msg("Approval needed"))} · ${approvalCount}` : null,
+    questionCount > 0 ? `${resolve(msg("Questions"))} · ${questionCount}` : null,
+  ]
+    .filter(Boolean)
+    .join(" / ");
+}
+
 export function childInputNowItem(
   input: {
-    readonly childThreadInputs: ReadonlyArray<EnvironmentThreadShell>;
-    readonly parentAwaitingUser: boolean;
+    readonly childRequests: ChildThreadRequests;
     // A task delegated to a linked environment lives there, not where the parent runs.
     readonly onOpenThread: (
       threadId: ThreadId,
@@ -70,23 +80,29 @@ export function childInputNowItem(
   },
   resolve: MessageResolver = mSource,
 ): (ThreadNowItem & { readonly waitingLabel: string }) | null {
-  const { childThreadInputs, onOpenThread } = input;
-  const first = childThreadInputs[0];
-  if (!first || input.parentAwaitingUser) return null;
+  const { childRequests, onOpenThread } = input;
+  const { children: childThreadInputs, approvalCount } = childRequests;
+  const first =
+    childRequests.approvals[0]?.shell ??
+    childThreadInputs.find((child) => child.hasPendingApprovals) ??
+    childRequests.questions[0]?.shell ??
+    childThreadInputs[0];
+  if (!first) return null;
   return {
-    id: `child-input:${first.id}`,
+    id: `child-input:${first.environmentId}:${first.id}`,
     // The only line at the end of the timeline that needs you gets the info color.
-    icon: first.hasPendingApprovals ? (
-      <ShieldQuestionIcon className="text-info-foreground" />
-    ) : (
-      <MessageCircleIcon className="text-info-foreground" />
-    ),
-    title: childThreadInputsTitle(childThreadInputs, resolve),
+    icon:
+      approvalCount > 0 ? (
+        <ShieldQuestionIcon className="text-info-foreground" />
+      ) : (
+        <MessageCircleIcon className="text-info-foreground" />
+      ),
+    title: childRequestCounts(childRequests, resolve),
     waitingLabel: childThreadInputs.every((child) => child.lineage.sideChat === true)
       ? resolve(msg("Side chat waiting"))
       : resolve(msg("Subagent waiting")),
     description: childThreadInputs.map((child, index) => (
-      <Fragment key={child.id}>
+      <Fragment key={JSON.stringify([child.environmentId, child.id])}>
         {index > 0 ? " " : null}
         <span className="whitespace-nowrap">
           <InlineButton
@@ -115,7 +131,7 @@ export function childInputNowItem(
           )
         }
       >
-        {first.hasPendingApprovals ? <T>Open approval</T> : <T>Open question</T>}
+        {approvalCount > 0 ? <T>Open approval</T> : <T>Open question</T>}
       </InlineButton>
     ),
   };

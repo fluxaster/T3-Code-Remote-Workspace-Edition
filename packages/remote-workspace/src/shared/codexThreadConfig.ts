@@ -16,7 +16,8 @@ const ALLOWED_THREAD_CONFIG_KEYS = new Set<string>([
   "show_raw_agent_reasoning",
 ]);
 
-const ALLOWED_T3_MCP_BRIDGE_ROUTES = new Set<string>(["t3-code", "t3-code-direct"]);
+export const CODEX_AGENT_LIMITS = ["[agents]", "max_threads = 6", "max_depth = 1"] as const;
+export const CODEX_T3_ROUTES = ["t3-code", "t3-code-direct"] as const;
 
 function sanitizeStringArray(val: unknown): string[] | undefined {
   if (!Array.isArray(val)) return undefined;
@@ -119,7 +120,7 @@ export function sanitizeCodexThreadConfig(
     ) {
       const rec = val as Record<string, unknown>;
       const routeId = typeof rec.__t3McpBridgeRoute === "string" ? rec.__t3McpBridgeRoute : "";
-      if (!ALLOWED_T3_MCP_BRIDGE_ROUTES.has(routeId)) continue;
+      if (key !== `mcp_servers.${routeId}`) continue;
       const httpHeaders: Record<string, string> = {
         "X-T3RW-Secret": t3McpBridge.callbackSecret,
       };

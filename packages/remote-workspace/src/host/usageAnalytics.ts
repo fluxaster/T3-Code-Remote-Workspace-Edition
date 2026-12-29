@@ -1139,15 +1139,14 @@ function rpcRevision(stat: fs.Stats): string {
 }
 
 class RpcDay {
+  public revision: string;
   readonly aggregate = new RpcAggregate();
   boundaryRows?: RpcLatencyRecord[];
   private earliest = Infinity;
   private latest = -Infinity;
 
-  constructor(
-    public revision: string,
-    partial: boolean,
-  ) {
+  constructor(revision: string, partial: boolean) {
+    this.revision = revision;
     if (partial) this.boundaryRows = [];
   }
 

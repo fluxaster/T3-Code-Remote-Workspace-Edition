@@ -16,6 +16,7 @@ import { AsyncResult } from "effect/reactivity";
 
 import { collectInlineContextIds } from "@t3tools/client-runtime/composer-editor/inline-context-references";
 import { createCrossThreadSends } from "@t3tools/client-runtime/state/cross-thread-send";
+import { crossThreadForwardBlock } from "@t3tools/client-runtime/state/cross-thread-targets";
 import { responseContextRecord } from "./composerContextRecords";
 import { DraftId, useComposerDraftStore } from "~/composerDraftStore";
 import { seedAttachedDraftInitialContext } from "~/hooks/useHandleNewThread";
@@ -330,6 +331,63 @@ describe("classifyCrossThreadSender", () => {
 });
 
 describe("extractLatestAssistantConclusion & resolveThreadEngineBadge", () => {
+  it("retains complete quoted media paths and balanced URLs past the cutoff without suffixes", () => {
+    const shot = "D:\\demo media\\shot 2.png";
+    const clip = "clips/camera A.mp4";
+    const link = "https://example.test/review_(2)";
+    const reply = [
+      "x".repeat(1210),
+      `\`${shot}\``,
+      `<video src="${clip}"></video>`,
+      `(${link}).`,
+      `"${shot}"`,
+    ].join("\n");
+    const summary = resolveCrossThreadReplyBody(reply);
+    expect(summary.bodyText.split("\n\n")[1]?.split("\n").toSorted()).toEqual(
+      [shot, clip, link].map((ref) => `- ${ref}`).toSorted(),
+    );
+  });
+
+  it("keeps media and links after the summary cutoff and never borrows text from an older turn", () => {
+    const media = "https://files.example.test/report(2).mp4?rev=1";
+    const reply = `${"段".repeat(1300)}\n[Video](${media})\n![Screenshot](sandbox:/work/shot.png)\nhttps://files.example.test/audio.mp3`;
+    const summary = resolveCrossThreadReplyBody(reply, {
+      attachments: [{ name: "outline.pdf", id: "att1" }],
+    });
+    expect(summary.bodyText).toContain(media);
+    expect(summary.bodyText).toContain("sandbox:/work/shot.png");
+    expect(summary.bodyText).toContain("https://files.example.test/audio.mp3");
+    expect(summary.bodyText).toContain("outline.pdf (att1)");
+    expect(summary.bodyText.split(media)).toHaveLength(2);
+    const withRelativePaths = resolveCrossThreadReplyBody(
+      `${"x".repeat(1201)}\nassets/audio.ogg\n<video src="clips/run.mp4"></video>\n` +
+        "data:image/png;base64,AAA blob:https://example.test/blob",
+    );
+    expect(withRelativePaths.bodyText).toContain("assets/audio.ogg");
+    expect(withRelativePaths.bodyText).toContain("clips/run.mp4");
+    expect(withRelativePaths.bodyText).not.toMatch(/base64|blob:|example\.test\/blob/);
+    const older = {
+      type: "assistant_message",
+      status: "completed",
+      text: "obsolete",
+      runId: "old",
+    };
+    const recent = { type: "assistant_message", status: "completed", text: "", runId: "new" };
+    expect(extractLatestAssistantConclusion([older, recent])).toBeNull();
+    const conclusion = extractLatestAssistantConclusion([
+      older,
+      {
+        ...recent,
+        attachments: [{ name: "proof.wav", id: "audio1" }],
+      },
+    ]);
+    expect(conclusion).toContain("proof.wav");
+    expect(conclusion).not.toContain("obsolete");
+    expect(
+      extractLatestAssistantConclusion([older, { type: "user_message", status: "completed" }]),
+    ).toBeNull();
+  });
+
   it("picks the latest completed non-empty assistant message and truncates cleanly", () => {
     const items = [
       { item: { type: "user_message", status: "completed", text: "Check bug" } },
@@ -349,6 +407,50 @@ describe("extractLatestAssistantConclusion & resolveThreadEngineBadge", () => {
         { item: { type: "user_message", status: "completed", text: "Hi" } },
       ]),
     ).toBeNull();
+  });
+
+  it("returns all media references from a tool-only turn without forwarding its bytes", () => {
+    const report = extractLatestAssistantConclusion([
+      { type: "assistant_message", status: "completed", text: "obsolete", runId: "before" },
+      {
+        type: "dynamic_tool",
+        status: "completed",
+        runId: "now",
+        id: "inspect",
+        output: {
+          content: [
+            { type: "text", text: "internal" },
+            { type: "audio", mimeType: "audio/wav", data: "YWJj" },
+            ...Array.from({ length: 10 }, (_, i) => ({
+              type: "resource_link",
+              uri: `file:///tmp/${i}.mp4`,
+            })),
+          ],
+        },
+      },
+    ]);
+    expect(report).toContain("audio/wav (inspect#1)");
+    expect(report).toContain("file:///tmp/9.mp4");
+    expect(report).not.toMatch(/internal|obsolete|YWJj/);
+    const mediaOnly = extractLatestAssistantConclusion([
+      { type: "assistant_message", status: "completed", text: "old answer" },
+      {
+        type: "subagent",
+        status: "completed",
+        artifacts: [
+          {
+            artifactId: "proof",
+            name: "check.png",
+            kind: "image",
+            mimeType: "image/png",
+            environmentId: ENV_REMOTE,
+            sourceThreadId: ThreadId.make("child"),
+            availability: "available",
+          },
+        ],
+      },
+    ]);
+    expect(mediaOnly).toBe("- check.png (proof)");
   });
 
   it("resolves concise engine micro-badges for Claude, Codex, and Gemini threads", () => {
@@ -418,6 +520,7 @@ describe("insertIntoThreadComposer & buildCrossThreadStartTurnInput", () => {
   } as const;
   const build = (target = targetThreadId, text = "Ship fix") =>
     buildCrossThreadStartTurnInput({
+      source: makeThreadFixture({ id: sourceThreadId, environmentId: ENV_LOCAL }),
       target: makeThreadFixture({ id: target, projectId: PROJECT_ID, environmentId: ENV_LOCAL }),
       sourceRef: scopeThreadRef(ENV_LOCAL, sourceThreadId),
       sourceTitle: "Investigation",
@@ -608,6 +711,7 @@ describe("insertIntoThreadComposer & buildCrossThreadStartTurnInput", () => {
       subagents: [],
     });
     const turn = buildCrossThreadStartTurnInput({
+      source: makeThreadFixture({ id: source.threadId, environmentId: source.environmentId }),
       target: makeThreadFixture({ id: targetThreadId, environmentId: ENV_LOCAL }),
       sourceRef: source,
       sourceTitle: "Source",
@@ -651,6 +755,93 @@ describe("insertIntoThreadComposer & buildCrossThreadStartTurnInput", () => {
 });
 
 describe("selectCrossThreadTargetGroups", () => {
+  it("pins the delegation family, fork and attachments ahead of 120 recent threads without conflating peers", () => {
+    const thread = (id: string, environmentId = ENV_LOCAL) =>
+      makeThreadFixture({
+        environmentId,
+        projectId: PROJECT_ID,
+        id: ThreadId.make(id),
+        updatedAt: "2026-01-01T00:00:00.000Z",
+      });
+    const owner = thread("owner");
+    const attached = thread("manual");
+    const childOf = (parent: typeof owner, id: string) => ({
+      ...thread(id),
+      lineage: {
+        rootThreadId: owner.id,
+        parentThreadId: parent.id,
+        relationshipToParent: "subagent" as const,
+      },
+    });
+    const current = { ...childOf(owner, "current"), attachedParentThreadId: attached.id };
+    const sibling = childOf(owner, "sibling");
+    const child = childOf(current, "child");
+    const fork = {
+      ...thread("fork"),
+      forkedFrom: { type: "run" as const, threadId: current.id, runId: "r1" as never },
+    };
+    const peerChild = {
+      ...thread("child", ENV_REMOTE),
+      delegatedFrom: { environmentId: ENV_LOCAL, threadId: current.id, title: current.title },
+    };
+    const recent = Array.from({ length: 120 }, (_, i) => ({
+      ...thread("recent-" + i),
+      updatedAt: "2026-12-01T00:00:00.000Z",
+    }));
+    const groups = selectCrossThreadTargetGroups({
+      currentThreadId: current.id,
+      currentAttachedParentThreadId: attached.id,
+      currentProjectId: PROJECT_ID,
+      environmentId: ENV_LOCAL,
+      query: "",
+      threads: [
+        ...recent,
+        attached,
+        owner,
+        current,
+        sibling,
+        child,
+        fork,
+        peerChild,
+        thread("other", ENV_REMOTE),
+      ],
+    });
+    expect(groups.parents.map((row) => row.id)).toEqual(["manual", "owner"]);
+    expect(groups.siblings.map((row) => row.id)).toEqual(["sibling"]);
+    expect(groups.children.map((row) => [row.environmentId, row.id])).toEqual([
+      [ENV_LOCAL, "child"],
+      [ENV_LOCAL, "fork"],
+      [ENV_REMOTE, "child"],
+    ]);
+    expect(groups.currentProject).toHaveLength(20);
+    expect(groups.currentProject.every((row) => row.id.startsWith("recent-"))).toBe(true);
+  });
+
+  it("rejects a higher runtime, plan-to-action and a replay after the source lost permission", () => {
+    const source = makeThreadFixture({
+      id: ThreadId.make("low"),
+      runtimeMode: "approval-required",
+    });
+    const target = makeThreadFixture({ id: ThreadId.make("high"), runtimeMode: "full-access" });
+    expect(crossThreadForwardBlock(source, target)).toBe("PERMISSION_ESCALATION_BLOCKED");
+    expect(crossThreadForwardBlock(target, source)).toBeNull();
+    expect(crossThreadForwardBlock({ ...target, interactionMode: "plan" }, source)).toBe(
+      "INTERACTION_MODE_BLOCKED",
+    );
+    expect(crossThreadForwardBlock(source, source, target)).toBe("PERMISSION_ESCALATION_BLOCKED");
+    expect(crossThreadForwardBlock(target, source, target)).toBe("target-changed");
+    expect(crossThreadForwardBlock(source, target, source)).toBe("PERMISSION_ESCALATION_BLOCKED");
+    expect(() =>
+      buildCrossThreadStartTurnInput({
+        source,
+        target,
+        sourceRef: scopeThreadRef(source.environmentId, source.id),
+        sourceTitle: "Review",
+        bodyText: "Start",
+      }),
+    ).toThrow("PERMISSION_ESCALATION_BLOCKED");
+  });
+
   it("searches project and worktree paths, retains app-managed children and limits after grouping", () => {
     const other = ProjectId.make("other");
     const currentThreadId = ThreadId.make("current");
@@ -696,11 +887,13 @@ describe("selectCrossThreadTargetGroups", () => {
     };
     const grouped = (query: string) => selectCrossThreadTargetGroups({ ...input, query });
     expect(grouped("").currentProject.map((item) => item.id)).toEqual(["local"]);
+    expect(grouped("").children.map((item) => item.id)).toEqual(["app"]);
     expect(grouped("").otherProjects.map((group) => group.threads.map((item) => item.id))).toEqual([
-      ["app", "worktree"],
+      ["worktree"],
     ]);
     for (const query of ["SECOND workspace", "repos/second", "repos\\second"]) {
-      expect(grouped(query).otherProjects[0]?.threads).toHaveLength(2);
+      expect(grouped(query).otherProjects[0]?.threads).toHaveLength(1);
+      expect(grouped(query).children.map((child) => child.id)).toEqual(["app"]);
     }
     expect(grouped("checkout/feature").otherProjects[0]?.threads.map((item) => item.id)).toEqual([
       "worktree",

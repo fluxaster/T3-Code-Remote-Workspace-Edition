@@ -575,7 +575,7 @@ const runObservedSetup = Effect.fnUntraced(function* (
           : ["--noprofile", "--norc", "-c", shellInput.replaceAll("\r", "\n")],
         {
           cwd,
-          env: { PATH: env.PATH },
+          env: { PATH: env.PATH, PATHEXT: env.PATHEXT },
         },
       ),
     );

@@ -8,6 +8,7 @@ import {
   type CodexCallUsage,
 } from "./codexCallUsage.ts";
 import {
+  parseCodexCheckpoints,
   parseStagedUsage,
   type CodexParentContext,
   type StagedCodexUsage,
@@ -16,6 +17,7 @@ import type { UsageRecord } from "./usageTypes.ts";
 import type { ClaudeCheckpoint } from "./claudeUsageTracking.ts";
 import {
   CODEX_BASELINE_LIMIT,
+  type BillingReceipt,
   type CodexCheckpoints,
   type QuotaLedgerFile,
 } from "./quotaLedgerFormat.ts";
@@ -47,6 +49,7 @@ export interface PendingLedgerDelta {
   stagedChild?: StagedCodexUsage;
   acknowledgeReview?: true;
   claudeCheckpoint?: ClaudeCheckpoint;
+  claudeBaselineMove?: { from: string; to: string };
   codexCheckpoints?: CodexCheckpoints;
   keyId: string;
   day: string;
@@ -86,6 +89,169 @@ export interface UsageAmendment extends UsageChange {
 }
 
 export type JournalIntent = Omit<PendingLedgerDelta, "targetCommitSeq">;
+
+export type BillableUsage = Omit<UsageRecord, "id" | "ts" | "day" | "month" | "totalTokens"> & {
+  totalTokens?: number;
+  billableTurnId?: string;
+  claudeCheckpoint?: ClaudeCheckpoint;
+  codexCheckpoints?: CodexCheckpoints;
+};
+
+export function prepareUsage(input: BillableUsage, recordDetails: boolean): JournalIntent {
+  const now = new Date();
+  const ts = now.toISOString();
+  const day = ts.slice(0, 10);
+  const month = ts.slice(0, 7);
+  const inputTokens = Math.max(0, Math.floor(input.inputTokens || 0));
+  const outputTokens = Math.max(0, Math.floor(input.outputTokens || 0));
+  const cachedTokens = Math.max(0, Math.floor(input.cachedTokens || 0));
+  const cacheWriteTokens = Math.max(0, Math.floor(input.cacheWriteTokens || 0));
+  const cacheWrite1hTokens = Math.min(
+    cacheWriteTokens,
+    Math.max(0, Math.floor(input.cacheWrite1hTokens || 0)),
+  );
+  const totalTokens = Math.max(0, Math.floor(input.totalTokens ?? inputTokens + outputTokens));
+
+  // P1-R2-04: Construct UsageRecord BEFORE ledger write so failed commits preserve stable ID & full metrics in pending!
+  const rec: UsageRecord | null = recordDetails
+    ? {
+        id: `usg_${randomBytes(8).toString("hex")}`,
+        rateVersion: RATE_VERSION,
+        pricingSource: priceUsageRecord(input).pricingSource,
+        endReason: input.endReason ?? (input.status === "ok" ? "completed" : "unknown"),
+        timingQuality: input.timingQuality ?? (input.durationMs > 0 ? "legacy" : "unavailable"),
+        ...(input.stepSamples?.length ? { stepSamples: input.stepSamples } : {}),
+        ...(input.mainUsage ? { mainUsage: input.mainUsage } : {}),
+        ...(input.usageScope ? { usageScope: input.usageScope } : {}),
+        ...(input.unfinishedRpcCount !== undefined
+          ? { unfinishedRpcCount: input.unfinishedRpcCount }
+          : {}),
+        ts,
+        day,
+        month,
+        keyId: input.keyId,
+        keyName: input.keyName,
+        clientId: input.clientId,
+        deviceName: input.deviceName,
+        clientIp: input.clientIp,
+        engine: input.engine,
+        ...(input.accountId ? { accountId: input.accountId } : {}),
+        model: input.model || "unknown",
+        threadId: input.threadId,
+        leaseId: input.leaseId,
+        inputTokens,
+        outputTokens,
+        cachedTokens,
+        ...(cacheWriteTokens > 0 ? { cacheWriteTokens } : {}),
+        ...(cacheWrite1hTokens > 0 ? { cacheWrite1hTokens } : {}),
+        ...(Array.isArray(input.modelUsageBreakdown) && input.modelUsageBreakdown.length > 0
+          ? { modelUsageBreakdown: input.modelUsageBreakdown }
+          : {}),
+        totalTokens,
+        ...(input.contextTokens !== undefined &&
+        Number.isFinite(input.contextTokens) &&
+        input.contextTokens > 0
+          ? { contextTokens: Math.floor(input.contextTokens) }
+          : {}),
+        durationMs: Math.max(0, Math.floor(input.durationMs || 0)),
+        ...(input.toolRpcWallMs !== undefined && Number.isFinite(input.toolRpcWallMs)
+          ? { toolRpcWallMs: Math.max(0, Math.floor(input.toolRpcWallMs)) }
+          : {}),
+        ...(input.toolRpcCount !== undefined && input.toolRpcCount >= 0
+          ? {
+              toolRpcCount: Math.floor(input.toolRpcCount),
+              toolRpcSumMs: Math.max(0, Math.floor(input.toolRpcSumMs || 0)),
+              toolClientExecMs: Math.max(0, Math.floor(input.toolClientExecMs || 0)),
+              toolTransportMs: Math.max(0, Math.floor(input.toolTransportMs || 0)),
+              toolPayloadBytes: Math.max(0, Math.floor(input.toolPayloadBytes || 0)),
+            }
+          : {}),
+        status: input.status,
+      }
+    : null;
+
+  return {
+    id: input.billableTurnId || `pd_${randomBytes(8).toString("hex")}`,
+    ...(input.billableTurnId ? { turnId: input.billableTurnId } : {}),
+    ...(input.claudeCheckpoint ? { claudeCheckpoint: input.claudeCheckpoint } : {}),
+    ...(input.codexCheckpoints
+      ? { codexCheckpoints: structuredClone(input.codexCheckpoints) }
+      : {}),
+    keyId: input.keyId,
+    day,
+    month,
+    totalTokens,
+    requests: 1,
+    ...(rec ? { usageRecord: structuredClone(rec) } : {}),
+  };
+}
+
+/** A timed-out turn may have a measured lower bound but no terminal status.
+ * Its evidence stays with the reservation until the operator acknowledges it. */
+export function parseReviewUsage(
+  entry: JournalIntent,
+  turnId: string,
+  keyId?: string,
+): JournalIntent {
+  const { id, day, month, totalTokens, usageRecord, codexCheckpoints } = entry;
+  if (
+    !keyId ||
+    entry.keyId !== keyId ||
+    id !== turnId ||
+    entry.turnId !== turnId ||
+    entry.requests !== 1 ||
+    !Number.isSafeInteger(totalTokens) ||
+    totalTokens <= 0 ||
+    !/^\d{4}-\d\d-\d\d$/.test(day) ||
+    month !== day.slice(0, 7) ||
+    (usageRecord !== undefined &&
+      (!usageRecord ||
+        usageRecord.engine !== "codex" ||
+        usageRecord.keyId !== keyId ||
+        usageRecord.day !== day ||
+        typeof usageRecord.id !== "string" ||
+        usageRecord.totalTokens !== totalTokens))
+  ) {
+    throw new Error("Invalid unconfirmed Codex usage");
+  }
+  return {
+    id,
+    turnId,
+    keyId,
+    day,
+    month,
+    totalTokens,
+    requests: 1,
+    ...(usageRecord ? { usageRecord } : {}),
+    ...(codexCheckpoints ? { codexCheckpoints: parseCodexCheckpoints(codexCheckpoints) } : {}),
+  };
+}
+
+function billingReceipt(entry: PendingLedgerDelta): BillingReceipt {
+  return [entry.keyId, entry.day, entry.usageRecord?.id ?? null];
+}
+
+export function findSettlement(
+  ledger: QuotaLedgerFile,
+  pending: readonly PendingLedgerDelta[],
+  turnId: string,
+  keyId: string,
+  archived?: Pick<ReadonlyMap<string, BillingReceipt>, "get">,
+) {
+  const committed =
+    ledger.settledTurns && Object.hasOwn(ledger.settledTurns, turnId)
+      ? ledger.settledTurns[turnId]
+      : archived?.get(turnId);
+  const staged = committed ? undefined : pending.find((entry) => entry.turnId === turnId);
+  const receipt = committed ?? (staged && billingReceipt(staged));
+  if (!receipt) return;
+  if (receipt[0] !== keyId) throw new Error("Billing settlement owner mismatch");
+  return {
+    day: receipt[1],
+    recordId: receipt[2],
+    needsCommit: !!staged && staged.targetCommitSeq > ledger.commitSeq,
+  };
+}
 
 /** Prepare all IDs and every detail before publishing a single new commit sequence. */
 export function prepareAmendments(
@@ -348,6 +514,7 @@ export function stageBatch(
 }
 
 interface JournalStorage {
+  archived?: Pick<ReadonlyMap<string, BillingReceipt>, "get">;
   writeAhead(): boolean;
   addUsage(ledger: QuotaLedgerFile, delta: PendingLedgerDelta): void;
   publish(ledger: QuotaLedgerFile, commitSeq: number): void;
@@ -365,10 +532,37 @@ export function commitUsageJournal(
   if (!storage.writeAhead()) throw new Error("QUOTA_LEDGER_ERROR: cannot persist usage journal");
   let target = next.commitSeq;
   const buckets = new Map<string, PendingLedgerDelta>();
+  const settled = new Map<string, string>();
+  const details: PendingLedgerDelta[] = [];
+  let receipts: Record<string, BillingReceipt> | undefined;
   let checkpoints: Map<string, CodexCheckpoints[string]> | undefined;
   for (const entry of pending) {
-    if (entry.targetCommitSeq <= next.commitSeq) continue;
     target = Math.max(target, entry.targetCommitSeq);
+    if (entry.turnId) {
+      const id = entry.turnId;
+      const prior = findSettlement(next, [], id, entry.keyId, storage.archived);
+      // A crash may leave duplicates from an older writer in the journal.
+      // Retry only the original detail, never its charge or a second record.
+      if (prior && prior.recordId !== (entry.usageRecord?.id ?? null)) continue;
+      if (settled.has(id)) {
+        if (settled.get(id) !== entry.keyId) throw new Error("Billing settlement owner mismatch");
+        continue;
+      }
+      settled.set(id, entry.keyId);
+      if (!prior) {
+        receipts ??= Object.assign(Object.create(null), next.settledTurns) as Record<
+          string,
+          BillingReceipt
+        >;
+        receipts[id] = billingReceipt(entry);
+      }
+      if (prior) {
+        details.push(entry);
+        continue;
+      }
+    }
+    details.push(entry);
+    if (entry.targetCommitSeq <= next.commitSeq) continue;
     applyReviewEntry(next, entry);
     if (entry.codexCheckpoints) {
       checkpoints ??= new Map(Object.entries(next.codexBaselines ?? {}));
@@ -389,13 +583,25 @@ export function commitUsageJournal(
     } else {
       buckets.set(key, { ...entry });
     }
+    if (entry.claudeBaselineMove && next.claudeBaselines) {
+      const { from, to } = entry.claudeBaselineMove;
+      const previous = next.claudeBaselines.find((item) => item.key === from);
+      if (previous && from !== to) {
+        const rest = next.claudeBaselines.filter((item) => item.key !== from);
+        if (!rest.some((item) => item.key === to)) rest.push({ ...previous, key: to });
+        next.claudeBaselines = rest;
+      }
+    }
     if (entry.claudeCheckpoint) {
       const checkpoint = entry.claudeCheckpoint;
       const prior = next.claudeBaselines?.filter((item) => item.key !== checkpoint.key) ?? [];
       next.claudeBaselines = [...prior.slice(-255), checkpoint];
     }
   }
-  if (target > next.commitSeq) {
+  // For a detail-only entry from a pre-receipt installation, persist its
+  // identity at the existing sequence before the journal can be cleared.
+  if (target > next.commitSeq || receipts) {
+    if (receipts) next.settledTurns = receipts;
     if (checkpoints) {
       const committed = Object.fromEntries([...checkpoints].slice(-CODEX_BASELINE_LIMIT));
       next.codexBaselines = committed;
@@ -412,13 +618,15 @@ export function commitUsageJournal(
     }
     storage.publish(next, target);
   }
+  // Once the main ledger is durable, a reservation would count the same
+  // spend twice. Failed detail writes retain their own journal entries.
+  storage.clearInflight([...settled.keys()]);
 
   // Keep failed parents and their subsequent amendments in FIFO order. A committed target
   // is retried as detail-only, including after a crash between an append and journal cleanup.
   const blocked = new Set<string>();
   const retained: PendingLedgerDelta[] = [];
-  const completed: string[] = [];
-  for (const entry of pending) {
+  for (const entry of details) {
     const { usageRecord: record, usageAmendment: amendment } = entry;
     const parentId = record?.id ?? amendment?.amendmentForId;
     if (
@@ -429,11 +637,8 @@ export function commitUsageJournal(
     ) {
       blocked.add(parentId);
       retained.push(entry);
-    } else if (entry.turnId) {
-      completed.push(entry.turnId);
     }
   }
-  storage.clearInflight(completed);
   return retained;
 }
 

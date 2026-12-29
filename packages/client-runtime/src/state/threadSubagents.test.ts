@@ -1,5 +1,6 @@
 import { describe, expect, it } from "vite-plus/test";
 import {
+  EnvironmentId,
   NodeId,
   ProviderDriverKind,
   ProviderInstanceId,
@@ -9,13 +10,19 @@ import {
   type OrchestrationV2ThreadShell,
 } from "@t3tools/contracts";
 import * as DateTime from "effect/DateTime";
+import { presentThreadShell } from "./models.ts";
+import { v2ThreadShell } from "./orchestrationV2TestFixtures.ts";
 
 import {
   deriveThreadSubagentsOverview,
   deriveThreadTurnSubagents,
   hasAnyThreadSubagents,
+  peerTaskActions,
+  resolveOverviewSubagentStopTarget,
   resolveSubagentPillSegment,
   resolveSubagentStopTarget,
+  stillOwnsSubagentTask,
+  threadTaskActivity,
 } from "./threadSubagents.ts";
 
 const at = (iso: string) => DateTime.makeUnsafe(iso);
@@ -293,6 +300,84 @@ describe("deriveThreadTurnSubagents", () => {
   });
 });
 
+describe("threadTaskActivity", () => {
+  const owner = { environmentId: EnvironmentId.make("home"), threadId: ThreadId.make("thread-1") };
+  const peer = {
+    environmentId: EnvironmentId.make("peer"),
+    threadId: ThreadId.make("there"),
+    label: "Peer",
+  };
+  const linked = presentThreadShell(peer.environmentId, {
+    ...v2ThreadShell,
+    id: peer.threadId,
+    delegatedFrom: { ...owner, title: "Parent" },
+    activityRunStatus: "running",
+  });
+
+  it("counts distinct work once across the roster, live shells and an offline peer", () => {
+    const local = subagent({ id: "local" });
+    const remote = subagent({ id: "remote", remoteChild: peer, childThreadId: null });
+    const parent = presentThreadShell(owner.environmentId, {
+      ...v2ThreadShell,
+      id: owner.threadId,
+      runningSubagentCount: 2,
+      pendingBackgroundTasks: [
+        { kind: "subagent", taskId: "provider-id", childThreadId: local.childThreadId! },
+        { kind: "subagent", taskId: remote.id },
+      ],
+    });
+    for (const rows of [[parent, linked], [parent]]) {
+      expect(threadTaskActivity(owner, [local, remote], rows)).toEqual({ local: 1, remote: 1 });
+    }
+    expect(threadTaskActivity(owner, [], [linked])).toEqual({ local: 0, remote: 1 });
+    expect(
+      threadTaskActivity({ ...owner, environmentId: peer.environmentId }, [], [linked]),
+    ).toEqual({ local: 0, remote: 0 });
+  });
+
+  it("keeps an outstanding peer stop visible and ignores a new turn after completion", () => {
+    const task = subagent({
+      id: "remote",
+      childThreadId: null,
+      status: "completed",
+      remoteChild: { ...peer, stoppedThere: false },
+    });
+    expect(threadTaskActivity(owner, [task], []).remote).toBe(1);
+    const previous = {
+      ...presentThreadShell(owner.environmentId, { ...v2ThreadShell, id: owner.threadId }),
+      remoteWorking: true,
+    };
+    expect(
+      threadTaskActivity(owner, [{ ...task, remoteStopState: "confirmed" }], [previous, linked])
+        .remote,
+    ).toBe(0);
+    for (const remoteStopState of [
+      "unconfirmed",
+      "requested",
+      "rejected",
+      "unreachable",
+    ] as const) {
+      expect(
+        threadTaskActivity(owner, [{ ...task, remoteChild: peer, remoteStopState }], []).remote,
+      ).toBe(1);
+    }
+    expect(
+      threadTaskActivity(
+        owner,
+        [{ ...task, ownership: { owner: "user", generation: 2 } }],
+        [linked],
+      ).remote,
+    ).toBe(0);
+    expect(
+      threadTaskActivity(
+        owner,
+        [{ ...task, remoteChild: { ...peer, stoppedThere: true } }],
+        [linked],
+      ).remote,
+    ).toBe(0);
+  });
+});
+
 const stopAgent = {
   id: NodeId.make("agent"),
   threadId: ThreadId.make("parent"),
@@ -306,15 +391,96 @@ const stopAgent = {
 
 describe("resolveSubagentStopTarget", () => {
   it.each(["pending", "running", "waiting"] as const)(
-    "stops the parent task and child of an app-owned %s agent",
+    "targets the parent task of an app-owned %s agent",
     (status) => {
       expect(resolveSubagentStopTarget({ ...stopAgent, status })).toEqual({
         kind: "subagent",
-        input: { threadId: stopAgent.threadId, subagentId: stopAgent.id },
+        input: { threadId: stopAgent.threadId, subagentId: stopAgent.id, runId: stopAgent.runId },
       });
       expect(resolveSubagentStopTarget({ ...stopAgent, status, childThreadId: null })).toBeNull();
     },
   );
+
+  it("keeps a completed task non-stoppable when its child is active again", () => {
+    const task = subagent({ id: "done", status: "completed" });
+    expect(
+      resolveOverviewSubagentStopTarget({
+        subagent: task,
+        active: true,
+        childThreadId: task.childThreadId,
+        childShell: {
+          creationSource: "mcp",
+          lineage: {
+            rootThreadId: task.threadId,
+            parentThreadId: task.threadId,
+            relationshipToParent: "subagent",
+          },
+        },
+      }),
+    ).toBeNull();
+    expect(resolveSubagentStopTarget({ ...stopAgent, runId: null })).toBeNull();
+    expect(
+      resolveSubagentStopTarget({ ...stopAgent, ownership: { owner: "user", generation: 3 } }),
+    ).toBeNull();
+    expect(resolveSubagentStopTarget({ ...stopAgent, result: "done" })).toBeNull();
+    expect(
+      resolveSubagentStopTarget({ ...stopAgent, ownership: { owner: "parent", generation: 2 } }),
+    ).toMatchObject({ input: { taskGeneration: 2 } });
+  });
+
+  it("allows peer takeover only with write access and stops only the recorded peer run", () => {
+    const remoteChild = {
+      environmentId: EnvironmentId.make("peer"),
+      threadId: ThreadId.make("there"),
+      runId: RunId.make("remote-run"),
+      label: "Peer",
+    };
+    const task = subagent({ id: "sent", childThreadId: null, remoteChild });
+    expect(stillOwnsSubagentTask(task, task)).toBe(true);
+    expect(
+      stillOwnsSubagentTask(task, {
+        ...task,
+        remoteChild: { ...remoteChild, runId: RunId.make("manual") },
+      }),
+    ).toBe(false);
+    expect(
+      stillOwnsSubagentTask(task, { ...task, ownership: { owner: "user", generation: 3 } }),
+    ).toBe(false);
+    expect(stillOwnsSubagentTask(task, { ...task, remoteStopState: "confirmed" })).toBe(false);
+    expect(resolveSubagentStopTarget({ ...stopAgent, remoteChild })).toBeNull();
+    const owner = { environmentId: EnvironmentId.make("here"), threadId: task.threadId };
+    const access = {
+      connected: true,
+      canOperate: true,
+      activeRunId: remoteChild.runId,
+      writable: true,
+    };
+    expect(peerTaskActions(task, owner, access)).toEqual({
+      canTakeOver: true,
+      stop: {
+        environmentId: remoteChild.environmentId,
+        input: {
+          threadId: remoteChild.threadId,
+          runId: remoteChild.runId,
+          peerTaskOwner: owner,
+        },
+      },
+    });
+    expect(
+      peerTaskActions(task, owner, { ...access, activeRunId: RunId.make("new") }).stop,
+    ).toBeNull();
+    expect(
+      peerTaskActions({ ...task, ownership: { owner: "user", generation: 2 } }, owner, access).stop,
+    ).toBeNull();
+    expect(peerTaskActions(task, owner, { ...access, connected: false })).toEqual({
+      canTakeOver: false,
+      stop: null,
+    });
+    expect(peerTaskActions(task, owner, { ...access, canOperate: false })).toEqual({
+      canTakeOver: false,
+      stop: null,
+    });
+  });
 
   it.each(["idle", "completed", "failed", "cancelled", "interrupted"] as const)(
     "offers no Stop for a %s agent",
@@ -338,7 +504,7 @@ describe("resolveSubagentStopTarget", () => {
   it("targets a supported native task without interrupting its parent run", () => {
     expect(resolveSubagentStopTarget(native)).toEqual({
       kind: "subagent",
-      input: { threadId: native.threadId, subagentId: native.id },
+      input: { threadId: native.threadId, subagentId: native.id, runId: native.runId },
     });
   });
 

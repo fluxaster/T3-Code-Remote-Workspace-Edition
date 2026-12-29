@@ -16,10 +16,14 @@ import {
   prepareAmendments,
   publishedUsageDay,
   stageBatch,
+  findSettlement,
+  parseReviewUsage,
   recoveredDetails,
   replayCodexReview,
   reviewIntent,
   stagedParents,
+  prepareUsage,
+  type BillableUsage,
   type JournalIntent,
   type PendingLedgerDelta,
   type PendingUsageAmendment,
@@ -36,6 +40,8 @@ import {
   type CodexCheckpoints,
   type StagedCodexUsage,
 } from "./quotaLedgerFormat.ts";
+import { turnBudget, type InflightMarker as Reservation } from "./turnBudget.ts";
+import { BillingReceipts } from "./billingReceipts.ts";
 import { codexBaselineStatus, LegacyCodexBaselines, reviewCount } from "./legacyCodexBaselines.ts";
 import type {
   GlobalQuotaConfig,
@@ -63,7 +69,8 @@ import * as zlib from "node:zlib";
 import type { AgentEngineKind } from "../protocol/types.ts";
 import { REMOTE_API_KEY_PREFIX } from "../protocol/accessKey.ts";
 import { redactSecrets } from "./accountAuthSync.ts";
-import { RATE_VERSION, priceUsageRecord } from "./pricing.ts";
+
+type InflightMarker = Reservation & { reviewUsage?: JournalIntent };
 
 export interface AdminSwitches {
   recordAuditLogs: boolean;
@@ -752,8 +759,6 @@ function validateNonNegativeInt(raw: unknown, fieldName: string): number {
   return Math.floor(raw);
 }
 
-type InflightMarker = { keyId?: string; startedAt?: string };
-
 export class AdminStore {
   private readonly dataDir: string;
   private readonly configPath: string;
@@ -766,6 +771,7 @@ export class AdminStore {
   private readonly syncDir: string;
   private config: AdminConfigFile;
   private ledger: QuotaLedgerFile;
+  private readonly archivedReceipts: BillingReceipts;
   private readonly codexMirror: LegacyCodexBaselines;
   private ledgerWriteFailed = false;
   /** P0-R2-01: True when in-memory pendingLedgerDeltas failed to persist to quota-ledger.pending.json */
@@ -774,6 +780,7 @@ export class AdminStore {
   private pendingLedgerDeltas: PendingLedgerDelta[] = [];
   /** P0-R4-01 + P0-R5-01: Active billable turn markers persisted to quota-ledger.inflight.json */
   private readonly trackedInflightTurns = new Map<string, InflightMarker>();
+  private readonly queuedReservations = new Set<InflightMarker>();
   /** P0-R5-01: Unknown unreconciled inflight turnIds left from a crash/full-disk restart (no matching pending delta) */
   private unreconciledTurns = new Map<string, InflightMarker>();
   private keys = new Map<string, ApiKeyRecord>();
@@ -831,6 +838,7 @@ export class AdminStore {
     // P0-R3-01: Bootstrap/migrate QuotaLedger BEFORE pruning expired usage files so short retentionDays
     // never erases current billing-cycle usage on first-time migration!
     this.ledger = this.loadOrBootstrapLedger();
+    this.archivedReceipts = new BillingReceipts(dataDir, this.ledger);
     this.codexMirror = new LegacyCodexBaselines(dataDir);
     if (this.codexMirror.migrate(this.ledger)) {
       try {
@@ -1259,8 +1267,45 @@ export class AdminStore {
     );
   }
 
-  getClaudeBaseline(key: string): ClaudeCheckpoint | undefined {
-    return structuredClone(this.ledger.claudeBaselines?.find((entry) => entry.key === key));
+  getClaudeBaseline(key: string, legacy: readonly string[] = []): ClaudeCheckpoint | undefined {
+    const entries = this.ledger.claudeBaselines;
+    return structuredClone(
+      entries?.find((entry) => entry.key === key) ??
+        (legacy.length
+          ? entries
+              ?.slice()
+              .reverse()
+              .find((entry) => legacy.includes(entry.key))
+          : undefined),
+    );
+  }
+
+  migrateClaudeBaseline(from: string, to: string): void {
+    const day = new Date().toISOString().slice(0, 10);
+    try {
+      this.commitJournal([
+        {
+          id: "cb_" + crypto.randomBytes(8).toString("hex"),
+          day,
+          month: day.slice(0, 7),
+          keyId: "",
+          totalTokens: 0,
+          requests: 0,
+          claudeBaselineMove: { from, to },
+        },
+      ]);
+    } catch (error) {
+      // The journal already holds this move. Keep processing the same
+      // Claude result so its usage joins the retry in the correct order.
+      this.safeRecordAudit(
+        "quota",
+        "quota.claude_baseline_move_pending",
+        "warn",
+        "system",
+        "127.0.0.1",
+        (error as NodeJS.ErrnoException).code ?? "QUOTA_LEDGER_ERROR",
+      );
+    }
   }
 
   getCodexBaselines(): CodexCheckpoints {
@@ -1307,10 +1352,21 @@ export class AdminStore {
     ]);
   }
 
+  private settlement(turnId: string, keyId: string) {
+    return findSettlement(
+      this.ledger,
+      this.pendingLedgerDeltas,
+      turnId,
+      keyId,
+      this.archivedReceipts,
+    );
+  }
+
   private commitJournal(batch: JournalIntent[]): void {
     stageBatch(this.pendingLedgerDeltas, this.ledger.commitSeq, batch);
     try {
       const retained = commitUsageJournal(cloneLedger(this.ledger), this.pendingLedgerDeltas, {
+        archived: this.archivedReceipts,
         writeAhead: () => this.persistPendingDeltasFileBestEffort(),
         addUsage: (ledger, item) =>
           this.applyUsageToLedger(
@@ -1322,14 +1378,20 @@ export class AdminStore {
             item.requests,
           ),
         publish: (next, target) => {
-          this.persistLedgerWithBackup(next, target);
+          const indexed = this.archivedReceipts.seal(this.ledger, next, writeFileAtomic);
+          if (target === next.commitSeq) this.persistLedgerPreserveSeq(next);
+          else this.persistLedgerWithBackup(next, target);
           this.ledger = next;
+          indexed?.();
         },
         appendRecord: (record) => this.reconcileSingleRecoveredUsageRecord(record),
         appendAmendment: (item) => this.reconcileSingleRecoveredUsageAmendment(item),
         clearInflight: (ids) => {
           if (!ids.length) return;
-          for (const id of ids) this.trackedInflightTurns.delete(id);
+          for (const id of ids) {
+            this.trackedInflightTurns.delete(id);
+            this.unreconciledTurns.delete(id);
+          }
           this.persistInflightTurns();
         },
       });
@@ -1523,13 +1585,46 @@ export class AdminStore {
     );
   }
 
-  /**
-   * P0-R4-01 + P0-R5-01: Persists a lightweight turn-start marker BEFORE executing a metered turn.
-   * If storage fails, marks ledgerWriteFailed and throws so caller MUST refuse to start the turn!
-   */
-  beginBillableTurn(turnId: string, keyId: string): void {
+  private budget(keyId?: string | null) {
+    rolloverLedgerIfNeeded(this.ledger);
+    const pending = [
+      ...this.trackedInflightTurns.values(),
+      ...this.unreconciledTurns.values(),
+      ...this.queuedReservations,
+    ];
+    return turnBudget(
+      this.ledger,
+      pending,
+      this.config.globalQuota,
+      keyId ? this.keys.get(keyId) : undefined,
+    );
+  }
+
+  private reserveBudget(keyId: string, estimatedTokens?: number): InflightMarker {
+    const plan = this.budget(keyId).plan(estimatedTokens);
+    if (!plan.allowed) throw Object.assign(new Error(plan.message), { code: plan.code });
+    return { keyId, startedAt: new Date().toISOString(), reservedTokens: plan.tokens };
+  }
+
+  /** A queued input may be merged or ignored by the CLI. Keep its capacity in memory until claimed. */
+  reserveQueuedTurn(keyId: string): () => void {
+    if (!this.config.switches.enforceQuotas) return () => {};
+    const hold = this.reserveBudget(keyId);
+    this.queuedReservations.add(hold);
+    return () => this.queuedReservations.delete(hold);
+  }
+
+  /** Admission and the durable marker are one synchronous operation, before upstream dispatch. */
+  beginBillableTurn(turnId: string, keyId: string, estimatedTokens?: number): void {
     if (!this.config.switches.enforceQuotas) return;
-    this.trackedInflightTurns.set(turnId, { keyId, startedAt: new Date().toISOString() });
+    if (this.settlement(turnId, keyId)) return;
+    const active = this.trackedInflightTurns.get(turnId);
+    if (active) {
+      if (active.keyId !== keyId) throw new Error("Billing marker owner mismatch");
+      return;
+    }
+    if (this.unreconciledTurns.has(turnId)) throw new Error("Billing marker awaiting recovery");
+    this.trackedInflightTurns.set(turnId, this.reserveBudget(keyId, estimatedTokens));
     try {
       this.persistInflightTurns();
     } catch (err) {
@@ -1556,14 +1651,33 @@ export class AdminStore {
     this.completeBillableTurn(turnId);
   }
 
-  markTurnUnreconciled(turnId: string): void {
-    // The original inflight marker already survives a restart. Transfer it
-    // to the same review queue used by boot recovery, without a zero charge.
-    const marker = this.trackedInflightTurns.get(turnId);
+  markTurnUnreconciled(turnId: string, observed?: BillableUsage): void {
+    if (observed && this.settlement(turnId, observed.keyId)) return;
+    const marker =
+      this.trackedInflightTurns.get(turnId) ??
+      (observed ? { keyId: observed.keyId, startedAt: new Date().toISOString() } : undefined);
     if (marker) {
+      if (observed)
+        marker.reviewUsage = parseReviewUsage(this.prepareUsage(observed), turnId, marker.keyId);
       this.trackedInflightTurns.delete(turnId);
       this.unreconciledTurns.set(turnId, marker);
       this.ledgerWriteFailed = true;
+      if (observed) {
+        try {
+          this.persistInflightTurns();
+        } catch (error) {
+          // The original reservation still protects restart. Keep the measured
+          // amount in memory for retry and make the storage failure visible.
+          this.safeRecordAudit(
+            "quota",
+            "quota.review_write_failed",
+            "error",
+            "system",
+            "127.0.0.1",
+            turnId + " " + (error as NodeJS.ErrnoException).code,
+          );
+        }
+      }
     }
     this.safeRecordAudit("quota", "quota.turn_unreconciled", "warn", "system", "127.0.0.1", turnId);
   }
@@ -1624,6 +1738,7 @@ export class AdminStore {
             ...(d.stagedChild ? { stagedChild: parseStagedUsage(d.stagedChild) } : {}),
             ...(d.acknowledgeReview === true ? { acknowledgeReview: true } : {}),
             ...(d.claudeCheckpoint ? { claudeCheckpoint: d.claudeCheckpoint } : {}),
+            ...(d.claudeBaselineMove ? { claudeBaselineMove: d.claudeBaselineMove } : {}),
             ...(d.codexCheckpoints
               ? { codexCheckpoints: parseCodexCheckpoints(d.codexCheckpoints) }
               : {}),
@@ -1650,7 +1765,7 @@ export class AdminStore {
     if (fs.existsSync(this.ledgerInflightPath)) {
       try {
         const parsed = JSON.parse(fs.readFileSync(this.ledgerInflightPath, "utf8")) as {
-          turns?: Array<{ turnId?: string; keyId?: string; startedAt?: string }>;
+          turns?: Array<InflightMarker & { turnId?: string }>;
         };
         if (!Array.isArray(parsed.turns)) {
           throw new Error("Invalid quota-ledger.inflight.json format");
@@ -1660,7 +1775,12 @@ export class AdminStore {
             typeof t?.turnId === "string" && t.turnId
               ? t.turnId
               : `unknown_${crypto.randomBytes(4).toString("hex")}`;
-          if (alreadyCommittedTurnIds.has(tid)) {
+          if (
+            alreadyCommittedTurnIds.has(tid) ||
+            this.archivedReceipts.has(tid) ||
+            (this.ledger.settledTurns && Object.hasOwn(this.ledger.settledTurns, tid))
+          ) {
+            alreadyCommittedTurnIds.add(tid);
             continue;
           }
           const markers = pendingCoveredTurnIds.has(tid)
@@ -1668,7 +1788,15 @@ export class AdminStore {
             : this.unreconciledTurns;
           markers.set(tid, {
             ...(typeof t?.keyId === "string" ? { keyId: t.keyId } : {}),
+            ...(t.reviewUsage !== undefined
+              ? { reviewUsage: parseReviewUsage(t.reviewUsage, tid, t.keyId) }
+              : {}),
             ...(typeof t?.startedAt === "string" ? { startedAt: t.startedAt } : {}),
+            ...(typeof t?.reservedTokens === "number" &&
+            Number.isSafeInteger(t.reservedTokens) &&
+            t.reservedTokens > 0
+              ? { reservedTokens: t.reservedTokens }
+              : {}),
           });
         }
       } catch {
@@ -1745,11 +1873,15 @@ export class AdminStore {
   /** Publish evidence before replacing any unresolved markers, including on retry. */
   acknowledgeUnreconciledInflight(actorIp = "127.0.0.1"): boolean {
     const initial = this.ledger.codexBaselineReview;
-    const keep = new Map(this.unreconciledTurns);
-    const parents = stagedParents(this.ledger, this.pendingLedgerDeltas);
-    for (const id of keep.keys()) if (!parents.has(id)) keep.delete(id);
     if (!this.flushKnownDeltas(!initial || !!initial.acknowledged)) return false;
+    let keep: Map<string, InflightMarker>;
     try {
+      const observed = [...this.unreconciledTurns.values()].flatMap(
+        (marker) => marker.reviewUsage ?? [],
+      );
+      if (observed.length) this.commitJournal(observed);
+      const parents = stagedParents(this.ledger, this.pendingLedgerDeltas);
+      keep = new Map([...this.unreconciledTurns].filter(([id]) => parents.has(id)));
       const review = this.ledger.codexBaselineReview;
       if (review && !review.acknowledged) {
         if (review.staged?.some((row) => !row.receipt && !keep.has(row.parent))) return false;
@@ -2945,6 +3077,7 @@ export class AdminStore {
     engine: AgentEngineKind;
     currentKeyActiveSessions: number;
     checkConcurrency?: boolean;
+    estimatedTokens?: number;
   }): { allowed: true } | { allowed: false; code: string; message: string } {
     if (!this.config.switches.enginesEnabled[input.engine]) {
       return {
@@ -3014,170 +3147,66 @@ export class AdminStore {
     }
     if (!this.config.switches.enforceQuotas) return { allowed: true };
 
-    // P0-R2-01 + P0-R4-01 + P0-R5-01: Attempt automatic self-heal flush of known pending deltas; fail-closed if degraded or unknown unreconciled turns exist!
+    // The same retry may commit quota and still have detail-only backlog.
+    // Re-read the ledger state before deciding admission.
+    if (this.ledgerWriteFailed) this.flushPendingLedgerDeltas();
     if (this.ledgerWriteFailed) {
-      if (!this.flushPendingLedgerDeltas()) {
-        return {
-          allowed: false,
-          code: "QUOTA_LEDGER_ERROR",
-          message:
-            this.unreconciledTurns.size > 0
-              ? `Unreconciled billable turns (${this.unreconciledTurns.size}) detected after storage failure/restart; quotas paused pending admin recovery (POST /admin/api/quota/recover)`
-              : "Quota ledger persistence failed; new turns paused until host storage recovers",
-        };
-      }
-    }
-
-    rolloverLedgerIfNeeded(this.ledger);
-    const globalDay = this.ledger.globalDayTokens;
-    const globalMonth = this.ledger.globalMonthTokens;
-    const keyDay = keyRec ? (this.ledger.byKeyDay[keyRec.keyId] ?? 0) : 0;
-    const keyMonth = keyRec ? (this.ledger.byKeyMonth[keyRec.keyId] ?? 0) : 0;
-
-    if (
-      this.config.globalQuota.dailyTokenLimit > 0 &&
-      globalDay >= this.config.globalQuota.dailyTokenLimit
-    ) {
       return {
         allowed: false,
-        code: "QUOTA_EXCEEDED",
-        message: `Global daily token quota exceeded (${globalDay}/${this.config.globalQuota.dailyTokenLimit})`,
-      };
-    }
-    if (
-      this.config.globalQuota.monthlyTokenLimit > 0 &&
-      globalMonth >= this.config.globalQuota.monthlyTokenLimit
-    ) {
-      return {
-        allowed: false,
-        code: "QUOTA_EXCEEDED",
-        message: `Global monthly token quota exceeded (${globalMonth}/${this.config.globalQuota.monthlyTokenLimit})`,
-      };
-    }
-    if (keyRec && keyRec.dailyTokenLimit > 0 && keyDay >= keyRec.dailyTokenLimit) {
-      return {
-        allowed: false,
-        code: "QUOTA_EXCEEDED",
-        message: `API Key "${keyRec.name}" daily token quota exceeded (${keyDay}/${keyRec.dailyTokenLimit})`,
-      };
-    }
-    if (keyRec && keyRec.monthlyTokenLimit > 0 && keyMonth >= keyRec.monthlyTokenLimit) {
-      return {
-        allowed: false,
-        code: "QUOTA_EXCEEDED",
-        message: `API Key "${keyRec.name}" monthly token quota exceeded (${keyMonth}/${keyRec.monthlyTokenLimit})`,
+        code: "QUOTA_LEDGER_ERROR",
+        message:
+          this.unreconciledTurns.size > 0
+            ? `Unreconciled billable turns (${this.unreconciledTurns.size}) detected after storage failure/restart; quotas paused pending admin recovery (POST /admin/api/quota/recover)`
+            : "Quota ledger persistence failed; new turns paused until host storage recovers",
       };
     }
 
-    return { allowed: true };
+    const plan = this.budget(keyRec?.keyId).plan(input.estimatedTokens);
+    return plan.allowed ? { allowed: true } : plan;
   }
 
   // ---------- Usage, Session Transcripts & Audit Persistence ----------
 
-  recordUsage(
-    input: Omit<UsageRecord, "id" | "ts" | "day" | "month" | "totalTokens"> & {
-      totalTokens?: number;
-      billableTurnId?: string;
-      claudeCheckpoint?: ClaudeCheckpoint;
-      codexCheckpoints?: CodexCheckpoints;
-    },
-  ): UsageRecord | null {
-    const now = new Date();
-    const ts = now.toISOString();
-    const day = ts.slice(0, 10);
-    const month = ts.slice(0, 7);
-    const inputTokens = Math.max(0, Math.floor(input.inputTokens || 0));
-    const outputTokens = Math.max(0, Math.floor(input.outputTokens || 0));
-    const cachedTokens = Math.max(0, Math.floor(input.cachedTokens || 0));
-    const cacheWriteTokens = Math.max(0, Math.floor(input.cacheWriteTokens || 0));
-    const cacheWrite1hTokens = Math.min(
-      cacheWriteTokens,
-      Math.max(0, Math.floor(input.cacheWrite1hTokens || 0)),
-    );
-    const totalTokens = Math.max(0, Math.floor(input.totalTokens ?? inputTokens + outputTokens));
+  recordUsage(input: BillableUsage): UsageRecord | null {
+    const turnId = input.billableTurnId;
+    if (turnId) {
+      const owner = (this.trackedInflightTurns.get(turnId) ?? this.unreconciledTurns.get(turnId))
+        ?.keyId;
+      if (owner && owner !== input.keyId) throw new Error("Billing settlement owner mismatch");
+      const prior = this.settlement(turnId, input.keyId);
+      if (prior) {
+        if (prior.needsCommit) this.publishUsage([], prior.recordId, prior.day);
+        return prior.recordId
+          ? structuredClone(this.publishedDay(prior.day).byId.get(prior.recordId) ?? null)
+          : null;
+      }
+    }
+    const intent = this.prepareUsage(input);
+    const rec = intent.usageRecord;
+    this.publishUsage([intent], rec?.id, intent.day);
+    return rec ? structuredClone(rec) : null;
+  }
 
-    // P1-R2-04: Construct UsageRecord BEFORE ledger write so failed commits preserve stable ID & full metrics in pending!
-    const rec: UsageRecord | null = this.config.switches.recordUsageMetrics
-      ? {
-          id: `usg_${crypto.randomBytes(8).toString("hex")}`,
-          rateVersion: RATE_VERSION,
-          pricingSource: priceUsageRecord(input).pricingSource,
-          endReason: input.endReason ?? (input.status === "ok" ? "completed" : "unknown"),
-          timingQuality: input.timingQuality ?? (input.durationMs > 0 ? "legacy" : "unavailable"),
-          ...(input.stepSamples?.length ? { stepSamples: input.stepSamples } : {}),
-          ...(input.mainUsage ? { mainUsage: input.mainUsage } : {}),
-          ...(input.usageScope ? { usageScope: input.usageScope } : {}),
-          ...(input.unfinishedRpcCount !== undefined
-            ? { unfinishedRpcCount: input.unfinishedRpcCount }
-            : {}),
-          ts,
-          day,
-          month,
-          keyId: input.keyId,
-          keyName: input.keyName,
-          clientId: input.clientId,
-          deviceName: input.deviceName,
-          clientIp: normalizeClientIp(input.clientIp),
-          engine: input.engine,
-          ...(input.accountId ? { accountId: input.accountId } : {}),
-          model: input.model || "unknown",
-          threadId: input.threadId,
-          leaseId: input.leaseId,
-          inputTokens,
-          outputTokens,
-          cachedTokens,
-          ...(cacheWriteTokens > 0 ? { cacheWriteTokens } : {}),
-          ...(cacheWrite1hTokens > 0 ? { cacheWrite1hTokens } : {}),
-          ...(Array.isArray(input.modelUsageBreakdown) && input.modelUsageBreakdown.length > 0
-            ? { modelUsageBreakdown: input.modelUsageBreakdown }
-            : {}),
-          totalTokens,
-          ...(input.contextTokens !== undefined &&
-          Number.isFinite(input.contextTokens) &&
-          input.contextTokens > 0
-            ? { contextTokens: Math.floor(input.contextTokens) }
-            : {}),
-          durationMs: Math.max(0, Math.floor(input.durationMs || 0)),
-          ...(input.toolRpcWallMs !== undefined && Number.isFinite(input.toolRpcWallMs)
-            ? { toolRpcWallMs: Math.max(0, Math.floor(input.toolRpcWallMs)) }
-            : {}),
-          ...(input.toolRpcCount !== undefined && input.toolRpcCount >= 0
-            ? {
-                toolRpcCount: Math.floor(input.toolRpcCount),
-                toolRpcSumMs: Math.max(0, Math.floor(input.toolRpcSumMs || 0)),
-                toolClientExecMs: Math.max(0, Math.floor(input.toolClientExecMs || 0)),
-                toolTransportMs: Math.max(0, Math.floor(input.toolTransportMs || 0)),
-                toolPayloadBytes: Math.max(0, Math.floor(input.toolPayloadBytes || 0)),
-              }
-            : {}),
-          status: input.status,
-        }
-      : null;
-
+  private publishUsage(
+    batch: JournalIntent[],
+    recordId: string | null | undefined,
+    day: string,
+  ): void {
     try {
-      this.commitJournal([
-        {
-          id: input.billableTurnId || `pd_${crypto.randomBytes(8).toString("hex")}`,
-          ...(input.billableTurnId ? { turnId: input.billableTurnId } : {}),
-          ...(input.claudeCheckpoint ? { claudeCheckpoint: input.claudeCheckpoint } : {}),
-          ...(input.codexCheckpoints
-            ? { codexCheckpoints: structuredClone(input.codexCheckpoints) }
-            : {}),
-          keyId: input.keyId,
-          day,
-          month,
-          totalTokens,
-          requests: 1,
-          ...(rec ? { usageRecord: structuredClone(rec) } : {}),
-        },
-      ]);
+      this.commitJournal(batch);
     } catch (error) {
-      if (rec && error instanceof Error) {
-        Object.assign(error, { usageRecordId: rec.id, usageRecordDay: rec.day });
+      if (recordId && error instanceof Error) {
+        Object.assign(error, { usageRecordId: recordId, usageRecordDay: day });
       }
       throw error;
     }
-    return rec;
+  }
+
+  private prepareUsage(input: BillableUsage): JournalIntent {
+    return prepareUsage(
+      { ...input, clientIp: normalizeClientIp(input.clientIp) },
+      this.config.switches.recordUsageMetrics,
+    );
   }
 
   amendUsageRecordsBatch(inputs: readonly UsageAmendment[]): { ok: boolean; durable: boolean } {
@@ -3567,6 +3596,7 @@ export class AdminStore {
       keyId: rec?.keyId ?? keyId ?? "legacy",
       keyName: rec?.name ?? "Legacy Device",
       enforceQuotas: this.config.switches.enforceQuotas,
+      ...this.budget(keyId).telemetry,
       todayTokens: keyDayTokens,
       todayRequests: keyDayRequests,
       monthTokens: keyMonthTokens,

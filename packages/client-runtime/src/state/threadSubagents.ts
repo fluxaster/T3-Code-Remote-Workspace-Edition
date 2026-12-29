@@ -7,12 +7,14 @@ import {
   type OrchestrationV2ThreadProjection,
   type OrchestrationV2ThreadShell,
   type OrchestrationV2TurnItemStatus,
+  type ScopedThreadRef,
   type ThreadId,
 } from "@t3tools/contracts";
 import { copySorted } from "@t3tools/shared/Array";
+import { parentTaskIsActive, type SubagentWork } from "./threadTaskActivity.ts";
+export { stillOwnsSubagentTask, threadTaskActivity } from "./threadTaskActivity.ts";
 
 import { resolveLinkedThreadOpen } from "../linkedThread.ts";
-import { sideThreadKindOf } from "../sideThread.ts";
 import {
   deriveWorkflowGroups,
   isActiveSubagentStatus,
@@ -231,20 +233,20 @@ export function subagentThreadTarget(
 
 /** How an agent row's Stop reaches the agent, or null when it offers none. */
 export function resolveSubagentStopTarget(
-  subagent: Pick<
-    Subagent,
-    | "id"
-    | "threadId"
-    | "childThreadId"
-    | "status"
-    | "origin"
-    | "driver"
-    | "runId"
-    | "nativeTaskRef"
-    | "workflow"
-  >,
+  subagent: SubagentWork &
+    Pick<
+      Subagent,
+      | "id"
+      | "threadId"
+      | "childThreadId"
+      | "driver"
+      | "runId"
+      | "nativeTaskRef"
+      | "workflow"
+      | "remoteChild"
+    >,
 ) {
-  if (!isActiveSubagentStatus(subagent.status)) return null;
+  if (subagent.remoteChild || !parentTaskIsActive(subagent)) return null;
   if (subagent.workflow !== undefined) {
     return subagent.status === "running" &&
       subagent.origin === "provider_native" &&
@@ -256,10 +258,19 @@ export function resolveSubagentStopTarget(
         }
       : null;
   }
-  if (subagent.origin === "app_owned" && subagent.childThreadId !== null) {
+  if (
+    subagent.origin === "app_owned" &&
+    subagent.childThreadId !== null &&
+    subagent.runId !== null
+  ) {
     return {
       kind: "subagent" as const,
-      input: { threadId: subagent.threadId, subagentId: subagent.id },
+      input: {
+        threadId: subagent.threadId,
+        subagentId: subagent.id,
+        runId: subagent.runId,
+        ...(subagent.ownership ? { taskGeneration: subagent.ownership.generation } : {}),
+      },
     };
   }
   if (
@@ -267,11 +278,11 @@ export function resolveSubagentStopTarget(
     subagent.driver === "claudeAgent" &&
     subagent.runId !== null &&
     subagent.nativeTaskRef?.strength === "strong" &&
-    subagent.nativeTaskRef.nativeId !== null
+    Boolean(subagent.nativeTaskRef.nativeId)
   ) {
     return {
       kind: "subagent" as const,
-      input: { threadId: subagent.threadId, subagentId: subagent.id },
+      input: { threadId: subagent.threadId, subagentId: subagent.id, runId: subagent.runId },
     };
   }
   return null;
@@ -404,37 +415,52 @@ export function isPreferredRemoteSubagent(candidate: Subagent, current: Subagent
   return candidate.id >= current.id;
 }
 
-export type OverviewSubagentStopTarget =
-  | {
-      readonly kind: "workflow" | "subagent";
-      readonly input: { readonly threadId: ThreadId; readonly subagentId: NodeId };
-    }
-  | { readonly kind: "thread"; readonly input: { readonly threadId: ThreadId } };
+export type OverviewSubagentStopTarget = NonNullable<ReturnType<typeof resolveSubagentStopTarget>>;
 
-/**
- * Resolves how Stop reaches a subagent row in an Agents overview, reusing
- * `resolveSubagentStopTarget` with thread-level fallback only for active app-owned children.
- */
+// A live shell may be a later user turn. It is never a stop target by itself.
 export function resolveOverviewSubagentStopTarget(input: {
   readonly subagent: Subagent | null;
   readonly childThreadId: ThreadId | null;
   readonly childShell: Pick<OrchestrationV2ThreadShell, "lineage" | "creationSource"> | null;
   readonly active: boolean;
 }): OverviewSubagentStopTarget | null {
-  if (input.subagent !== null) {
-    const projectedTarget = resolveSubagentStopTarget(input.subagent);
-    if (projectedTarget !== null) return projectedTarget;
-    if (input.subagent.origin === "provider_native") return null;
-  }
-  if (
-    input.active &&
-    input.childThreadId !== null &&
-    input.childShell !== null &&
-    sideThreadKindOf(input.childShell) === "subagent"
-  ) {
-    return { kind: "thread", input: { threadId: input.childThreadId } };
-  }
-  return null;
+  if (!input.subagent || !input.active || input.subagent.childThreadId !== input.childThreadId)
+    return null;
+  return resolveSubagentStopTarget(input.subagent);
+}
+
+export function peerTaskActions(
+  task: Subagent,
+  owner: ScopedThreadRef,
+  access: {
+    readonly connected: boolean;
+    readonly canOperate: boolean;
+    readonly activeRunId: RunId | null | undefined;
+    readonly writable: boolean;
+  },
+) {
+  const peer = task.remoteChild;
+  const canTakeOver =
+    task.origin === "app_owned" &&
+    task.ownership?.owner !== "user" &&
+    peer !== undefined &&
+    access.connected &&
+    access.canOperate &&
+    access.writable;
+  const stop =
+    canTakeOver &&
+    peer?.runId !== undefined &&
+    peer.stoppedThere !== true &&
+    task.remoteStopState !== "confirmed" &&
+    task.threadId === owner.threadId &&
+    parentTaskIsActive(task) &&
+    access.activeRunId === peer.runId
+      ? {
+          environmentId: peer.environmentId,
+          input: { threadId: peer.threadId, runId: peer.runId, peerTaskOwner: owner },
+        }
+      : null;
+  return { canTakeOver, stop };
 }
 
 export interface ThreadSubagentOverviewRow {

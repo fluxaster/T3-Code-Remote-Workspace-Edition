@@ -25,13 +25,15 @@ function record(value: unknown): Fields | undefined {
 
 /** One primary native thread per live proxy. Nothing here is persisted or replayed. */
 export class CodexPostCompact {
+  readonly threadId: string;
+  private readonly read: ReadPostCompactContext;
   private pendingPostCompactRehydrate = false;
   private readonly seenTurns = new Set<string>();
 
-  constructor(
-    readonly threadId: string,
-    private readonly read: ReadPostCompactContext,
-  ) {}
+  constructor(threadId: string, read: ReadPostCompactContext) {
+    this.threadId = threadId;
+    this.read = read;
+  }
 
   observe(method: string, params: unknown): void {
     if (method !== "item/completed" && method !== "thread/compacted") return;

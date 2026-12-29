@@ -1,3 +1,5 @@
+import { truncate } from "./String.ts";
+
 export type T3McpToolLogo = "t3-code";
 
 export interface T3McpToolPresentation {
@@ -105,6 +107,9 @@ export interface T3McpToolDefinition {
   readonly labels: readonly [action: string, running: string, completed: string, detail: string];
   readonly icon: "t3-code" | "browser" | "device" | "pull-request";
   readonly summaryAction: T3McpToolSummaryAction;
+  readonly workspaceAction?: WorkspaceToolAction;
+  readonly workspaceTitle?: WorkspaceToolTitle;
+  readonly summaryTarget?: string;
 }
 
 function tool(
@@ -123,7 +128,117 @@ const T3_MCP_SERVER_ALIASES = new Set([
   "t3code",
   "t3-code-direct",
   "t3_code_direct",
+  "t3-code_direct",
+  "t3_code-direct",
 ]);
+
+const WORKSPACE_SERVERS = new Set(["t3-remote-workspace", "t3_remote_workspace", "workspace"]);
+
+export function isWorkspaceMcpServerName(server: string): boolean {
+  return WORKSPACE_SERVERS.has(server.trim().toLowerCase());
+}
+
+// Older consumers require a T3 domain on every definition. Native workspace actions
+// are grouped separately so these domains never become file or command counts.
+const WORKSPACE_DOMAINS = {
+  read: "project-read",
+  edit: "project-update",
+  "file-search": "project-read",
+  "code-search": "project-read",
+  command: "device",
+  "task-status": "task-status",
+  "task-control": "task-status",
+  "op-status": "task-status",
+} satisfies Record<string, T3McpToolSummaryAction>;
+
+export type WorkspaceToolAction = keyof typeof WORKSPACE_DOMAINS;
+
+function workspaceTool(
+  workspaceAction: WorkspaceToolAction,
+  title: string,
+  labels: T3McpToolDefinition["labels"],
+): T3McpToolDefinition {
+  return { ...tool(labels, WORKSPACE_DOMAINS[workspaceAction], "t3-code", title), workspaceAction };
+}
+
+const WORKSPACE_TOOLS = {
+  workspace_info: workspaceTool("read", "Workspace info", [
+    "View",
+    "Viewing",
+    "Viewed",
+    "workspace info",
+  ]),
+  workspace_list_dir: workspaceTool("read", "Browse directory", [
+    "Browse",
+    "Browsing",
+    "Browsed",
+    "directory",
+  ]),
+  workspace_stat: workspaceTool("read", "File properties", [
+    "Inspect",
+    "Inspecting",
+    "Inspected",
+    "file properties",
+  ]),
+  workspace_mkdir: workspaceTool("edit", "Create directory", [
+    "Create",
+    "Creating",
+    "Created",
+    "directory",
+  ]),
+  workspace_move: workspaceTool("edit", "Move or rename", ["Move", "Moving", "Moved", "file"]),
+  workspace_delete: workspaceTool("edit", "Delete file", ["Delete", "Deleting", "Deleted", "file"]),
+  workspace_read_file: workspaceTool("read", "Read file", ["Read", "Reading", "Read", "file"]),
+  workspace_write_file: workspaceTool("edit", "Write file", ["Write", "Writing", "Wrote", "file"]),
+  workspace_edit_file: workspaceTool("edit", "Edit file", ["Edit", "Editing", "Edited", "file"]),
+  workspace_view_image: workspaceTool("read", "Preview image", [
+    "Preview",
+    "Previewing",
+    "Previewed",
+    "image",
+  ]),
+  workspace_save_media: workspaceTool("edit", "Save media", ["Save", "Saving", "Saved", "media"]),
+  workspace_glob: workspaceTool("file-search", "Find files", ["Find", "Finding", "Found", "files"]),
+  workspace_grep: workspaceTool("code-search", "Search content", [
+    "Search",
+    "Searching",
+    "Searched",
+    "file contents",
+  ]),
+  workspace_exec: workspaceTool("command", "Command", ["Run", "Running", "Ran", "command"]),
+  workspace_task_query: workspaceTool("task-status", "Task status", [
+    "Check",
+    "Checking",
+    "Checked",
+    "task status",
+  ]),
+  workspace_task_control: workspaceTool("task-control", "Task control", [
+    "Manage",
+    "Managing",
+    "Managed",
+    "task",
+  ]),
+  workspace_op_status: workspaceTool("op-status", "Operation status", [
+    "Check",
+    "Checking",
+    "Checked",
+    "operation status",
+  ]),
+};
+
+export type WorkspaceToolId = keyof typeof WORKSPACE_TOOLS;
+export type WorkspaceToolTitle = WorkspaceToolId | "task-list" | "task-logs" | "task-stop";
+
+function isWorkspaceToolId(name: string): name is WorkspaceToolId {
+  return Object.hasOwn(WORKSPACE_TOOLS, name);
+}
+
+export function resolveWorkspaceToolId(
+  toolName: string | null | undefined,
+): WorkspaceToolId | null {
+  const name = resolveT3McpToolId(toolName);
+  return name && isWorkspaceToolId(name) ? name : null;
+}
 
 // `server: null` removes the server, so that call reads as a removal.
 const MCP_SERVER_REMOVE = tool(
@@ -138,6 +253,7 @@ const PULL_REQUEST_SEARCH = tool(
 );
 
 const T3_MCP_TOOL_DEFINITIONS = {
+  ...WORKSPACE_TOOLS,
   link_pull_request: tool(
     ["Link", "Linking", "Linked", "a pull request"],
     "link-pr",
@@ -525,22 +641,16 @@ function resolveT3McpToolName(value: string): string | null {
 // ACP tool prefixes vary; match loosely but require a known display-name entry.
 function parseT3McpToolName(value: string): string | null {
   const label = normalizeT3McpToolLabel(value);
-  const mcpMatch = /^mcp__(?<server>.+?)__(?<tool>.+)$/i.exec(label);
-  if (mcpMatch?.groups) {
-    const { server, tool } = mcpMatch.groups;
-    return server !== undefined &&
-      tool !== undefined &&
-      T3_MCP_SERVER_ALIASES.has(server.toLowerCase())
-      ? tool
-      : null;
-  }
-
-  const namespaceMatch =
-    /^(?<server>t3[-_]code[-_]direct|t3-code|t3_code|t3code)(?:[.:/]|\s*·\s*)(?<tool>.+)$/i.exec(
-      label,
-    );
-  if (namespaceMatch?.groups) {
-    return namespaceMatch.groups.tool ?? null;
+  const mcp = /^mcp__(.+?)__(.+)$/i.exec(label);
+  const qualified = mcp ?? /^([\w-]+)(?:[.:/]|\s*·\s*)(.+)$/.exec(label);
+  if (qualified) {
+    const server = qualified[1]!.toLowerCase();
+    const tool = qualified[2]!;
+    if (T3_MCP_SERVER_ALIASES.has(server)) return tool;
+    if (isWorkspaceMcpServerName(mcp ? server.replace(/^claude_ai_/, "") : server)) {
+      return isWorkspaceToolId(tool) ? tool : null;
+    }
+    if (mcp) return null;
   }
 
   const prefixed = /^(?:mcp[-_]{1,2})?t3[-_ ]?code(?:__|[-_.:/ ])(?<tool>.+)$/i.exec(label);
@@ -556,7 +666,7 @@ function parseT3McpToolName(value: string): string | null {
 }
 
 export function isT3McpServerName(server: string): boolean {
-  return T3_MCP_SERVER_ALIASES.has(server.toLowerCase());
+  return T3_MCP_SERVER_ALIASES.has(server.toLowerCase()) || isWorkspaceMcpServerName(server);
 }
 
 export function resolveT3McpToolId(toolName: string | null | undefined): string | null {
@@ -568,6 +678,133 @@ type SummaryInput = Readonly<Record<string, unknown>>;
 
 const asSummaryInput = (input: unknown): SummaryInput | undefined =>
   typeof input === "object" && input !== null ? (input as SummaryInput) : undefined;
+
+const MAX_WORKSPACE_TARGET_LENGTH = 140;
+
+function targetText(value: unknown): string | undefined {
+  if (typeof value !== "string") return undefined;
+  return truncate(value, MAX_WORKSPACE_TARGET_LENGTH).replace(/[\r\n\t]+/gu, " ") || undefined;
+}
+
+function commandTarget(input: SummaryInput): string | undefined {
+  const command = targetText(input.command);
+  if (command || !Array.isArray(input.argv)) return command;
+  const parts: string[] = [];
+  let length = 0;
+  for (const arg of input.argv) {
+    if (typeof arg !== "string") return undefined;
+    const bounded = arg.slice(0, MAX_WORKSPACE_TARGET_LENGTH + 1);
+    const part = bounded === "" || /[\s"]/.test(bounded) ? JSON.stringify(bounded) : bounded;
+    parts.push(part);
+    length += part.length + 1;
+    if (length > MAX_WORKSPACE_TARGET_LENGTH) break;
+  }
+  return targetText(parts.join(" "));
+}
+
+function workspaceDefinition(
+  id: WorkspaceToolId,
+  fields: SummaryInput | undefined,
+): T3McpToolDefinition | null {
+  const definition = WORKSPACE_TOOLS[id];
+  if (!fields) return definition;
+  const input =
+    asSummaryInput(fields.args) ??
+    asSummaryInput(fields.arguments) ??
+    asSummaryInput(fields.rawInput) ??
+    asSummaryInput(fields.input) ??
+    fields;
+  const path = targetText(input.path);
+  let target = path;
+  let detail: string | undefined;
+  let labels = definition.labels;
+  let summaryAction = definition.summaryAction;
+  let workspaceTitle: WorkspaceToolTitle = id;
+  switch (id) {
+    case "workspace_info":
+      target = path ?? targetText(input.cwd);
+      if (target) detail = `workspace info for ${target}`;
+      break;
+    case "workspace_list_dir":
+      target = path ?? ".";
+      break;
+    case "workspace_stat":
+      if (path) detail = `properties of ${path}`;
+      break;
+    case "workspace_mkdir":
+      if (path) detail = `directory ${path}`;
+      break;
+    case "workspace_move": {
+      const from = targetText(input.from);
+      const to = targetText(input.to);
+      target = from && to ? `${from} → ${to}` : (from ?? to);
+      break;
+    }
+    case "workspace_save_media":
+      if (path) detail = `media to ${path}`;
+      break;
+    case "workspace_glob":
+    case "workspace_grep": {
+      const pattern =
+        targetText(input.pattern) ?? targetText(id === "workspace_glob" ? input.glob : input.query);
+      target = pattern ?? path;
+      if (pattern) {
+        const prefix = definition.workspaceAction === "file-search" ? "files matching" : "for";
+        detail = `${prefix} ${pattern}${path ? ` in ${path}` : ""}`;
+      }
+      break;
+    }
+    case "workspace_exec":
+      target = commandTarget(input);
+      break;
+    case "workspace_task_query":
+    case "workspace_task_control":
+      target = targetText(input.taskId);
+      if (input.action === "list") {
+        labels = ["List", "Listing", "Listed", "background tasks"];
+        workspaceTitle = "task-list";
+        target = undefined;
+      } else if (input.action === "kill" && id === "workspace_task_control") {
+        labels = ["Stop", "Stopping", "Stopped", "background task"];
+        workspaceTitle = "task-stop";
+        summaryAction = "task-cancel";
+        if (target) detail = `task ${target}`;
+      } else if (input.action === "output" || input.action === "tail") {
+        labels = ["View", "Viewing", "Viewed", "task logs"];
+        workspaceTitle = "task-logs";
+        if (target) detail = `logs for task ${target}`;
+      } else if (input.action === "status" || id === "workspace_task_query") {
+        labels = WORKSPACE_TOOLS.workspace_task_query.labels;
+        workspaceTitle = "workspace_task_query";
+        if (target) detail = `status of task ${target}`;
+      } else if (target) {
+        detail = `task ${target}`;
+      }
+      break;
+    case "workspace_op_status":
+      target = targetText(input.opId);
+      if (target) detail = `status of operation ${target}`;
+      break;
+  }
+  // Older, title-only calls rely on the client's localized command/image or a custom title.
+  if (
+    !target &&
+    (id === "workspace_exec" || id === "workspace_view_image") &&
+    Object.keys(fields).length === 0
+  ) {
+    return null;
+  }
+  const object = detail ?? target ?? labels[3];
+  return {
+    ...definition,
+    summaryAction,
+    workspaceTitle,
+    displayName:
+      target || labels !== definition.labels ? `${labels[0]} ${object}` : definition.displayName,
+    labels: [labels[0], labels[1], labels[2], object],
+    ...(target ? { summaryTarget: target } : {}),
+  };
+}
 
 /** Action tools present each call as the single-purpose tool its action replaced. */
 const ACTION_TOOLS: Readonly<Record<string, (action: string) => string | undefined>> = {
@@ -588,6 +825,7 @@ export function resolveT3McpToolDefinition(
   const name = toolName == null ? null : resolveT3McpToolName(toolName);
   if (name === null || !Object.hasOwn(T3_MCP_TOOLS, name)) return null;
   const fields = asSummaryInput(input);
+  if (isWorkspaceToolId(name)) return workspaceDefinition(name, fields);
   if (name === "pull_request_list") {
     const query = fields?.query ?? asSummaryInput(fields?.args)?.query;
     if (typeof query === "string" && query.trim() !== "") return PULL_REQUEST_SEARCH;
@@ -614,9 +852,13 @@ export function resolveT3McpSummaryAction(
   toolName: string | null | undefined,
   input: unknown,
 ): T3McpToolSummaryAction | null {
-  const definition = resolveT3McpToolDefinition(toolName, input);
+  const name = resolveT3McpToolId(toolName);
+  if (name === null) return null;
+  // Commands, searches and file operations use the timeline's native grouping path.
+  if (isWorkspaceToolId(name) && WORKSPACE_TOOLS[name].summaryAction !== "task-status") return null;
+  const definition = resolveT3McpToolDefinition(name, input);
   if (definition === null) return null;
-  const summarize = ACTION_SUMMARIES[resolveT3McpToolName(toolName!) ?? ""];
+  const summarize = ACTION_SUMMARIES[name];
   const fields = asSummaryInput(input);
   return (fields && summarize?.(fields)) ?? definition.summaryAction;
 }

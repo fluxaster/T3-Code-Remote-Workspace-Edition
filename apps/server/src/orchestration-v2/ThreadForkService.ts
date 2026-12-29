@@ -1,7 +1,11 @@
 import {
+  canonicalJsonDigest,
+  CommandId,
   ContextTransferId,
+  isDelegatedAppThread,
   OrchestrationV2Actor,
   OrchestrationV2AppThread,
+  type OrchestrationV2Command,
   OrchestrationV2ContextSourcePoint,
   OrchestrationV2ContextTransfer,
   OrchestrationV2CreationSource,
@@ -18,6 +22,63 @@ import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
 import * as Schema from "effect/Schema";
+import { TaskPolicyError } from "./TaskOwnershipPolicy.ts";
+import type { ProjectionStoreV2 } from "./ProjectionStore.ts";
+
+type ForkCommand = Extract<OrchestrationV2Command, { type: "thread.fork" }>;
+
+// The client may allocate fresh command, target and transfer IDs on retry. The receipt
+// owns the first target and the transfer retains the input fingerprint after event pruning.
+export function forkCommandWithReceipt(command: ForkCommand): ForkCommand {
+  if (command.clientRequestId === undefined) return command;
+  const key = canonicalJsonDigest([command.createdBy, command.clientRequestId]);
+  return { ...command, commandId: CommandId.make(`command:fork-request:${key}`) };
+}
+
+function forkTransferId(input: {
+  readonly clientRequestId: string;
+  readonly sourceThreadId: ThreadId;
+  readonly sourcePoint: ForkCommand["sourcePoint"] | OrchestrationV2ContextSourcePoint;
+  readonly title?: string | undefined;
+  readonly sideChat?: boolean | undefined;
+  readonly createdBy: OrchestrationV2Actor;
+}) {
+  const digest = canonicalJsonDigest([
+    input.sourceThreadId,
+    input.createdBy,
+    input.clientRequestId,
+    input.sourcePoint,
+    input.title,
+    input.sideChat === true,
+  ]);
+  return ContextTransferId.make(`context-transfer:fork-request:${digest}`);
+}
+
+export const verifyForkReplay = Effect.fn("ThreadForkService.verifyForkReplay")(function* (
+  command: ForkCommand,
+  targetThreadId: ThreadId,
+  store: Pick<ProjectionStoreV2["Service"], "getThreadRecords">,
+) {
+  if (command.clientRequestId === undefined) return;
+  const id = forkTransferId({ ...command, clientRequestId: command.clientRequestId });
+  const { contextTransfers } = yield* store.getThreadRecords(targetThreadId, ["contextTransfers"]);
+  if (
+    !contextTransfers.some(
+      (transfer) =>
+        transfer.id === id &&
+        transfer.type === "fork" &&
+        transfer.sourceThreadId === command.sourceThreadId &&
+        transfer.targetThreadId === targetThreadId,
+    )
+  )
+    return yield* new TaskPolicyError({
+      reasonCode: "IDEMPOTENCY_CONFLICT",
+      stage: "thread.fork",
+      commitState: "not_submitted",
+      retryable: false,
+      message: "IDEMPOTENCY_CONFLICT. This clientRequestId already identifies a different fork.",
+    });
+});
 
 export interface ThreadForkPlanV2 {
   readonly targetThread: OrchestrationV2AppThread;
@@ -52,6 +113,8 @@ export function forkableSourceRunStatusError(
 
 export interface ThreadForkServiceV2Shape {
   readonly plan: (input: {
+    readonly clientRequestId?: string | undefined;
+    readonly requestedSourcePoint?: ForkCommand["sourcePoint"];
     readonly sourceProjection: Pick<OrchestrationV2ThreadProjection, "thread">;
     /** Null only for a side chat whose parent has no stable run yet. */
     readonly sourceRun: OrchestrationV2Run | null;
@@ -84,9 +147,7 @@ export const layer: Layer.Layer<ThreadForkServiceV2> = Layer.succeed(
       // A task a linked environment delegated here is a subagent of a remote thread.
       if (
         input.sideChat &&
-        (sourceLineage.sideChat ||
-          sourceLineage.relationshipToParent === "subagent" ||
-          input.sourceProjection.thread.delegatedFrom !== undefined)
+        (sourceLineage.sideChat || isDelegatedAppThread(input.sourceProjection.thread))
       ) {
         return yield* new ThreadForkPlanError({
           sourceThreadId: input.sourceProjection.thread.id,
@@ -172,7 +233,15 @@ export const layer: Layer.Layer<ThreadForkServiceV2> = Layer.succeed(
         deletedAt: null,
       };
       const transfer: OrchestrationV2ContextTransfer = {
-        id: input.transferId,
+        id:
+          input.clientRequestId === undefined
+            ? input.transferId
+            : forkTransferId({
+                ...input,
+                sourceThreadId: input.sourceProjection.thread.id,
+                clientRequestId: input.clientRequestId,
+                sourcePoint: input.requestedSourcePoint ?? input.canonicalSourcePoint,
+              }),
         type: "fork",
         sourceThreadId: input.sourceProjection.thread.id,
         targetThreadId: input.targetThreadId,

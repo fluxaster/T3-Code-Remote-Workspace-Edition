@@ -51,7 +51,10 @@ function readResult(value: unknown, depth = 0): ToolResult {
     record.is_error === true ||
     (typeof record._tag === "string" && /(?:Error|Failure)$/.test(record._tag)) ||
     record.error != null;
-  const content = record.structuredContent ?? record.content;
+  const content =
+    record.structuredContent ??
+    record.content ??
+    (record.type === "text" ? record.text : undefined);
   if (content !== undefined) {
     const result = readResult(content, depth + 1);
     return { ...(result.data ? { data: result.data } : {}), failed: failed || result.failed };
@@ -68,6 +71,51 @@ function readInput(value: unknown): Record<string, unknown> | undefined {
 /** MCP errors can be returned as data even when the provider completed the tool call. */
 export function t3ToolResultIndicatesFailure(output: unknown): boolean {
   return readResult(output).failed;
+}
+
+export function collaborationToolTarget(
+  action: T3McpToolSummaryAction,
+  input: unknown,
+  output: unknown,
+) {
+  if (action !== "delegate" && action !== "thread-send") return undefined;
+  const args = readInput(input);
+  const target = readInput(args?.target) ?? args;
+  const result = readResult(output).data;
+  if (action === "thread-send") {
+    const thread = asRecord(result?.thread);
+    const destination =
+      id(result?.threadId) ??
+      id(thread?.threadId) ??
+      id(args?.threadId) ??
+      id(args?.targetThreadId);
+    const delivery =
+      id(result?.delivery) ??
+      id(asRecord(result?.receipt)?.delivery) ??
+      id(result?.deliveryState) ??
+      id(result?.status);
+    return [id(thread?.title), destination, delivery].filter(Boolean).join(" · ") || undefined;
+  }
+  const selection = asRecord(result?.modelSelection) ?? asRecord(target?.modelSelection);
+  const engine =
+    id(result?.providerInstanceId) ??
+    id(selection?.instanceId) ??
+    id(target?.providerInstanceId) ??
+    id(target?.driverKind) ??
+    id(target?.instanceId) ??
+    id(target?.provider) ??
+    id(target?.engine) ??
+    id(args?.targetEngine);
+  const model =
+    id(result?.executedModel) ??
+    id(result?.model) ??
+    id(selection?.model) ??
+    id(target?.model) ??
+    id(args?.targetModel);
+  return (
+    [engine, model, id(result?.status) ?? id(result?.workState)].filter(Boolean).join(" · ") ||
+    undefined
+  );
 }
 
 // A row's static past-tense verb ("Opened a pull request") is wrong when the call reports another outcome.

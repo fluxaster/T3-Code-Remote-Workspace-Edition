@@ -4,6 +4,7 @@ import * as NodeCrypto from "@effect/platform-node/NodeCrypto";
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import {
   type AuthMcpClientAccess,
+  ChatAttachmentId,
   EnvironmentId,
   EventId,
   managedPolicyDeniedMessage,
@@ -23,6 +24,7 @@ import { expect, it } from "@effect/vitest";
 import * as Context from "effect/Context";
 import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
+import * as FileSystem from "effect/FileSystem";
 import * as FetchHttpClient from "effect/http/FetchHttpClient";
 import * as Layer from "effect/Layer";
 import * as Ref from "effect/Ref";
@@ -30,6 +32,10 @@ import * as SqlClient from "effect/sql/SqlClient";
 import { McpSchema, McpServer } from "effect/ai";
 
 import * as McpToolkitSupport from "../../testkit/McpToolkitSupport.ts";
+import { makeMessage, messageUpdatedEvent } from "../../testkit/PersistenceFixtures.ts";
+import { createAttachmentId, resolveAttachmentPath } from "../attachmentStore.ts";
+import * as AssetSigner from "../assets/AssetSigner.ts";
+import * as ServerHttp from "../http.ts";
 import * as ProviderReplayHarness from "../../testkit/ProviderReplayHarness.ts";
 import * as ServerSecretStore from "../auth/ServerSecretStore.ts";
 import * as ServerConfig from "../config.ts";
@@ -435,7 +441,7 @@ const serveBox = (seen: Ref.Ref<Seen>, linkSession: Ref.Ref<string>) =>
       prefix: "t3-peer-forwarding-box-",
     }).pipe(Layer.provide(NodeServices.layer));
     const layerBoxSecrets = ServerSecretStore.layer.pipe(
-      Layer.provideMerge(layerConfig),
+      Layer.provide(layerConfig),
       Layer.provide(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer)),
     );
     const layerBoxCore = layerOrchestrationCore("peer-forwarding-box").pipe(
@@ -456,12 +462,25 @@ const serveBox = (seen: Ref.Ref<Seen>, linkSession: Ref.Ref<string>) =>
       Layer.provide(layerBoxEnv),
       Layer.provide(FetchHttpClient.layer),
     );
+    const media = yield* Layer.merge(AssetSigner.layer, DocumentText.layer).pipe(
+      Layer.provide(layerBoxCore),
+      Layer.provide(layerConfig),
+      Layer.provide(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer)),
+      Layer.build,
+    );
+    let uploadedTo: string | undefined;
     const tools = Layer.mergeAll(
+      Layer.effectDiscard(
+        Effect.map(ServerConfig.ServerConfig, (config) => {
+          uploadedTo = config.attachmentsDir;
+        }),
+      ),
+      McpHttpServer.layerAttachmentToolkit,
       McpHttpServer.layerOrchestratorToolkit,
       McpHttpServer.layerProjectRegistration,
       McpHttpServer.layerThreadToolkit,
     ).pipe(
-      Layer.provide(DocumentText.layer),
+      Layer.provide(Layer.succeedContext(media)),
       Layer.provide(wrapBoxThreads(seen, linkSession)),
       Layer.provide(wrapBoxLaunches(seen)),
       Layer.provide(wrapBoxProjects(seen)),
@@ -470,7 +489,10 @@ const serveBox = (seen: Ref.Ref<Seen>, linkSession: Ref.Ref<string>) =>
       Layer.provide(layerBoxCore),
       Layer.provide(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer)),
     );
-    return yield* servePeer(box, tools);
+    const served = yield* servePeer(box, tools, ServerHttp.layerAttachmentUploadRoute).pipe(
+      Effect.provide(media),
+    );
+    return { ...served, attachmentsDir: uploadedTo! };
   });
 
 const mcpClient = McpSchema.McpServerClient.of({
@@ -486,12 +508,37 @@ const mcpClient = McpSchema.McpServerClient.of({
   getClient: Effect.die("unused"),
 });
 
+const sender = ThreadId.make("thread:laptop-full");
+const report = {
+  type: "file" as const,
+  id: ChatAttachmentId.make(createAttachmentId(sender, "txt")!),
+  name: "report.txt",
+  mimeType: "text/plain",
+  sizeBytes: 741,
+};
+const reportBytes = Buffer.alloc(report.sizeBytes, 65);
 const seedLaptopThreads = Layer.effectDiscard(
   Effect.gen(function* () {
     const eventSink = yield* EventSink.EventSinkV2;
+    const fs = yield* FileSystem.FileSystem;
+    const { attachmentsDir } = yield* ServerConfig.ServerConfig;
+    yield* fs.writeFile(
+      resolveAttachmentPath({ attachmentsDir, attachment: report })!,
+      reportBytes,
+    );
     const shells = [
       liveThreadShell(ThreadId.make("thread:laptop-full"), { runtimeMode: "full-access" }),
       liveThreadShell(ThreadId.make("thread:laptop-other"), { runtimeMode: "full-access" }),
+      {
+        ...liveThreadShell(ThreadId.make("thread:laptop-delegated"), {
+          runtimeMode: "full-access",
+        }),
+        delegatedFrom: {
+          environmentId: box.environmentId,
+          threadId: boxThread,
+          title: "Linked parent",
+        },
+      },
       liveThreadShell(ThreadId.make("thread:laptop-plan"), {
         runtimeMode: "full-access",
         interactionMode: "plan",
@@ -523,6 +570,17 @@ const seedLaptopThreads = Layer.effectDiscard(
             occurredAt: DateTime.makeUnsafe(0),
             payload: { ...makeRun(shell.id, "running"), id: runId },
           },
+          ...(shell.id === sender
+            ? [
+                messageUpdatedEvent(
+                  "report",
+                  makeMessage(sender, MessageId.make("report"), DateTime.makeUnsafe(0), {
+                    runId,
+                    attachments: [report],
+                  }),
+                ),
+              ]
+            : []),
         ];
       }),
     });
@@ -797,14 +855,18 @@ it.effect("keeps a forwarded wait short and its retries scoped to the caller", (
           message: "Once.",
           clientRequestId,
         });
-      yield* send("thread:laptop-full", "same-key");
-      yield* send("thread:laptop-full", "same-key");
+      const receipt = yield* send("thread:laptop-full", "same-key");
+      expect(receipt.isError).toBe(false);
+      expect((yield* send("thread:laptop-full", "same-key")).structuredContent).toEqual(
+        receipt.structuredContent,
+      );
       yield* send("thread:laptop-other", "same-key");
-      const [first, retried, other] = (yield* Ref.get(seen)).sends.map((input) => input.commandId);
+      const sends = (yield* Ref.get(seen)).sends;
+      expect(sends).toHaveLength(2);
+      const [first, other] = sends.map((input) => input.commandId);
       // The box sees every caller here as the one link, so the key is scoped
       // to its caller before it leaves: a retry matches, another agent's same
       // key does not.
-      expect(retried).toBe(first);
       expect(other).not.toBe(first);
       expect(first).not.toContain("same-key");
     }),
@@ -1017,6 +1079,112 @@ it.effect("refuses what a linked environment cannot take before anything leaves"
         const relayed = yield* a.call("thread:laptop-from-desk", name, args);
         expect(failureOf(relayed), name).toMatchObject({ code: "capability_denied" });
       }
+      expect(yield* Ref.get(b.bearers)).toEqual([]);
+    }),
+  ).pipe(Effect.provide(NodeHttpServer.layerTest)),
+);
+
+it.effect(
+  "forwards matching attachment and artifact references under the link ceiling with the original sender",
+  () =>
+    Effect.gen(function* () {
+      const fetch = yield* FetchHttpClient.Fetch;
+      const requests: Array<{ modes: string | null; args: unknown }> = [];
+      const inspect: typeof globalThis.fetch = (input, init) => {
+        const body = init?.body instanceof Uint8Array ? new TextDecoder().decode(init.body) : "";
+        if (body.startsWith("{")) {
+          const rpc = JSON.parse(body) as { params?: { name?: string; arguments?: unknown } };
+          if (rpc.params?.name === "t3_thread_send") {
+            requests.push({
+              modes: new Headers(init?.headers).get("t3-mode-limit"),
+              args: rpc.params.arguments,
+            });
+          }
+        }
+        return fetch(input, init);
+      };
+      yield* Effect.scoped(
+        Effect.gen(function* () {
+          const { a, b, seen } = yield* setupLinked("auto");
+          const attachment = report;
+          const artifact = {
+            artifactId: attachment.id,
+            name: attachment.name,
+            mimeType: attachment.mimeType,
+            sizeBytes: attachment.sizeBytes,
+            kind: "document",
+            environmentId: laptop.environmentId,
+            sourceThreadId: "thread:laptop-full",
+            sourceRunId: "run:local",
+            availability: "available",
+            deliveryMode: "reference",
+          };
+          const send = (sizeBytes: number) =>
+            a.call("thread:laptop-full", "t3_thread_send", {
+              environmentId: box.environmentId,
+              threadId: boxThread,
+              message: "Review the report",
+              artifactRefs: [artifact],
+              attachments: [{ ...attachment, sizeBytes }],
+            });
+          const reply = yield* send(741);
+          expect(reply.isError, JSON.stringify(reply.content)).toBe(false);
+          expect(requests).toMatchObject([
+            {
+              modes: "auto/default",
+              args: {
+                artifactRefs: [{ deliveryMode: "copy", name: report.name }],
+                attachments: [{ name: report.name, sizeBytes: report.sizeBytes }],
+              },
+            },
+          ]);
+          const copy = (yield* Ref.get(seen)).sends[0]!.attachments![0]!;
+          expect(copy.id).not.toBe(report.id);
+          expect(copy.id).not.toContain("pending");
+          const fs = yield* FileSystem.FileSystem;
+          expect(
+            yield* fs.readFile(
+              resolveAttachmentPath({ attachmentsDir: b.attachmentsDir, attachment: copy })!,
+            ),
+          ).toEqual(reportBytes);
+          expect((yield* Ref.get(seen)).sends[0]?.linkedSender).toMatchObject({
+            threadId: "thread:laptop-full",
+            environmentId: laptop.environmentId,
+          });
+          expect(failureOf(yield* send(740))).toMatchObject({
+            code: "invalid_request",
+            reasonCode: "ARTIFACT_CHANGED",
+            commitState: "not_submitted",
+          });
+          expect(requests).toHaveLength(1);
+        }),
+      ).pipe(Effect.provideService(FetchHttpClient.Fetch, inspect));
+    }).pipe(Effect.provide(NodeHttpServer.layerTest)),
+);
+
+it.effect("refuses nested launches and explicit escalation before sending to a peer", () =>
+  Effect.scoped(
+    Effect.gen(function* () {
+      const { a, b } = yield* setupLinked("auto");
+      yield* Ref.set(b.bearers, []);
+      const launch = (caller: string) =>
+        a.call(caller, "t3_thread_launch", {
+          environmentId: box.environmentId,
+          projectId: boxProject,
+          title: "Launch",
+          message: "Launch",
+          runtimeMode: "full-access",
+        });
+      expect(failureOf(yield* launch("thread:laptop-delegated"))).toMatchObject({
+        reasonCode: "NESTED_SUBAGENT_NOT_ALLOWED",
+        commitState: "not_submitted",
+      });
+      expect(failureOf(yield* launch("thread:laptop-full"))).toMatchObject({
+        code: "runtime_mode_escalation_denied",
+        reasonCode: "PERMISSION_ESCALATION_BLOCKED",
+        requestedMode: "full-access",
+        effectiveCeiling: "auto",
+      });
       expect(yield* Ref.get(b.bearers)).toEqual([]);
     }),
   ).pipe(Effect.provide(NodeHttpServer.layerTest)),

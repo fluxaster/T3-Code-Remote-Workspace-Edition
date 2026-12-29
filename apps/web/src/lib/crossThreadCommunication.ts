@@ -11,7 +11,18 @@ import {
 } from "@t3tools/contracts";
 import { ensureInlineContextReferences } from "@t3tools/client-runtime/composer-editor/inline-context-references";
 import type { CrossThreadDispatch } from "@t3tools/client-runtime/state/cross-thread-send";
-import { graphemeCutIndex } from "@t3tools/shared/String";
+import { crossThreadForwardBlock } from "@t3tools/client-runtime/state/cross-thread-targets";
+import {
+  relatedThreadKind,
+  threadParentKeys,
+} from "@t3tools/client-runtime/state/thread-relationships";
+import { extractLatestAssistantConclusion } from "@t3tools/client-runtime/state/cross-thread-targets";
+export {
+  CROSS_THREAD_REPLY_SUMMARY_LIMIT,
+  extractLatestAssistantConclusion,
+  resolveCrossThreadReplyBody,
+  truncateCrossThreadText,
+} from "@t3tools/client-runtime/state/cross-thread-targets";
 import type { EnvironmentThreadShell } from "@t3tools/client-runtime/state/shell";
 import { threadContextRecord } from "@t3tools/shared/composerContextReferences";
 export { selectCrossThreadTargetGroups } from "@t3tools/client-runtime/state/cross-thread-targets";
@@ -25,13 +36,10 @@ import { environmentThreadDetails } from "~/state/threads";
 
 export type CrossThreadSenderRelation = "parent" | "child" | "peer";
 
-/**
- * Classifies how a cross-thread sender relates to the currently viewed thread:
- * - `"parent"` when the sender is the current thread's `attachedParentThreadId`;
- * - `"child"` when the sender is attached under the current thread (`sender.attachedParentThreadId === currentThreadId`);
- * - `"peer"` for any other cross-thread or linked-environment message.
- */
+/** Use the same family as the destination picker, falling back to known links for unloaded senders. */
 export function classifyCrossThreadSender(input: {
+  readonly current?: EnvironmentThreadShell | null;
+  readonly sender?: EnvironmentThreadShell | null;
   readonly currentThreadId: ThreadId | null | undefined;
   readonly currentAttachedParentThreadId: ThreadId | null | undefined;
   readonly senderThreadId: ThreadId | null | undefined;
@@ -40,6 +48,14 @@ export function classifyCrossThreadSender(input: {
 }): CrossThreadSenderRelation | null {
   if (!input.senderThreadId && !input.isLinkedEnvironment) {
     return null;
+  }
+  if (input.current && input.sender) {
+    const relation = relatedThreadKind(
+      { environmentId: input.current.environmentId, threadId: input.current.id },
+      threadParentKeys(input.current),
+      input.sender,
+    );
+    return relation === "sibling" || relation === null ? "peer" : relation;
   }
   if (input.isLinkedEnvironment) {
     return "peer";
@@ -60,94 +76,14 @@ export function classifyCrossThreadSender(input: {
   return "peer";
 }
 
-const MAX_CONCLUSION_CHARS = 600;
-
-/** Default summary limit when forwarding a long assistant reply to another session. */
-export const CROSS_THREAD_REPLY_SUMMARY_LIMIT = 1200;
-
-/**
- * Resolves the body text for forwarding an assistant reply, defaulting to a concise
- * ~1200-char summary when the reply exceeds the limit unless `includeFullText` is enabled.
- */
-export function resolveCrossThreadReplyBody(
-  text: string,
-  options?: { readonly includeFullText?: boolean; readonly maxChars?: number },
-): {
-  readonly bodyText: string;
-  readonly isTruncated: boolean;
-  readonly fullLength: number;
-} {
-  const normalized = text.trim();
-  const maxChars = options?.maxChars ?? CROSS_THREAD_REPLY_SUMMARY_LIMIT;
-  const points = Array.from(normalized);
-  const isTruncated = points.length > maxChars && !options?.includeFullText;
-  return {
-    bodyText: isTruncated ? truncatePoints(points, maxChars) : normalized,
-    isTruncated,
-    fullLength: points.length,
-  };
-}
-
-type AssistantConclusionCandidate =
-  | {
-      readonly type: string;
-      readonly status: string;
-      readonly text?: string | null | undefined;
-    }
-  | {
-      readonly item: {
-        readonly type: string;
-        readonly status: string;
-        readonly text?: string | null | undefined;
-      };
-    };
-
-/**
- * Extracts a concise summary from the latest completed assistant message in `items`.
- * Returns `null` when no completed non-empty assistant response exists.
- */
-export function extractLatestAssistantConclusion(
-  items: ReadonlyArray<AssistantConclusionCandidate>,
-  maxChars = MAX_CONCLUSION_CHARS,
-): string | null {
-  for (let index = items.length - 1; index >= 0; index -= 1) {
-    const entry = items[index];
-    if (!entry) continue;
-    const item = "item" in entry ? entry.item : entry;
-    if (item.type !== "assistant_message" || item.status !== "completed") {
-      continue;
-    }
-    const trimmed = (typeof item.text === "string" ? item.text : "").trim();
-    if (trimmed.length === 0) continue;
-    return truncateCrossThreadText(trimmed, maxChars);
-  }
-  return null;
-}
-
-/** Reads the latest completed assistant reply for `threadRef` from loaded detail state. */
 export function readLatestAssistantConclusion(
   threadRef: ScopedThreadRef,
-  maxChars = MAX_CONCLUSION_CHARS,
+  maxChars?: number,
 ): string | null {
-  const items = appAtomRegistry.get(
-    environmentThreadDetails.timelineVisibleTurnItemsAtom(threadRef),
+  return extractLatestAssistantConclusion(
+    appAtomRegistry.get(environmentThreadDetails.timelineVisibleTurnItemsAtom(threadRef)),
+    maxChars,
   );
-  return extractLatestAssistantConclusion(items, maxChars);
-}
-
-/** Concisely trims long text on a natural word/line boundary for cross-thread forwarding. */
-export function truncateCrossThreadText(text: string, maxChars = MAX_CONCLUSION_CHARS): string {
-  const normalized = text.trim();
-  const points = Array.from(normalized);
-  return points.length > maxChars ? truncatePoints(points, maxChars) : normalized;
-}
-
-function truncatePoints(points: readonly string[], maxChars: number) {
-  const end = graphemeCutIndex(points, maxChars);
-  const prefix = points.slice(0, end);
-  const lastBreak = Math.max(prefix.lastIndexOf("\n"), prefix.lastIndexOf(" "));
-  const cut = lastBreak > Math.floor(maxChars * 0.6) ? prefix.slice(0, lastBreak) : prefix;
-  return `${cut.join("").trimEnd()}…`;
 }
 
 const COMPACT_ENGINE_LABELS: Readonly<Record<string, string>> = {
@@ -247,6 +183,10 @@ export function insertIntoThreadComposer(input: {
 }
 
 export function buildCrossThreadStartTurnInput(input: {
+  readonly source: Pick<
+    EnvironmentThreadShell,
+    "environmentId" | "id" | "runtimeMode" | "interactionMode"
+  >;
   readonly target: Pick<
     EnvironmentThreadShell,
     | "environmentId"
@@ -267,6 +207,14 @@ export function buildCrossThreadStartTurnInput(input: {
   if (target.environmentId !== sourceRef.environmentId) {
     throw new Error("Cross-thread sends require a shared environment.");
   }
+  if (
+    input.source.id !== sourceRef.threadId ||
+    input.source.environmentId !== sourceRef.environmentId
+  ) {
+    throw new Error("Cross-thread delivery scope mismatch.");
+  }
+  const block = crossThreadForwardBlock(input.source, target);
+  if (block) throw new Error(block);
   const payload = buildCrossThreadMessagePayload(input);
   return {
     commandId: CommandId.make(randomUUID()),

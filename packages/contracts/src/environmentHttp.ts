@@ -13,6 +13,7 @@ import {
   SpeechSynthesisTimingsRequest,
 } from "./readAloud.ts";
 import { BrowserLinkTarget } from "./settings.ts";
+import { optionalCollaborationFailureFields } from "./collaborationError.ts";
 import * as Context from "effect/Context";
 import type * as DateTime from "effect/DateTime";
 import * as Schema from "effect/Schema";
@@ -215,6 +216,10 @@ export class EnvironmentRequestInvalidError extends Schema.TaggedError<Environme
   {
     code: Schema.Literal("invalid_request"),
     reason: EnvironmentRequestInvalidReason,
+    reasonCode: optionalCollaborationFailureFields.reasonCode,
+    stage: optionalCollaborationFailureFields.stage,
+    commitState: optionalCollaborationFailureFields.commitState,
+    retryable: optionalCollaborationFailureFields.retryable,
     traceId: TrimmedNonEmptyString,
   },
   { httpApiStatus: 400 },

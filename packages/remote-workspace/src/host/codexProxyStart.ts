@@ -1,4 +1,9 @@
-import { CodexStartRecovery, hasCodexWork, identifySubmittedTurn } from "./codexStartRecovery.ts";
+import {
+  CodexStartRecovery,
+  confirmsCodexTerminal,
+  hasCodexWork,
+  identifySubmittedTurn,
+} from "./codexStartRecovery.ts";
 import type { CodexTurnTracker } from "./codexTurnTracking.ts";
 import type { ActiveLease, ActiveTurnTracker } from "./serverTypes.ts";
 
@@ -41,7 +46,7 @@ export function recoverProxyStart(
     (lease.activeTurn === turn || lease.pendingCodexTurn === turn);
   if (!proxy || !ownsSlot()) return;
   tracker.resolveStart(lease, turn, "unconfirmed");
-  if (!ownsSlot() || turn.codexStartRecovery || hasCodexWork(turn)) return;
+  if (!ownsSlot() || turn.codexStartRecovery) return;
 
   const threadId = turn.primaryThreadId || proxy.primaryProviderThreadId;
   const retired = {
@@ -69,7 +74,7 @@ export function recoverProxyStart(
     const found = identifySubmittedTurn(result, threadId, turn.nativeTurnId ?? "", retired);
     if (!found) return;
     if (found.status === "inProgress") bind(found.id);
-    else if (turn.totalTokens && ["completed", "interrupted", "failed"].includes(found.status)) {
+    else if (confirmsCodexTerminal(turn.nativeTurnId, found, turn)) {
       tracker.observeCodexNotification(lease, "turn/completed", { threadId, turn: found });
     }
   };
@@ -81,8 +86,8 @@ export function recoverProxyStart(
   const recovery = new CodexStartRecovery(
     () => {
       if (!current()) return;
-      if (!hasCodexWork(turn)) return expire();
-      delete turn.codexStartRecovery;
+      turn.endReason = "unreconciled";
+      expire();
     },
     check,
     release,

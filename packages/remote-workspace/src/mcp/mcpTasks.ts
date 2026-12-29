@@ -1,4 +1,5 @@
 import * as crypto from "node:crypto";
+import { APPROVAL_ERRORS } from "../protocol/approval.ts";
 import { pageBytes } from "../outputBudget.ts";
 import { isActiveTaskStatus, stopFailureMessage } from "../shared/taskStatus.ts";
 import { executionFailure, taskTail, taskOutputFields, type TaskTail } from "./taskOutput.ts";
@@ -199,6 +200,7 @@ const PERMANENT_RPC_ERROR_CODES = new Set([
   "LEASE_STALE",
   "PERMISSION_DENIED",
   "APPROVAL_REQUIRED",
+  ...APPROVAL_ERRORS,
   "PATH_DENIED",
   "PATH_INVALID",
 ]);
@@ -207,6 +209,7 @@ const NON_RECOVERABLE_SPAWN_ERROR_CODES = new Set([
   "CAPACITY_EXCEEDED",
   "PERMISSION_DENIED",
   "APPROVAL_REQUIRED",
+  ...APPROVAL_ERRORS,
   "PATH_DENIED",
   "PATH_INVALID",
   "IDEMPOTENCY_MISMATCH",

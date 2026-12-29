@@ -3,10 +3,13 @@ import {
   CheckpointId,
   CheckpointScopeId,
   CommandId,
+  NodeId,
   ProviderInstanceId,
+  ProviderSessionId,
   ProviderThreadId,
   RunAttemptId,
   RunId,
+  RuntimeRequestId,
   ThreadId,
   TurnItemId,
   VcsProcessExitError,
@@ -38,6 +41,7 @@ import * as ProviderTurnControlService from "./ProviderTurnControlService.ts";
 import * as ProviderTurnStartService from "./ProviderTurnStartService.ts";
 import * as RunFinalizationService from "./RunFinalizationService.ts";
 import * as RuntimeRequestService from "./RuntimeRequestService.ts";
+import { approvalDeliveryState } from "./TaskOwnershipPolicy.ts";
 import * as ThreadManagementService from "./ThreadManagementService.ts";
 import { makePersistenceLayers } from "../../testkit/PersistenceFixtures.ts";
 import * as ProviderReplayHarness from "../../testkit/ProviderReplayHarness.ts";
@@ -48,6 +52,8 @@ const runId = RunId.make("run:effect-worker-restart");
 const { layerAll: layerPersistence } = makePersistenceLayers();
 
 function makeExecutorLayer(input: {
+  readonly startService?: ProviderTurnStartService.ProviderTurnStartServiceV2Shape;
+  readonly respond?: RuntimeRequestService.RuntimeRequestServiceV2Shape["respond"];
   readonly continueAfterRestart?: boolean;
   readonly rollback?: CheckpointRollbackService.CheckpointRollbackServiceV2Shape["execute"];
   readonly decorateThreads: (
@@ -83,10 +89,12 @@ function makeExecutorLayer(input: {
     ),
     Layer.succeed(
       ProviderTurnStartService.ProviderTurnStartServiceV2,
-      ProviderTurnStartService.ProviderTurnStartServiceV2.of({
-        failStartingRun: () => Effect.void,
-        start: () => Effect.void,
-      }),
+      ProviderTurnStartService.ProviderTurnStartServiceV2.of(
+        input.startService ?? {
+          failStartingRun: () => Effect.void,
+          start: () => Effect.void,
+        },
+      ),
     ),
     Layer.succeed(
       RunFinalizationService.RunFinalizationService,
@@ -94,7 +102,9 @@ function makeExecutorLayer(input: {
     ),
     Layer.succeed(
       RuntimeRequestService.RuntimeRequestServiceV2,
-      RuntimeRequestService.RuntimeRequestServiceV2.of({ respond: () => Effect.void }),
+      RuntimeRequestService.RuntimeRequestServiceV2.of({
+        respond: input.respond ?? (() => Effect.void),
+      }),
     ),
     Layer.succeed(
       CheckpointRollbackService.CheckpointRollbackServiceV2,
@@ -499,4 +509,166 @@ it.effect("terminalizes a process-bound claim when success settlement fails", ()
       assert.include(stored.value.lastError ?? "", "simulated success settlement failure");
     }
   }).pipe(Effect.provide(Layer.fresh(layerPersistence))),
+);
+
+it.effect(
+  "terminalizes capacity and policy refusals on the first claim, preserving the host code and attempt",
+  () =>
+    Effect.gen(function* () {
+      const outbox = yield* EffectOutbox.EffectOutboxV2;
+      const attemptId = RunAttemptId.make("blocked-attempt");
+      const rootNodeId = NodeId.make("blocked-root");
+      const refusals = [
+        "RUNNER_LIMIT_REACHED",
+        "HOST_CAPACITY_REACHED",
+        "DEVICE_CAPACITY_REACHED",
+        "MCP_STREAM_LIMIT_REACHED",
+        "NESTED_SUBAGENT_NOT_ALLOWED",
+        "PERMISSION_ESCALATION_BLOCKED",
+        "INTERACTION_MODE_BLOCKED",
+        "PERMISSION_DENIED",
+        "THREAD_READ_ONLY",
+      ];
+      const calls: string[] = [];
+      const settled: string[] = [];
+      const firstLock = yield* Deferred.make<void>();
+      let locked = true;
+      const executor = makeExecutorLayer({
+        decorateThreads: (threads) => threads,
+        startService: {
+          start: ({ runId }) => {
+            const code = String(runId);
+            calls.push(code);
+            return Effect.fail(
+              new ProviderTurnStartService.ProviderTurnStartError({
+                runId,
+                attemptId,
+                rootNodeId,
+                cause: {
+                  ...(code === "PERMISSION_DENIED" || code === "HOST_CAPACITY_REACHED"
+                    ? { class: "permission_error", retryable: false }
+                    : {}),
+                  cause:
+                    code === "RUNNER_LIMIT_REACHED"
+                      ? new Error(`Host refused [${code}]`)
+                      : code === "PERMISSION_DENIED"
+                        ? { code: "denied" }
+                        : code === "HOST_CAPACITY_REACHED"
+                          ? { data: { reasonCode: code } }
+                          : { reasonCode: code, retryable: false },
+                },
+              }),
+            );
+          },
+          failStartingRun: (input) =>
+            Effect.gen(function* () {
+              assert.equal(input.attemptId, attemptId);
+              assert.equal(input.rootNodeId, rootNodeId);
+              if (locked && input.message === "HOST_CAPACITY_REACHED") {
+                locked = false;
+                yield* Deferred.succeed(firstLock, undefined);
+                return yield* new ProviderTurnStartService.ProviderTurnStartError({
+                  runId: input.runId,
+                  cause: new SqlError.SqlError({
+                    reason: new SqlError.LockTimeoutError({ cause: null }),
+                  }),
+                });
+              }
+              settled.push(input.message!);
+            }),
+        },
+      });
+      const layer = EffectWorker.layerWithOptions({ workerId: "capacity" }).pipe(
+        Layer.provide(executor),
+        Layer.provide(Layer.succeed(EffectOutbox.EffectOutboxV2, outbox)),
+      );
+      yield* Effect.gen(function* () {
+        const worker = yield* EffectWorker.OrchestrationEffectWorkerV2;
+        for (const code of refusals) {
+          const id = `effect:${code}`;
+          yield* outbox.enqueue([
+            {
+              id,
+              commandId: CommandId.make(code),
+              threadId,
+              request: { type: "provider-turn.start", runId: RunId.make(code) },
+            },
+          ]);
+          if (code === "HOST_CAPACITY_REACHED") {
+            const attempt = yield* worker.runOnce().pipe(Effect.forkChild);
+            yield* Deferred.await(firstLock);
+            yield* TestClock.adjust(Duration.seconds(1));
+            assert.isTrue(yield* Fiber.join(attempt));
+          } else assert.isTrue(yield* worker.runOnce());
+          const stored = Option.getOrThrow(yield* outbox.get(id));
+          assert.equal(stored.status, "failed");
+          assert.equal(stored.attemptCount, 1);
+          assert.equal(stored.lastError, code);
+        }
+        yield* TestClock.adjust("1 minute");
+        assert.isFalse(yield* worker.runOnce());
+      }).pipe(Effect.provide(layer));
+      assert.deepEqual(calls, refusals);
+      assert.deepEqual(settled, refusals);
+    }).pipe(Effect.provide(Layer.fresh(layerPersistence))),
+);
+
+it.effect.each(["unconfirmed", "delivered"] as const)(
+  "records a single approval delivery as %s",
+  (outcome) =>
+    Effect.gen(function* () {
+      const outbox = yield* EffectOutbox.EffectOutboxV2;
+      const requestId = RuntimeRequestId.make("approval");
+      const id = "effect:approval";
+      const failed: RuntimeRequestId[] = [];
+      let attempts = 0;
+      const executor = makeExecutorLayer({
+        respond: ({ requestId, threadId, providerSessionId }) => {
+          attempts++;
+          if (outcome === "delivered") return Effect.void;
+          return Effect.fail(
+            new RuntimeRequestService.RuntimeRequestResponseExecutionError({
+              threadId,
+              providerSessionId,
+              requestId,
+              reason: "unexpected-failure",
+            }),
+          );
+        },
+        decorateThreads: (threads) => ({
+          ...threads,
+          dispatch: (command) =>
+            Effect.sync(() => {
+              if (command.type === "runtime-request.delivery.fail") failed.push(command.requestId);
+              return { sequence: 1, storedEvents: [] };
+            }),
+        }),
+      });
+      yield* outbox.enqueue([
+        {
+          id,
+          commandId: CommandId.make("decision"),
+          threadId,
+          request: {
+            type: "runtime-request.respond",
+            requestId,
+            decision: "accept",
+            providerSessionId: ProviderSessionId.make("session"),
+          },
+        },
+      ]);
+      const layer = EffectWorker.layerWithOptions({ workerId: "approvals" }).pipe(
+        Layer.provide(executor),
+        Layer.provide(Layer.succeed(EffectOutbox.EffectOutboxV2, outbox)),
+      );
+      yield* EffectWorker.OrchestrationEffectWorkerV2.pipe(
+        Effect.flatMap((worker) => worker.runOnce()),
+        Effect.provide(layer),
+      );
+      assert.equal(attempts, 1);
+      assert.deepEqual(failed, outcome === "delivered" ? [] : [requestId]);
+      const stored = Option.getOrThrow(yield* outbox.get(id));
+      assert.equal(stored.status, outcome === "delivered" ? "succeeded" : "failed");
+      assert.equal(approvalDeliveryState(stored.status), outcome);
+    }).pipe(Effect.provide(Layer.fresh(layerPersistence))),
 );

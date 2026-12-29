@@ -5,11 +5,10 @@ import {
   type ThreadId,
 } from "@t3tools/contracts";
 import * as DateTime from "effect/DateTime";
-import { backgroundWorkHoldsCompletion } from "@t3tools/shared/orchestrationV2PendingBackgroundWork";
 import { scopeThreadRef, scopedThreadKey } from "../environment/scoped.ts";
 import type { EnvironmentThreadShell } from "./models.ts";
 import { hasUnseenRunFailure } from "./threadSettled.ts";
-import { hasUnseenCompletion } from "./threadStatus.ts";
+import { hasUnseenCompletion, resolveThreadActivityStatus } from "./threadStatus.ts";
 
 export const MAX_ATTACHED_PARENT_DEPTH = 3;
 
@@ -60,16 +59,10 @@ export function resolveAttachedThreadSingleStatus(
   thread: Partial<AttachedTreeThreadInput>,
   lastVisitedAt?: string | undefined,
 ): AttachedThreadRollupStatus {
-  if (thread.hasPendingApprovals || thread.pendingSubagentRequest === "approval") {
-    return "approval";
-  }
-  if (
-    thread.hasPendingUserInput ||
-    thread.pendingSubagentRequest === "user_input" ||
-    (thread.pendingGuestMessageCount ?? 0) > 0
-  ) {
-    return "input";
-  }
+  const status = resolveThreadActivityStatus(thread);
+  if (status === "waiting_approval") return "approval";
+  if (status === "waiting_input" || status === "waiting_child") return "input";
+  if (status === "offline") return null;
   const withVisited = {
     hasActionableProposedPlan: thread.hasActionableProposedPlan ?? false,
     hasPendingApprovals: thread.hasPendingApprovals ?? false,
@@ -81,20 +74,9 @@ export function resolveAttachedThreadSingleStatus(
     source: thread.source,
     pendingBackgroundTasks: thread.pendingBackgroundTasks,
   };
-  if (hasUnseenRunFailure(withVisited)) {
+  if (status === "working" || status === "queued") return "working";
+  if (status === "failed" && (!thread.latestRun || hasUnseenRunFailure(withVisited)))
     return "failed";
-  }
-  if (
-    thread.remoteWorking ||
-    (thread.runtime?.status === "running" && thread.blockedOnThreadWait !== true) ||
-    thread.runtime?.status === "waiting" ||
-    thread.runtime?.status === "preparing" ||
-    thread.runtime?.status === "starting" ||
-    thread.runtime?.status === "queued" ||
-    backgroundWorkHoldsCompletion(thread.pendingBackgroundTasks ?? [])
-  ) {
-    return "working";
-  }
   if (hasUnseenCompletion(withVisited)) {
     return "unread";
   }

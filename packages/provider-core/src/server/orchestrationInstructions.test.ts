@@ -1,15 +1,91 @@
-import { assert, describe, it } from "@effect/vitest";
+import { assert, describe, expect, it } from "@effect/vitest";
 
 import {
   stripT3PromptInstructions,
   T3_CODE_BROWSER_TOOL_INSTRUCTIONS,
   T3_CODE_DEVICE_TOOL_INSTRUCTIONS,
+  T3_CODE_DEVICE_TOOL_INSTRUCTIONS_WITH_TOOL_SEARCH,
   T3_CODE_ORCHESTRATION_INSTRUCTIONS,
   t3AcpPromptWithInstructions,
+  t3CodeOrchestrationSections,
   t3OrchestrationPrompt,
   t3OrchestrationSystemPrompt,
 } from "./orchestrationInstructions.ts";
 import { buildRuntimeInstructions } from "./runtimeInstructions.ts";
+
+describe("T3 orchestration guidance", () => {
+  it("keeps a compact tool discovery and routing snapshot across provider capabilities", () => {
+    const core = T3_CODE_ORCHESTRATION_INSTRUCTIONS;
+    expect(Buffer.byteLength(core)).toBeLessThan(1200);
+    expect([...core.matchAll(/`([\w.]+)`/g)].map((match) => match[1])).toEqual([
+      "orchestrator_capabilities",
+      "target.options",
+      "delegate_task",
+      "task_status",
+      "task_cancel",
+      "t3_pending_request",
+      "t3_thread_launch",
+      "create_threads",
+      "t3_thread_read",
+      "t3_thread_send",
+      "link",
+      "t3_environment_links",
+      "environmentId",
+      "threadId",
+      "t3_environment_link",
+      "t3_thread_handoff",
+      "schedule_task",
+      "request_secret",
+      "t3_mcp_server_update",
+      "t3_thread_transfer",
+      "t3_thread_organize",
+      "html_preview",
+      "html_render",
+      "t3_theme_set",
+    ]);
+    const alternate = t3CodeOrchestrationSections(false, {
+      themeRouting: true,
+      widgetRouting: true,
+    }).join("\n");
+    expect(alternate).not.toContain("Native subagents");
+    expect(alternate).toContain("delegate_task");
+    expect(alternate).toContain("t3_theme_read");
+    expect(alternate).toContain("t3_widget_set");
+    expect(core).not.toContain("t3_widget_set");
+    expect(T3_CODE_DEVICE_TOOL_INSTRUCTIONS_WITH_TOOL_SEARCH).toContain(
+      "mcp__t3-code__device_open",
+    );
+  });
+
+  it.each(["default", "plan"] as const)(
+    "keeps %s guidance neutral with every tool group",
+    (interactionMode) => {
+      const acp = t3AcpPromptWithInstructions({
+        prompt: "Review.",
+        state: {
+          interactionMode,
+          hasT3Mcp: true,
+          hasBrowserTools: true,
+          hasDeviceTools: true,
+          toolExposure: "deferred-proxy",
+        },
+      });
+      const all = [
+        acp,
+        T3_CODE_DEVICE_TOOL_INSTRUCTIONS_WITH_TOOL_SEARCH,
+        ...t3CodeOrchestrationSections(false, { themeRouting: true, widgetRouting: true }),
+      ].join("\n");
+      expect(all).not.toContain("Start no subagents unless your task says to.");
+      expect(all).not.toMatch(
+        /\b(?:never|must|forbidden|prohibited|poll|polling|ceiling|escalation)\b|do not|don't|no subagents|above yours/i,
+      );
+      expect(acp).toContain("T3_ACP_MCP_CALL");
+      expect(acp).toContain("tool_search");
+      expect(acp.includes("read-only investigation")).toBe(interactionMode === "plan");
+      expect(stripT3PromptInstructions(acp)).toBe("Review.");
+    },
+  );
+});
 
 describe("T3 device instructions", () => {
   it.each([
@@ -156,6 +232,13 @@ describe("T3 device instructions", () => {
       "PR #123 checks failed.\nPlease fix them.",
     );
     assert.equal(stripT3PromptInstructions(runtimeBlock), "");
+    const legacy =
+      runtimeBlock + "\nUse `t3_feedback` only when the user asks you to send T3 feedback.";
+    assert.equal(stripT3PromptInstructions(`Continue.\n${legacy}`), "Continue.");
+    assert.equal(
+      stripT3PromptInstructions(`${legacy} Is this current?`),
+      `${legacy} Is this current?`,
+    );
     const fullRuntimeBlock = buildRuntimeInstructions({
       harness: "acpRegistry",
       agentFeedback: "auto",

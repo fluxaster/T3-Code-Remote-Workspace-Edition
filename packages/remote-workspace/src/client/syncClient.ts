@@ -56,6 +56,9 @@ export interface RemoteQuotaTelemetry {
   keyName: string;
   enforceQuotas: boolean;
   todayTokens: number;
+  reservedTokens?: number;
+  globalReservedTokens?: number;
+  availableTokens?: number | null;
   todayRequests: number;
   monthTokens: number;
   monthRequests: number;
@@ -226,10 +229,19 @@ export async function runRemoteClaudeHistory(
   const data = (await resp.json().catch(() => ({}))) as {
     ok?: boolean;
     error?: string;
+    code?: string;
+    diagnostic?: unknown;
     result?: unknown;
   };
   if (!resp.ok || !data.ok) {
-    throw new Error(data.error || `Remote Claude history operation failed (HTTP ${resp.status})`);
+    throw Object.assign(
+      new Error(data.error || `Remote Claude history operation failed (HTTP ${resp.status})`),
+      {
+        status: resp.status,
+        code: data.code,
+        diagnostic: data.diagnostic,
+      },
+    );
   }
   return data.result;
 }

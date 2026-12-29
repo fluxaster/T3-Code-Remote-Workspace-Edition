@@ -21,6 +21,7 @@ import { formatConjunctionList } from "@t3tools/client-runtime/list-format";
 import { resolveMediaSource } from "@t3tools/client-runtime/media-source";
 import { sourceControlClients } from "@t3tools/client-runtime/source-control-clients";
 import { viewedImagePreviewPath } from "@t3tools/shared/mediaPreview";
+import { dynamicToolTitle } from "@t3tools/shared/toolActivityCopy";
 import { formatTokens } from "@t3tools/shared/usageFormat";
 import {
   classifyToolActivity,
@@ -31,6 +32,7 @@ import {
 import { toolOutputIndicatesFailure } from "@t3tools/shared/toolOutput";
 
 import {
+  collaborationToolTarget,
   summarizeT3ToolCalls,
   threadRecoveryToolLabel,
   t3ToolOutcomeLabel,
@@ -422,6 +424,30 @@ export function resolveWorkEntryToolPresentation(
     workEntryToolInput(entry),
   );
   const output = workEntryToolOutput(entry);
+  if (definition?.workspaceAction) {
+    const title = dynamicToolTitle(
+      workEntryToolName(entry),
+      workEntryToolInput(entry),
+      null,
+      resolve,
+    );
+    const workspaceAction = definition.workspaceAction;
+    const action =
+      workspaceAction === "read" ||
+      workspaceAction === "edit" ||
+      workspaceAction === "file-search" ||
+      workspaceAction === "code-search" ||
+      workspaceAction === "command"
+        ? workspaceAction
+        : "other";
+    return {
+      displayName: title
+        ? [title, definition.summaryTarget].filter(Boolean).join(" · ")
+        : definition.displayName,
+      icon: definition.icon,
+      action: action as ToolGroupAction,
+    };
+  }
   const failed = definition !== null && t3ToolResultIndicatesFailure(output);
   const status = entry.toolLifecycleStatus ?? fallbackStatus;
   const presentation = resolveT3McpToolPresentation(
@@ -430,9 +456,14 @@ export function resolveWorkEntryToolPresentation(
     entry.toolData,
     resolve,
   );
-  if (definition === null || presentation === null || failed || status !== "completed") {
-    return presentation;
-  }
+  if (definition === null || presentation === null) return presentation;
+  const target = collaborationToolTarget(
+    definition.summaryAction,
+    workEntryToolInput(entry),
+    output,
+  );
+  if (target) return { ...presentation, displayName: `${presentation.displayName} · ${target}` };
+  if (failed || status !== "completed") return presentation;
   const outcomeLabel = t3ToolOutcomeLabel(
     definition.summaryAction,
     { input: workEntryToolInput(entry), output, outcome: "completed" },
@@ -993,6 +1024,19 @@ function summarizedSteps(
   return steps.length > 0 ? steps : entries;
 }
 
+export function toolGroupFailures(entries: ReadonlyArray<WorkLogPresentationEntry>) {
+  let failedCount = 0;
+  for (const entry of entries) {
+    if (entry.itemType !== "reasoning" && workEntryDisplayIndicatesToolFailure(entry))
+      failedCount++;
+  }
+  return { failedCount, hasFailure: failedCount > 0 };
+}
+
+export function withToolFailures(label: string, count: number, resolve: M = mSource) {
+  return count > 0 ? `${label} · ${resolve(msg("Failed"))} ×${count}` : label;
+}
+
 export function summarizeToolGroup(
   entries: ReadonlyArray<WorkLogPresentationEntry>,
   resolve: M = mSource,
@@ -1000,6 +1044,7 @@ export function summarizeToolGroup(
 ): {
   summary: string;
   hasFailure: boolean;
+  failedCount: number;
 } {
   const toolEntries = entries.filter((entry) => entry.itemType !== "reasoning");
   if (entries.length > 0 && toolEntries.length === 0) {
@@ -1009,9 +1054,21 @@ export function summarizeToolGroup(
           ? resolve(msg({ context: "noun, a reasoning step" })`Thought`)
           : resolve(msg`Thought (×${{ count: entries.length }})`),
       hasFailure: false,
+      failedCount: 0,
     };
   }
   entries = summarizedSteps(toolEntries);
+  const only = entries.length === 1 ? entries[0] : undefined;
+  if (only && resolveT3McpToolDefinition(workEntryToolName(only))?.workspaceAction) {
+    const presentation = resolveWorkEntryToolPresentation(only, "completed", resolve);
+    if (presentation) {
+      const failures = toolGroupFailures(toolEntries);
+      return {
+        ...failures,
+        summary: withToolFailures(presentation.displayName, failures.failedCount, resolve),
+      };
+    }
+  }
   const groups = new Map<
     ToolGroupAction | T3McpToolSummaryAction,
     {
@@ -1021,13 +1078,19 @@ export function summarizeToolGroup(
     }
   >();
   const sources = new Map<string, ToolActivitySource>();
+  let sourcedCount = 0;
   for (const entry of entries) {
     const t3Action = resolveT3McpSummaryAction(
       workEntryToolName(entry),
       t3ToolSummaryCall(entry).input,
     );
-    if (entry.toolSource && t3Action === null) {
+    if (
+      entry.toolSource &&
+      t3Action === null &&
+      !resolveT3McpToolDefinition(workEntryToolName(entry))?.workspaceAction
+    ) {
       sources.set(entry.toolSource.key, entry.toolSource);
+      sourcedCount++;
       continue;
     }
     const action = toolGroupAction(entry);
@@ -1038,6 +1101,7 @@ export function summarizeToolGroup(
   }
   const summaries = [...groups].map(([action, group], index) => ({
     index,
+    group,
     count: group.entries.length,
     priority: summaryActionPriority(action),
     ...(group.t3Action
@@ -1055,7 +1119,20 @@ export function summarizeToolGroup(
     .sort((a, b) => a.priority - b.priority || a.index - b.index)
     .slice(0, 2)
     .sort((a, b) => a.index - b.index);
-  const labels = selected.map(({ label }) => label);
+  const labels = selected.map(({ label, group }) => {
+    if (!group.t3Action) return label;
+    const targets = new Set<string>();
+    for (const entry of group.entries) {
+      const detail = collaborationToolTarget(
+        group.t3Action,
+        workEntryToolInput(entry),
+        workEntryToolOutput(entry),
+      );
+      if (detail) targets.add(detail);
+      if (targets.size === 2) break;
+    }
+    return [label, ...targets].join(" · ");
+  });
   if (sources.size > 0) {
     const sourceValues = [...sources.values()];
     const sourceNames = [...new Set(sourceValues.map((source) => source.name))];
@@ -1075,11 +1152,6 @@ export function summarizeToolGroup(
         : resolve(msg`Used ${{ names }}`),
     );
   }
-  const sourcedCount = entries.filter(
-    (entry) =>
-      entry.toolSource !== undefined &&
-      resolveT3McpToolDefinition(workEntryToolName(entry)) === null,
-  ).length;
   const remainingCount =
     entries.length - sourcedCount - selected.reduce((count, group) => count + group.count, 0);
   if (remainingCount > 0) {
@@ -1105,8 +1177,22 @@ export function summarizeToolGroup(
       ? label
       : label.charAt(0).toLowerCase() + label.slice(1),
   );
-  const summary = joinClauses(sentenceLabels, resolve, locale);
-  return { summary, hasFailure: summaries.some((group) => group.failedCount > 0) };
+  // A single MCP call can report several refused checks alongside other tools' errors.
+  let { failedCount } = toolGroupFailures(toolEntries);
+  for (const summary of summaries) {
+    if (summary.group.t3Action && summary.failedCount > 0) {
+      failedCount += Math.max(
+        0,
+        summary.failedCount - toolGroupFailures(summary.group.entries).failedCount,
+      );
+    }
+  }
+  const summary = withToolFailures(
+    joinClauses(sentenceLabels, resolve, locale),
+    failedCount,
+    resolve,
+  );
+  return { summary, failedCount, hasFailure: failedCount > 0 };
 }
 
 export function toolGroupSummaryKind(

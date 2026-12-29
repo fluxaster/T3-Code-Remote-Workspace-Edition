@@ -1,18 +1,19 @@
-// The MCP result of a failed tool call keeps the failure's message and drops its code. So the
-// code travels beside the result: the handler leaves it in the call's cell for analytics, and the
-// latest one per thread and tool stays in memory for a feedback report to name.
 import { OrchestratorMcpFailure, type ThreadId } from "@t3tools/contracts";
 import * as Context from "effect/Context";
 import * as Layer from "effect/Layer";
 import * as Schema from "effect/Schema";
 
 /** One tool call's declared failure code, written by its handler. */
-export const ToolCallFailure = Context.Reference<{ code?: string } | undefined>(
+export interface CallFailure {
+  code?: string;
+  collaboration?: OrchestratorMcpFailure;
+}
+export const ToolCallFailure = Context.Reference<CallFailure | undefined>(
   "t3/mcp/ToolCallFailure",
   { defaultValue: () => undefined },
 );
 
-const isOrchestratorFailure = Schema.is(OrchestratorMcpFailure);
+export const isOrchestratorFailure = Schema.is(OrchestratorMcpFailure);
 
 /**
  * Where an error whose tag covers several causes declares a finer closed code. The getter must

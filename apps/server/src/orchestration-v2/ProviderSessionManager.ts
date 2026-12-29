@@ -3,6 +3,7 @@ import * as KeyedLock from "@t3tools/shared/KeyedLock";
 import { resolveProjectSettings } from "@t3tools/shared/projectSettings";
 import {
   CommandId,
+  isDelegatedAppThread,
   isOrchestrationV2WorkActive,
   ModelSelection,
   type OrchestrationV2AppThread,
@@ -877,8 +878,18 @@ export const layerWithOptions = (
               capabilities.add("background-wait");
             }
             const subagent = yield* projectionStore.getThread(threadId).pipe(
-              Effect.map((thread) => thread.lineage.relationshipToParent === "subagent"),
-              Effect.orElseSucceed(() => false),
+              Effect.map(
+                (thread) =>
+                  thread.id !== threadId ||
+                  thread.lineage?.relationshipToParent === undefined ||
+                  isDelegatedAppThread(thread),
+              ),
+              Effect.catch((cause) =>
+                Effect.logWarning("Thread identity unavailable, restricting delegation", {
+                  threadId,
+                  error: cause._tag,
+                }).pipe(Effect.as(true)),
+              ),
             );
             const existing = yield* mcpSessions.read(threadId);
             if (existing !== undefined) {

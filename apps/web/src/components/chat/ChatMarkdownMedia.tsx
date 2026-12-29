@@ -236,6 +236,7 @@ const CHAT_MARKDOWN_IMAGE_FRAME_CLASS_NAME = cn(
  */
 export function ChatMarkdownImage(props: {
   readonly src: string | null;
+  readonly srcFragment?: string | undefined;
   readonly sourceFailed?: boolean | undefined;
   readonly unavailableDetail?: string | undefined;
   readonly alt: string;
@@ -267,6 +268,7 @@ export function ChatMarkdownImage(props: {
       src,
       name: props.alt.trim() || "image",
       actionsSource: props.actionsSource,
+      ...(props.srcFragment ? { srcFragment: props.srcFragment } : {}),
       ...(props.originalUrl ? { originalUrl: props.originalUrl } : {}),
     });
     return cancelDetachedImage(image);
@@ -589,6 +591,7 @@ export const ChatMarkdownAssetImage = memo(function ChatMarkdownAssetImage(props
     <ChatMarkdownImage
       key={JSON.stringify([props.environmentId, props.resource, props.srcFragment])}
       src={src}
+      srcFragment={props.srcFragment}
       sourceFailed={unavailable}
       unavailableDetail={unavailableDetail}
       alt={props.alt}

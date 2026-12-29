@@ -23,6 +23,9 @@ import { v2Now, v2Projection, v2ThreadShell } from "./orchestrationV2TestFixture
 import {
   createQuestionHistoryProjector,
   createChildThreadApprovalsAtom,
+  createChildThreadRequestsAtom,
+  approvalSendImpact,
+  approvalAllows,
   type PendingThreadRequests,
   derivePendingThreadRequests,
   approvalTextParts,
@@ -93,6 +96,33 @@ describe("declining approvals before sending", () => {
       ),
     ).toBe(true);
     expect(respond).not.toHaveBeenCalled();
+  });
+
+  it("intersects the provider's decisions with the request and keeps an empty set empty", async () => {
+    const request = {
+      ...projection.runtimeRequests[0]!,
+      kind: "command" as const,
+      allowedDecisions: ["accept", "decline"],
+      responseCapability: {
+        type: "live" as const,
+        providerSessionId: ProviderSessionId.make("provider"),
+        allowedDecisions: ["accept", "acceptForSession"],
+      },
+    };
+    const pending = derivePendingThreadRequests({ runtimeRequests: [request], turnItems: [] });
+    expect(pending.approvals[0]?.allowedDecisions).toEqual(["accept"]);
+    expect(approvalAllows(pending.approvals[0]!, "acceptForSession")).toBe(false);
+    const restricted = { ...request, allowedDecisions: [] };
+    const blocked = derivePendingThreadRequests({ runtimeRequests: [restricted], turnItems: [] })
+      .approvals[0]!;
+    expect(blocked.allowedDecisions).toEqual([]);
+    const respond = vi.fn<ApprovalResponder>();
+    expect(approvalSendImpact([second, blocked]).blocked).toBe(true);
+    expect(await declinePendingApprovals([second, blocked], respond)).toBe(false);
+    expect(respond).not.toHaveBeenCalled();
+    expect(
+      approvalSendImpact([{ ...second, supportsFeedback: true }, blocked]).affected,
+    ).toMatchObject([{ requestId: second.requestId }]);
   });
 
   it("sends feedback only to the displayed request, leaving other approvals pending", async () => {
@@ -497,6 +527,64 @@ it("loads only child approvals and retains their destination across environments
   );
   expect(registry.get(approvalsAtom(parent))).toEqual([]);
   expect(readDetails).not.toHaveBeenCalled();
+  unmount();
+  registry.dispose();
+});
+
+it("counts multiple requests per native child and preserves the address when ids collide", () => {
+  const environmentId = EnvironmentId.make("local");
+  const parent = { environmentId, threadId: ThreadId.make("owner") };
+  const childId = ThreadId.make("native");
+  const children = Atom.make(
+    [EnvironmentId.make("peer"), environmentId].map((environment) =>
+      presentThreadShell(environment, {
+        ...v2ThreadShell,
+        id: childId,
+        title: "Review",
+        creationSource: "provider",
+        lineage: {
+          ...v2ThreadShell.lineage,
+          parentThreadId: parent.threadId,
+          relationshipToParent: "subagent",
+        },
+        pendingRuntimeRequest: { kind: "user_input", id: requestId, createdAt: v2Now },
+      }),
+    ),
+  );
+  const question = derivePendingThreadRequests(projection).userInputs[0]!;
+  const details = Atom.make<PendingThreadRequests>({
+    approvals: [
+      {
+        requestId: RuntimeRequestId.make("cmd"),
+        requestKind: "command",
+        responseCapability: "live",
+        createdAt: question.createdAt,
+      },
+    ],
+    userInputs: [{ ...question, requestId: RuntimeRequestId.make("second") }, question],
+  });
+  const requests = createChildThreadRequestsAtom({
+    childThreadInputsAtom: () => children,
+    pendingRequestsAtom: () => details,
+  })(parent);
+  const registry = AtomRegistry.make();
+  const unmount = registry.mount(requests);
+  const result = registry.get(requests);
+  expect(result).toMatchObject({ approvalCount: 2, questionCount: 4 });
+  expect(
+    result.questions.map(({ thread, userInput }) => [
+      thread.environmentId,
+      thread.threadId,
+      userInput.requestId,
+    ]),
+  ).toEqual([
+    ["local", childId, requestId],
+    ["peer", childId, requestId],
+    ["local", childId, "second"],
+    ["peer", childId, "second"],
+  ]);
+  registry.set(children, [...registry.get(children)].reverse());
+  expect(registry.get(requests).questions).toEqual(result.questions);
   unmount();
   registry.dispose();
 });

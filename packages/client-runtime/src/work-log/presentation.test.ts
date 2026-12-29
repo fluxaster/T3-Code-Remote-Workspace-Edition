@@ -148,6 +148,78 @@ describe("workEntryIndicatesToolFailure", () => {
 });
 
 describe("resolveWorkEntryToolPresentation", () => {
+  it("retains the delegated engine, model and delivery outcome in individual and grouped tools", () => {
+    const delegate: WorkLogPresentationEntry = {
+      id: "delegate",
+      createdAt: "2026-11-16T01:00:00Z",
+      tone: "tool",
+      label: "T3-code.delegate_task",
+      itemType: "dynamic_tool",
+      toolLifecycleStatus: "completed",
+      toolData: {
+        input: { target: { providerInstanceId: "codex", model: "requested" } },
+        output: { structuredContent: { executedModel: "actual", status: "running" } },
+      },
+    };
+    const send = {
+      ...delegate,
+      id: "send",
+      label: "T3-code.t3_thread_send",
+      toolData: { input: { threadId: "dest" }, output: { delivery: "queued" } },
+    };
+    expect(resolveWorkEntryToolPresentation(delegate)?.displayName).toContain(
+      "codex · actual · running",
+    );
+    expect(resolveWorkEntryToolPresentation(send)?.displayName).toContain("dest · queued");
+    const group = summarizeToolGroup([delegate, send]);
+    expect(group.summary).toContain("actual");
+    expect(group.summary).toContain("dest · queued");
+    expect(
+      resolveWorkEntryToolPresentation({
+        ...delegate,
+        toolData: {
+          input: { target: JSON.stringify({ driverKind: "gemini", model: "flash" }) },
+          output: { type: "text", text: JSON.stringify({ status: "waiting" }) },
+        },
+      })?.displayName,
+    ).toContain("gemini · flash · waiting");
+  });
+
+  it("uses native workspace grouping and counts failed sourced calls even after a successful retry", () => {
+    const read: WorkLogPresentationEntry = {
+      id: "read",
+      createdAt: "2026-11-16T01:00:00Z",
+      tone: "tool",
+      label: "workspace_read_file",
+      toolData: { input: { path: "/repo/a.ts" } },
+      itemType: "dynamic_tool",
+      toolLifecycleStatus: "completed",
+    };
+    expect(resolveWorkEntryToolPresentation(read)).toMatchObject({
+      displayName: expect.stringContaining("/repo/a.ts"),
+      action: "read",
+    });
+    const failed = {
+      ...read,
+      id: "bad",
+      label: "example.lookup",
+      toolLifecycleStatus: "failed" as const,
+      toolSource: { key: "example", name: "Example", kind: "integration" as const },
+    };
+    expect(summarizeToolGroup([failed, { ...failed, id: "bad2" }, read])).toMatchObject({
+      failedCount: 2,
+      hasFailure: true,
+      summary: expect.stringContaining("Failed ×2"),
+    });
+    const rerun = {
+      ...read,
+      id: "ci",
+      label: "T3-code.ci_rerun",
+      toolData: { output: { checks: [{ rerun: false }, { rerun: false }] } },
+    };
+    expect(summarizeToolGroup([failed, rerun, read]).failedCount).toBe(3);
+  });
+
   it("shows returned MCP errors as failures even in the live activity row", () => {
     const entry: WorkLogPresentationEntry = {
       id: "clone",

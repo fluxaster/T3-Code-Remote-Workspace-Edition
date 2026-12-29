@@ -2,10 +2,17 @@ import {
   canReceiveCrossThreadMessage,
   targetProjectLabel,
 } from "@t3tools/client-runtime/state/cross-thread-targets";
-import { scopeProjectRef, scopeThreadRef } from "@t3tools/client-runtime/environment";
+import {
+  scopedThreadKey,
+  scopeProjectRef,
+  scopeThreadRef,
+} from "@t3tools/client-runtime/environment";
+import { resolveThreadActivityStatus } from "@t3tools/client-runtime/state/thread-status";
+import { useEnvironmentLabel, useEnvironmentConnected } from "../../state/environments";
+import { threadRelationshipStatusLabel } from "./ThreadRelationshipIcon";
 import type { EnvironmentThreadShell } from "@t3tools/client-runtime/state/shell";
 import type { ScopedThreadRef, ThreadId, TurnItemId } from "@t3tools/contracts";
-import { T, useGT, Var } from "gt-react";
+import { T, useGT, useMessages, Var } from "gt-react";
 import {
   CornerDownRightIcon,
   FileInputIcon,
@@ -36,7 +43,7 @@ import {
   useQuietThreadShell,
   useQuietThreadShellSelector,
 } from "~/state/entities";
-import { useCrossThreadSend } from "./useCrossThreadSend";
+import { directSendRestriction, useCrossThreadSend } from "./useCrossThreadSend";
 import { textDirection } from "~/textDirection";
 import type { ChatMessage } from "~/types";
 import { cn } from "~/lib/utils";
@@ -154,6 +161,7 @@ function SendToThreadPopoverContent({
   readonly onClose: () => void;
 }) {
   const gt = useGT();
+  const m = useMessages();
   const [query, setQuery] = useState("");
   const [mode, setMode] = useState<DeliveryMode>("insert");
   const [includeFullText, setIncludeFullText] = useState(false);
@@ -194,6 +202,8 @@ function SendToThreadPopoverContent({
   };
 
   const replyResolution = resolveCrossThreadReplyBody(message.text, {
+    attachments: message.attachments,
+    artifacts: message.artifacts,
     includeFullText,
   });
   const replyBody = replyResolution.bodyText;
@@ -206,6 +216,7 @@ function SendToThreadPopoverContent({
     if (sendingTargetId !== null) return;
     const targetRef = scopeThreadRef(target.environmentId, target.id);
     const latest = readThreadShell(targetRef);
+    const source = readThreadShell(threadRef);
     if (
       !latest ||
       !canReceiveCrossThreadMessage(latest) ||
@@ -216,10 +227,17 @@ function SendToThreadPopoverContent({
       toastManager.add({ type: "error", title: gt`This session cannot receive messages.` });
       return;
     }
-    const targetTitle = target.title.trim() || gt`Untitled session`;
+    if (mode === "send") {
+      const restriction = directSendRestriction(source, latest, m, send.pending);
+      if (restriction || !canOperateThread) {
+        toastManager.add({ type: "error", title: restriction ?? gt`Limited permissions` });
+        return;
+      }
+    }
+    const targetTitle = latest.title.trim() || gt`Untitled session`;
     const replyContext = buildReplyContext();
 
-    if (mode === "insert" || !canOperateThread) {
+    if (mode === "insert") {
       insertIntoThreadComposer({
         targetRef,
         sourceRef: threadRef,
@@ -239,12 +257,14 @@ function SendToThreadPopoverContent({
       return;
     }
 
+    if (!source) return;
     setSendingTargetId(target.id);
     const receipt = await send
       .submit(
         () =>
           buildCrossThreadStartTurnInput({
-            target,
+            target: latest,
+            source,
             sourceRef: threadRef,
             sourceParentId: currentShell?.attachedParentThreadId,
             sourceTitle: currentTitle,
@@ -286,8 +306,9 @@ function SendToThreadPopoverContent({
     },
   ) => (
     <SendTargetRow
-      key={target.id}
+      key={scopedThreadKey(scopeThreadRef(target.environmentId, target.id))}
       target={target}
+      source={currentShell}
       threadRef={threadRef}
       messageId={message.id}
       direct={mode === "send" && canOperateThread}
@@ -300,6 +321,7 @@ function SendToThreadPopoverContent({
   const hasRelatedGroup =
     groups.parent !== null ||
     groups.children.length > 0 ||
+    groups.siblings.length > 0 ||
     (canCreateAttachedChild && !query.trim());
 
   return (
@@ -328,13 +350,14 @@ function SendToThreadPopoverContent({
             <div className="px-2 pt-1 pb-0.5 text-2xs font-medium text-muted-foreground">
               <T>Related</T>
             </div>
-            {groups.parent
-              ? renderTargetRow(groups.parent, {
-                  badge: gt`Parent`,
-                  leadingPrefix: "↳",
-                })
-              : null}
+            {groups.parents.map((parent) =>
+              renderTargetRow(parent, {
+                badge: gt`Parent`,
+                leadingPrefix: "↳",
+              }),
+            )}
             {groups.children.map((child) => renderTargetRow(child))}
+            {groups.siblings.map((sibling) => renderTargetRow(sibling))}
             {canCreateAttachedChild && query.trim().length === 0 ? (
               <button
                 type="button"
@@ -448,6 +471,7 @@ function SendToThreadPopoverContent({
 
 function SendTargetRow({
   target,
+  source,
   threadRef,
   messageId,
   options,
@@ -456,6 +480,7 @@ function SendTargetRow({
   onSelect,
 }: {
   readonly target: EnvironmentThreadShell;
+  readonly source: EnvironmentThreadShell | null;
   readonly threadRef: ScopedThreadRef;
   readonly messageId: ChatMessage["id"];
   readonly options:
@@ -473,12 +498,20 @@ function SendTargetRow({
   ) => Promise<void>;
 }) {
   const gt = useGT();
-  const send = useCrossThreadSend({
-    environmentId: threadRef.environmentId,
-    sourceThreadId: threadRef.threadId,
-    targetThreadId: target.id,
-    form: { forwardedMessageId: messageId },
-  });
+  const m = useMessages();
+  const environment = useEnvironmentLabel(target.environmentId) ?? target.environmentId;
+  const connected = useEnvironmentConnected(target.environmentId);
+  const send = useCrossThreadSend(
+    threadRef.environmentId !== target.environmentId
+      ? null
+      : {
+          environmentId: threadRef.environmentId,
+          sourceThreadId: threadRef.threadId,
+          targetThreadId: target.id,
+          form: { forwardedMessageId: messageId },
+        },
+  );
+  const reason = connected ? directSendRestriction(source, target, m, send.pending) : gt`Offline`;
   const status = resolveAttachedChildStatus(target);
   const title = target.title.trim() || gt`Untitled session`;
   const engineBadge = resolveThreadEngineBadge(target);
@@ -488,7 +521,7 @@ function SendTargetRow({
       <button
         type="button"
         role="menuitem"
-        disabled={busy || isBusy}
+        disabled={busy || isBusy || (direct && reason !== null)}
         data-send-target-thread={target.id}
         onClick={() => void onSelect(target, send)}
         className="flex w-full cursor-pointer items-center gap-2 rounded-lg px-2 py-1.5 text-left text-xs text-foreground/90 transition-colors outline-none hover:bg-accent hover:text-foreground focus-visible:bg-accent disabled:pointer-events-none disabled:opacity-55"
@@ -506,6 +539,20 @@ function SendTargetRow({
           <bdi className="truncate text-sm" dir={textDirection(title)}>
             {title}
           </bdi>
+          <span className="truncate text-2xs text-muted-foreground">
+            {[
+              engineBadge,
+              target.modelSelection.model,
+              environment,
+              threadRelationshipStatusLabel(
+                connected ? resolveThreadActivityStatus(target) : "offline",
+                m,
+              ),
+            ]
+              .filter(Boolean)
+              .join(" · ")}
+          </span>
+          {reason && direct && <span className="text-2xs text-warning">{reason}</span>}
           {options?.project ? (
             <SharedTooltipTrigger
               side="top"
@@ -520,11 +567,6 @@ function SendTargetRow({
         {options?.badge ? (
           <span className="shrink-0 rounded-full border border-border/70 px-1.5 py-0.5 text-3xs leading-none font-medium text-muted-foreground">
             {options.badge}
-          </span>
-        ) : null}
-        {engineBadge ? (
-          <span className="shrink-0 rounded-full bg-muted/80 px-1.5 py-0.5 text-3xs leading-none font-medium text-muted-foreground">
-            {engineBadge}
           </span>
         ) : null}
       </button>

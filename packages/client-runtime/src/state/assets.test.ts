@@ -403,7 +403,7 @@ const minted = (n: number, fileRevision?: string): MintResult =>
 
 // A stand-in for the asset URL query: a refresh starts a mint (counted, shown as
 // waiting) and `settle` completes the latest one.
-function setup(initial: MintResult) {
+function setup(initial: MintResult, unchangedFile?: "keep" | "replace") {
   let mints = 0;
   // Node removal runs on the registry's scheduler; `unmount` flushes it so the
   // next mount of the same revision builds a fresh node.
@@ -425,6 +425,7 @@ function setup(initial: MintResult) {
   const revisioned = makeRevisionedAssetUrlFamily(
     () => query,
     () => 0,
+    unchangedFile,
   );
   const atom = (revision: string | null) =>
     revisioned({
@@ -448,6 +449,19 @@ function setup(initial: MintResult) {
 }
 
 describe("makeRevisionedAssetUrlFamily", () => {
+  it("replaces the signature on each gallery opening even for the same file revision", () => {
+    const { mount, settle, url, mints } = setup(minted(0, "unchanged"), "replace");
+    const first = mount("gallery-1");
+    settle("unchanged");
+    expect(url("gallery-1")).toBe("/a/2");
+    first();
+    const second = mount("gallery-2");
+    settle("unchanged");
+    expect(mints()).toBe(2);
+    expect(url("gallery-2")).toBe("/a/3");
+    second();
+  });
+
   it("re-mints a settled URL on first read and on each new revision, not on remount", () => {
     const { mount, settle, mints } = setup(minted(0));
 

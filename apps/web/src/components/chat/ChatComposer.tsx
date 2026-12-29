@@ -340,6 +340,7 @@ import {
 } from "./composerPromptHistory";
 import { usePendingUserInputDraft } from "./usePendingThreadRequests";
 import type { PendingApproval, PendingUserInput } from "../../session-logic";
+import { ComposerApprovalImpact } from "./ComposerPendingApprovalActions";
 import {
   composerRunsDraftLocally,
   resolveComposerDispatchMode,
@@ -562,7 +563,6 @@ export interface ChatComposerProps {
     readonly connection: EnvironmentConnectionPresentation;
   } | null;
 
-  activePendingApproval: PendingApproval | null;
   pendingApprovals: PendingApproval[];
   onHeldRequestIdsChange: (requestIds: ReadonlySet<string>) => void;
   pendingUserInputs: PendingUserInput[];
@@ -749,7 +749,6 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
     isPreparingWorktree,
     canSteer,
     environmentUnavailable,
-    activePendingApproval: incomingPendingApproval,
     pendingApprovals,
     onHeldRequestIdsChange,
     pendingUserInputs: incomingPendingUserInputs,
@@ -840,10 +839,10 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
   useLayoutEffect(() => {
     onHeldRequestIdsChange(heldRequestIds);
   }, [heldRequestIds, onHeldRequestIdsChange]);
-  const activePendingApproval =
-    incomingPendingApproval && !heldRequestIds.has(incomingPendingApproval.requestId)
-      ? incomingPendingApproval
-      : null;
+  const shownApprovals = pendingApprovals.filter(
+    (request) => !heldRequestIds.has(request.requestId),
+  );
+  const activePendingApproval = shownApprovals[0] ?? null;
   const holdingUserInput = incomingPendingUserInputs[0]
     ? heldRequestIds.has(incomingPendingUserInputs[0].requestId)
     : false;
@@ -984,17 +983,16 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
   const previewFile = composerFiles.find((file) => file.id === previewFileId);
   const expandComposerImage = (imageId: string) => {
     const preview =
-      buildExpandedImagePreview(
-        composerImages,
-        imageId,
-        copyComposerSnapshotStable,
-        saveComposerImageEditStable,
-      ) ??
+      buildExpandedImagePreview(composerImages, imageId, {
+        onCopySnapshot: copyComposerSnapshotStable,
+        onSaveImageEdit: saveComposerImageEditStable,
+      }) ??
       buildExpandedImagePreview(
         (activeEditingQueuedAttachments ?? []).flatMap(({ attachment, url }) =>
           isQueuedImageAttachment(attachment) && url ? [{ ...attachment, previewUrl: url }] : [],
         ),
         imageId,
+        { environmentId },
       );
     if (preview) onExpandImage(preview);
   };
@@ -1156,8 +1154,7 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
           ? gt`Attach the interrupted file again or remove it`
           : gt`Attach the interrupted files again or remove them`
         : // A plain send waits for its uploads. Answers and approval redirects need them first.
-          questionAttachmentTarget ||
-            pendingApprovals.some((approval) => !heldRequestIds.has(approval.requestId))
+          questionAttachmentTarget || shownApprovals.length > 0
           ? attachmentUploadBlockReason(
               {
                 imageIds: [...composerImages, ...composerFiles].map((attachment) => attachment.id),
@@ -1603,13 +1600,7 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
   });
 
   const isComposerApprovalState = activePendingApproval !== null;
-  // A send declines the approvals shown here to redirect the agent, so it steers the waiting
-  // turn instead of queueing behind it. Approvals the typing guard holds stay unseen and pending.
-  const followUpBehavior = pendingApprovals.some(
-    (approval) => !heldRequestIds.has(approval.requestId),
-  )
-    ? "steer"
-    : settings.followUpBehavior;
+  const followUpBehavior = shownApprovals.length > 0 ? "steer" : settings.followUpBehavior;
   const activePendingUserInput = pendingUserInputs[0] ?? null;
   const isChoiceOnlyPendingQuestion =
     activePendingProgress?.activeQuestion?.allowCustomAnswer === false;
@@ -4672,9 +4663,7 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
       },
       getSendContext: () => ({
         answeringPendingUserInput: activePendingProgress !== null,
-        shownPendingApprovalIds: pendingApprovals
-          .map((approval) => approval.requestId)
-          .filter((requestId) => !heldRequestIds.has(requestId)),
+        shownPendingApprovalIds: shownApprovals.map((approval) => approval.requestId),
         prompt: promptRef.current,
         images: composerImagesRef.current,
         files: composerFilesRef.current,
@@ -4746,8 +4735,7 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
       isEditingQueuedMessage,
       composerCursor,
       activePendingProgress,
-      pendingApprovals,
-      heldRequestIds,
+      shownApprovals,
       composerTerminalContexts,
       insertComposerDraftTerminalContext,
       setComposerDraftReplyTo,
@@ -5178,6 +5166,9 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
                     onPreviewFileIdChange={setPreviewFileId}
                   />
                 ) : null}
+                {!activePendingProgress && !isEditingQueuedMessage && (
+                  <ComposerApprovalImpact approvals={shownApprovals} />
+                )}
                 <ComposerContextActionsContext value={composerContextActions}>
                   <ComposerPromptEditor
                     draftKey={composerDraftTargetKey}

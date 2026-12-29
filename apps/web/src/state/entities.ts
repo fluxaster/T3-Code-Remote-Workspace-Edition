@@ -43,7 +43,12 @@ import {
   allEnvironmentProjectSnapshotsReadyAtom,
   allEnvironmentShellsBootstrappedAtom,
 } from "./shell";
-import { environmentThreadDetails, environmentThreadShells, threadFamilies } from "./threads";
+import {
+  childThreadRequestsAtom,
+  environmentThreadDetails,
+  environmentThreadShells,
+  threadFamilies,
+} from "./threads";
 import { waitForAtomValue } from "./waitForAtomValue";
 import { translatableError } from "@t3tools/client-runtime/errors";
 import {
@@ -51,6 +56,7 @@ import {
   hasSettledDelegatedChild,
 } from "@t3tools/client-runtime/state/thread-subagents";
 import { quietThreadShellList, threadFamilyRead } from "@t3tools/client-runtime/state/threads";
+import { localThreadParents } from "@t3tools/client-runtime/state/thread-relationships";
 
 const EMPTY_THREAD_REFS: ReadonlyArray<ScopedThreadRef> = Object.freeze([]);
 const EMPTY_VISIBLE_TURN_ITEMS: ReadonlyArray<OrchestrationV2ProjectedTurnItem> = Object.freeze([]);
@@ -281,6 +287,10 @@ export function useSideChatShells(ref: ScopedThreadRef | null) {
   return useAtomValue(
     ref === null ? EMPTY_THREAD_SHELLS_ATOM : environmentThreadShells.sideChatsAtom(ref),
   );
+}
+
+export function useChildThreadRequests(ref: ScopedThreadRef | null) {
+  return useAtomValue(childThreadRequestsAtom(ref));
 }
 
 export function useChildThreadInputs(ref: ScopedThreadRef | null) {
@@ -562,14 +572,6 @@ export function readDelegatedUnderParent(): ReadonlySet<string> {
   return appAtomRegistry.get(environmentThreadShells.delegatedUnderParentAtom);
 }
 
-function shellParentThreadId(
-  thread: Pick<OrchestrationV2ThreadShell, "forkedFrom" | "lineage">,
-): ThreadId | null {
-  return thread.forkedFrom?.type === "run"
-    ? thread.forkedFrom.threadId
-    : thread.lineage.parentThreadId;
-}
-
 /** Retains unchanged reachable shells so unrelated streams do not re-render the panel. */
 export function selectThreadRelationshipShells(
   threadId: ThreadId,
@@ -578,8 +580,7 @@ export function selectThreadRelationshipShells(
 ): ReadonlyArray<OrchestrationV2ThreadShell> {
   const named = new Set<string>([threadId]);
   if (projection !== null) {
-    const parentThreadId = shellParentThreadId(projection.thread);
-    if (parentThreadId !== null) named.add(parentThreadId);
+    for (const id of localThreadParents(projection.thread).keys()) named.add(id);
     for (const subagent of projection.subagents) {
       if (subagent.childThreadId !== null) named.add(subagent.childThreadId);
       for (const agent of subagent.workflow?.agents ?? []) {
@@ -592,30 +593,50 @@ export function selectThreadRelationshipShells(
     }
   }
   const current = threads.find((thread) => thread.id === threadId);
-  const currentParentId = current === undefined ? null : shellParentThreadId(current);
-  if (currentParentId !== null) named.add(currentParentId);
+  if (current) for (const id of localThreadParents(current).keys()) named.add(id);
   return threads.filter(
-    (thread) => named.has(thread.id) || shellParentThreadId(thread) === threadId,
+    (thread) =>
+      named.has(thread.id) ||
+      thread.lineage.parentThreadId === threadId ||
+      (thread.forkedFrom?.type === "run" && thread.forkedFrom.threadId === threadId) ||
+      thread.attachedParentThreadId === threadId,
   );
 }
 
 const relationshipShellsAtomFamily = Atom.family((key: string) => {
   const ref = parseThreadKey(key);
   let previous: ReadonlyArray<OrchestrationV2ThreadShell> = [];
+  const presented = new WeakMap<EnvironmentThreadShell, OrchestrationV2ThreadShell>();
   return Atom.make((get) => {
     const next = selectThreadRelationshipShells(
       ref.threadId,
       get(environmentThreadDetails.quietThreadAtom(ref))?.projection ?? null,
       get(environmentThreadShells.environmentThreadsAtom(ref.environmentId)),
-    ).map(
-      (thread) =>
-        get(
-          environmentThreadShells.quietThreadShellAtom({
-            environmentId: ref.environmentId,
-            threadId: thread.id,
-          }),
-        )?.source ?? thread,
-    );
+    ).map((thread) => {
+      const live = get(
+        environmentThreadShells.quietThreadShellAtom({
+          environmentId: ref.environmentId,
+          threadId: thread.id,
+        }),
+      );
+      if (!live) return thread;
+      if (
+        !live.pendingSubagentRequest &&
+        !live.remoteWorking &&
+        (!live.connectionPhase || live.connectionPhase === "connected")
+      )
+        return live.source;
+      const cached = presented.get(live);
+      if (cached) return cached;
+      const summary = {
+        ...live.source,
+        pendingSubagentRequest: live.pendingSubagentRequest,
+        remoteWorking: live.remoteWorking,
+        connectionPhase: live.connectionPhase,
+      };
+      presented.set(live, summary);
+      return summary;
+    });
     if (arrayElementsEqual(previous, next)) return previous;
     previous = next;
     return next;

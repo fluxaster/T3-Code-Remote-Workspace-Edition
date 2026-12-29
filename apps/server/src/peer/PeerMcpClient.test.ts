@@ -13,6 +13,10 @@ import * as Ref from "effect/Ref";
 import * as Schema from "effect/Schema";
 import { Tool, Toolkit } from "effect/ai";
 import * as TestClock from "effect/testing/TestClock";
+import * as FetchHttpClient from "effect/http/FetchHttpClient";
+import * as HttpServer from "effect/http/HttpServer";
+import * as HttpServerResponse from "effect/http/HttpServerResponse";
+import * as Stream from "effect/Stream";
 import { HttpClient, HttpClientError, HttpClientResponse } from "effect/http";
 
 import * as ServerEnvironment from "../environment/ServerEnvironment.ts";
@@ -85,6 +89,7 @@ const layerFixedPeerLink = (
 const probeThrough = Effect.fn(function* (
   http: HttpClient.HttpClient,
   links: Partial<PeerLinks.PeerLinks["Service"]> = {},
+  timeoutMs?: number,
 ) {
   const box = descriptorOf("environment-box", "Box");
   const context = yield* Layer.build(
@@ -101,6 +106,7 @@ const probeThrough = Effect.fn(function* (
   return Context.get(context, PeerMcpClient.PeerMcpClient).call({
     environmentId: box.environmentId,
     tool: "probe",
+    timeoutMs,
     arguments: {},
     limits: { runtimeMode: "approval-required", interactionMode: "plan" },
     success: Result,
@@ -378,8 +384,224 @@ it.effect.each([
     const failed = yield* Effect.flip(probe);
     // Still the code RemoteDelegation follows again, unlike a revoked or expired link.
     expect(failed.code).toBe("orchestration_error");
+    const submitted = failure.answers.length === 3;
+    expect(failed).toMatchObject({
+      reasonCode: submitted ? "DELIVERY_UNCONFIRMED" : "TARGET_UNREACHABLE",
+      commitState: submitted ? "unknown" : "not_submitted",
+      retryable: !submitted,
+    });
     for (const said of failure.says) expect(failed.message).toMatch(said);
     // A lost transport says nothing lasting about the link, so the listing stays clean.
     expect(outcomes).toEqual([]);
   }),
+);
+
+const withToolResponse = (respond: () => Effect.Effect<Response>) => {
+  let count = 0;
+  return HttpClient.make((request) =>
+    Effect.gen(function* () {
+      const index = count++;
+      const response =
+        index === 0
+          ? new Response("", { headers: { "mcp-session-id": "test" } })
+          : index === 1
+            ? new Response(null, { status: 202 })
+            : yield* respond();
+      return HttpClientResponse.fromWeb(request, response);
+    }),
+  );
+};
+
+it.effect("matches the requested JSON-RPC id across fragmented SSE events before EOF", () =>
+  Effect.gen(function* () {
+    let cancelled = false;
+    const http = withToolResponse(() =>
+      Effect.sync(() => {
+        const body = new ReadableStream<Uint8Array>({
+          start(controller) {
+            const data = [
+              ": keep-alive\r\n\r\n",
+              'event: message\r\ndata: {"jsonrpc":"2.0","method":"notifications/progress"}\r\n\r\n',
+              'data: {"jsonrpc":"2.0","id":8,"result":{"otherProtocol":true}}\n\n',
+              'data: {"jsonrpc":"2.0","id":31,"error":{"code":-32600,"message":"wrong"}}\n\n',
+              'data: {"jsonrpc":"2.0","id":1,\r\ndata: "result":{"content":[],"structuredContent":{"modes":"plan"}}}\r\n\r\n',
+            ].join("");
+            for (const part of data.match(/.{1,9}/gs)!)
+              controller.enqueue(new TextEncoder().encode(part));
+          },
+          cancel() {
+            cancelled = true;
+          },
+        });
+        return new Response(body, {
+          headers: { "content-type": "text/event-stream; charset=utf-8" },
+        });
+      }),
+    );
+    expect(yield* yield* probeThrough(http)).toEqual({ modes: "plan" });
+    expect(cancelled).toBe(true);
+  }),
+);
+
+it.effect.each(["text/event-stream", "application/json"])(
+  "a stalled %s body shares the time already spent resolving the link",
+  (contentType) =>
+    Effect.gen(function* () {
+      const reading = yield* Deferred.make<void>();
+      const resolveStarted = yield* Deferred.make<void>();
+      const continueResolve = yield* Deferred.make<void>();
+      const box = descriptorOf("environment-box", "Box");
+      const link = Context.get(yield* Layer.build(layerFixedPeerLink(box)), PeerLinks.PeerLinks);
+      const http = withToolResponse(() =>
+        Deferred.succeed(reading, undefined).pipe(
+          Effect.as(
+            new Response(new ReadableStream<Uint8Array>({}), {
+              headers: { "content-type": contentType },
+            }),
+          ),
+        ),
+      );
+      const call = yield* probeThrough(
+        http,
+        {
+          resolve: (id) =>
+            Deferred.succeed(resolveStarted, undefined).pipe(
+              Effect.andThen(Deferred.await(continueResolve)),
+              Effect.andThen(link.resolve(id)),
+            ),
+        },
+        30,
+      );
+      const waiting = yield* Effect.forkScoped(Effect.flip(call));
+      yield* Deferred.await(resolveStarted);
+      yield* TestClock.adjust(20);
+      yield* Deferred.succeed(continueResolve, undefined);
+      yield* Deferred.await(reading);
+      yield* TestClock.adjust(10);
+      expect(yield* Fiber.join(waiting)).toMatchObject({
+        reasonCode: "DELIVERY_UNCONFIRMED",
+        commitState: "unknown",
+      });
+    }),
+);
+
+it.effect("a deadline during link lookup records that the request was never submitted", () =>
+  Effect.gen(function* () {
+    const resolving = yield* Deferred.make<void>();
+    const call = yield* probeThrough(
+      withToolResponse(() => Effect.die("unexpected request")),
+      {
+        resolve: () => Deferred.succeed(resolving, undefined).pipe(Effect.andThen(Effect.never)),
+      },
+      30,
+    );
+    const waiting = yield* Effect.forkScoped(Effect.flip(call));
+    yield* Deferred.await(resolving);
+    yield* TestClock.adjust(30);
+    expect(yield* Fiber.join(waiting)).toMatchObject({
+      reasonCode: "TARGET_UNREACHABLE",
+      commitState: "not_submitted",
+      stage: "link",
+    });
+  }),
+);
+
+it.effect("keeps an explicit peer quota failure, including the next retry time", () =>
+  Effect.gen(function* () {
+    const details = {
+      code: "provider_unavailable",
+      reasonCode: "QUOTA_EXHAUSTED",
+      message: "No capacity",
+      stage: "provider",
+      commitState: "accepted",
+      retryable: false,
+      retryAfterMs: 321,
+      resetAt: "2026-12-31T00:00:00.000Z",
+    };
+    const http = withToolResponse(() =>
+      Effect.succeed(
+        Response.json({
+          jsonrpc: "2.0",
+          id: 1,
+          result: { isError: true, content: [], structuredContent: details },
+        }),
+      ),
+    );
+    expect(yield* Effect.flip(yield* probeThrough(http))).toMatchObject(details);
+    const limited = withToolResponse(() =>
+      Effect.succeed(
+        new Response(null, {
+          status: 429,
+          headers: { "retry-after": "7" },
+        }),
+      ),
+    );
+    expect(yield* Effect.flip(yield* probeThrough(limited))).toMatchObject({
+      reasonCode: "RATE_LIMITED",
+      retryAfterMs: 7000,
+      commitState: "not_submitted",
+    });
+  }),
+);
+
+it.live("a 30 ms tool deadline closes a real HTTP response that stalls after sending headers", () =>
+  Effect.scoped(
+    Effect.gen(function* () {
+      const started = yield* Deferred.make<void>();
+      const closed = yield* Deferred.make<void>();
+      let posts = 0;
+      const server = yield* HttpServer.serve(
+        Effect.sync(() => {
+          posts++;
+          if (posts === 1)
+            return HttpServerResponse.text("{}", { headers: { "mcp-session-id": "local-test" } });
+          if (posts === 2) return HttpServerResponse.empty({ status: 202 });
+          if (posts === 3)
+            return HttpServerResponse.text(probeResult, { contentType: "application/json" });
+          const stalled = Stream.make(new TextEncoder().encode('{"jsonrpc":"2.0","id":2,')).pipe(
+            Stream.tap(() => Deferred.succeed(started, undefined)),
+            Stream.concat(Stream.never),
+            Stream.ensuring(Deferred.succeed(closed, undefined)),
+          );
+          return HttpServerResponse.stream(stalled, { contentType: "application/json" });
+        }),
+      ).pipe(Layer.provideMerge(NodeHttpServer.layerTest), Layer.build);
+      const address = Context.get(server, HttpServer.HttpServer).address;
+      if (address._tag === "UnixPathAddress")
+        return yield* Effect.die("Expected a TCP test server.");
+      const box = descriptorOf("environment-timeout", "Test");
+      const fixed = Context.get(yield* Layer.build(layerFixedPeerLink(box)), PeerLinks.PeerLinks);
+      const context = yield* PeerMcpClient.layer.pipe(
+        Layer.provide(layerHere),
+        Layer.provide(
+          layerFixedPeerLink(box, {
+            resolve: (id) =>
+              fixed.resolve(id).pipe(
+                Effect.map((link) => ({
+                  ...link,
+                  url: `http://127.0.0.1:${address.port}`,
+                })),
+              ),
+          }),
+        ),
+        Layer.provide(FetchHttpClient.layer),
+        Layer.build,
+      );
+      const client = Context.get(context, PeerMcpClient.PeerMcpClient);
+      const call = (timeoutMs: number) =>
+        client.call({
+          environmentId: box.environmentId,
+          tool: "t3_thread_wait",
+          arguments: { timeoutMs },
+          limits: { runtimeMode: "auto", interactionMode: "default" },
+          success: Result,
+        });
+      yield* call(5000);
+      const error = yield* call(30).pipe(Effect.flip, Effect.timeout(Duration.millis(600)));
+      expect(yield* Deferred.isDone(started)).toBe(true);
+      expect(error).toMatchObject({ reasonCode: "DELIVERY_UNCONFIRMED", commitState: "unknown" });
+      yield* Deferred.await(closed).pipe(Effect.timeout(Duration.seconds(1)));
+      expect(posts).toBe(4);
+    }),
+  ),
 );

@@ -5,10 +5,12 @@ import { normalizeAnswerKeys, queueEntry } from "./handlers.ts";
 
 it("queueEntry cuts queued text at a whole grapheme", () => {
   const runId = RunId.make("run-1");
-  const entry = (text: string) =>
+  const entry = (text: string, queueHeld = false) =>
     queueEntry(
       {
-        runs: [{ id: runId, status: "queued", userMessageId: MessageId.make("message-1") }],
+        runs: [
+          { id: runId, status: "queued", queueHeld, userMessageId: MessageId.make("message-1") },
+        ],
         messages: [{ id: MessageId.make("message-1"), text }],
       } as unknown as Pick<OrchestrationV2ThreadProjection, "runs" | "messages">,
       runId,
@@ -17,7 +19,16 @@ it("queueEntry cuts queued text at a whole grapheme", () => {
 
   expect(entry(`${"a".repeat(999)}🇺🇸`)).toMatchObject({ text: "a".repeat(999), truncated: true });
   expect(entry(`${"a".repeat(999)}ကါ`)).toMatchObject({ text: "a".repeat(999), truncated: true });
-  expect(entry("a".repeat(1000))).toMatchObject({ text: "a".repeat(1000), truncated: false });
+  expect(entry("a".repeat(1000))).toMatchObject({
+    text: "a".repeat(1000),
+    truncated: false,
+    held: false,
+  });
+  expect(entry("paused", true)).toMatchObject({
+    held: true,
+    holdReason: "queue_paused",
+    resume: expect.stringContaining("action=resume"),
+  });
 });
 
 it("normalizeAnswerKeys unwraps a quoted key only when it uniquely matches a question id", () => {

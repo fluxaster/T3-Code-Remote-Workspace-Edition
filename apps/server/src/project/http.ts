@@ -21,6 +21,9 @@ import { mutateProjectWithClone } from "./ProjectMutation.ts";
 const failProjectMutation = Effect.fn("environment.projects.failMutation")(function* (
   cause: ProjectService.ProjectServiceError | ServerRuntimeStartup.ServerRuntimeStartupError,
 ) {
+  if (cause._tag === "TaskPolicyError") {
+    return yield* failEnvironmentInvalidRequest("invalid_command", cause);
+  }
   if (cause._tag === "ProjectNotEmptyError") {
     return yield* failEnvironmentInvalidRequest("project_not_empty");
   }

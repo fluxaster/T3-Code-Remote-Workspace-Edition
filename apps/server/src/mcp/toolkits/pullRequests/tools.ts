@@ -1,4 +1,5 @@
 import {
+  CollaborationReasonCode,
   GitCommandFailureReason,
   GitManagerFailureReason,
   McpCapabilityUnavailableError,
@@ -213,6 +214,7 @@ const LOCAL_FAILURE_CODES = {
 export class PullRequestForgeError extends Schema.TaggedError<PullRequestForgeError>()(
   "PullRequestForgeError",
   {
+    reasonCode: Schema.optional(CollaborationReasonCode),
     detail: Schema.optional(Schema.String),
     reason: Schema.optional(SourceControlFailureReason),
     local: Schema.optional(PullRequestLocalFailure),

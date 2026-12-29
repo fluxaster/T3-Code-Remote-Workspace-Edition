@@ -26,6 +26,7 @@ import * as Path from "effect/Path";
 import * as Result from "effect/Result";
 import * as Schema from "effect/Schema";
 import * as Semaphore from "effect/Semaphore";
+import * as SqlClient from "effect/sql/SqlClient";
 
 import { withCommandMetrics } from "../observability/Metrics.ts";
 import * as EventSink from "../orchestration-v2/EventSink.ts";
@@ -41,6 +42,10 @@ import {
 import * as ProjectStore from "../orchestration-v2/ProjectStore.ts";
 import * as ThreadCommandExecutor from "../orchestration-v2/ThreadCommandExecutor.ts";
 import { createThreadDeletionCoordinator } from "../orchestration-v2/ThreadDeletionCoordinator.ts";
+import {
+  isTaskPolicyError,
+  type TaskPolicyError,
+} from "../orchestration-v2/TaskOwnershipPolicy.ts";
 import * as ServerSettings from "../serverSettings.ts";
 import { deletedProjectOverridePatch } from "../provider/ProjectSettingsOverrideSweep.ts";
 import { makeIsManagedWorktreePath } from "../worktreesDirectory.ts";
@@ -143,6 +148,7 @@ export class ProjectOperationError extends Schema.TaggedError<ProjectOperationEr
 }
 
 export type ProjectServiceError =
+  | TaskPolicyError
   | ProjectNotFoundError
   | ProjectConflictError
   | ProjectNotEmptyError
@@ -218,6 +224,7 @@ export const make = Effect.gen(function* () {
   const legacyImporter = yield* LegacyV1ThreadImporter.LegacyV1ThreadImporter;
   const threadCommands = yield* ThreadCommandExecutor.ThreadCommandExecutor;
   const serverSettings = yield* ServerSettings.ServerSettingsService;
+  const sql = Option.getOrUndefined(yield* Effect.serviceOption(SqlClient.SqlClient));
   const fileSystem = yield* FileSystem.FileSystem;
   const path = yield* Path.Path;
   const isManagedWorktreePath = yield* makeIsManagedWorktreePath;
@@ -825,7 +832,12 @@ export const make = Effect.gen(function* () {
     },
   );
 
-  const deletions = createThreadDeletionCoordinator(threadProjections, threadCommands, idAllocator);
+  const deletions = createThreadDeletionCoordinator(
+    threadProjections,
+    threadCommands,
+    idAllocator,
+    sql,
+  );
 
   const deleteChildThread = Effect.fn("ProjectService.deleteChildThread")(function* (
     input: ProjectDeleteInput,
@@ -907,8 +919,10 @@ export const make = Effect.gen(function* () {
       projectThreads,
       (thread) =>
         deleteChildThread(input, thread.id).pipe(
-          Effect.mapError(
-            (cause) => new ProjectOperationError({ operation: "delete-thread", projectId, cause }),
+          Effect.mapError((cause) =>
+            isTaskPolicyError(cause)
+              ? cause
+              : new ProjectOperationError({ operation: "delete-thread", projectId, cause }),
           ),
         ),
       { concurrency: 1, discard: true },

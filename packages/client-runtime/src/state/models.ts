@@ -10,6 +10,7 @@ import type {
   OrchestrationProjectShell,
   OrchestrationV2ProviderGoal,
   OrchestrationV2RunStatus,
+  OrchestrationV2RuntimeRequest,
   OrchestrationV2ProviderFailureClass,
   OrchestrationV2ThreadProjection,
   OrchestrationV2ThreadShell,
@@ -17,6 +18,7 @@ import type {
   ProjectId,
   ProviderDriverKind,
   ProviderInstanceId,
+  ProviderRequestKind,
   RunId,
   ThreadId,
 } from "@t3tools/contracts";
@@ -331,6 +333,17 @@ export function scopeProject(
 
 export type PendingSubagentRequest = "approval" | "user_input";
 
+export function isApprovalRequestKind(
+  kind: OrchestrationV2RuntimeRequest["kind"] | undefined,
+): kind is ProviderRequestKind {
+  return (
+    kind !== undefined &&
+    kind !== "user_input" &&
+    kind !== "auth_refresh" &&
+    kind !== "dynamic_tool_call"
+  );
+}
+
 export function presentThreadShell(
   environmentId: EnvironmentId,
   thread: OrchestrationV2ThreadShell,
@@ -405,10 +418,7 @@ export function presentThreadShell(
     ...(thread.latestUserAuthoredMessageAt === undefined
       ? {}
       : { latestUserAuthoredMessageAt: nullableIso(thread.latestUserAuthoredMessageAt) }),
-    hasPendingApprovals:
-      thread.pendingRuntimeRequest !== null &&
-      thread.pendingRuntimeRequest.kind !== "user_input" &&
-      thread.pendingRuntimeRequest.kind !== "auth_refresh",
+    hasPendingApprovals: isApprovalRequestKind(thread.pendingRuntimeRequest?.kind),
     // Async questions count too, so a thread with any open question leaves Working. So does a
     // wait on work only the user can finish; that has no card, and its own end wakes the agent.
     hasPendingUserInput: thread.pendingRuntimeRequest?.kind === "user_input" || waitsOnUserAction,

@@ -12,6 +12,8 @@ import {
 import { settlePromise, squashAtomCommandFailure } from "@t3tools/client-runtime/state/runtime";
 import { canSnooze, threadWokeAt } from "@t3tools/client-runtime/state/thread-settled";
 import { threadRuntimeCanArchive } from "@t3tools/client-runtime/state/models";
+import { threadTaskActivity } from "@t3tools/client-runtime/state/thread-subagents";
+import { requestConfirmDialog } from "../confirmDialog";
 import {
   AuthOrchestrationOperateScope,
   AuthSourceControlWriteScope,
@@ -412,6 +414,10 @@ export function useThreadActions() {
     reportFailure: false,
     refresh: true,
   });
+  const loadTasks = useAtomQueryRunner(orchestrationEnvironment.threadTaskProjection, {
+    reportFailure: false,
+    refresh: true,
+  });
   const loadArchivedShellSnapshot = useAtomQueryRunner(
     orchestrationEnvironment.archivedShellSnapshot,
     {
@@ -474,7 +480,38 @@ export function useThreadActions() {
     return result;
   };
 
+  const confirmTaskActivity = async (target: ScopedThreadRef, action: "archive" | "delete") => {
+    const tasks = await loadTasks({
+      environmentId: target.environmentId,
+      input: { threadId: target.threadId },
+    });
+    if (tasks._tag === "Failure") return tasks;
+    const { local, remote } = threadTaskActivity(target, tasks.value.subagents, readThreadShells());
+    if (!local && !remote) return null;
+    const title = tasks.value.thread.title;
+    const message = [
+      action === "archive"
+        ? m(msg`Archive thread "${{ title }}"?`)
+        : m(msg`Delete thread "${{ title }}"?`),
+      m(msg("Running subagents")),
+      [
+        `${m(msg({ context: "machine location" })`Local`)} ×${local}`,
+        `${m(msg({ context: "machine location" })`Remote`)} ×${remote}`,
+      ].join(" · "),
+    ].join("\n");
+    const api = readLocalApi();
+    const answer = await settlePromise(async () =>
+      api
+        ? api.dialogs.confirm(message, { variant: "destructive" })
+        : requestConfirmDialog(message, { variant: "destructive" }),
+    );
+    if (answer._tag === "Failure") return answer;
+    return answer.value ? null : AsyncResult.failure(Cause.interrupt());
+  };
+
   const archiveThread = async (target: ScopedThreadRef, opts: { onArchived?: () => void } = {}) => {
+    const permissionFailure = threadOperationFailure(target, m);
+    if (permissionFailure) return permissionFailure;
     const resolved = resolveThreadTarget(target);
     if (!resolved) return AsyncResult.success(undefined);
     const { thread, threadRef } = resolved;
@@ -489,6 +526,8 @@ export function useThreadActions() {
       );
     }
 
+    const blocked = await confirmTaskActivity(threadRef, "archive");
+    if (blocked) return blocked;
     const currentRouteThreadRef = getCurrentRouteThreadRef();
     const shouldNavigateToDraft =
       currentRouteThreadRef?.threadId === threadRef.threadId &&
@@ -541,6 +580,8 @@ export function useThreadActions() {
   ) => {
     const permissionFailure = threadOperationFailure(target, m);
     if (permissionFailure) return permissionFailure;
+    const blocked = await confirmTaskActivity(target, "delete");
+    if (blocked) return blocked;
     const liveResolved = resolveThreadTarget(target);
     const archivedThread = liveResolved === null ? readArchivedThreadShell(target) : null;
     const resolved =

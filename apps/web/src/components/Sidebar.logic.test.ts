@@ -1,3 +1,4 @@
+import { mSource } from "gt-react";
 import { presentThreadShell } from "@t3tools/client-runtime/state/models";
 import { threadKey } from "@t3tools/client-runtime/state/entities";
 import {
@@ -171,6 +172,19 @@ describe("resolveThreadStatusPill", () => {
         resolveThreadStatusPill({ thread: online }),
       );
     }
+  });
+
+  it("uses the same request and wait states as a relationship row", () => {
+    const label = (changes: Partial<Parameters<typeof resolveThreadStatusPill>[0]["thread"]>) => {
+      const pill = resolveThreadStatusPill({ thread: { ...baseThread, ...changes } });
+      return pill && mSource(pill.label);
+    };
+    expect(label({ pendingSubagentRequest: "approval", hasPendingUserInput: true })).toBe(
+      "Pending Approval",
+    );
+    expect(label({ blockedOnThreadWait: true })).toBe("Waiting");
+    expect(label({ runtime: { ...baseThread.runtime, status: "queued" } })).toBe("Queued");
+    expect(label({ runtime: { ...baseThread.runtime, status: "interrupted" } })).toBe("Stopped");
   });
 
   it("shows plan ready when a settled plan turn has a proposed plan ready for follow-up", () => {

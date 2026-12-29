@@ -336,6 +336,15 @@ const codexAdditionalContext = () =>
     .map((entry) => entry.value)
     .join("");
 
+it.each([
+  ["Claude", claudeSystemAppend],
+  ["Codex", codexAdditionalContext],
+] as const)("%s starts without upfront delegation or permission prohibitions", (_, context) => {
+  expect(context()).not.toMatch(
+    /\b(?:never|must not|do not|forbidden|prohibited|start no subagents|as a subagent)\b|禁止|不得|严禁/i,
+  );
+});
+
 it.layer(layerAdvertisedTools)("AgentContextBudget", (it) => {
   // Claude Code loads these tools up front instead of behind ToolSearch, outside this budget.
   it.effect(

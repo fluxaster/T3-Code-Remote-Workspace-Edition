@@ -1,4 +1,6 @@
-import type { ProviderApprovalPushHooks } from "@t3tools/contracts";
+import { classifyApprovalFailure, type ProviderApprovalPushHooks } from "@t3tools/contracts";
+import * as Cause from "effect/Cause";
+import * as Duration from "effect/Duration";
 import type * as McpProviderSessions from "@t3tools/provider-core/server/McpProviderSessions";
 import * as Context from "effect/Context";
 import * as Effect from "effect/Effect";
@@ -29,7 +31,48 @@ export class McpClientInput extends Context.Service<
  * "unconfirmed": the client replied that the person accepted, and T3 Code, which showed the
  * request to the person itself, has no approval from them for it.
  */
-export type Approval = "accepted" | "declined" | "unconfirmed" | "asked" | "unavailable";
+export type Approval =
+  | "accepted"
+  | "declined"
+  | "cancelled"
+  | "expired"
+  | "unconfirmed"
+  | "asked"
+  | "unavailable";
+
+export const approvalReason = (answer: Exclude<Approval, "accepted" | "asked">) =>
+  answer === "declined"
+    ? classifyApprovalFailure({ outcome: "declined", actor: "user" })
+    : classifyApprovalFailure({
+        outcome: answer === "unconfirmed" ? "delivery_unconfirmed" : answer,
+      });
+
+const negativeAnswer = (action: unknown): "declined" | "cancelled" | "unavailable" =>
+  action === "decline" ? "declined" : action === "cancel" ? "cancelled" : "unavailable";
+
+function timedOut(error: unknown) {
+  const seen = new Set<object>();
+  while (typeof error === "object" && error !== null && !seen.has(error)) {
+    seen.add(error);
+    if (
+      ("_tag" in error && error._tag === "TimeoutError") ||
+      ("name" in error && error.name === "TimeoutError") ||
+      ("code" in error && (error.code === "ETIMEDOUT" || error.code === -32001))
+    )
+      return true;
+    error = "cause" in error ? error.cause : undefined;
+  }
+  return false;
+}
+
+export const canAskApproval = Effect.serviceOption(McpSchema.McpRequestContext).pipe(
+  Effect.map((context) => {
+    const elicitation = Option.getOrUndefined(context)?.clientCapabilities.elicitation;
+    return (
+      elicitation !== undefined && (elicitation.form !== undefined || elicitation.url === undefined)
+    );
+  }),
+);
 
 const consentForm = { type: "object", properties: {} } as const;
 const decodeElicitRequest = Schema.decodeEffect(McpSchema.ElicitRequestFormParams);
@@ -88,7 +131,7 @@ export const answered = Effect.fn("McpClientInput.answered")(function* (key: str
   if (requests !== undefined && id !== undefined) {
     yield* requests.sessions.forgetApprovalRequest(requests.thread.threadId, id);
   }
-  return { state, answer: "declined" as const };
+  return { state, answer: negativeAnswer(answer.action) };
 });
 
 /**
@@ -103,15 +146,7 @@ export const askApproval = Effect.fn("McpClientInput.askApproval")(function* (in
   readonly pushHooks?: ProviderApprovalPushHooks;
 }): Effect.fn.Return<Approval> {
   const context = Option.getOrUndefined(yield* Effect.serviceOption(McpSchema.McpRequestContext));
-  const elicitation = context?.clientCapabilities.elicitation;
-  // The request is a form. A client that names no mode takes forms; one naming only URLs does not.
-  if (
-    context === undefined ||
-    elicitation === undefined ||
-    (elicitation.form === undefined && elicitation.url !== undefined)
-  ) {
-    return "unavailable";
-  }
+  if (context === undefined || !(yield* canAskApproval)) return "unavailable";
   const params = { mode: "form", message: input.message, requestedSchema: consentForm } as const;
   const pending = Option.getOrUndefined(yield* Effect.serviceOption(McpClientInput));
   const requests = yield* threadRequests;
@@ -135,11 +170,23 @@ export const askApproval = Effect.fn("McpClientInput.askApproval")(function* (in
     return yield* session.getClient.pipe(
       Effect.flatMap((client) => client.elicit(request)),
       Effect.scoped,
-      Effect.flatMap(({ action }) =>
-        action === "accept" ? accepted(recorded) : Effect.succeed("declined" as const),
-      ),
-      // A request that ends without an answer is not an approval.
-      Effect.catchCause(() => Effect.succeed("declined" as const)),
+      Effect.timeoutOption(Duration.minutes(10)),
+      Effect.flatMap((reply) => {
+        if (Option.isNone(reply)) return Effect.succeed("expired" as const);
+        const { action } = reply.value;
+        return action === "accept"
+          ? accepted(recorded, input.state)
+          : Effect.succeed(negativeAnswer(action));
+      }),
+      Effect.catchCause((cause) => {
+        if (Cause.hasInterrupts(cause)) return Effect.interrupt;
+        const expired = cause.reasons.some((reason) =>
+          Cause.isFailReason(reason)
+            ? timedOut(reason.error)
+            : Cause.isDieReason(reason) && timedOut(reason.defect),
+        );
+        return Effect.succeed(expired ? ("expired" as const) : ("unavailable" as const));
+      }),
       Effect.ensuring(
         requests === undefined || recorded === undefined
           ? Effect.void
@@ -156,7 +203,7 @@ export const askApproval = Effect.fn("McpClientInput.askApproval")(function* (in
     if (requests !== undefined && sent.id !== undefined) {
       yield* requests.sessions.forgetApprovalRequest(requests.thread.threadId, sent.id);
     }
-    return "declined";
+    return negativeAnswer(answer.action);
   }
   if (requests !== undefined && sent?.id !== undefined) {
     yield* requests.sessions.forgetApprovalRequest(requests.thread.threadId, sent.id);

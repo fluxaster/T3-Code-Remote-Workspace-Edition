@@ -3,6 +3,7 @@ import { assert, it } from "@effect/vitest";
 import {
   CommandId,
   EnvironmentId,
+  EventId,
   MessageId,
   NodeId,
   ProjectId,
@@ -315,20 +316,30 @@ const cancelBackgroundOnlyTask = (
         }
         yield* Fiber.join(started);
         if (remote) {
-          yield* orchestrator.dispatch({
-            type: "delegated_task.remote.request",
-            commandId: CommandId.make("remote-descendant"),
-            parentThreadId: task.childThreadId!,
-            parentRunId: child.turn.runId,
-            parentNodeId: child.turn.rootNodeId,
-            task: "Work in a linked environment",
-            driver,
-            modelSelection,
-            remoteChild: {
-              environmentId: EnvironmentId.make("environment:remote-descendant"),
-              threadId: ThreadId.make("thread:remote-descendant"),
-              label: "Remote",
-            },
+          // A pre-depth-limit installation can still have a remote descendant to stop.
+          yield* eventSink.write({
+            events: [
+              {
+                type: "subagent.updated",
+                id: EventId.make("event:legacy-remote-child"),
+                occurredAt: now,
+                threadId: task.childThreadId!,
+                payload: {
+                  ...task,
+                  id: NodeId.make("node:remote-descendant"),
+                  threadId: task.childThreadId!,
+                  runId: child.turn.runId,
+                  parentNodeId: child.turn.rootNodeId,
+                  childThreadId: null,
+                  status: "running",
+                  remoteChild: {
+                    environmentId: EnvironmentId.make("environment:remote-descendant"),
+                    threadId: ThreadId.make("thread:remote-descendant"),
+                    label: "Remote",
+                  },
+                },
+              },
+            ],
           });
         }
         for (const event of [
@@ -366,13 +377,24 @@ const cancelBackgroundOnlyTask = (
           issuedAt: 1,
         };
         if (cancelAt === "delegate") {
-          // The child's run settled while its native subagent still runs, and that subagent delegates.
+          const before = yield* eventSink.latestSequence();
           const childScope: McpInvocationScope = {
             ...scope,
             thread: { ...scope.thread!, threadId: task.childThreadId! },
           };
-          const delegated = yield* service.delegateTask(childScope, { task: "Reply OK." });
-          assert.equal(delegated.status, "starting");
+          for (const target of [
+            undefined,
+            { environmentId: EnvironmentId.make("environment:peer") },
+          ]) {
+            const denied = yield* service
+              .delegateTask(childScope, { task: "Reply OK.", target })
+              .pipe(Effect.flip);
+            assert.equal(denied.reasonCode, "NESTED_SUBAGENT_NOT_ALLOWED");
+            assert.include(denied.message, parentThreadId);
+            assert.equal(denied.commitState, "not_submitted");
+          }
+          assert.equal(yield* eventSink.latestSequence(), before);
+          assert.equal(turns.length, 2);
           return undefined;
         }
         const before = yield* service.taskStatus(scope, task.id);
@@ -410,8 +432,8 @@ const cancelBackgroundOnlyTask = (
                 event.payload.type === "run_interrupt_request",
             ),
           );
-          // The child's turn already ended, so the cancel settles its finished run in this commit.
-          assert.equal((yield* parentTask)?.status, "interrupted");
+          // W8 persists cancellation before settlement. Recovery below must settle this exact run.
+          assert.equal((yield* parentTask)?.cancelledRunId, child.turn.runId);
           return { scope, taskId: task.id, settled: undefined };
         }
         // Settling the task ends the async question it left, after its own row.
@@ -522,6 +544,6 @@ it.effect("task_cancel stops a remote descendant without reacquiring its parent 
   cancelBackgroundOnlyTask("command", { remote: true }),
 );
 
-it.effect("a native background subagent delegates after its parent's run completes", () =>
+it.effect("a native background subagent cannot delegate again after its parent settles", () =>
   cancelBackgroundOnlyTask("subagent", { cancelAt: "delegate" }),
 );

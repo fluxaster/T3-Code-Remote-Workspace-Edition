@@ -7,6 +7,7 @@ import {
   MessageId,
   NodeId,
   ORCHESTRATION_V2_WS_METHODS,
+  OrchestrationV2DispatchCommandError,
   ProjectId,
   ProviderInstanceId,
   ProviderDriverKind,
@@ -71,6 +72,31 @@ const layerTestRandom = Layer.succeed(
   SecureRandom.make((size) => new Uint8Array(size)),
 );
 
+function activeChildRun(
+  threadId: ThreadId,
+  id: RunId,
+  delegatedTaskId?: NodeId,
+): OrchestrationV2ThreadProjection["runs"][number] {
+  return {
+    id,
+    threadId,
+    ordinal: 2,
+    providerInstanceId: v2Projection.thread.providerInstanceId,
+    modelSelection: v2Projection.thread.modelSelection,
+    providerThreadId: null,
+    userMessageId: MessageId.make("child-message"),
+    rootNodeId: null,
+    activeAttemptId: null,
+    status: "running",
+    requestedAt: v2Now,
+    startedAt: v2Now,
+    completedAt: null,
+    checkpointId: null,
+    contextHandoffId: null,
+    ...(delegatedTaskId ? { delegatedTaskId } : {}),
+  };
+}
+
 class Refused extends Schema.TaggedError<Refused>()("Refused", {}) {}
 
 const TARGET = new PrimaryConnectionTarget({
@@ -91,6 +117,8 @@ const makeSupervisor = Effect.fn("TestEnvironmentCommands.makeSupervisor")(funct
   readonly projects: ProjectMutation[];
   readonly launches?: OrchestrationV2ThreadLaunchInput[];
   readonly projection?: OrchestrationV2ThreadProjection;
+  readonly projectionFor?: (threadId: ThreadId) => OrchestrationV2ThreadProjection;
+  readonly rejectSubagentStop?: string;
   readonly projectionRequests?: ThreadId[];
   readonly projectionInputs?: OrchestrationV2GetThreadProjectionInput[];
   readonly advertiseThreadStop?: boolean;
@@ -104,8 +132,15 @@ const makeSupervisor = Effect.fn("TestEnvironmentCommands.makeSupervisor")(funct
         return { status: "connected" };
       }),
     [ORCHESTRATION_V2_WS_METHODS.dispatchCommand]: (command: OrchestrationV2Command) =>
-      Effect.sync(() => {
+      Effect.gen(function* () {
         input.commands.push(command);
+        if (command.type === "subagent.stop" && input.rejectSubagentStop) {
+          return yield* new OrchestrationV2DispatchCommandError({
+            commandId: command.commandId,
+            commandType: command.type,
+            message: input.rejectSubagentStop,
+          });
+        }
         return { sequence: input.commands.length };
       }),
     [ORCHESTRATION_V2_WS_METHODS.getThreadProjection]: (
@@ -114,7 +149,7 @@ const makeSupervisor = Effect.fn("TestEnvironmentCommands.makeSupervisor")(funct
       Effect.sync(() => {
         input.projectionRequests?.push(requestInput.threadId);
         input.projectionInputs?.push(requestInput);
-        return input.projection ?? v2Projection;
+        return input.projectionFor?.(requestInput.threadId) ?? input.projection ?? v2Projection;
       }),
     [ORCHESTRATION_V2_WS_METHODS.launchThread]: (launchInput: OrchestrationV2ThreadLaunchInput) =>
       Effect.sync(() => {
@@ -1212,62 +1247,184 @@ describe("V2 environment commands", () => {
       }).pipe(Effect.provide(layerTestRandom)),
   );
 
-  it.effect(
-    "an app-owned subagent stop asks the parent to clear an orphan, then stops the child",
-    () =>
+  it.effect.each([
+    { outcome: "accepted", error: undefined, owned: true, fallback: false },
+    { outcome: "previously taken over", error: undefined, owned: false, fallback: false },
+    { outcome: "completed", error: "Task already completed", owned: true, fallback: false },
+    { outcome: "refused", error: "Permission denied", owned: true, fallback: false },
+    { outcome: "unconfirmed", error: "Request timed out", owned: true, fallback: false },
+    { outcome: "ownership changed", error: "TASK_OWNERSHIP_CHANGED", owned: true, fallback: false },
+    {
+      outcome: "new generation",
+      error: "Unsupported command: subagent.stop",
+      owned: true,
+      fallback: false,
+    },
+    {
+      outcome: "taken over",
+      error: "Unknown command: subagent.stop",
+      owned: false,
+      fallback: false,
+    },
+    { outcome: "legacy", error: "Unsupported command: subagent.stop", owned: true, fallback: true },
+  ])(
+    "limits an app-owned stop to the identified task on $outcome",
+    ({ outcome, error, owned, fallback }) =>
       Effect.gen(function* () {
         const subagentId = NodeId.make("app-owned-subagent");
         const runId = RunId.make("parent-run");
         const childThreadId = ThreadId.make("app-owned-child-thread");
         const commands: OrchestrationV2Command[] = [];
+        const parent: OrchestrationV2ThreadProjection = {
+          ...v2Projection,
+          subagents: [
+            {
+              id: subagentId,
+              threadId: v2ThreadId,
+              runId,
+              parentNodeId: NodeId.make("owner-node"),
+              origin: "app_owned",
+              ...(outcome === "previously taken over"
+                ? { ownership: { owner: "user" as const, generation: 1 } }
+                : {}),
+              createdBy: "agent",
+              driver: ProviderDriverKind.make("codex"),
+              providerInstanceId: ProviderInstanceId.make("codex"),
+              providerThreadId: null,
+              childThreadId,
+              nativeTaskRef: null,
+              prompt: "Work",
+              title: null,
+              model: null,
+              result: null,
+              status: "running",
+              startedAt: v2Now,
+              completedAt: null,
+              updatedAt: v2Now,
+            },
+          ],
+        };
+        const currentRunId = RunId.make("child-run");
+        const child: OrchestrationV2ThreadProjection = {
+          ...v2Projection,
+          thread: {
+            ...v2Projection.thread,
+            id: childThreadId,
+            lineage: {
+              ...v2Projection.thread.lineage,
+              relationshipToParent: "subagent",
+              parentThreadId: v2ThreadId,
+            },
+          },
+          runs: [activeChildRun(childThreadId, currentRunId, owned ? subagentId : undefined)],
+        };
+        const projectionRequests: ThreadId[] = [];
+        const supervisor = yield* makeSupervisor({
+          commands,
+          projects: [],
+          advertiseThreadStop: true,
+          projectionRequests,
+          ...(error ? { rejectSubagentStop: error } : {}),
+          projectionFor: (id) => {
+            if (id !== v2ThreadId) return child;
+            if (outcome !== "new generation" || commands.length === 0) return parent;
+            return {
+              ...parent,
+              subagents: parent.subagents.map((task) => ({
+                ...task,
+                ownership: { owner: "parent", generation: 2 },
+              })),
+            };
+          },
+        });
+        const result = yield* Effect.result(
+          interruptThreadTurn({
+            commandId: CommandId.make("lineage-stop"),
+            threadId: v2ThreadId,
+            subagentId,
+            // A parent run must not be interrupted on the child thread.
+            runId,
+          }),
+        ).pipe(Effect.provideService(EnvironmentSupervisor.EnvironmentSupervisor, supervisor));
+        if (outcome === "previously taken over") {
+          expect(result._tag).toBe("Failure");
+          expect(commands).toEqual([]);
+          return;
+        }
+        expect(result._tag).toBe(!error || fallback ? "Success" : "Failure");
+        expect(projectionRequests.includes(childThreadId)).toBe(
+          outcome === "taken over" || fallback,
+        );
+        expect(commands).toEqual([
+          {
+            type: "subagent.stop",
+            commandId: "lineage-stop",
+            threadId: v2ThreadId,
+            runId,
+            subagentId,
+          },
+          ...(fallback
+            ? [
+                {
+                  type: "run.interrupt",
+                  commandId: expect.any(String),
+                  threadId: childThreadId,
+                  runId: currentRunId,
+                },
+              ]
+            : []),
+        ]);
+      }).pipe(Effect.provide(layerTestRandom)),
+  );
+
+  it.effect.each(["owned", "new-run", "new-parent"] as const)(
+    "rechecks the peer owner and run before interrupting a delegated task (%s)",
+    (state) =>
+      Effect.gen(function* () {
+        const commands: OrchestrationV2Command[] = [];
+        const peerTaskOwner = {
+          environmentId: EnvironmentId.make("home"),
+          threadId: ThreadId.make("owner"),
+        };
+        const runId = RunId.make("delegated");
         const supervisor = yield* makeSupervisor({
           commands,
           projects: [],
           advertiseThreadStop: true,
           projection: {
             ...v2Projection,
-            subagents: [
-              {
-                id: subagentId,
-                threadId: v2ThreadId,
-                runId,
-                parentNodeId: NodeId.make("owner-node"),
-                origin: "app_owned",
-                createdBy: "agent",
-                driver: ProviderDriverKind.make("codex"),
-                providerInstanceId: ProviderInstanceId.make("codex"),
-                providerThreadId: null,
-                childThreadId,
-                nativeTaskRef: null,
-                prompt: "Work",
-                title: null,
-                model: null,
-                result: null,
-                status: "running",
-                startedAt: v2Now,
-                completedAt: null,
-                updatedAt: v2Now,
+            thread: {
+              ...v2Projection.thread,
+              delegatedFrom: {
+                ...peerTaskOwner,
+                title: "Parent",
+                ...(state === "new-parent" ? { environmentId: EnvironmentId.make("other") } : {}),
               },
-            ],
+            },
+            runs: [activeChildRun(v2ThreadId, state === "new-run" ? RunId.make("manual") : runId)],
           },
         });
-        yield* interruptThreadTurn({
-          commandId: CommandId.make("lineage-stop"),
-          threadId: v2ThreadId,
-          subagentId,
-          // A parent run must not be interrupted on the child thread.
-          runId,
-        }).pipe(Effect.provideService(EnvironmentSupervisor.EnvironmentSupervisor, supervisor));
-        expect(commands).toEqual([
-          {
-            type: "subagent.stop",
-            commandId: expect.any(String),
+        const result = yield* Effect.result(
+          interruptThreadTurn({
             threadId: v2ThreadId,
+            peerTaskOwner,
             runId,
-            subagentId,
-          },
-          { type: "thread.stop", commandId: "lineage-stop", threadId: childThreadId },
-        ]);
+            commandId: CommandId.make("peer-stop"),
+          }),
+        ).pipe(Effect.provideService(EnvironmentSupervisor.EnvironmentSupervisor, supervisor));
+        expect(result._tag).toBe(state === "owned" ? "Success" : "Failure");
+        expect(commands).toEqual(
+          state === "owned"
+            ? [
+                {
+                  type: "run.interrupt",
+                  threadId: v2ThreadId,
+                  runId,
+                  commandId: "peer-stop",
+                },
+              ]
+            : [],
+        );
       }).pipe(Effect.provide(layerTestRandom)),
   );
 

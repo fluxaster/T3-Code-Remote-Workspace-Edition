@@ -2,7 +2,17 @@ import * as NodeCrypto from "@effect/platform-node/NodeCrypto";
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import { ChildProcessSpawner } from "effect/process";
 import { describe, expect, it } from "@effect/vitest";
-import { ANTIGRAVITY_DEFAULT_MODEL, type ChatAttachment } from "@t3tools/contracts";
+import {
+  ANTIGRAVITY_DEFAULT_MODEL,
+  AntigravitySettings,
+  type ChatAttachment,
+} from "@t3tools/contracts";
+import {
+  encodeWireMessage,
+  MAX_WIRE_FRAME_BYTES,
+  WorkspacePathMapper,
+} from "@t3tools/remote-workspace";
+import * as Schema from "effect/Schema";
 import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
@@ -14,6 +24,8 @@ import * as EffectAcpErrors from "effect-acp/errors";
 import type * as EffectAcpSchema from "effect-acp/compat";
 
 import { resolveAttachmentPath } from "../../attachmentStore.ts";
+import { makeRemoteAgyChildProcessSpawner } from "../../orchestration-v2/Adapters/RemoteAgyProcess.ts";
+import { makeRemoteWorkspaceRuntime } from "../../remote/remoteWorkspaceRuntime.ts";
 import {
   applyAntigravityAcpModelSelection,
   antigravityAuthMethodId,
@@ -361,6 +373,32 @@ const pdfAttachment = {
   sizeBytes: 1,
 } satisfies ChatAttachment;
 
+const MiB = 1024 * 1024;
+const decodeAgySettings = Schema.decodeUnknownSync(AntigravitySettings);
+const remoteCapabilities = {
+  image: true,
+  audio: true,
+  embeddedContext: true,
+  transport: "remote",
+} as const;
+const encodeJson = Schema.encodeSync(Schema.fromJsonString(Schema.Unknown));
+function promptFrameSize(prompt: ReadonlyArray<EffectAcpSchema.ContentBlock>) {
+  return encodeWireMessage(
+    {
+      type: "agy.stdio.in",
+      leaseId: "test-lease",
+      leaseGeneration: 1,
+      line: encodeJson({
+        jsonrpc: "2.0",
+        id: 99,
+        method: "session/prompt",
+        params: { sessionId: "test-session", prompt },
+      }),
+    },
+    { compress: false },
+  ).byteLength;
+}
+
 const makeAttachmentFixture = Effect.fn("AntigravityAcpSupportTest.makeAttachmentFixture")(
   function* () {
     const fs = yield* FileSystem.FileSystem;
@@ -385,6 +423,303 @@ const makeAttachmentFixture = Effect.fn("AntigravityAcpSupportTest.makeAttachmen
 );
 
 it.layer(NodeServices.layer)("buildAntigravityPrompt", (it) => {
+  it.effect("rechecks the serialized remote prompt after application context is appended", () =>
+    Effect.gen(function* () {
+      const fixture = yield* makeAttachmentFixture();
+      let sent: ReadonlyArray<EffectAcpSchema.ContentBlock> = [];
+      let frameBytes = 0;
+      class LocalClient {
+        readonly isConnected = true;
+        async disconnect() {}
+        async openAgyProxy() {
+          let stdout!: (line: string) => void;
+          return {
+            leaseId: "lease",
+            leaseGeneration: 1,
+            onStdoutLine(listener: typeof stdout) {
+              stdout = listener;
+              return () => {};
+            },
+            onStderrLine: () => () => {},
+            onTerminated: () => () => {},
+            endStdin() {},
+            close: async () => {},
+            writeLine(line: string) {
+              const message = JSON.parse(line) as {
+                id: number;
+                method: string;
+                params: { prompt: typeof sent };
+              };
+              if (message.id === undefined) return;
+              if (message.method === "session/prompt") {
+                frameBytes = encodeWireMessage(
+                  {
+                    type: "agy.stdio.in",
+                    leaseId: "lease",
+                    leaseGeneration: 1,
+                    line,
+                  },
+                  { compress: false },
+                ).byteLength;
+                sent = message.params.prompt;
+              }
+              const result =
+                message.method === "initialize"
+                  ? {
+                      protocolVersion: 1,
+                      agentCapabilities: { promptCapabilities: { audio: true, image: true } },
+                    }
+                  : message.method === "session/new"
+                    ? { sessionId: "active" }
+                    : message.method === "session/prompt"
+                      ? { stopReason: "end_turn" }
+                      : {};
+              stdout(encodeJson({ jsonrpc: "2.0", id: message.id, result }));
+            },
+          };
+        }
+      }
+      const remoteWorkspace = makeRemoteWorkspaceRuntime(undefined, async () => ({
+        RemoteWorkspaceClient: LocalClient as never,
+      }));
+      yield* Effect.addFinalizer(() => Effect.promise(remoteWorkspace.close));
+      const cwd = yield* fixture.fs.makeTempDirectoryScoped();
+      const runtime = yield* makeAntigravityAcpRuntime({
+        cwd,
+        spawn: { command: "remote-agy", args: ["acp"], cwd },
+        childProcessSpawner: makeRemoteAgyChildProcessSpawner({
+          cwd,
+          remoteWorkspace,
+          attachmentsDir: fixture.attachmentsDir,
+          settings: decodeAgySettings({
+            enabled: true,
+            remoteWorkspaceUrl: "ws://127.0.0.1:19876/ws",
+            remoteDeviceId: "fixture",
+            remotePairingToken: "test",
+            remoteSyncLocalSkills: false,
+          }),
+        }),
+      });
+      const started = yield* runtime.start();
+      const wav = { ...textAttachment, mimeType: "audio/wav", name: "voice.wav" };
+      const upload = yield* fixture.write(wav, "RIFF....WAVE");
+      yield* fixture.fs.truncate(upload.filePath, 11.75 * MiB);
+      yield* fixture.write(imageAttachment, Buffer.from("89504e470d0a1a0a", "hex"));
+      const blocks = yield* buildAntigravityPrompt({
+        input: "Compare.",
+        attachments: [wav, imageAttachment],
+        resolveAttachmentPath: fixture.resolve,
+        promptCapabilities: started.initializeResult.agentCapabilities?.promptCapabilities,
+      });
+      expect(blocks.map((block) => block.type)).toEqual(["text", "audio", "image"]);
+      const context = { type: "text", text: "x".repeat(MiB / 2) } as const;
+      yield* runtime.prompt({ prompt: [context, ...blocks] });
+      expect(sent.map((block) => block.type)).toEqual(["text", "text", "resource_link", "image"]);
+      expect(sent[0]).toEqual(context);
+      expect(sent[2]).toMatchObject({
+        name: wav.name,
+        mimeType: wav.mimeType,
+        size: 11.75 * MiB,
+        _meta: { t3: { delivery: "resource_link", reason: "frame budget" } },
+      });
+      expect(frameBytes).toBeGreaterThan(MiB / 2);
+      expect(frameBytes).toBeLessThan(MAX_WIRE_FRAME_BYTES);
+    }).pipe(Effect.provide(NodeCrypto.layer)),
+  );
+
+  it.effect("keeps a 49 MiB PDF linked and a 2 MiB PNG inline in either upload order", () =>
+    Effect.gen(function* () {
+      const fixture = yield* makeAttachmentFixture();
+      const pdf = yield* fixture.write(pdfAttachment, "%PDF-1.7");
+      const png = yield* fixture.write(imageAttachment, Buffer.from("89504e470d0a1a0a", "hex"));
+      yield* fixture.fs.truncate(pdf.filePath, 49 * MiB);
+      yield* fixture.fs.truncate(png.filePath, 2 * MiB);
+      for (const attachments of [
+        [pdfAttachment, imageAttachment],
+        [imageAttachment, pdfAttachment],
+      ]) {
+        const blocks = yield* buildAntigravityPrompt({
+          input: "Compare both.",
+          attachments,
+          resolveAttachmentPath: fixture.resolve,
+          promptCapabilities: remoteCapabilities,
+        });
+        expect(blocks.slice(1).map((block) => block.type)).toEqual(
+          attachments.map((attachment) =>
+            attachment.type === "image" ? "image" : "resource_link",
+          ),
+        );
+        expect(blocks.find((block) => block.type === "resource_link")).toMatchObject({
+          name: pdfAttachment.name,
+          size: 49 * MiB,
+          mimeType: "application/pdf",
+        });
+        expect(blocks.find((block) => block.type === "image")?.data.length).toBe(
+          4 * Math.ceil((2 * MiB) / 3),
+        );
+        expect(promptFrameSize(blocks)).toBeLessThan(MAX_WIRE_FRAME_BYTES);
+      }
+    }),
+  );
+
+  it.effect.each([12, 16, 20, 21])(
+    "references a %s MiB WAV without reading the body or overflowing the remote frame",
+    (size) =>
+      Effect.gen(function* () {
+        const fixture = yield* makeAttachmentFixture();
+        const wav = { ...textAttachment, name: "voice.wav" };
+        const upload = yield* fixture.write(wav, "RIFF....WAVE");
+        yield* fixture.fs.truncate(upload.filePath, size * MiB);
+        const prompt = yield* buildAntigravityPrompt({
+          input: undefined,
+          attachments: [wav],
+          resolveAttachmentPath: fixture.resolve,
+          promptCapabilities: remoteCapabilities,
+        }).pipe(
+          Effect.provideService(FileSystem.FileSystem, {
+            ...fixture.fs,
+            stream: (path, options) => {
+              if (Number(options?.bytesToRead) > 32) throw new Error("Unexpected WAV body read");
+              return fixture.fs.stream(path, options);
+            },
+          }),
+        );
+        expect(prompt).toMatchObject([
+          {
+            type: "resource_link",
+            name: "voice.wav",
+            mimeType: "audio/wav",
+            size: size * MiB,
+            _meta: {
+              t3: {
+                delivery: "resource_link",
+                environment: "workspace",
+                path: expect.stringMatching(/^@attachments\//),
+                reason: size > 20 ? "file size limit" : "inline budget",
+              },
+            },
+          },
+        ]);
+        expect(promptFrameSize(prompt)).toBeLessThan(2048);
+      }),
+  );
+
+  it.effect(
+    "counts nested JSON escaping and gives smaller files priority regardless of order",
+    () =>
+      Effect.gen(function* () {
+        const fixture = yield* makeAttachmentFixture();
+        const wav = { ...textAttachment, name: "voice.wav", mimeType: "audio/wav" };
+        const large = yield* fixture.write(wav, "RIFF....WAVE");
+        yield* fixture.fs.truncate(large.filePath, 11.75 * MiB);
+        const small = yield* fixture.write(imageAttachment, "");
+        yield* fixture.fs.truncate(small.filePath, MiB);
+        const prompt = (attachments: ChatAttachment[], input: string) =>
+          buildAntigravityPrompt({
+            input,
+            attachments,
+            resolveAttachmentPath: fixture.resolve,
+            promptCapabilities: remoteCapabilities,
+          });
+        const fits = yield* prompt([wav], "A short question.");
+        expect(fits[1]?.type).toBe("audio");
+        expect(promptFrameSize(fits)).toBeLessThan(MAX_WIRE_FRAME_BYTES);
+        const escaped = yield* prompt([wav], "\\".repeat(120_000));
+        expect(escaped[1]?.type).toBe("resource_link");
+        expect(promptFrameSize(escaped)).toBeLessThan(MAX_WIRE_FRAME_BYTES);
+        for (const attachments of [
+          [wav, imageAttachment],
+          [imageAttachment, wav],
+        ]) {
+          const blocks = yield* prompt(attachments, "Compare.");
+          expect(blocks.find((block) => block.type === "resource_link")?.name).toBe(wav.name);
+          expect(blocks.filter((block) => block.type === "image")).toHaveLength(1);
+          expect(promptFrameSize(blocks)).toBeLessThan(MAX_WIRE_FRAME_BYTES);
+        }
+      }),
+  );
+
+  it.effect.each([
+    ["wrong.mp3", "524946460000000057415645", "audio", "audio/wav"],
+    ["file.bin", "4944330300", "audio", "audio/mpeg"],
+    ["file.bin", "fffb9000", "audio", "audio/mpeg"],
+    ["file.bin", "255044462d312e37", "resource_link", "application/pdf"],
+    ["file.bin", "89504e470d0a1a0a", "image", "image/png"],
+    ["file.bin", "ffd8ff", "image", "image/jpeg"],
+    ["file.bin", "524946460000000057454250", "image", "image/webp"],
+    ["voice.WAV", "0000", "audio", "audio/wav"],
+    ["recording.MP3", "0000", "audio", "audio/mpeg"],
+    ["scan.PDF", "0000", "resource_link", "application/pdf"],
+  ] as const)("recovers generic %s with prefix %s as %s %s", ([name, hex, type, mimeType]) =>
+    Effect.gen(function* () {
+      const fixture = yield* makeAttachmentFixture();
+      const attachment = {
+        ...textAttachment,
+        name,
+        mimeType: "Application/Octet-Stream; charset=binary",
+      };
+      const bytes = Buffer.from(hex, "hex");
+      yield* fixture.write(attachment, bytes);
+      const blocks = yield* buildAntigravityPrompt({
+        input: undefined,
+        attachments: [attachment],
+        resolveAttachmentPath: fixture.resolve,
+        promptCapabilities: remoteCapabilities,
+      });
+      expect(blocks).toMatchObject([
+        {
+          type,
+          mimeType,
+          ...(type === "resource_link"
+            ? { size: bytes.length }
+            : { data: bytes.toString("base64") }),
+        },
+      ]);
+    }),
+  );
+
+  it.effect.each([
+    ["clip.bin", "000000186674797069736f6d", "video/mp4"],
+    ["clip.bin", "1a45dfa3", "video/webm"],
+    ["clip.MP4", "0000", "video/mp4"],
+    ["clip.WebM", "0000", "video/webm"],
+  ] as const)(
+    "links %s (%s) as %s with a usable read-only workspace path",
+    ([name, hex, mimeType]) =>
+      Effect.gen(function* () {
+        const fixture = yield* makeAttachmentFixture();
+        const attachment = { ...textAttachment, name };
+        const bytes = Buffer.from(hex, "hex");
+        const video = yield* fixture.write(attachment, bytes);
+        const blocks = yield* buildAntigravityPrompt({
+          input: undefined,
+          attachments: [attachment],
+          resolveAttachmentPath: fixture.resolve,
+          promptCapabilities: { transport: "remote" },
+        });
+        const link = blocks[0];
+        expect(link).toMatchObject({
+          type: "resource_link",
+          name,
+          mimeType,
+          size: bytes.length,
+          uri: expect.stringContaining("@attachments/"),
+          description: expect.stringContaining("resource link"),
+          _meta: { t3: { delivery: "resource_link", environment: "workspace", reason: "video" } },
+        });
+        if (link?.type !== "resource_link") throw new Error("Missing video resource link");
+        const reference = decodeURIComponent(new URL(link.uri).pathname.slice(1));
+        expect(link._meta?.t3).toMatchObject({ path: reference });
+        const workspace = yield* fixture.fs.makeTempDirectoryScoped();
+        const mapped = new WorkspacePathMapper(workspace, [
+          { id: "@attachments", dir: fixture.attachmentsDir, readOnly: true },
+        ]).resolve(reference);
+        expect(mapped.root.readOnly).toBe(true);
+        expect(mapped.requestedNativePath).toBe(video.filePath);
+        expect(Buffer.from(yield* fixture.fs.readFile(mapped.ioPath))).toEqual(bytes);
+      }),
+  );
+
   it.effect("sends image bytes as native image content alongside the user prompt", () =>
     Effect.gen(function* () {
       const fixture = yield* makeAttachmentFixture();
@@ -486,21 +821,32 @@ it.layer(NodeServices.layer)("buildAntigravityPrompt", (it) => {
           },
         }),
       );
-      expect(prompt).toEqual([
+      expect(prompt).toMatchObject([
         { type: "text", text: input },
+        ...(file.mimeType === "text/plain"
+          ? [
+              {
+                type: "resource_link",
+                uri: upload.uri,
+                size: attachment.sizeBytes,
+                _meta: { t3: { delivery: "resource_link", reason: "file size limit" } },
+              },
+            ]
+          : []),
         {
           type: "resource_link",
           uri: pdf.uri,
           name: "report.pdf",
           mimeType: "application/pdf",
           size: 50 * 1024 * 1024,
+          _meta: { t3: { delivery: "resource_link", environment: "local", path: pdf.filePath } },
         },
       ]);
     }),
   );
 
   it.effect.each([undefined])(
-    "keeps attachments path-only when native prompt capabilities are absent: %s",
+    "uses baseline PDF links and keeps unnegotiated media out of native blocks: %s",
     (promptCapabilities) =>
       Effect.gen(function* () {
         const fixture = yield* makeAttachmentFixture();
@@ -534,7 +880,10 @@ it.layer(NodeServices.layer)("buildAntigravityPrompt", (it) => {
               Effect.die("Unnegotiated attachments must not be read").pipe(Stream.fromEffect),
           }),
         );
-        expect(prompt).toEqual([{ type: "text", text: input }]);
+        expect(prompt).toMatchObject([
+          { type: "text", text: input },
+          { type: "resource_link", mimeType: "application/pdf", uri: pdf.uri },
+        ]);
         expect(
           yield* buildAntigravityPrompt({
             input: "Continue",
@@ -585,21 +934,17 @@ it.layer(NodeServices.layer)("buildAntigravityPrompt", (it) => {
         input: "How many images did I attach?",
         attachments: images,
         resolveAttachmentPath: fixture.resolve,
-        promptCapabilities: { image: true, audio: true, embeddedContext: true },
-      }).pipe(Effect.result);
-
-      if (result._tag === "Failure") {
-        expect(result.failure.message).toContain("30 MiB");
-        return;
-      }
-      const inlineBytes = result.success.reduce(
+        promptCapabilities: { image: true, audio: true, embeddedContext: true, transport: "local" },
+      });
+      const inlineBytes = result.reduce(
         (total, block) =>
           block.type === "image" || block.type === "audio"
             ? total + Buffer.from(block.data, "base64").length
             : total,
         0,
       );
-      expect(inlineBytes).toBeLessThanOrEqual(30 * 1024 * 1024);
+      expect(inlineBytes).toBe(24 * MiB);
+      expect(result.filter((block) => block.type === "resource_link")).toHaveLength(1);
     }),
   );
 

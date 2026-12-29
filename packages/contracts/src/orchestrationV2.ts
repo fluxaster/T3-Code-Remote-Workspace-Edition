@@ -76,6 +76,31 @@ import {
 import { AuthMcpClientAccess } from "./auth.ts";
 import { AssetImageDimensions } from "./assets.ts";
 import { ChatAttachment } from "./chatAttachment.ts";
+import {
+  CollaborationArtifacts,
+  CollaborationHistory,
+  CollaborationSender,
+  collaborationAttachmentFields,
+} from "./collaborationArtifacts.ts";
+export { OrchestrationV2HistoricalMessage } from "./collaborationArtifacts.ts";
+import {
+  CollaborationClientRequestId,
+  CollaborationRequestStatus,
+  OrchestrationV2DelegatedCompletionTaskDeliveryState,
+  collaborationTaskResultFields,
+} from "./collaborationTask.ts";
+export { OrchestrationV2DelegatedCompletionTaskDeliveryState } from "./collaborationTask.ts";
+import {
+  OrchestrationV2ProviderFailure,
+  OrchestrationV2ProviderFailureClass,
+  OrchestrationV2ProviderRetry,
+} from "./collaborationError.ts";
+export {
+  GoogleAccountVerificationUrl,
+  OrchestrationV2ProviderFailure,
+  OrchestrationV2ProviderFailureClass,
+  OrchestrationV2ProviderRetry,
+} from "./collaborationError.ts";
 import { ThreadGuestShare } from "./guestShare.ts";
 import { StoredThreadTags, ThreadTag } from "./threadTags.ts";
 import { ThreadTitleRegenerationOutcome } from "./threadTitle.ts";
@@ -186,8 +211,7 @@ export type OrchestrationV2DelegatedFrom = typeof OrchestrationV2DelegatedFrom.T
  * thread in this environment.
  */
 export const OrchestrationV2LinkedSender = Schema.Struct({
-  environmentId: EnvironmentId,
-  threadId: ThreadId,
+  ...CollaborationSender.fields,
   title: Schema.String,
 });
 export type OrchestrationV2LinkedSender = typeof OrchestrationV2LinkedSender.Type;
@@ -884,16 +908,6 @@ export const ORCHESTRATION_V2_HANDOFF_BLOCKING_RUN_STATUSES = [
   "waiting",
 ] as const satisfies ReadonlyArray<OrchestrationV2RunStatus>;
 
-export const OrchestrationV2DelegatedCompletionTaskDeliveryState = Schema.Literals([
-  "pending",
-  "claimed",
-  "acknowledged",
-  "delivered",
-  "disposed",
-]);
-export type OrchestrationV2DelegatedCompletionTaskDeliveryState =
-  typeof OrchestrationV2DelegatedCompletionTaskDeliveryState.Type;
-
 export const OrchestrationV2DelegatedCompletionTaskDelivery = Schema.Struct({
   state: OrchestrationV2DelegatedCompletionTaskDeliveryState,
   observedByRunId: Schema.NullOr(RunId),
@@ -1203,7 +1217,18 @@ export const OrchestrationV2RemoteTaskChild = Schema.Struct({
 });
 export type OrchestrationV2RemoteTaskChild = typeof OrchestrationV2RemoteTaskChild.Type;
 
+export const RemoteResultSource = Schema.Struct({
+  threadId: ThreadId,
+  runId: Schema.NullOr(RunId),
+  itemId: Schema.optional(TurnItemId),
+  messageId: Schema.optional(Schema.NullOr(MessageId)),
+  expectedLength: Schema.optional(NonNegativeInt),
+  updatedAt: Schema.optional(IsoDateTime),
+  type: Schema.optional(Schema.String),
+});
+
 export const OrchestrationV2Subagent = Schema.Struct({
+  ...collaborationTaskResultFields,
   id: NodeId,
   threadId: ThreadId,
   runId: Schema.NullOr(RunId),
@@ -1217,6 +1242,7 @@ export const OrchestrationV2Subagent = Schema.Struct({
   remoteChild: Schema.optional(OrchestrationV2RemoteTaskChild),
   /** The remote run that answered this task, even if other sends joined that run. */
   remoteResultRunId: Schema.optional(RunId),
+  remoteResultSource: Schema.optional(RemoteResultSource),
   nativeTaskRef: Schema.NullOr(OrchestrationV2ProviderRef),
   prompt: Schema.String,
   title: Schema.NullOr(Schema.String),
@@ -1490,22 +1516,6 @@ export const OrchestrationV2ProviderThread = Schema.Struct({
 });
 export type OrchestrationV2ProviderThread = typeof OrchestrationV2ProviderThread.Type;
 
-export const OrchestrationV2HistoricalMessage = Schema.Struct({
-  role: Schema.Literals(["user", "assistant"]),
-  text: Schema.String,
-  runStatus: Schema.optional(Schema.String),
-  usageLimitResume: Schema.optional(Schema.Boolean),
-  /** Set when the text is a compaction command: false when it was sent with attachments. */
-  compactionCommand: Schema.optional(Schema.Boolean),
-  threadId: ThreadId,
-  runId: Schema.NullOr(RunId),
-  itemId: TurnItemId,
-  providerThreadId: Schema.NullOr(ProviderThreadId),
-  status: Schema.String,
-  kind: Schema.String,
-});
-export type OrchestrationV2HistoricalMessage = typeof OrchestrationV2HistoricalMessage.Type;
-
 export const OrchestrationV2ContextHandoff = Schema.Struct({
   id: ContextHandoffId,
   transferId: Schema.optional(Schema.NullOr(ContextTransferId)),
@@ -1527,14 +1537,7 @@ export const OrchestrationV2ContextHandoff = Schema.Struct({
   status: Schema.Literals(["pending", "ready", "failed", "superseded"]),
   summaryMessageId: Schema.NullOr(MessageId),
   summaryText: Schema.String,
-  history: Schema.optional(
-    Schema.Struct({
-      messages: Schema.Array(OrchestrationV2HistoricalMessage),
-      coverage: Schema.String,
-      omittedItems: NonNegativeInt,
-      omittedItemIds: Schema.optional(Schema.Array(TurnItemId)),
-    }),
-  ),
+  history: Schema.optional(CollaborationHistory),
   delivery: Schema.optional(
     Schema.Struct({
       nativeThreadId: Schema.String,
@@ -1624,7 +1627,7 @@ export const OrchestrationV2RuntimeRequest = Schema.Struct({
     ProviderRequestKind,
     Schema.Literals(["dynamic_tool_call", "user_input", "auth_refresh"]),
   ]),
-  status: Schema.Literals(["pending", "resolved", "expired", "cancelled"]),
+  status: CollaborationRequestStatus,
   responseCapability: Schema.Union([
     Schema.Struct({
       type: Schema.Literal("live"),
@@ -1778,6 +1781,7 @@ export const OrchestrationV2ConversationMessage = Schema.Struct({
   text: Schema.String,
   context: Schema.optional(OrchestrationMessageContext),
   attachments: Schema.Array(ChatAttachment),
+  artifacts: Schema.optional(CollaborationArtifacts),
   mediaSizes: Schema.optional(OrchestrationV2MessageMediaSizes),
   streaming: Schema.Boolean,
   createdAt: Schema.DateTimeUtc,
@@ -1991,46 +1995,6 @@ export const OrchestrationV2FileChangeDetail = Schema.Struct({
   mimeType: Schema.optional(TrimmedNonEmptyString),
 });
 export type OrchestrationV2FileChangeDetail = typeof OrchestrationV2FileChangeDetail.Type;
-
-export const OrchestrationV2ProviderFailureClass = Schema.Literals([
-  "usage_limit",
-  "provider_error",
-  "transport_error",
-  "permission_error",
-  "validation_error",
-  "unknown",
-]);
-export type OrchestrationV2ProviderFailureClass = typeof OrchestrationV2ProviderFailureClass.Type;
-
-const OrchestrationV2ProviderFailureMessage = TrimmedNonEmptyString.check(
-  Schema.isMaxLength(4_096),
-);
-const OrchestrationV2ProviderFailureCode = TrimmedNonEmptyString.check(Schema.isMaxLength(128));
-
-export const GoogleAccountVerificationUrl = TrimmedNonEmptyString.check(
-  Schema.isMaxLength(4_096),
-  Schema.isPattern(
-    /^https:\/\/accounts\.google\.com\/(?:v3\/)?signin\/continue\?[^\s\p{Cc}\\#]+$/u,
-  ),
-);
-
-/** Producers must redact credentials from diagnostic text before construction. */
-export const OrchestrationV2ProviderFailure = Schema.Struct({
-  class: OrchestrationV2ProviderFailureClass,
-  message: OrchestrationV2ProviderFailureMessage,
-  code: Schema.NullOr(OrchestrationV2ProviderFailureCode),
-  retryable: Schema.NullOr(Schema.Boolean),
-  resetAt: Schema.optional(Schema.NullOr(IsoDateTime)),
-  verificationUrl: Schema.optionalKey(GoogleAccountVerificationUrl),
-});
-export type OrchestrationV2ProviderFailure = typeof OrchestrationV2ProviderFailure.Type;
-
-export const OrchestrationV2ProviderRetry = Schema.Struct({
-  attempt: PositiveInt,
-  maxAttempts: Schema.NullOr(PositiveInt),
-  retryDelayMs: Schema.NullOr(NonNegativeInt),
-});
-export type OrchestrationV2ProviderRetry = typeof OrchestrationV2ProviderRetry.Type;
 
 export const OrchestrationV2UserMessageInputIntent = Schema.Literals([
   "turn_start",
@@ -2256,6 +2220,7 @@ function turnItemSchema<T extends Schema.DateTimeUtc | Schema.DateTimeUtcFromStr
       textOmitted: DedupedBodyMarker,
       context: Schema.optional(OrchestrationMessageContext),
       attachments: Schema.Array(ChatAttachment),
+      artifacts: OrchestrationV2ConversationMessage.fields.artifacts,
       modelSwitch: Schema.optional(OrchestrationV2ModelSwitch),
     }),
     Schema.Struct({
@@ -2268,6 +2233,7 @@ function turnItemSchema<T extends Schema.DateTimeUtc | Schema.DateTimeUtcFromStr
       text: Schema.String,
       textOmitted: DedupedBodyMarker,
       attachments: Schema.optional(Schema.Array(ChatAttachment)),
+      artifacts: OrchestrationV2ConversationMessage.fields.artifacts,
       mediaSizes: OrchestrationV2ConversationMessage.fields.mediaSizes,
       streaming: Schema.Boolean,
     }),
@@ -2457,6 +2423,7 @@ function turnItemSchema<T extends Schema.DateTimeUtc | Schema.DateTimeUtcFromStr
     Schema.Struct({
       ...base,
       type: Schema.Literal("subagent"),
+      ...collaborationTaskResultFields,
       subagentId: NodeId,
       origin: Schema.Literals(["provider_native", "app_owned"]),
       driver: ProviderDriverKind,
@@ -2473,6 +2440,7 @@ function turnItemSchema<T extends Schema.DateTimeUtc | Schema.DateTimeUtcFromStr
     Schema.Struct({
       ...base,
       type: Schema.Literal("dynamic_tool"),
+      artifacts: OrchestrationV2ConversationMessage.fields.artifacts,
       toolName: Schema.NullOr(TrimmedNonEmptyString),
       viewedImagePath: Schema.optional(TrimmedNonEmptyString),
       input: Schema.Unknown,
@@ -3639,6 +3607,7 @@ export const OrchestrationV2Command = Schema.Union([
         messageId: MessageId,
         text: Schema.String,
         attachments: Schema.Array(ChatAttachment),
+        artifactRefs: collaborationAttachmentFields.artifactRefs,
         context: Schema.optional(OrchestrationMessageContext),
         titleSeed: Schema.optional(TrimmedNonEmptyString),
         scheduledTaskId: Schema.optional(ScheduledTaskId),
@@ -3943,6 +3912,7 @@ export const OrchestrationV2Command = Schema.Union([
     text: Schema.String,
     context: Schema.optional(OrchestrationMessageContext),
     attachments: Schema.Array(ChatAttachment),
+    artifactRefs: collaborationAttachmentFields.artifactRefs,
     titleSeed: Schema.optional(TrimmedNonEmptyString),
     modelSelection: Schema.optional(ModelSelection),
     sourcePlanRef: Schema.optional(Schema.Struct({ threadId: ThreadId, planId: PlanId })),
@@ -4094,6 +4064,7 @@ export const OrchestrationV2Command = Schema.Union([
   }),
   Schema.Struct({
     type: Schema.Literal("thread.fork"),
+    clientRequestId: Schema.optional(CollaborationClientRequestId),
     ...OrchestrationV2CreationFields,
     commandId: CommandId,
     sourceThreadId: ThreadId,
@@ -4105,6 +4076,7 @@ export const OrchestrationV2Command = Schema.Union([
   }),
   Schema.Struct({
     type: Schema.Literal("thread.merge_back"),
+    clientRequestId: Schema.optional(CollaborationClientRequestId),
     ...OrchestrationV2CreationFields,
     commandId: CommandId,
     sourceThreadId: ThreadId,
@@ -4114,6 +4086,7 @@ export const OrchestrationV2Command = Schema.Union([
   }),
   Schema.Struct({
     type: Schema.Literal("delegated_task.request"),
+    ...collaborationAttachmentFields,
     ...OrchestrationV2CreationFields,
     commandId: CommandId,
     parentThreadId: ThreadId,
@@ -4141,6 +4114,7 @@ export const OrchestrationV2Command = Schema.Union([
     commandId: CommandId,
     parentThreadId: ThreadId,
     taskId: NodeId,
+    expectedResultId: Schema.optional(TrimmedNonEmptyString),
     observedByRunId: Schema.NullOr(RunId),
   }),
   Schema.Struct({
@@ -4383,6 +4357,8 @@ const OrchestrationV2InternalCommand = Schema.Union([
           status: Schema.Literals(["completed", "failed", "cancelled"]),
           completedAt: Schema.DateTimeUtc,
           result: Schema.NullOr(Schema.String),
+          artifacts: collaborationTaskResultFields.artifacts,
+          failure: collaborationTaskResultFields.failure,
         }),
       }),
     ),
@@ -4593,6 +4569,7 @@ export const OrchestrationV2ThreadLaunchInput = Schema.Struct({
       text: Schema.String,
       context: Schema.optional(OrchestrationMessageContext),
       attachments: Schema.Array(ChatAttachment),
+      artifactRefs: collaborationAttachmentFields.artifactRefs,
     }),
   ),
 });

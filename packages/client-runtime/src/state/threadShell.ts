@@ -24,6 +24,7 @@ import { getShellArrayReplacementIndex } from "./shellReducer.ts";
 import type { EnvironmentThreadShell, PendingSubagentRequest } from "./models.ts";
 import {
   delegatedChildIsWorking,
+  isApprovalRequestKind,
   presentThreadShell,
   shellRuntime,
   threadFollowsConnection,
@@ -162,21 +163,17 @@ export function resolveListedAncestorThreadRef(
 
 const requestOf = (thread: OrchestrationV2ThreadShell): PendingSubagentRequest | null => {
   const kind = thread.pendingRuntimeRequest?.kind;
-  if (kind === undefined || kind === "auth_refresh") return null;
-  return kind === "user_input" ? "user_input" : "approval";
+  return kind === "user_input" ? "user_input" : isApprovalRequestKind(kind) ? "approval" : null;
 };
 
 // A wait only the user can end has no card and outlives the child's run; its end wakes the child.
 const waitsOnUser = (thread: OrchestrationV2ThreadShell) =>
   backgroundWorkNeedsUserAction(thread.pendingBackgroundTasks ?? []);
 
-/** Provider-native
-    subagents ask on their parent, so they are skipped. */
 export function subagentRequest(thread: OrchestrationV2ThreadShell): PendingSubagentRequest | null {
-  if (
-    (thread.lineage.relationshipToParent !== "subagent" && thread.delegatedFrom === undefined) ||
-    isProviderNativeSubagentThread(thread)
-  ) {
+  // A native child can own a request without having a run of its own.
+  if (isProviderNativeSubagentThread(thread)) return requestOf(thread);
+  if (thread.lineage.relationshipToParent !== "subagent" && thread.delegatedFrom == null) {
     return null;
   }
   // A link card still asks the user after the run that posted it ends.
@@ -214,7 +211,9 @@ const rolledUpRequest = (
   request: PendingSubagentRequest | null,
 ): RolledUpRequest | null =>
   request === "user_input" &&
-  (thread.pendingRuntimeRequest?.userOnly === true || waitsOnUser(thread))
+  (isProviderNativeSubagentThread(thread) ||
+    thread.pendingRuntimeRequest?.userOnly === true ||
+    waitsOnUser(thread))
     ? "user_only_input"
     : request;
 
@@ -226,6 +225,38 @@ function sideChatRequest(thread: OrchestrationV2ThreadShell): PendingSubagentReq
 
 const asksParent = (thread: OrchestrationV2ThreadShell) =>
   subagentRequest(thread) !== null || sideChatRequest(thread) !== null;
+
+function sameChildInput(previous: EnvironmentThreadShell, next: EnvironmentThreadShell) {
+  if (previous === next) return true;
+  if (
+    previous.environmentId !== next.environmentId ||
+    previous.id !== next.id ||
+    previous.title !== next.title
+  )
+    return false;
+  const sameRequest =
+    previous.hasPendingApprovals === next.hasPendingApprovals &&
+    previous.hasPendingUserInput === next.hasPendingUserInput &&
+    previous.source.pendingRuntimeRequest?.id === next.source.pendingRuntimeRequest?.id;
+  const sameOrigin =
+    previous.source.creationSource === next.source.creationSource &&
+    previous.lineage.relationshipToParent === next.lineage.relationshipToParent &&
+    previous.lineage.sideChat === next.lineage.sideChat;
+  const sameWorkspace =
+    previous.projectId === next.projectId &&
+    previous.branch === next.branch &&
+    previous.worktreePath === next.worktreePath;
+  const sameModel =
+    previous.runtime?.providerName === next.runtime?.providerName &&
+    previous.modelSelection.model === next.modelSelection.model &&
+    previous.modelSelection.instanceId === next.modelSelection.instanceId;
+  return sameRequest && sameOrigin && sameWorkspace && sameModel;
+}
+
+function dateOfRequest(shell: EnvironmentThreadShell) {
+  const at = shell.source.pendingRuntimeRequest?.createdAt;
+  return at ? DateTime.toEpochMillis(at) : Infinity;
+}
 
 /**
  * The threads to flag for a subagent's live approval, up its
@@ -740,7 +771,7 @@ export function createEnvironmentThreadShellAtoms(input: {
     for (const runsIn of enabledEnvironmentIds(get(input.catalogValueAtom))) {
       for (const thread of get(environmentThreadsAtom(runsIn))) {
         const from = thread.delegatedFrom;
-        if (from === undefined || from.environmentId === runsIn) continue;
+        if (from == null || from.environmentId === runsIn) continue;
         const task = { runsIn, thread, parentThreadId: from.threadId };
         const tasks = tasksByDelegator.get(from.environmentId);
         if (tasks === undefined) tasksByDelegator.set(from.environmentId, [task]);
@@ -989,7 +1020,7 @@ export function createEnvironmentThreadShellAtoms(input: {
           (thread.lineage.relationshipToParent === "subagent" || thread.lineage.sideChat === true)
         ) {
           addChild({ environmentId, threadId: parent }, environmentId, thread);
-        } else if (thread.delegatedFrom !== undefined) {
+        } else if (thread.delegatedFrom != null) {
           addChild(thread.delegatedFrom, environmentId, thread);
         }
       }
@@ -1029,17 +1060,16 @@ export function createEnvironmentThreadShellAtoms(input: {
           }
         }
       }
-      // Indicators read only ids, titles and the request kind, so other shell
-      // updates keep the old array.
+      next.sort(
+        (left, right) =>
+          Number(right.hasPendingApprovals) - Number(left.hasPendingApprovals) ||
+          dateOfRequest(left) - dateOfRequest(right) ||
+          left.environmentId.localeCompare(right.environmentId) ||
+          left.id.localeCompare(right.id),
+      );
       if (
         previous.length === next.length &&
-        previous.every(
-          (thread, index) =>
-            thread.environmentId === next[index]?.environmentId &&
-            thread.id === next[index]?.id &&
-            thread.title === next[index]?.title &&
-            thread.hasPendingApprovals === next[index]?.hasPendingApprovals,
-        )
+        previous.every((thread, index) => sameChildInput(thread, next[index]!))
       ) {
         return previous;
       }

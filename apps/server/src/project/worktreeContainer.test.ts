@@ -35,6 +35,9 @@ it.layer(ProcessRunner.layer.pipe(Layer.provideMerge(NodeServices.layer)))(
         yield* fileSystem.writeFileString(path.join(source, "README.md"), "readme\n");
         yield* git(source, "add", "README.md");
         yield* git(source, "commit", "-m", "init");
+        // Cloning a bundle keeps the fixture local without launching a shell for upload-pack.
+        const bundle = path.join(fixture, "source.bundle");
+        yield* git(source, "bundle", "create", bundle, "--all");
 
         const makeContainer = Effect.fn(function* (
           name: string,
@@ -43,7 +46,7 @@ it.layer(ProcessRunner.layer.pipe(Layer.provideMerge(NodeServices.layer)))(
         ) {
           const root = path.join(fixture, name);
           yield* fileSystem.makeDirectory(root);
-          yield* git(fixture, "clone", "--bare", source, path.join(root, metadata));
+          yield* git(fixture, "clone", "--bare", bundle, path.join(root, metadata));
           yield* fileSystem.writeFileString(path.join(root, ".git"), `gitdir: ./${metadata}\n`);
           yield* git(root, "worktree", "add", "develop", "develop");
           yield* git(root, "config", "core.bare", String(coreBare));
@@ -90,7 +93,7 @@ it.layer(ProcessRunner.layer.pipe(Layer.provideMerge(NodeServices.layer)))(
           "--no-checkout",
           "--separate-git-dir",
           path.join(outside, ".metadata"),
-          source,
+          bundle,
           outside,
         );
         yield* git(outside, "worktree", "add", "../outside-feature", "-b", "feature");

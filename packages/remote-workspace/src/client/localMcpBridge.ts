@@ -3,15 +3,10 @@ import { spawn, type ChildProcess } from "node:child_process";
 import { terminateProxyProcessTree } from "../shared/processTree.ts";
 import type { LocalStdioMcpTargetSpec } from "../protocol/types.ts";
 
-const MAX_STDIO_LINE_BYTES = 8 * 1024 * 1024;
-const DEFAULT_RPC_TIMEOUT_MS = 60_000;
-
-interface PendingStdioRpc {
-  originalIdKey: string;
-  resolve: (responseObj: unknown) => void;
-  reject: (err: Error) => void;
-  timer: NodeJS.Timeout;
-}
+import { MCP_RESPONSE_BYTES, mcpTimeoutMs } from "../protocol/mcpHttp.ts";
+import { McpDeadline } from "../shared/mcpDeadline.ts";
+import { LocalMcpRpc, type McpInteraction } from "./localMcpRpc.ts";
+import { localMcpProgram, McpStartupError } from "./localMcpProgram.ts";
 
 class LocalStdioMcpSession {
   readonly sessionId = `lmcp_${crypto.randomBytes(8).toString("hex")}`;
@@ -20,9 +15,13 @@ class LocalStdioMcpSession {
   private readonly onDead: () => void;
   private proc: ChildProcess | null = null;
   private procGeneration = 0;
-  private readonly pending = new Map<string, PendingStdioRpc>();
-  /** Maps original JSON-RPC requestId -> most recent active wireId for cancellation forwarding (Fixes P2-07) */
-  private readonly originalToWireIds = new Map<string, Set<string>>();
+  private readonly rpc = new LocalMcpRpc(
+    async (frame) => {
+      if (!this.proc || this.dead) throw new Error("Local MCP process is unavailable");
+      await this.writeLineAsync(this.proc, JSON.stringify(frame));
+    },
+    (error) => this.markDead(`Local MCP reply failed: ${error.message}`),
+  );
   private dead = false;
   private exited = false;
   private treeKilled = false;
@@ -48,7 +47,7 @@ class LocalStdioMcpSession {
   private markDead(reason: string): void {
     if (this.dead) return;
     this.dead = true;
-    this.rejectAllPending(new Error(reason));
+    this.rpc.close(new Error(reason));
     this.reap();
   }
 
@@ -96,43 +95,20 @@ class LocalStdioMcpSession {
       return this.proc;
     }
 
-    const command = this.spec.command.trim();
-    if (!command) {
-      throw new Error("Local stdio MCP command is empty");
-    }
-    const args = Array.isArray(this.spec.args) ? this.spec.args.map(String) : [];
-    const cwd = this.spec.cwd?.trim() || this.fallbackCwd;
-    const env: NodeJS.ProcessEnv = { ...process.env, ...(this.spec.env ?? {}) };
-
-    // On Windows, bare shims like `npx` / `uvx` / `.cmd` need cmd.exe resolution; reject shell metacharacters in command name
-    const useWinCmd =
-      process.platform === "win32" &&
-      !/\.exe$/i.test(command) &&
-      ((!command.includes("\\") && !command.includes("/")) || /\.(cmd|bat)$/i.test(command));
-
-    if (useWinCmd && /[&|<>^%\r\n]/.test(command)) {
-      throw new Error("Invalid characters in local stdio MCP command");
-    }
-
+    const { command, args, cwd, env } = localMcpProgram(this.spec, this.fallbackCwd);
     const myGen = ++this.procGeneration;
-    const proc = useWinCmd
-      ? spawn(
-          process.env.ComSpec || "C:\\Windows\\System32\\cmd.exe",
-          ["/d", "/s", "/c", command, ...args],
-          {
-            cwd,
-            env,
-            stdio: ["pipe", "pipe", "pipe"],
-            windowsHide: true,
-          },
-        )
-      : spawn(command, args, {
-          cwd,
-          env,
-          detached: process.platform !== "win32",
-          stdio: ["pipe", "pipe", "pipe"],
-          windowsHide: true,
-        });
+    let proc: ChildProcess;
+    try {
+      proc = spawn(command, args, {
+        cwd,
+        env,
+        detached: process.platform !== "win32",
+        stdio: ["pipe", "pipe", "pipe"],
+        windowsHide: true,
+      });
+    } catch (error) {
+      throw new McpStartupError("MCP_START_FAILED", command, (error as Error).message);
+    }
 
     this.proc = proc;
     this.stderrTail = "";
@@ -146,7 +122,7 @@ class LocalStdioMcpSession {
     proc.stdout?.on("error", (err) => onStreamError("stdout", err));
     proc.stderr?.on("error", (err) => onStreamError("stderr", err));
 
-    // P2-13: Streaming byte-bounded line framer (rejects oversized lines BEFORE buffering past 8 MiB!)
+    // Bound the line before decoding or parsing a large JSON result.
     let lineChunks: Buffer[] = [];
     let lineBytes = 0;
     const processLineBuffer = (buf: Buffer) => {
@@ -159,7 +135,7 @@ class LocalStdioMcpSession {
         // Ignore non-JSON diagnostic lines emitted by noisy MCP servers
         return;
       }
-      this.handleStdoutMessage(parsed);
+      this.rpc.receive(parsed);
     };
 
     proc.stdout?.on("data", (chunk: Buffer) => {
@@ -170,12 +146,10 @@ class LocalStdioMcpSession {
         if (nlIdx === -1) {
           const rest = chunk.subarray(offset);
           lineBytes += rest.length;
-          if (lineBytes > MAX_STDIO_LINE_BYTES) {
+          if (lineBytes > MCP_RESPONSE_BYTES) {
             lineChunks = [];
             lineBytes = 0;
-            this.markDead(
-              `Local stdio MCP stdout line exceeded ${MAX_STDIO_LINE_BYTES} bytes limit`,
-            );
+            this.markDead(`Local stdio MCP stdout line exceeded ${MCP_RESPONSE_BYTES} bytes limit`);
             return;
           }
           lineChunks.push(rest);
@@ -183,10 +157,10 @@ class LocalStdioMcpSession {
         }
         const part = chunk.subarray(offset, nlIdx);
         lineBytes += part.length;
-        if (lineBytes > MAX_STDIO_LINE_BYTES) {
+        if (lineBytes > MCP_RESPONSE_BYTES) {
           lineChunks = [];
           lineBytes = 0;
-          this.markDead(`Local stdio MCP stdout line exceeded ${MAX_STDIO_LINE_BYTES} bytes limit`);
+          this.markDead(`Local stdio MCP stdout line exceeded ${MCP_RESPONSE_BYTES} bytes limit`);
           return;
         }
         const full = lineChunks.length > 0 ? Buffer.concat([...lineChunks, part]) : part;
@@ -204,7 +178,9 @@ class LocalStdioMcpSession {
 
     proc.on("error", (err) => {
       if (this.procGeneration !== myGen) return;
-      this.markDead(`Local stdio MCP spawn error (${command}): ${err.message}`);
+      const startup = new McpStartupError("MCP_START_FAILED", command, err.message);
+      this.rpc.close(startup);
+      this.markDead(startup.message);
     });
 
     // P1-06: Use `close` (after stdout/stderr drain) and bind process lifetime 1:1 with MCP session lifetime!
@@ -212,7 +188,7 @@ class LocalStdioMcpSession {
       if (this.procGeneration !== myGen) return;
       this.exited = true;
       if (this.dead) this.reap();
-      if (lineChunks.length > 0 && lineBytes <= MAX_STDIO_LINE_BYTES) {
+      if (!this.dead && lineChunks.length > 0 && lineBytes <= MCP_RESPONSE_BYTES) {
         processLineBuffer(Buffer.concat(lineChunks));
         lineChunks = [];
         lineBytes = 0;
@@ -225,40 +201,6 @@ class LocalStdioMcpSession {
     });
 
     return proc;
-  }
-
-  private removeWireMapping(originalIdKey: string, wireId: string): void {
-    const set = this.originalToWireIds.get(originalIdKey);
-    if (!set) return;
-    set.delete(wireId);
-    if (set.size === 0) this.originalToWireIds.delete(originalIdKey);
-  }
-
-  private handleStdoutMessage(msg: unknown): void {
-    if (Array.isArray(msg)) {
-      for (const item of msg) this.handleStdoutMessage(item);
-      return;
-    }
-    if (!msg || typeof msg !== "object") return;
-    const rec = msg as Record<string, unknown>;
-    if (rec.id === undefined || rec.id === null) return;
-    const key = String(rec.id);
-    const waiter = this.pending.get(key);
-    if (!waiter) return;
-    this.pending.delete(key);
-    this.removeWireMapping(waiter.originalIdKey, key);
-    clearTimeout(waiter.timer);
-    waiter.resolve(rec);
-  }
-
-  private rejectAllPending(err: Error): void {
-    for (const [key, waiter] of this.pending.entries()) {
-      this.pending.delete(key);
-      this.removeWireMapping(waiter.originalIdKey, key);
-      clearTimeout(waiter.timer);
-      waiter.reject(err);
-    }
-    this.originalToWireIds.clear();
   }
 
   private writeLineAsync(proc: ChildProcess, payload: string): Promise<void> {
@@ -278,143 +220,45 @@ class LocalStdioMcpSession {
     });
   }
 
-  private forwardCancellationToChild(proc: ChildProcess, wireId: string, reason: string): void {
-    if (!proc.stdin || proc.stdin.destroyed || proc.stdin.writableEnded) return;
-    const cancelNote = JSON.stringify({
-      jsonrpc: "2.0",
-      method: "notifications/cancelled",
-      params: { requestId: wireId, reason },
-    });
-    void this.writeLineAsync(proc, cancelNote).catch(() => {});
-  }
-
-  private async sendOneJsonRpc(
-    rpc: Record<string, unknown>,
-    signal?: AbortSignal,
-    timeoutMs = DEFAULT_RPC_TIMEOUT_MS,
-  ): Promise<unknown | null> {
-    const proc = this.ensureStarted();
-
-    // Notification (no `id` field): translate notifications/cancelled requestId -> wireId (P2-07) & await write callback (P1-01)!
-    if (rpc.id === undefined || rpc.id === null) {
-      if (
-        rpc.method === "notifications/cancelled" &&
-        rpc.params &&
-        typeof rpc.params === "object" &&
-        !Array.isArray(rpc.params)
-      ) {
-        const params = rpc.params as Record<string, unknown>;
-        if (params.requestId !== undefined && params.requestId !== null) {
-          const mapped = this.originalToWireIds.get(String(params.requestId));
-          if (mapped && mapped.size > 0) {
-            for (const wireId of mapped) {
-              await this.writeLineAsync(
-                proc,
-                JSON.stringify({ ...rpc, params: { ...params, requestId: wireId } }),
-              );
-            }
-            return null;
-          }
-        }
-      }
-      await this.writeLineAsync(proc, JSON.stringify(rpc));
-      return null;
-    }
-
-    const wireId = `lm_${crypto.randomBytes(6).toString("hex")}`;
-    const originalId = rpc.id;
-    const originalIdKey = String(originalId);
-    const rewritten = { ...rpc, id: wireId };
-
-    let wireSet = this.originalToWireIds.get(originalIdKey);
-    if (!wireSet) {
-      wireSet = new Set();
-      this.originalToWireIds.set(originalIdKey, wireSet);
-    }
-    wireSet.add(wireId);
-
-    return new Promise<unknown>((resolve, reject) => {
-      const cleanup = () => {
-        if (signal) signal.removeEventListener("abort", onAbort);
-      };
-      const onAbort = () => {
-        const w = this.pending.get(wireId);
-        if (!w) return;
-        this.pending.delete(wireId);
-        this.removeWireMapping(originalIdKey, wireId);
-        clearTimeout(w.timer);
-        this.forwardCancellationToChild(proc, wireId, "Aborted by remote host");
-        reject(new Error("Local stdio MCP request aborted"));
-      };
-      const timer = setTimeout(() => {
-        const w = this.pending.get(wireId);
-        if (!w) return;
-        this.pending.delete(wireId);
-        this.removeWireMapping(originalIdKey, wireId);
-        cleanup();
-        this.forwardCancellationToChild(proc, wireId, "Request timed out");
-        reject(
-          new Error(`Local stdio MCP request timed out after ${Math.round(timeoutMs / 1000)}s`),
-        );
-      }, timeoutMs);
-
-      if (signal) {
-        if (signal.aborted) {
-          clearTimeout(timer);
-          this.removeWireMapping(originalIdKey, wireId);
-          reject(new Error("Local stdio MCP request aborted"));
-          return;
-        }
-        signal.addEventListener("abort", onAbort, { once: true });
-      }
-
-      this.pending.set(wireId, {
-        originalIdKey,
-        resolve: (resp) => {
-          cleanup();
-          if (resp && typeof resp === "object" && !Array.isArray(resp)) {
-            resolve({ ...(resp as Record<string, unknown>), id: originalId });
-          } else {
-            resolve(resp);
-          }
-        },
-        reject: (err) => {
-          cleanup();
-          reject(err);
-        },
-        timer,
-      });
-
-      void this.writeLineAsync(proc, JSON.stringify(rewritten)).catch((err) => {
-        const w = this.pending.get(wireId);
-        if (!w) return;
-        this.pending.delete(wireId);
-        this.removeWireMapping(originalIdKey, wireId);
-        clearTimeout(w.timer);
-        cleanup();
-        reject(err instanceof Error ? err : new Error(String(err)));
-      });
-    });
-  }
-
-  async handleHttpRequest(input: {
-    method: string;
-    bodyBuffer?: Buffer;
-    signal?: AbortSignal;
-  }): Promise<{
+  async handleHttpRequest(
+    input: McpInteraction & {
+      method: string;
+      bodyBuffer?: Buffer;
+      signal?: AbortSignal;
+    },
+  ): Promise<{
     ok: boolean;
     status: number;
     headers: Record<string, string>;
     body?: string;
     error?: string;
   }> {
+    input.signal?.throwIfAborted();
     const method = input.method.toUpperCase();
     if (method === "GET") {
+      const { onServerMessage, onStreamOpen, signal } = input;
+      if (
+        this.proc &&
+        signal &&
+        onServerMessage &&
+        onStreamOpen &&
+        this.rpc.supportsStream(input.protocolVersion)
+      ) {
+        await this.rpc.subscribe(
+          (frame) => onServerMessage(frame, this.sessionId),
+          signal,
+          () => onStreamOpen(this.sessionId),
+          input.deadline,
+        );
+        return { ok: true, status: 200, headers: { "mcp-session-id": this.sessionId } };
+      }
       return {
         ok: false,
         status: 405,
         headers: { "content-type": "application/json", "mcp-session-id": this.sessionId },
-        body: JSON.stringify({ error: "GET SSE stream not supported by local stdio MCP bridge" }),
+        body: JSON.stringify({
+          error: "This MCP session requires a POST request or an initialized SSE stream",
+        }),
       };
     }
     if (method === "DELETE") {
@@ -470,6 +314,17 @@ class LocalStdioMcpSession {
       "mcp-session-id": this.sessionId,
     };
 
+    const events = input.onServerMessage;
+    const sendOne = (frame: Record<string, unknown>) => {
+      if (typeof frame.method === "string") this.ensureStarted();
+      return this.rpc.invoke(
+        frame,
+        events ? (msg) => events(msg, this.sessionId) : undefined,
+        input.signal,
+        input.protocolVersion,
+        input.deadline,
+      );
+    };
     try {
       if (Array.isArray(payload)) {
         const results = await Promise.all(
@@ -477,7 +332,7 @@ class LocalStdioMcpSession {
             .filter((item): item is Record<string, unknown> =>
               Boolean(item && typeof item === "object"),
             )
-            .map((item) => this.sendOneJsonRpc(item, input.signal)),
+            .map(sendOne),
         );
         const nonNull = results.filter((r) => r !== null);
         if (nonNull.length === 0) {
@@ -499,7 +354,7 @@ class LocalStdioMcpSession {
         };
       }
 
-      const result = await this.sendOneJsonRpc(payload as Record<string, unknown>, input.signal);
+      const result = await sendOne(payload as Record<string, unknown>);
       if (result === null) {
         return { ok: true, status: 202, headers: { "mcp-session-id": this.sessionId }, body: "" };
       }
@@ -510,6 +365,24 @@ class LocalStdioMcpSession {
         payload && typeof payload === "object" && !Array.isArray(payload)
           ? ((payload as Record<string, unknown>).id ?? null)
           : null;
+      if (err instanceof McpStartupError) {
+        this.close();
+        return {
+          ok: false,
+          status: 503,
+          headers: { "content-type": "application/json" },
+          error: err.message,
+          body: JSON.stringify({
+            jsonrpc: "2.0",
+            id,
+            error: {
+              code: -32002,
+              message: err.message,
+              data: { code: err.code, path: err.path },
+            },
+          }),
+        };
+      }
       return {
         ok: false,
         status: 502,
@@ -542,22 +415,25 @@ export class LocalStdioMcpManager {
     return `${leaseId}::${routeId}`;
   }
 
-  async handleHttpRequest(input: {
-    leaseId: string;
-    routeId: string;
-    spec: LocalStdioMcpTargetSpec;
-    fallbackCwd: string;
-    method: string;
-    mcpSessionId?: string;
-    bodyBuffer?: Buffer;
-    signal?: AbortSignal;
-  }): Promise<{
+  async handleHttpRequest(
+    input: McpInteraction & {
+      leaseId: string;
+      routeId: string;
+      spec: LocalStdioMcpTargetSpec;
+      fallbackCwd: string;
+      method: string;
+      mcpSessionId?: string;
+      bodyBuffer?: Buffer;
+      signal?: AbortSignal;
+    },
+  ): Promise<{
     ok: boolean;
     status: number;
     headers: Record<string, string>;
     body?: string;
     error?: string;
   }> {
+    input.signal?.throwIfAborted();
     const key = this.keyOf(input.leaseId, input.routeId);
     let session = this.sessions.get(key);
 
@@ -585,6 +461,14 @@ export class LocalStdioMcpManager {
     if (session?.isDead) {
       return { ok: false, status: 503, headers: {}, error: "Local stdio MCP cleanup pending" };
     }
+    if (input.method.toUpperCase() === "GET" && !incomingSessId) {
+      return {
+        ok: false,
+        status: 405,
+        headers: session ? { "mcp-session-id": session.sessionId } : {},
+        error: "Initialize the MCP session before opening a stream",
+      };
+    }
     if (!session) {
       const created = new LocalStdioMcpSession(input.spec, input.fallbackCwd, () => {
         if (this.sessions.get(key) === created) {
@@ -595,11 +479,14 @@ export class LocalStdioMcpManager {
       session = created;
     }
 
-    return session.handleHttpRequest({
-      method: input.method,
-      ...(input.bodyBuffer !== undefined ? { bodyBuffer: input.bodyBuffer } : {}),
-      ...(input.signal ? { signal: input.signal } : {}),
-    });
+    if (input.deadline || input.method.toUpperCase() !== "POST")
+      return session.handleHttpRequest(input);
+    const deadline = new McpDeadline(mcpTimeoutMs(input.routeId, input.spec.timeout));
+    try {
+      return await session.handleHttpRequest({ ...input, deadline });
+    } finally {
+      deadline.stop();
+    }
   }
 
   closeLease(leaseId: string): void {

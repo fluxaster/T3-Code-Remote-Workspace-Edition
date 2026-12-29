@@ -1,3 +1,5 @@
+import type { ClientApprovalRequest } from "../workspace/approval.ts";
+import type { ApprovalDecision, ApprovalResponse } from "../protocol/approval.ts";
 import * as crypto from "node:crypto";
 import * as http from "node:http";
 import * as os from "node:os";
@@ -32,7 +34,8 @@ interface PendingClientApproval {
   args: Record<string, unknown>;
   clientDisplayPath?: string;
   subagentThreadId?: string;
-  resolve: (decision: "accept" | "acceptForSession" | "decline") => void;
+  allowedDecisions: readonly ApprovalDecision[];
+  resolve: (decision: ApprovalResponse) => void;
 }
 
 const MAX_HTTP_BODY_BYTES = 512 * 1024;
@@ -149,6 +152,8 @@ function renderFeed() {
   feed.scrollTop = feed.scrollHeight;
 }
 
+const decisionButtons = [["accept", "批准一次", ""], ["acceptForSession", "本会话允许同类文件操作", "secondary"], ["decline", "拒绝", "danger"]];
+
 function buildCardElement(item) {
   const el = document.createElement("div");
   el.className = "card " + (item.cls || "");
@@ -164,17 +169,23 @@ function buildCardElement(item) {
   if (item.approval && !item.approval.resolved) {
     const row = document.createElement("div");
     row.style.marginTop = "8px"; row.style.display = "flex"; row.style.gap = "8px";
-    for (const [dec, label, cls] of [["accept", "批准一次", ""], ["acceptForSession", "本会话允许同类文件操作", "secondary"], ["decline", "拒绝", "danger"]]) {
+    for (const [dec, label, cls] of decisionButtons) {
+      if (!item.approval.allowedDecisions.includes(dec)) continue;
       const btn = document.createElement("button");
       btn.className = cls; btn.textContent = label;
       btn.onclick = async () => {
-        item.approval.resolved = label;
-        renderFeed();
-        await fetch("/api/approval", {
-          method: "POST",
-          headers: { "content-type": "application/json" },
-          body: JSON.stringify({ approvalId: item.approval.approvalId, decision: dec }),
-        });
+        for (const button of row.children) button.disabled = true;
+        try {
+          const response = await fetch("/api/approval", {
+            method: "POST",
+            headers: { "content-type": "application/json" },
+            body: JSON.stringify({ approvalId: item.approval.approvalId, decision: dec }),
+          });
+          if (response.ok && item.approval) item.approval.resolved = label;
+          if (response.status === 404) delete item.approval;
+        } finally {
+          renderFeed();
+        }
       };
       row.appendChild(btn);
     }
@@ -333,13 +344,34 @@ document.getElementById("stopBtn").onclick = async () => {
 const es = new EventSource("/api/events");
 es.onmessage = (e) => {
   const payload = JSON.parse(e.data);
+  if (payload.kind === "client.approvals.sync") {
+    const pending = new Set(payload.ids);
+    for (const state of threadState.values()) {
+      state.items = state.items.filter(item =>
+        !item.approval || item.approval.resolved || pending.has(item.approval.approvalId));
+    }
+    renderFeed();
+    return;
+  }
+  if (payload.kind === "client.approval.resolved") {
+    const state = threadState.get(payload.threadId);
+    const item = state?.items.find(entry => entry.approval?.approvalId === payload.approvalId);
+    if (item) {
+      const choice = decisionButtons.find(([decision]) => decision === payload.decision);
+      if (choice) item.approval.resolved = choice[1];
+      else state.items.splice(state.items.indexOf(item), 1);
+      if (payload.threadId === currentThreadId) renderFeed();
+    }
+    return;
+  }
   if (payload.kind === "client.approval") {
     const a = payload.approval;
+    if (threadState.get(a.threadId)?.items.some(item => item.approval?.approvalId === a.approvalId)) return;
     pushThreadItem(a.threadId, {
       cls: "approval",
       title: "[本机审批 · " + a.workspaceDir + "] " + (a.subagentThreadId ? "[子Agent] " : "") + a.tool,
       body: (a.clientDisplayPath ? "目标路径: " + a.clientDisplayPath + "\\n" : "") + JSON.stringify(a.args, null, 2),
-      approval: { approvalId: a.approvalId, resolved: null },
+      approval: { approvalId: a.approvalId, allowedDecisions: a.allowedDecisions, resolved: null },
     });
     return;
   }
@@ -448,23 +480,12 @@ export class LocalWebConsole {
     }
   }
 
-  private handleClientApproval(req: {
-    threadId: string;
-    leaseId: string;
-    workspaceDir: string;
-    tool: WorkspaceToolName;
-    args: Record<string, unknown>;
-    clientDisplayPath?: string;
-    subagentThreadId?: string;
-    signal: AbortSignal;
-  }): Promise<"accept" | "acceptForSession" | "decline"> {
+  private handleClientApproval(req: ClientApprovalRequest): Promise<ApprovalResponse> {
+    if (req.signal.aborted) return Promise.resolve("cancel");
+    if (this.sseClients.size === 0) return Promise.resolve("unavailable");
     return new Promise((resolve) => {
       const approvalId = `capr_${crypto.randomBytes(8).toString("hex")}`;
-      const onAbort = () => {
-        if (this.pendingApprovals.delete(approvalId)) {
-          resolve("decline");
-        }
-      };
+      const onAbort = () => this.pendingApprovals.get(approvalId)?.resolve("cancel");
       req.signal.addEventListener("abort", onAbort, { once: true });
 
       const entry: PendingClientApproval = {
@@ -477,24 +498,21 @@ export class LocalWebConsole {
           ? { clientDisplayPath: req.clientDisplayPath }
           : {}),
         ...(req.subagentThreadId !== undefined ? { subagentThreadId: req.subagentThreadId } : {}),
+        allowedDecisions: req.allowedDecisions,
         resolve: (dec) => {
+          if (!this.pendingApprovals.delete(approvalId)) return;
           req.signal.removeEventListener("abort", onAbort);
+          this.broadcastSse({
+            kind: "client.approval.resolved",
+            approvalId,
+            threadId: req.threadId,
+            decision: dec,
+          });
           resolve(dec);
         },
       };
       this.pendingApprovals.set(approvalId, entry);
-      this.broadcastSse({
-        kind: "client.approval",
-        approval: {
-          approvalId,
-          threadId: req.threadId,
-          workspaceDir: req.workspaceDir,
-          tool: req.tool,
-          args: req.args,
-          clientDisplayPath: req.clientDisplayPath,
-          subagentThreadId: req.subagentThreadId,
-        },
-      });
+      this.broadcastSse({ kind: "client.approval", approval: entry });
     });
   }
 
@@ -511,8 +529,7 @@ export class LocalWebConsole {
   }
 
   async stop(): Promise<void> {
-    for (const p of this.pendingApprovals.values()) p.resolve("decline");
-    this.pendingApprovals.clear();
+    for (const p of this.pendingApprovals.values()) p.resolve("cancel");
     for (const res of this.sseClients) res.end();
     this.sseClients.clear();
     await this.client.disconnect();
@@ -651,6 +668,11 @@ export class LocalWebConsole {
       });
       res.write(": connected\n\n");
       this.sseClients.add(res);
+      const sync = { kind: "client.approvals.sync", ids: [...this.pendingApprovals.keys()] };
+      res.write(`data: ${JSON.stringify(sync)}\n\n`);
+      for (const approval of this.pendingApprovals.values()) {
+        res.write(`data: ${JSON.stringify({ kind: "client.approval", approval })}\n\n`);
+      }
       req.on("close", () => this.sseClients.delete(res));
       return;
     }
@@ -717,17 +739,20 @@ export class LocalWebConsole {
       if (req.method === "POST" && pathname === "/api/approval") {
         const body = await this.readJsonBody(req);
         const approvalId = String(body.approvalId ?? "");
-        const decision = (
-          body.decision === "accept" || body.decision === "acceptForSession"
-            ? body.decision
-            : "decline"
-        ) as "accept" | "acceptForSession" | "decline";
         const pending = this.pendingApprovals.get(approvalId);
         if (!pending) {
           this.sendJson(res, 404, { ok: false, error: "Approval not found or already resolved" });
           return;
         }
-        this.pendingApprovals.delete(approvalId);
+        const decision = pending.allowedDecisions.find((choice) => choice === body.decision);
+        if (!decision) {
+          this.sendJson(res, 400, {
+            ok: false,
+            code: "APPROVAL_DECISION_UNAVAILABLE",
+            allowedDecisions: pending.allowedDecisions,
+          });
+          return;
+        }
         this.store.appendEvent(pending.threadId, {
           kind: "user.approval",
           payload: { approvalId, tool: pending.tool, decision },

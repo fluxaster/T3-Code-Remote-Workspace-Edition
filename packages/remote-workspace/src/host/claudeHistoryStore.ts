@@ -2,7 +2,12 @@ import * as crypto from "node:crypto";
 import * as fs from "node:fs";
 import * as path from "node:path";
 import * as readline from "node:readline";
-import { computePersistentWorkspaceDir } from "./accountAuthSync.ts";
+import {
+  computePersistentWorkspaceDir,
+  ownedWorkspaceDirectories,
+  writeWorkspaceOwnerMetadata,
+} from "./persistentWorkspace.ts";
+export { writeWorkspaceOwnerMetadata } from "./persistentWorkspace.ts";
 
 export interface ClaudeHistoryScope {
   readonly workspaceRootDir: string;
@@ -71,32 +76,30 @@ function assertSafeId(label: string, value: string): string {
   return trimmed;
 }
 
-/**
- * Records non-secret ownership metadata inside a persistent workspace directory so
- * session-ID-only history lookups (e.g. moved project fork) stay strictly scoped to
- * the authenticated `(engine, accountId, deviceId)`.
- */
-export function writeWorkspaceOwnerMetadata(
-  workspaceBaseDir: string,
-  meta: {
-    readonly engine: string;
-    readonly accountId: string;
-    readonly deviceId: string;
-    readonly workspaceKey: string;
-  },
-): void {
-  try {
-    fs.mkdirSync(workspaceBaseDir, { recursive: true, mode: 0o700 });
-    const ownerFile = path.join(workspaceBaseDir, ".owner.json");
-    const payload = JSON.stringify({
-      engine: meta.engine,
-      accountId: meta.accountId.trim().toLowerCase() || "default",
-      deviceId: meta.deviceId,
-      workspaceKey: meta.workspaceKey,
-    });
-    fs.writeFileSync(ownerFile, payload, { encoding: "utf8", mode: 0o600 });
-  } catch {
-    // best-effort metadata
+interface HistoryDiagnostic {
+  reason:
+    | "missing_parent"
+    | "cycle"
+    | "corrupt_record"
+    | "invalid_parent"
+    | "ambiguous_parent"
+    | "empty";
+  line?: number;
+  messageId?: string;
+  missingNodeId?: string;
+}
+
+export class IncompleteHistoryError extends Error {
+  readonly diagnostic: HistoryDiagnostic;
+  readonly code = "HISTORY_INCOMPLETE";
+
+  constructor(diagnostic: HistoryDiagnostic) {
+    super(
+      `HISTORY_INCOMPLETE: ${diagnostic.reason}` +
+        (diagnostic.missingNodeId ? ` (missing ${diagnostic.missingNodeId})` : "") +
+        (diagnostic.line !== undefined ? ` at line ${diagnostic.line}` : ""),
+    );
+    this.diagnostic = diagnostic;
   }
 }
 
@@ -109,7 +112,11 @@ function collectScopedClaudeProjectDirs(scope: ClaudeHistoryScope): string[] {
 
   const addProjectsRoot = (wsDir: string) => {
     const projectsRoot = path.join(wsDir, "claude_projects");
-    if (!fs.existsSync(projectsRoot)) return;
+    if (
+      !fs.lstatSync(wsDir, { throwIfNoEntry: false })?.isDirectory() ||
+      !fs.lstatSync(projectsRoot, { throwIfNoEntry: false })?.isDirectory()
+    )
+      return;
     let ents: fs.Dirent[];
     try {
       ents = fs.readdirSync(projectsRoot, { withFileTypes: true });
@@ -126,8 +133,7 @@ function collectScopedClaudeProjectDirs(scope: ClaudeHistoryScope): string[] {
     }
   };
 
-  // 1. Exact workspaceKey match first using the SINGLE shared hash formula from accountAuthSync.ts
-  //    (fixes P1-02 legacy workspaces without .owner.json, and backfills .owner.json on verified hit!)
+  // Prefer the workspace selected by the same resolver as the active session.
   if (scope.workspaceKey && scope.workspaceKey.trim()) {
     const cleanKey = scope.workspaceKey.trim();
     const wsDir = computePersistentWorkspaceDir({
@@ -137,7 +143,10 @@ function collectScopedClaudeProjectDirs(scope: ClaudeHistoryScope): string[] {
       deviceId: scope.deviceId,
       workspaceKey: cleanKey,
     });
-    if (fs.existsSync(path.join(wsDir, "claude_projects"))) {
+    if (
+      fs.lstatSync(wsDir, { throwIfNoEntry: false })?.isDirectory() &&
+      fs.lstatSync(path.join(wsDir, "claude_projects"), { throwIfNoEntry: false })?.isDirectory()
+    ) {
       const ownerFile = path.join(wsDir, ".owner.json");
       if (!fs.existsSync(ownerFile)) {
         writeWorkspaceOwnerMetadata(wsDir, {
@@ -152,32 +161,13 @@ function collectScopedClaudeProjectDirs(scope: ClaudeHistoryScope): string[] {
   }
 
   // 2. Scoped fallback across workspaces owned by the EXACT same (claude, accountId, deviceId)
-  let wsEnts: fs.Dirent[];
-  try {
-    wsEnts = fs.readdirSync(root, { withFileTypes: true });
-  } catch {
-    return dirs;
-  }
-  for (const ent of wsEnts) {
-    if (ent.isSymbolicLink() || !ent.isDirectory() || !ent.name.startsWith("ws_")) continue;
-    const wsDir = path.join(root, ent.name);
-    const ownerFile = path.join(wsDir, ".owner.json");
-    try {
-      const st = fs.lstatSync(ownerFile);
-      if (st.isSymbolicLink() || !st.isFile() || st.size > 8192) continue;
-      const parsed = JSON.parse(fs.readFileSync(ownerFile, "utf8")) as Record<string, unknown>;
-      if (
-        parsed.engine === "claude" &&
-        typeof parsed.accountId === "string" &&
-        parsed.accountId.trim().toLowerCase() === cleanAccount &&
-        parsed.deviceId === scope.deviceId
-      ) {
-        addProjectsRoot(wsDir);
-      }
-    } catch {
-      // ignore unowned/malformed dirs
-    }
-  }
+  for (const entry of ownedWorkspaceDirectories({
+    workspaceRootDir: root,
+    accountId: cleanAccount,
+    engine: "claude",
+    deviceId: scope.deviceId,
+  }))
+    addProjectsRoot(entry.dir);
   return dirs;
 }
 
@@ -205,21 +195,48 @@ interface RawTranscriptRecord {
   readonly raw: Record<string, unknown>;
 }
 
-function readJsonlRecords(filePath: string): RawTranscriptRecord[] {
-  const content = fs.readFileSync(filePath, "utf8");
-  const lines = content.split(/\r?\n/);
+type TranscriptKind = "session" | "subagent";
+
+function parseRecord(
+  line: string,
+  lineNumber: number,
+  kind: TranscriptKind,
+): RawTranscriptRecord | undefined {
+  if (!line.trim()) return;
+  const corrupt = () => new IncompleteHistoryError({ reason: "corrupt_record", line: lineNumber });
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(line);
+  } catch (error) {
+    if (!(error instanceof SyntaxError)) throw error;
+    throw corrupt();
+  }
+  if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) throw corrupt();
+  const raw = parsed as Record<string, unknown>;
+  // Standalone subagent rows can have a parent tool ID instead of a UUID.
+  if (
+    kind === "session" &&
+    (raw.type === "user" || raw.type === "assistant") &&
+    raw.isSidechain !== true &&
+    (typeof raw.uuid !== "string" ||
+      !raw.uuid ||
+      !raw.message ||
+      typeof raw.message !== "object" ||
+      Array.isArray(raw.message))
+  )
+    throw corrupt();
+  return { raw };
+}
+
+function readJsonlRecords(
+  filePath: string,
+  kind: TranscriptKind = "session",
+): RawTranscriptRecord[] {
   const records: RawTranscriptRecord[] = [];
-  for (const line of lines) {
-    const trimmed = line.trim();
-    if (!trimmed) continue;
-    try {
-      const parsed = JSON.parse(trimmed) as unknown;
-      if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
-        records.push({ raw: parsed as Record<string, unknown> });
-      }
-    } catch {
-      // skip partial/corrupt trailing line
-    }
+  const lines = fs.readFileSync(filePath, "utf8").split(/\r?\n/);
+  for (const [index, line] of lines.entries()) {
+    const record = parseRecord(line, index + 1, kind);
+    if (record) records.push(record);
   }
   return records;
 }
@@ -232,56 +249,88 @@ function isConversationRecord(raw: Record<string, unknown>, includeSystem = fals
   return Boolean(raw.message && typeof raw.message === "object" && !Array.isArray(raw.message));
 }
 
-function extractLinearChain(
-  records: ReadonlyArray<RawTranscriptRecord>,
+const parentFields = ["parentUuid", "logicalParentUuid"] as const;
+
+/** Validate all dependencies of the chosen head. Iterative traversal also
+ * covers logical-only and mixed cycles in arbitrarily deep transcripts. */
+function validatedChain(
+  records: readonly RawTranscriptRecord[],
   upToMessageId?: string,
 ): RawTranscriptRecord[] {
   const byUuid = new Map<string, RawTranscriptRecord>();
-  const orderedWithUuid: RawTranscriptRecord[] = [];
+  let latest: string | undefined;
   for (const rec of records) {
-    const uuid = typeof rec.raw.uuid === "string" ? rec.raw.uuid : "";
-    if (uuid) {
-      byUuid.set(uuid, rec);
-      orderedWithUuid.push(rec);
+    const id = rec.raw.uuid;
+    if (typeof id !== "string" || !id) continue;
+    const previous = byUuid.get(id);
+    if (previous && parentFields.some((field) => previous.raw[field] !== rec.raw[field])) {
+      throw new IncompleteHistoryError({ reason: "ambiguous_parent", messageId: id });
     }
+    byUuid.set(id, rec);
+    if (isConversationRecord(rec.raw)) latest = id;
   }
-  if (orderedWithUuid.length === 0) return [];
+  const head = upToMessageId || latest;
+  if (!head) throw new IncompleteHistoryError({ reason: "empty" });
+  if (!byUuid.has(head))
+    throw new Error(`Message "${head}" was not found in Claude session transcript.`);
 
-  let leaf: RawTranscriptRecord | undefined;
-  if (upToMessageId) {
-    leaf = byUuid.get(upToMessageId);
-    if (!leaf) {
-      throw new Error(`Message "${upToMessageId}" was not found in Claude session transcript.`);
+  const visiting = new Set<string>();
+  const parents = new Map<string, string[]>();
+  const stack = [head];
+  while (stack.length) {
+    const id = stack[stack.length - 1]!;
+    if (visiting.has(id)) {
+      visiting.delete(id);
+      stack.pop();
+      continue;
     }
-  } else {
-    // Pick the latest non-sidechain conversation record (falling back to latest uuid record)
-    for (let i = orderedWithUuid.length - 1; i >= 0; i--) {
-      if (isConversationRecord(orderedWithUuid[i]!.raw, false)) {
-        leaf = orderedWithUuid[i];
-        break;
+    if (parents.has(id)) {
+      stack.pop();
+      continue;
+    }
+    visiting.add(id);
+    const refs: string[] = [];
+    const { raw } = byUuid.get(id)!;
+    for (const field of parentFields) {
+      const parent = raw[field];
+      if (parent == null || parent === "") continue;
+      if (typeof parent !== "string") {
+        throw new IncompleteHistoryError({ reason: "invalid_parent", messageId: id });
+      }
+      if (!byUuid.has(parent)) {
+        throw new IncompleteHistoryError({
+          reason: "missing_parent",
+          messageId: id,
+          missingNodeId: parent,
+        });
+      }
+      if (visiting.has(parent))
+        throw new IncompleteHistoryError({ reason: "cycle", messageId: parent });
+      refs.push(parent);
+      if (!parents.has(parent)) stack.push(parent);
+    }
+    parents.set(id, refs);
+  }
+
+  // Physical ancestry defines the branch. The logical parent can skip back
+  // within that branch or serve as the only link at a compaction boundary.
+  const selected = new Map<string, RawTranscriptRecord>();
+  for (let id: string | undefined = head; id; id = parents.get(id)?.[0])
+    selected.set(id, byUuid.get(id)!);
+  for (const id of selected.keys()) {
+    for (const parent of parents.get(id)!) {
+      if (!selected.has(parent)) {
+        throw new IncompleteHistoryError({
+          reason: "missing_parent",
+          messageId: id,
+          missingNodeId: parent,
+        });
       }
     }
-    leaf ??= orderedWithUuid[orderedWithUuid.length - 1];
   }
-  if (!leaf) return [];
-
-  const chain: RawTranscriptRecord[] = [];
-  const visited = new Set<string>();
-  let cur: RawTranscriptRecord | undefined = leaf;
-  while (cur) {
-    const uuid = typeof cur.raw.uuid === "string" ? cur.raw.uuid : "";
-    if (uuid && visited.has(uuid)) break;
-    if (uuid) visited.add(uuid);
-    chain.push(cur);
-    const parentId: string =
-      typeof cur.raw.parentUuid === "string" && cur.raw.parentUuid
-        ? cur.raw.parentUuid
-        : typeof cur.raw.logicalParentUuid === "string" && cur.raw.logicalParentUuid
-          ? cur.raw.logicalParentUuid
-          : "";
-    cur = parentId ? byUuid.get(parentId) : undefined;
-  }
-  chain.reverse();
+  const chain = [...selected.values()].reverse();
+  if (!chain.some((rec) => isConversationRecord(rec.raw)))
+    throw new IncompleteHistoryError({ reason: "empty" });
   return chain;
 }
 
@@ -292,17 +341,8 @@ async function readJsonlRecordsAsync(filePath: string): Promise<RawTranscriptRec
   let processed = 0;
   try {
     for await (const line of rl) {
-      const trimmed = line.trim();
-      if (trimmed) {
-        try {
-          const parsed = JSON.parse(trimmed) as unknown;
-          if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
-            records.push({ raw: parsed as Record<string, unknown> });
-          }
-        } catch {
-          // skip partial/corrupt trailing line
-        }
-      }
+      const record = parseRecord(line, processed + 1, "session");
+      if (record) records.push(record);
       processed += 1;
       if ((processed & 255) === 0) {
         await new Promise<void>((resolve) => setImmediate(resolve));
@@ -319,7 +359,7 @@ function buildConversationMessages(
   records: ReadonlyArray<RawTranscriptRecord>,
   options?: { readonly includeSystemMessages?: boolean; readonly limit?: number },
 ): ClaudeHistoryMessageItem[] {
-  const chain = extractLinearChain(records);
+  const chain = validatedChain(records);
   const includeSystem = options?.includeSystemMessages === true;
   const out: ClaudeHistoryMessageItem[] = [];
   const maxItems =
@@ -390,14 +430,10 @@ export function getRemoteClaudeSubagentMessages(
   ];
   let records: RawTranscriptRecord[] = [];
   for (const cand of subagentCandidates) {
-    try {
-      const st = fs.lstatSync(cand);
-      if (!st.isSymbolicLink() && st.isFile()) {
-        records = readJsonlRecords(cand);
-        break;
-      }
-    } catch {
-      // try next
+    const stat = fs.lstatSync(cand, { throwIfNoEntry: false });
+    if (stat?.isFile() && !stat.isSymbolicLink()) {
+      records = readJsonlRecords(cand, "subagent");
+      break;
     }
   }
   if (records.length === 0) {
@@ -440,11 +476,7 @@ export function forkRemoteClaudeSession(
   if (!found) {
     throw new Error(`Claude session "${safeSession}" was not found on Remote Workspace Host.`);
   }
-  const records = readJsonlRecords(found.filePath);
-  const selected = extractLinearChain(records, options?.upToMessageId);
-  if (selected.length === 0) {
-    throw new Error(`Claude session "${safeSession}" has no messages to fork.`);
-  }
+  const selected = validatedChain(readJsonlRecords(found.filePath), options?.upToMessageId);
 
   const newSessionId = crypto.randomUUID();
   const uuidMap = new Map<string, string>();
@@ -467,11 +499,17 @@ export function forkRemoteClaudeSession(
         headMessageId = nextUuid;
       }
     }
-    if (typeof rec.raw.parentUuid === "string" && rec.raw.parentUuid) {
-      cloned.parentUuid = uuidMap.get(rec.raw.parentUuid) ?? null;
-    }
-    if (typeof rec.raw.logicalParentUuid === "string" && rec.raw.logicalParentUuid) {
-      cloned.logicalParentUuid = uuidMap.get(rec.raw.logicalParentUuid) ?? null;
+    for (const field of parentFields) {
+      const parent = rec.raw[field];
+      if (typeof parent !== "string" || !parent) continue;
+      const mapped = uuidMap.get(parent);
+      if (!mapped)
+        throw new IncompleteHistoryError({
+          reason: "missing_parent",
+          messageId: oldUuid,
+          missingNodeId: parent,
+        });
+      cloned[field] = mapped;
     }
     lines.push(JSON.stringify(cloned));
   }

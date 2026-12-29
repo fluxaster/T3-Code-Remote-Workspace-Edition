@@ -4,6 +4,16 @@ import type { CodexStepTracker, RpcTiming, TurnEndReason } from "./turnPerforman
 
 export type { CodexCumulativeSnapshot };
 
+/** Per-lease receipt for absolute usage snapshots from Runner events. */
+export interface RunnerSettlement {
+  keyId: string;
+  day: string;
+  recordId: string | null;
+  inputTokens: number;
+  outputTokens: number;
+  cachedTokens: number;
+}
+
 export interface ActiveTurnTracker extends RpcTiming {
   billableTurnId?: string;
   captureTranscript: boolean;

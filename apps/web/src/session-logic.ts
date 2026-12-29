@@ -647,6 +647,7 @@ export function deriveTimelineEntriesFromVisibleTurnItems(
               }),
             }
           : {}),
+        ...(item.artifacts !== undefined ? { artifacts: item.artifacts } : {}),
         ...(item.type === "assistant_message" && item.mediaSizes
           ? { mediaSizes: item.mediaSizes }
           : {}),

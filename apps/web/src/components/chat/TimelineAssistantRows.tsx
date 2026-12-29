@@ -6,6 +6,8 @@ import {
   readAloudHighlightRoot,
 } from "../../speech/readAloudHighlight";
 import { shouldPreserveAssistantLineBreaks } from "@t3tools/shared/assistantInsights";
+import { filePreviewKind } from "@t3tools/shared/filePreview";
+import { hasReplyMedia } from "@t3tools/client-runtime/state/cross-thread-targets";
 import { MessageId, type TurnItemId } from "@t3tools/contracts";
 import { canForkProjectedAssistantItem } from "@t3tools/client-runtime/state/thread-workflows";
 import {
@@ -14,7 +16,14 @@ import {
 } from "@t3tools/client-runtime/workspace-basename-lookup";
 import { T, useGT, useMessages } from "gt-react";
 import { use, useState } from "react";
-import { type ChatMessage } from "../../types";
+import {
+  isFileAttachment,
+  isImageAttachment,
+  isVideoAttachment,
+  type ChatMessage,
+} from "../../types";
+import { ChatMarkdownAssetImage } from "./ChatMarkdownMedia";
+import { InlineAudioPreview } from "../files/InlineAudioPreview";
 import ChatMarkdown from "../ChatMarkdown";
 import { GitForkIcon, LayoutGridIcon, ReplyIcon } from "lucide-react";
 import { captureAssistantMessageOpening } from "~/lib/assistantTextSelection";
@@ -36,6 +45,65 @@ import { MESSAGE_HEADING_LEVEL, MessageAuthorHeading } from "./TimelineRowParts"
 import { SendToThreadPopover } from "./SendToThreadPopover";
 import { SharedTooltipTrigger } from "../ui/shared-tooltip";
 
+function AssistantResponseMedia({ message }: { message: ChatMessage }) {
+  const ctx = use(TimelineRowCtx);
+  const environmentId = ctx.activeThreadEnvironmentId;
+  const attachments = message.attachments ?? [];
+  return (
+    <div className="mt-1 flex max-w-full flex-col items-start gap-1.5">
+      {attachments.map((file) => {
+        if (!isImageAttachment(file) && (!isFileAttachment(file) || file.downloadable === false))
+          return (
+            <span key={file.id} className="text-xs wrap-anywhere">
+              {file.name}
+            </span>
+          );
+        const resource = {
+          _tag: "attachment" as const,
+          attachmentId: file.id,
+          fileName: file.name,
+          mimeType: file.mimeType,
+          disposition: "inline" as const,
+        };
+        if (isImageAttachment(file) || isVideoAttachment(file))
+          return (
+            <ChatMarkdownAssetImage
+              key={file.id}
+              environmentId={environmentId}
+              kind={isImageAttachment(file) ? "image" : "video"}
+              resource={resource}
+              alt={file.name}
+              maxHeightRem={16}
+              onImageExpand={ctx.onImageExpand}
+            />
+          );
+        if (filePreviewKind(file) === "audio")
+          return (
+            <InlineAudioPreview
+              key={file.id}
+              name={file.name}
+              environmentId={environmentId}
+              resource={resource}
+              onOpen={() => ctx.onFileOpen(file)}
+            />
+          );
+        return (
+          <Button key={file.id} variant="outline" size="sm" onClick={() => ctx.onFileOpen(file)}>
+            <span className="truncate">{file.name}</span>
+          </Button>
+        );
+      })}
+      {message.artifacts?.map((artifact) =>
+        attachments.some((file) => file.id === artifact.artifactId) ? null : (
+          <span key={artifact.artifactId} className="text-xs text-muted-foreground wrap-anywhere">
+            {artifact.name} · {artifact.mimeType}
+          </span>
+        ),
+      )}
+    </div>
+  );
+}
+
 export function AssistantTimelineRow({ row }: { row: Extract<TimelineRow, { kind: "message" }> }) {
   const ctx = use(TimelineRowCtx);
   const gt = useGT();
@@ -46,7 +114,8 @@ export function AssistantTimelineRow({ row }: { row: Extract<TimelineRow, { kind
   );
   const text = liveText ?? row.message.text;
   const readAloudId = `${ctx.routeThreadKey}:${row.message.id}`;
-  const emptyResponse = !row.message.streaming && text.trim().length === 0;
+  const media = hasReplyMedia(row.message);
+  const emptyResponse = !row.message.streaming && !media && text.trim().length === 0;
   const messageText = emptyResponse && !row.suppressEmptyResponse ? gt`(empty response)` : text;
 
   return (
@@ -111,6 +180,7 @@ export function AssistantTimelineRow({ row }: { row: Extract<TimelineRow, { kind
             />
           </AssistantCitationSource>
         </div>
+        {media ? <AssistantResponseMedia message={row.message} /> : null}
         {!row.showAssistantMeta &&
         !row.assistantMetaBelow &&
         row.projectedItem?.item.status === "interrupted" ? (
@@ -303,7 +373,7 @@ function AssistantMessageMeta({
       {!message.streaming &&
       ctx.threadRef !== null &&
       ctx.onReplyToResponse !== undefined &&
-      message.text.trim().length > 0 ? (
+      (message.text.trim().length > 0 || hasReplyMedia(message)) ? (
         <SendToThreadPopover
           threadRef={ctx.threadRef}
           message={message}

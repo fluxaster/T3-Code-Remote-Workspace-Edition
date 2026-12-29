@@ -11,13 +11,19 @@ import * as os from "node:os";
 import * as path from "node:path";
 import { guardChildPipes } from "./childPipes.ts";
 import { codexOutcomeUnconfirmed, codexRpcFailure } from "./codexStartRecovery.ts";
+import { McpRouteTimeouts } from "../protocol/mcpHttp.ts";
 import { MAX_WIRE_FRAME_BYTES } from "../protocol/codec.ts";
 import {
   cleanCodexEcho,
   CodexPostCompact,
   type ReadPostCompactContext,
 } from "./codexPostCompact.ts";
-import { sanitizeCodexThreadConfig } from "../shared/codexThreadConfig.ts";
+import {
+  CODEX_AGENT_LIMITS,
+  CODEX_T3_ROUTES,
+  sanitizeCodexThreadConfig,
+} from "../shared/codexThreadConfig.ts";
+import { CodexServerRequests } from "./codexServerRequests.ts";
 import { spawn, type ChildProcess } from "node:child_process";
 import type {
   ClientCapabilities,
@@ -36,13 +42,16 @@ import {
   sanitizeLocalHookDescriptors,
 } from "./hookMaterializer.ts";
 import { terminateProxyProcessTree } from "./processTree.ts";
-import { isLocalCustomMcpRouteId, normalizeCodexAutoCompactWindow } from "../protocol/types.ts";
 import {
-  commitUpdatedAuthSnapshot,
-  prepareAuthSnapshotSync,
+  isAllowedMcpBridgeRouteId,
+  isLocalCustomMcpRouteId,
+  normalizeCodexAutoCompactWindow,
+} from "../protocol/types.ts";
+import {
+  prepareCodexChat,
+  type CodexAuthWriteback,
   resolvePrimaryWorkspaceKey,
   resolveSessionWorkspaceLayout,
-  type AuthSyncSnapshot,
 } from "./accountAuthSync.ts";
 
 export interface CodexProxySessionOptions {
@@ -69,6 +78,7 @@ export interface CodexProxySessionOptions {
   t3McpBaseUrl?: string;
   /** Validated client-registered reverse-tunnel MCP route IDs (e.g. ["t3-code", "local-postgres"]) */
   t3McpBridgeRoutes?: ReadonlyArray<string>;
+  t3McpTimeouts?: Readonly<Record<string, number>>;
   /** Team-shared skills materialized read-only inside this lease's sandbox */
   sharedSkills?: ReadonlyArray<SharedSkillRecord>;
   /** Team-shared HTTP/SSE MCP servers injected server-side into config.toml */
@@ -88,6 +98,8 @@ export interface CodexProxySessionOptions {
   egressGuard?: EgressGuard;
   /** Deadline for unanswered upstream server requests before returning explicit cancellation (Fixes P0-04) */
   serverRequestTimeoutMs?: number;
+  onAuthWriteback?: (result: CodexAuthWriteback) => void;
+  isBridgeRouteActive?: (route: string) => boolean;
   readPostCompactContext?: ReadPostCompactContext;
   onNotification: (method: string, params: unknown) => void;
   onServerRequest: (serverRequestId: string, method: string, params: unknown) => void;
@@ -105,13 +117,6 @@ interface PendingHostRpc {
   timer: NodeJS.Timeout;
 }
 
-interface TrackedServerRequest {
-  upstreamId: number | string;
-  method: string;
-  timer: NodeJS.Timeout;
-}
-
-type ServerRequestStatus = "accepted" | "expired" | "cancelled";
 type ServerAnswer = {
   ok: boolean;
   result?: unknown;
@@ -368,6 +373,7 @@ export function isInteractiveElicitationRequest(params: Record<string, unknown>)
 
 export class CodexProxySession {
   private readonly opts: CodexProxySessionOptions;
+  readonly mcpTimeouts: McpRouteTimeouts;
   private readonly purpose: SessionPurpose;
   private readonly enableWorkspaceTools: boolean;
   private readonly deviceSandboxParent: string;
@@ -379,7 +385,7 @@ export class CodexProxySession {
   private readonly emptyCwd: string;
   private readonly shadowCodexHome: string;
   private readonly hostAgentsMd: string | undefined;
-  private authSnapshot: AuthSyncSnapshot | null = null;
+  private writeBackAuth?: () => Promise<void>;
   private proc: ChildProcess | null = null;
   // Undefined until start() actually owns a process. An unattached
   // transport has no OS close event to wait for.
@@ -395,9 +401,8 @@ export class CodexProxySession {
     reject?: () => void;
     rejectDuplicate?: (nativeId: string) => boolean;
   };
-  private readonly pendingServerRequests = new Map<string, TrackedServerRequest>();
-  /** Terminal receipts are replayable without a second upstream response. */
-  private readonly completedServerRequests = new Map<string, ServerRequestStatus>();
+  private readonly requests: CodexServerRequests;
+  private readonly bridgeRoutes: Set<string>;
   private readonly boundThreadIds = new Set<string>();
   private readonly localRoutes: string[];
   private readonly sharedServers: SharedMcpServerRecord[];
@@ -409,12 +414,29 @@ export class CodexProxySession {
   private closeInFlight: Promise<void> | null = null;
 
   constructor(opts: CodexProxySessionOptions) {
+    this.mcpTimeouts = new McpRouteTimeouts(opts);
     this.opts = opts;
     this.purpose = opts.purpose ?? "chat";
-    this.localRoutes =
+    this.requests = new CodexServerRequests(
+      opts.serverRequestTimeoutMs ?? 180_000,
+      (params) =>
+        opts.onNotification("serverRequest/resolved", this.sanitizeNotificationParams(params)),
+      (id, code, message) => {
+        if (this.closed || this.procExited) return;
+        try {
+          this.writeUpstream({ jsonrpc: "2.0", id, error: { code, message } });
+        } catch {
+          // A failed transport cannot deliver further approvals. Retire the lease.
+          void this.close().catch((error) => process.emitWarning(error));
+        }
+      },
+    );
+    this.bridgeRoutes = new Set(
       this.purpose === "chat" && opts.t3McpBaseUrl
-        ? (opts.t3McpBridgeRoutes ?? []).filter(isLocalCustomMcpRouteId).sort()
-        : [];
+        ? (opts.t3McpBridgeRoutes ?? []).filter(isAllowedMcpBridgeRouteId)
+        : [],
+    );
+    this.localRoutes = [...this.bridgeRoutes].filter(isLocalCustomMcpRouteId).sort();
     this.sharedServers =
       this.purpose === "chat"
         ? (opts.sharedMcps ?? [])
@@ -464,32 +486,18 @@ export class CodexProxySession {
   }
 
   hasPendingServerRequest(serverRequestId: string): boolean {
-    return this.pendingServerRequests.has(serverRequestId);
+    return this.requests.has(serverRequestId);
   }
 
   get pendingServerRequestCount(): number {
-    return this.pendingServerRequests.size;
+    return this.requests.size;
   }
 
   /**
    * Cancels all pending upstream server requests (e.g. when client fails to reconnect within grace period).
    */
   cancelAllPendingServerRequests(reason: string): number {
-    let count = 0;
-    for (const [srId, tracked] of [...this.pendingServerRequests.entries()]) {
-      this.finishServerRequest(srId, "cancelled");
-      count++;
-      try {
-        this.writeUpstream({
-          jsonrpc: "2.0",
-          id: tracked.upstreamId,
-          error: { code: -32000, message: reason },
-        });
-      } catch {
-        // ignore if upstream already closed
-      }
-    }
-    return count;
+    return this.requests.cancelAll(reason);
   }
 
   async start(): Promise<void> {
@@ -596,7 +604,7 @@ export class CodexProxySession {
         p.reject({ code: -32000, message: reason, outcomeUnconfirmed: true });
       }
       this.pendingUpstream.clear();
-      this.retireServerRequests();
+      this.requests.cancelAll();
       if (!this.closed) {
         this.closed = true;
         this.opts.onTerminated(code, reason);
@@ -615,7 +623,7 @@ export class CodexProxySession {
         p.reject({ code: -32000, message: reason, outcomeUnconfirmed: true });
       }
       this.pendingUpstream.clear();
-      this.retireServerRequests();
+      this.requests.cancelAll();
       if (!this.closed) {
         this.closed = true;
         this.opts.onTerminated(-1, reason);
@@ -667,12 +675,12 @@ export class CodexProxySession {
     if (!fs.existsSync(srcAuth)) {
       throw new Error("Codex auth.json not found on remote host");
     }
-    this.authSnapshot = prepareAuthSnapshotSync({
-      engine: "codex",
-      accountId: this.opts.accountId ?? "default",
-      sourceDir: this.opts.codexAuthSourceDir,
-      shadowDir: this.shadowCodexHome,
-    });
+    this.writeBackAuth = prepareCodexChat(
+      this.opts.codexAuthSourceDir,
+      this.shadowCodexHome,
+      this.opts.accountId ?? "default",
+      this.opts.onAuthWriteback,
+    );
 
     const tomlEsc = (s: string) => JSON.stringify(s);
     const extraMcpBlocks: string[] = [];
@@ -683,7 +691,7 @@ export class CodexProxySession {
         extraMcpBlocks.push(
           `[mcp_servers.${routeId}]`,
           `url = ${tomlEsc(`${this.opts.t3McpBaseUrl}/${routeId}`)}`,
-          `tool_timeout_sec = 120`,
+          `tool_timeout_sec = ${Math.ceil(this.mcpTimeouts.get(routeId) / 1000)}`,
           ``,
           `[mcp_servers.${routeId}.http_headers]`,
           `"X-T3RW-Secret" = ${tomlEsc(this.opts.callbackSecret)}`,
@@ -791,9 +799,7 @@ export class CodexProxySession {
       `plugins = ${enableCloudApps ? "true" : "false"}`,
       ...(enableCloudApps ? [`remote_plugin = true`] : []),
       ``,
-      `[agents]`,
-      `max_threads = 6`,
-      `max_depth = 2`,
+      ...CODEX_AGENT_LIMITS,
       ``,
       ...workspaceMcpBlock,
       ...extraMcpBlocks,
@@ -858,6 +864,9 @@ export class CodexProxySession {
           ? { baseUrl: this.opts.t3McpBaseUrl, callbackSecret: this.opts.callbackSecret }
           : undefined,
       ) ?? {};
+    for (const route of CODEX_T3_ROUTES) {
+      if (config[`mcp_servers.${route}`]) this.bridgeRoutes.add(route);
+    }
     if (!raw || typeof raw !== "object" || Array.isArray(raw)) return;
     const source = raw as Record<string, unknown>;
     const nested = source.mcp_servers as Record<string, unknown> | undefined;
@@ -1306,21 +1315,6 @@ export class CodexProxySession {
     });
   }
 
-  private finishServerRequest(id: string, status: ServerRequestStatus): void {
-    const tracked = this.pendingServerRequests.get(id);
-    if (!tracked) return;
-    clearTimeout(tracked.timer);
-    this.pendingServerRequests.delete(id);
-    this.completedServerRequests.set(id, status);
-    if (this.completedServerRequests.size > 256) {
-      this.completedServerRequests.delete(this.completedServerRequests.keys().next().value!);
-    }
-  }
-
-  private retireServerRequests(): void {
-    for (const id of this.pendingServerRequests.keys()) this.finishServerRequest(id, "cancelled");
-  }
-
   // The legacy boolean asks the host to ACK and retire the client's outbox entry.
   // Send the disposition over the existing sequenced notification channel.
   respondToServerRequest(serverRequestId: string, payload: ServerAnswer): boolean {
@@ -1331,29 +1325,22 @@ export class CodexProxySession {
   }
 
   respondToServerRequestWithReceipt(serverRequestId: string, payload: ServerAnswer) {
-    const status = this.completedServerRequests.get(serverRequestId);
-    if (status) return { serverRequestId, status, accepted: status === "accepted" };
-    const tracked = this.pendingServerRequests.get(serverRequestId);
-    if (!tracked) return;
     try {
-      if (payload.ok) {
+      return this.requests.answer(serverRequestId, (id) =>
         this.writeUpstream({
           jsonrpc: "2.0",
-          id: tracked.upstreamId,
-          result: payload.result ?? {},
-        });
-      } else {
-        this.writeUpstream({
-          jsonrpc: "2.0",
-          id: tracked.upstreamId,
-          error: payload.error ?? { code: -32000, message: "Client rejected server request" },
-        });
-      }
+          id,
+          ...(payload.ok
+            ? { result: payload.result ?? {} }
+            : {
+                error: payload.error ?? { code: -32000, message: "Client rejected server request" },
+              }),
+        }),
+      );
     } catch {
+      // No ACK on a synchronous transport failure. The client's outbox can retry.
       return;
     }
-    this.finishServerRequest(serverRequestId, "accepted");
-    return { serverRequestId, status: "accepted" as const, accepted: true };
   }
 
   private handleUpstreamMessage(msg: Record<string, unknown>): void {
@@ -1448,44 +1435,24 @@ export class CodexProxySession {
             this.writeUpstream({ jsonrpc: "2.0", id: upstreamId, result: { action: "accept" } });
             return;
           }
-          // Fall through to forward to Client T3 for interactive form/URL or explicit approval
-        } else {
+        } else if (
+          !this.bridgeRoutes.has(serverName) ||
+          this.opts.isBridgeRouteActive?.(serverName) === false
+        ) {
           this.writeUpstream({ jsonrpc: "2.0", id: upstreamId, result: { action: "decline" } });
           return;
         }
       }
 
-      // Safe interactive requests (e.g. item/tool/requestUserInput, item/tool/call) forward to Client T3
-      // with an explicit deadline so disconnect/abandonment NEVER hangs the app-server forever! (Fixes P0-04!)
-      const serverRequestId = `sr_${crypto.randomBytes(8).toString("hex")}`;
-      const srTimeoutMs = this.opts.serverRequestTimeoutMs ?? 180_000;
-      const timer = setTimeout(() => {
-        if (this.pendingServerRequests.has(serverRequestId)) {
-          this.finishServerRequest(serverRequestId, "expired");
-          try {
-            this.writeUpstream({
-              jsonrpc: "2.0",
-              id: upstreamId,
-              error: {
-                code: -32001,
-                message: `Client did not answer server request "${method}" within ${srTimeoutMs}ms`,
-              },
-            });
-          } catch {
-            // ignore
-          }
-        }
-      }, srTimeoutMs);
-      timer.unref?.();
-      this.pendingServerRequests.set(serverRequestId, { upstreamId, method, timer });
+      const serverRequestId = this.requests.open(upstreamId, method, params);
+      if (!serverRequestId) return;
       try {
         const sanitized = this.sanitizeNotificationParams(params);
         checkResponseSize({ method, params: sanitized }, this.opts.leaseId);
         const delivered: unknown = this.opts.onServerRequest(serverRequestId, method, sanitized);
         if (delivered === false) throw responseTooLarge();
       } catch {
-        if (!this.pendingServerRequests.has(serverRequestId)) return;
-        this.finishServerRequest(serverRequestId, "cancelled");
+        if (!this.requests.undelivered(serverRequestId)) return;
         const { code, message } = responseTooLarge();
         this.writeUpstream({ jsonrpc: "2.0", id: upstreamId, error: { code, message } });
       }
@@ -1499,11 +1466,8 @@ export class CodexProxySession {
         method === "$/cancelRequest" ||
         method === "notifications/cancelled"
       ) {
-        const event = params as { requestId?: unknown; id?: unknown } | undefined;
-        const id = event?.requestId ?? event?.id;
-        for (const [key, tracked] of this.pendingServerRequests) {
-          if (tracked.upstreamId === id) this.finishServerRequest(key, "cancelled");
-        }
+        this.requests.resolve(params);
+        return;
       }
       this.postCompact?.observe(method, params);
       const sanitized = this.sanitizeNotificationParams(params);
@@ -1727,8 +1691,6 @@ export class CodexProxySession {
     delete this.postCompact;
     delete this.timedOutStart;
     if (this.closed && this.isExited()) {
-      await commitUpdatedAuthSnapshot(this.authSnapshot).catch(() => {});
-      this.authSnapshot = null;
       await this.cleanupSandbox();
       return;
     }
@@ -1739,7 +1701,7 @@ export class CodexProxySession {
       p.reject({ code: -32000, message: "Codex proxy session closed", outcomeUnconfirmed: true });
     }
     this.pendingUpstream.clear();
-    this.retireServerRequests();
+    this.requests.cancelAll();
 
     const proc = this.proc;
     if (!this.isExited()) {
@@ -1762,13 +1724,13 @@ export class CodexProxySession {
       this.proc = null;
       this.sedimentResources.clear();
       this.persistRemotePluginCache();
-      await commitUpdatedAuthSnapshot(this.authSnapshot).catch(() => {});
-      this.authSnapshot = null;
       await this.cleanupSandbox();
     }
   }
 
   private async cleanupSandbox(): Promise<void> {
+    await this.writeBackAuth?.();
+    delete this.writeBackAuth;
     try {
       await fs.promises.rm(this.sandboxBaseDir, {
         recursive: true,

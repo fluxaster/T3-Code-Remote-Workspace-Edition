@@ -36,12 +36,15 @@ const KNOWN_MESSAGE_TYPES = new Set<string>([
   "ws.rpc.req",
   "ws.rpc.res",
   "ws.rpc.cancel",
+  "ws.approval.state",
   "ws.media.transfer",
   "ws.media.ack",
   "ws.hook.exec",
   "ws.hook.res",
   "ws.hook.cancel",
   "t3mcp.http.req",
+  "t3mcp.http.interaction",
+  "t3mcp.http.credit",
   "t3mcp.http.res",
   "t3mcp.http.head",
   "t3mcp.http.chunk",
@@ -237,6 +240,24 @@ function reqNonNegInt(obj: Record<string, unknown>, field: string, type: string)
   }
 }
 
+function validateApprovalPolicy(obj: Record<string, unknown>, type: string): void {
+  const choices = obj.allowedDecisions;
+  if (
+    choices !== undefined &&
+    (!Array.isArray(choices) ||
+      !choices.length ||
+      choices.some(
+        (value) => value !== "accept" && value !== "acceptForSession" && value !== "decline",
+      ))
+  ) {
+    throw new Error(`Invalid approval decisions on ${type}`);
+  }
+  if (obj.approvalTimeoutMs !== undefined) {
+    reqPosInt(obj, "approvalTimeoutMs", type);
+    if (Number(obj.approvalTimeoutMs) > 2_147_483_647) throw new Error("Invalid approval timeout");
+  }
+}
+
 function validateWireObject(raw: unknown): WireMessage {
   if (!raw || typeof raw !== "object" || Array.isArray(raw)) {
     throw new Error("Wire message must be a JSON object");
@@ -333,6 +354,7 @@ function validateWireObject(raw: unknown): WireMessage {
       reqPosInt(obj, "leaseGeneration", type);
       break;
     case "ws.rpc.req":
+      validateApprovalPolicy(obj, type);
       reqStr(obj, "rpcId", type);
       reqStr(obj, "opId", type);
       reqStr(obj, "threadId", type);
@@ -354,6 +376,12 @@ function validateWireObject(raw: unknown): WireMessage {
         throw new Error('Wire message "ws.rpc.res" missing boolean ok');
       }
       break;
+    case "ws.approval.state":
+      reqStr(obj, "requestId", type);
+      if (obj.state !== "waiting" && obj.state !== "approved") {
+        throw new Error('Wire message "ws.approval.state" invalid decision stage');
+      }
+      break;
     case "ws.rpc.cancel":
       reqStr(obj, "opId", type);
       reqStr(obj, "threadId", type);
@@ -365,9 +393,23 @@ function validateWireObject(raw: unknown): WireMessage {
       reqStr(obj, "leaseId", type);
       reqPosInt(obj, "leaseGeneration", type);
       reqStr(obj, "routeId", type);
+      if (obj.responseWindowBytes !== undefined) reqPosInt(obj, "responseWindowBytes", type);
+      if (obj.timeoutMs !== undefined) reqPosInt(obj, "timeoutMs", type);
       if (obj.method !== "GET" && obj.method !== "POST" && obj.method !== "DELETE") {
         throw new Error('Wire message "t3mcp.http.req" has invalid HTTP method');
       }
+      break;
+    case "t3mcp.http.interaction":
+      reqStr(obj, "reqId", type);
+      reqStr(obj, "leaseId", type);
+      reqPosInt(obj, "leaseGeneration", type);
+      if (typeof obj.waiting !== "boolean") throw new Error("Invalid MCP interaction state");
+      break;
+    case "t3mcp.http.credit":
+      reqStr(obj, "reqId", type);
+      reqStr(obj, "leaseId", type);
+      reqPosInt(obj, "leaseGeneration", type);
+      reqPosInt(obj, "consumedBytes", type);
       break;
     case "t3mcp.http.res":
       reqStr(obj, "reqId", type);
@@ -414,6 +456,8 @@ function validateWireObject(raw: unknown): WireMessage {
       break;
     case "t3mcp.http.abort":
       reqStr(obj, "reqId", type);
+      if (obj.leaseId !== undefined) reqStr(obj, "leaseId", type);
+      if (obj.leaseGeneration !== undefined) reqPosInt(obj, "leaseGeneration", type);
       break;
     case "ws.media.transfer":
       reqStr(obj, "transferId", type);
@@ -426,6 +470,7 @@ function validateWireObject(raw: unknown): WireMessage {
         throw new Error('Wire message "ws.media.transfer" invalid phase');
       }
       if (obj.phase === "start") {
+        validateApprovalPolicy(obj, type);
         reqStr(obj, "threadId", type);
         reqStr(obj, "leaseId", type);
         reqPosInt(obj, "leaseGeneration", type);

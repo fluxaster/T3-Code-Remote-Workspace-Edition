@@ -1,6 +1,6 @@
 /* oxlint-disable effecttsgo/node-builtin-import, effecttsgo/global-date, effecttsgo/global-timers, t3code/prefer-effect-fn -- Stdio is a callback bridge for remote JSON-RPC requests. */
 import * as NodeCrypto from "node:crypto";
-import type { CodexSettings } from "@t3tools/contracts";
+import { ProviderApprovalDecision, type CodexSettings } from "@t3tools/contracts";
 import type { SessionPurpose } from "@t3tools/remote-workspace/client";
 import * as CodexClient from "effect-codex-app-server/client";
 import * as CodexError from "effect-codex-app-server/errors";
@@ -12,13 +12,20 @@ import type {
 } from "../orchestration-v2/Adapters/CodexAdapterSupport.ts";
 import * as Effect from "effect/Effect";
 import * as Queue from "effect/Queue";
+import * as Schema from "effect/Schema";
 import * as Scope from "effect/Scope";
 import * as Sink from "effect/Sink";
 import * as Stdio from "effect/Stdio";
 import * as Stream from "effect/Stream";
+import {
+  isRemoteApprovalDecision,
+  RemoteApprovalError,
+  type RemoteApprovalDecision,
+} from "./remoteApprovalOutcome.ts";
 import { resolveRemoteWorkspaceConfig } from "./remoteWorkspaceConfig.ts";
 import {
   acquireRemoteResource,
+  allowedRemoteDecisions,
   remoteSessionAccount,
   makeScopedRemoteWorkspaceRuntime,
   type RemoteWorkspaceRuntime,
@@ -74,6 +81,37 @@ function formatFileOpReason(req: RemoteApprovalReq): string {
 interface NativeTurns {
   readonly register: (threadId: string, turnId: string) => void;
   readonly settle: (threadId: string, turnId: string) => void;
+  readonly allowedDecisions: (
+    id: string,
+    threadId: string,
+  ) => RemoteApprovalReq["allowedDecisions"];
+}
+
+const isDecisionList = Schema.is(Schema.Array(ProviderApprovalDecision));
+const isApprovalMethod = (method: string): boolean =>
+  method === "item/commandExecution/requestApproval" ||
+  method === "item/fileChange/requestApproval";
+
+// The generated Codex codecs strip extra keys. Restore the bridge's narrower
+// choices only on the matching live request, after the native schema has decoded it.
+function withRemoteDecisions<Client extends CodexClient.CodexAppServerClient["Service"]>(
+  client: Client,
+  turns: NativeTurns,
+) {
+  const handleServerRequest: Client["handleServerRequest"] = (method, handler) => {
+    if (!isApprovalMethod(method)) return client.handleServerRequest(method, handler);
+    return client.handleServerRequest(method, (payload) => {
+      if ("itemId" in payload && "threadId" in payload && typeof payload.threadId === "string") {
+        const id =
+          "approvalId" in payload ? (payload.approvalId ?? payload.itemId) : payload.itemId;
+        if (typeof id !== "string") return handler(payload);
+        const allowedDecisions = turns.allowedDecisions(id, payload.threadId);
+        if (allowedDecisions !== undefined) return handler({ ...payload, allowedDecisions });
+      }
+      return handler(payload);
+    });
+  };
+  return { ...client, handleServerRequest };
 }
 
 const CaptureLease = Context.Reference<
@@ -115,10 +153,31 @@ export const openCodexSession = Effect.fn("CodexTransport.openSession")(function
           ? resolved?.email
           : undefined),
     });
-  return { client, lease, sourceAccount, nativeTurns };
+  return {
+    client: nativeTurns ? withRemoteDecisions(client, nativeTurns) : client,
+    lease,
+    sourceAccount,
+    nativeTurns,
+  };
 });
 
 const textEncoder = new TextEncoder();
+const SUBAGENT_TURN_BINDING_MS = 30_000;
+
+interface PendingLocalApproval {
+  readonly threadId: string;
+  readonly turnId: string;
+  readonly allowedDecisions: ReadonlyArray<ProviderApprovalDecision>;
+  readonly answer: (decision: unknown) => void;
+  readonly cancel: (notify: boolean) => void;
+}
+
+interface PendingServerRequest {
+  readonly threadId?: string;
+  readonly requestId?: string;
+  readonly approvalId?: string;
+  readonly allowedDecisions?: ReadonlyArray<ProviderApprovalDecision>;
+}
 
 export function makeRemoteCodexStdio(
   proxy: RemoteCodexProxyHandleLike,
@@ -146,32 +205,22 @@ export function makeRemoteCodexStdio(
     // Track active & settled native turns cleanly so late turn/start responses NEVER revive settled turns! (Fixes P0-07!)
     const activeTurnByNativeThread = new Map<string, string>();
     const settledNativeTurns = new Set<string>();
-    const turnWaitersByNativeThread = new Map<string, Set<() => void>>();
+    const turnWaitersByNativeThread = new Map<string, Set<(turnId: string) => void>>();
     let primaryNativeThreadId: string | undefined;
-
-    const pendingLocalApprovals = new Map<
-      string,
-      (decision: "accept" | "acceptForSession" | "decline") => void
-    >();
-    // Track finalized/cancelled local approval IDs so late user clicks NEVER leak into remote server_response! (Fixes P1-06!)
-    const settledLocalApprovalIds = new Set<string>();
-    const markLocalApprovalSettled = (id: string) => {
-      settledLocalApprovalIds.add(id);
-      if (settledLocalApprovalIds.size > 1000) {
-        const oldest = settledLocalApprovalIds.values().next().value;
-        if (oldest) settledLocalApprovalIds.delete(oldest);
-      }
-    };
+    // oxlint-disable-next-line effecttsgo/abort-controller-in-effect -- Host termination must release callbacks before the owning scope closes.
+    const closed = new AbortController();
+    const pendingLocalApprovals = new Map<string, PendingLocalApproval>();
+    const pendingServerRequests = new Map<string, PendingServerRequest>();
 
     const registerActiveTurn = (tid: string, turnId: string) => {
       const turnKey = `${tid}:${turnId}`;
-      if (settledNativeTurns.has(turnKey)) return;
-      primaryNativeThreadId ??= tid;
-      activeTurnByNativeThread.set(tid, turnId);
+      if (closed.signal.aborted || settledNativeTurns.has(turnKey)) return;
       const waiters = turnWaitersByNativeThread.get(tid);
+      if (!waiters) primaryNativeThreadId ??= tid;
+      activeTurnByNativeThread.set(tid, turnId);
       if (waiters) {
-        for (const wake of waiters) wake();
         turnWaitersByNativeThread.delete(tid);
+        for (const wake of waiters) wake(turnId);
       }
     };
 
@@ -185,47 +234,61 @@ export function makeRemoteCodexStdio(
       if (activeTurnByNativeThread.get(tid) === turnId) {
         activeTurnByNativeThread.delete(tid);
       }
+      for (const approval of pendingLocalApprovals.values()) {
+        if (approval.threadId === tid && approval.turnId === turnId) approval.cancel(true);
+      }
     };
 
-    capture?.(proxy, { register: registerActiveTurn, settle: settleActiveTurn });
+    capture?.(proxy, {
+      register: registerActiveTurn,
+      settle: settleActiveTurn,
+      allowedDecisions(id, threadId) {
+        const local = pendingLocalApprovals.get(id);
+        if (local?.threadId === threadId) return local.allowedDecisions;
+        for (const pending of pendingServerRequests.values()) {
+          if (pending.approvalId === id && pending.threadId === threadId) {
+            return pending.allowedDecisions;
+          }
+        }
+        return undefined;
+      },
+    });
 
-    const waitForSubagentTurn = async (
-      subTid: string,
-      signal: AbortSignal,
-    ): Promise<string | undefined> => {
-      const immediate = activeTurnByNativeThread.get(subTid);
-      if (immediate) return immediate;
-      if (signal.aborted) return undefined;
-      return new Promise<string | undefined>((resolve) => {
-        let done = false;
-        const finish = (val: string | undefined) => {
-          if (done) return;
-          done = true;
+    const waitForSubagentTurn = (subTid: string, signal: AbortSignal) =>
+      new Promise<string>((resolve, reject) => {
+        const waiters =
+          turnWaitersByNativeThread.get(subTid) ?? new Set<(turnId: string) => void>();
+        const finish = (outcome: string | RemoteApprovalError) => {
           clearTimeout(timer);
           signal.removeEventListener("abort", onAbort);
-          const set = turnWaitersByNativeThread.get(subTid);
-          set?.delete(onWake);
-          if (set && set.size === 0) turnWaitersByNativeThread.delete(subTid);
-          resolve(val);
+          waiters.delete(finish);
+          if (waiters.size === 0) turnWaitersByNativeThread.delete(subTid);
+          if (typeof outcome === "string") resolve(outcome);
+          else reject(outcome);
         };
-        const onWake = () => finish(activeTurnByNativeThread.get(subTid));
-        const onAbort = () => finish(undefined);
-        const timer = setTimeout(() => finish(activeTurnByNativeThread.get(subTid)), 500);
-        let set = turnWaitersByNativeThread.get(subTid);
-        if (!set) {
-          set = new Set();
-          turnWaitersByNativeThread.set(subTid, set);
-        }
-        set.add(onWake);
+        const onAbort = () => finish(new RemoteApprovalError({ code: "OPERATION_CANCELLED" }));
+        const timer = setTimeout(
+          () => finish(new RemoteApprovalError({ code: "APPROVAL_ROUTE_UNAVAILABLE" })),
+          SUBAGENT_TURN_BINDING_MS,
+        );
+        waiters.add(finish);
+        turnWaitersByNativeThread.set(subTid, waiters);
         signal.addEventListener("abort", onAbort, { once: true });
       });
-    };
 
     const pushLine = (obj: Record<string, unknown>) => {
       Queue.offerUnsafe(incoming, textEncoder.encode(`${JSON.stringify(obj)}\n`));
     };
 
+    const close = () => {
+      if (closed.signal.aborted) return;
+      closed.abort();
+      pendingServerRequests.clear();
+      Queue.endUnsafe(incoming);
+    };
+
     const unsubNotif = proxy.onNotification((method, params) => {
+      if (closed.signal.aborted) return;
       if (params && typeof params === "object") {
         const p = params as Record<string, unknown>;
         const tid = typeof p.threadId === "string" ? p.threadId : undefined;
@@ -240,6 +303,30 @@ export function makeRemoteCodexStdio(
           registerActiveTurn(tid, turnId);
         } else if (method === "turn/completed" && tid && turnId) {
           settleActiveTurn(tid, turnId);
+        } else if (
+          method === "serverRequest/resolved" ||
+          method === "$/cancelRequest" ||
+          method === "notifications/cancelled"
+        ) {
+          const rawId = p.serverRequestId ?? p.requestId ?? p.id;
+          if (typeof rawId === "string" || typeof rawId === "number") {
+            const id = String(rawId);
+            const local = pendingLocalApprovals.get(id);
+            const direct = pendingServerRequests.get(id);
+            const owner = local?.threadId ?? direct?.threadId;
+            if (tid && owner && tid !== owner) return;
+            if (local) local.cancel(false);
+            const forwarded = direct
+              ? id
+              : [...pendingServerRequests].find(
+                  ([, request]) => request.requestId === id && (!tid || request.threadId === tid),
+                )?.[0];
+            if (forwarded) pendingServerRequests.delete(forwarded);
+            if (local || forwarded) {
+              method = "serverRequest/resolved";
+              params = { ...p, requestId: forwarded ?? id };
+            }
+          }
         }
       }
       pushLine({
@@ -250,6 +337,21 @@ export function makeRemoteCodexStdio(
     });
 
     const unsubServerReq = proxy.onServerRequest(({ serverRequestId, method, params }) => {
+      if (closed.signal.aborted) return;
+      const fields = params as Record<string, unknown> | undefined;
+      const requestId = fields?.requestId;
+      const approvalId = fields?.approvalId ?? fields?.itemId;
+      pendingServerRequests.set(serverRequestId, {
+        ...(isApprovalMethod(method) &&
+        typeof approvalId === "string" &&
+        isDecisionList(fields?.allowedDecisions)
+          ? { approvalId, allowedDecisions: fields.allowedDecisions }
+          : {}),
+        ...(typeof fields?.threadId === "string" ? { threadId: fields.threadId } : {}),
+        ...(typeof requestId === "string" || typeof requestId === "number"
+          ? { requestId: String(requestId) }
+          : {}),
+      });
       pushLine({
         jsonrpc: "2.0",
         id: serverRequestId,
@@ -260,50 +362,61 @@ export function makeRemoteCodexStdio(
 
     const unsubTerm = proxy.onTerminated((info) => {
       terminationInfo = info;
-      for (const [id, resolve] of pendingLocalApprovals.entries()) {
-        markLocalApprovalSettled(id);
-        resolve("decline");
-      }
-      pendingLocalApprovals.clear();
-      Queue.endUnsafe(incoming);
+      close();
     });
 
     const unsubApproval = opts?.registerApprovalHandler?.(async (req) => {
-      if (req.signal.aborted) return "decline";
-
-      // Strict attribution (Fixes P0-07!):
-      // Subagent approvals MUST bind to that subagent's own active turn — NEVER fall back to root agent!
-      let nativeThreadId: string | undefined;
-      let nativeTurnId: string | undefined;
-      if (req.subagentThreadId) {
-        nativeThreadId = req.subagentThreadId;
-        nativeTurnId = await waitForSubagentTurn(req.subagentThreadId, req.signal);
-      } else {
-        nativeThreadId = primaryNativeThreadId;
-        nativeTurnId = nativeThreadId ? activeTurnByNativeThread.get(nativeThreadId) : undefined;
-      }
-      if (!nativeThreadId || !nativeTurnId || req.signal.aborted) {
-        return "decline";
+      const signal = AbortSignal.any([req.signal, closed.signal]);
+      if (signal.aborted) throw new RemoteApprovalError({ code: "OPERATION_CANCELLED" });
+      const nativeThreadId = req.subagentThreadId ?? primaryNativeThreadId;
+      if (!nativeThreadId) throw new RemoteApprovalError({ code: "APPROVAL_ROUTE_UNAVAILABLE" });
+      const nativeTurnId =
+        activeTurnByNativeThread.get(nativeThreadId) ??
+        (req.subagentThreadId ? await waitForSubagentTurn(nativeThreadId, signal) : undefined);
+      if (signal.aborted) throw new RemoteApprovalError({ code: "OPERATION_CANCELLED" });
+      if (!nativeTurnId || activeTurnByNativeThread.get(nativeThreadId) !== nativeTurnId) {
+        throw new RemoteApprovalError({ code: "APPROVAL_ROUTE_UNAVAILABLE" });
       }
 
+      const allowedDecisions = allowedRemoteDecisions(req);
       const localReqId = `local_appr_${NodeCrypto.randomBytes(8).toString("hex")}`;
       const isCommandLike = req.tool === "workspace_exec" || req.tool === "workspace_task_control";
       const targetDisplay = req.clientDisplayPath ?? req.workspaceDir;
       const subPrefix = req.subagentThreadId ? "[Subagent] " : "";
 
-      return new Promise<"accept" | "acceptForSession" | "decline">((resolve) => {
-        let settled = false;
-        const finish = (decision: "accept" | "acceptForSession" | "decline") => {
-          if (settled) return;
-          settled = true;
-          pendingLocalApprovals.delete(localReqId);
-          markLocalApprovalSettled(localReqId);
-          req.signal.removeEventListener("abort", onAbort);
-          resolve(decision);
+      return new Promise<RemoteApprovalDecision>((resolve, reject) => {
+        const finish = (outcome: RemoteApprovalDecision | RemoteApprovalError) => {
+          if (!pendingLocalApprovals.delete(localReqId)) return;
+          signal.removeEventListener("abort", onAbort);
+          if (typeof outcome === "string") resolve(outcome);
+          else reject(outcome);
         };
-        const onAbort = () => finish("decline");
-        req.signal.addEventListener("abort", onAbort, { once: true });
-        pendingLocalApprovals.set(localReqId, finish);
+        const cancel = (notify: boolean) => {
+          finish(new RemoteApprovalError({ code: "OPERATION_CANCELLED" }));
+          if (notify) {
+            pushLine({
+              jsonrpc: "2.0",
+              method: "serverRequest/resolved",
+              params: { threadId: nativeThreadId, requestId: localReqId },
+            });
+          }
+        };
+        const onAbort = () => cancel(true);
+        signal.addEventListener("abort", onAbort, { once: true });
+        pendingLocalApprovals.set(localReqId, {
+          threadId: nativeThreadId,
+          turnId: nativeTurnId,
+          allowedDecisions,
+          cancel,
+          answer(decision) {
+            if (decision === "cancel") return cancel(false);
+            if (isRemoteApprovalDecision(decision) && allowedDecisions.includes(decision)) {
+              finish(decision);
+            } else {
+              finish(new RemoteApprovalError({ code: "APPROVAL_CALLBACK_FAILED" }));
+            }
+          },
+        });
 
         if (isCommandLike) {
           const scopePrefix = req.isOutsideWorkspace ? "[Outside workspace] " : "";
@@ -316,6 +429,7 @@ export function makeRemoteCodexStdio(
               itemId: localReqId,
               threadId: nativeThreadId,
               turnId: nativeTurnId,
+              allowedDecisions,
               startedAtMs: Date.now(),
               command: formatCommandForApproval(req.args, req.tool),
               cwd: targetDisplay,
@@ -331,6 +445,7 @@ export function makeRemoteCodexStdio(
               itemId: localReqId,
               threadId: nativeThreadId,
               turnId: nativeTurnId,
+              allowedDecisions,
               startedAtMs: Date.now(),
               reason: formatFileOpReason(req),
             },
@@ -346,17 +461,13 @@ export function makeRemoteCodexStdio(
         unsubNotif();
         unsubServerReq();
         unsubTerm();
-        for (const [id, resolve] of pendingLocalApprovals.entries()) {
-          markLocalApprovalSettled(id);
-          resolve("decline");
-        }
-        pendingLocalApprovals.clear();
-        Queue.endUnsafe(incoming);
+        close();
       }),
     );
 
     let outgoingBuffer = "";
     const handleOutgoingLine = (line: string) => {
+      if (closed.signal.aborted) return;
       const trimmed = line.trim();
       if (!trimmed) return;
       let parsed: Record<string, unknown>;
@@ -456,25 +567,14 @@ export function makeRemoteCodexStdio(
       // 3) Client -> Host Response to a Server Request
       if (id !== undefined && !method) {
         const idStr = String(id);
-        // Intercept BOTH active AND already-settled local approvals so late replies NEVER reach 107! (Fixes P1-06!)
-        if (idStr.startsWith("local_appr_") || settledLocalApprovalIds.has(idStr)) {
-          const localResolver = pendingLocalApprovals.get(idStr);
-          if (localResolver) {
-            const resObj =
-              parsed.result && typeof parsed.result === "object"
-                ? (parsed.result as Record<string, unknown>)
-                : undefined;
-            const decisionRaw = resObj?.decision;
-            if (decisionRaw === "accept") {
-              localResolver("accept");
-            } else if (decisionRaw === "acceptForSession") {
-              localResolver("acceptForSession");
-            } else {
-              localResolver("decline");
-            }
-          }
+        const local = pendingLocalApprovals.get(idStr);
+        if (local) {
+          const result = parsed.result as Record<string, unknown> | undefined;
+          local.answer(parsed.error ? undefined : result?.decision);
           return;
         }
+        // Only requests still owned by this Host can receive a response, including errors.
+        if (!pendingServerRequests.delete(idStr)) return;
         if (parsed.error && typeof parsed.error === "object") {
           const errObj = parsed.error as { code?: number; message?: string; data?: unknown };
           proxy.respondServerRequestError(idStr, {

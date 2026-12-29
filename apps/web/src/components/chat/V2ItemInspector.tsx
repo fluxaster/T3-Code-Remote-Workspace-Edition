@@ -15,7 +15,7 @@ import {
   toolCallLines,
   turnItemDetailRevision,
   turnItemNeedsDetailFetch,
-  turnItemOutputImages,
+  turnItemOutputMedia,
   turnItemOutputText,
 } from "@t3tools/client-runtime/work-log/item-detail";
 import { useFormattingLocale } from "~/i18n/I18nProvider";
@@ -34,6 +34,8 @@ import { useTurnItemDetail } from "../../state/queries";
 import { Button } from "../ui/button";
 import ChatMarkdown from "../ChatMarkdown";
 import { ChatMarkdownAssetImage } from "./ChatMarkdownMedia";
+import { InlineAudioPreview } from "../files/InlineAudioPreview";
+import { MediaVideoPlayer } from "../media/MediaVideoPlayer";
 import { RenderErrorBoundary } from "../RenderErrorBoundary";
 import { FileReadResult } from "./FileReadResult";
 import { FileSearchResults } from "./FileSearchResults";
@@ -160,7 +162,7 @@ function useFetchedTurnItem(
     item,
     output: {
       output: turnItemOutputText(item),
-      images: turnItemOutputImages(item),
+      media: turnItemOutputMedia(item),
       environmentId,
       pending: item === wireItem && detail.isPending,
       error:
@@ -176,7 +178,7 @@ function useFetchedTurnItem(
 
 interface ToolOutputState {
   readonly output: string | null;
-  readonly images: ReturnType<typeof turnItemOutputImages>;
+  readonly media: ReturnType<typeof turnItemOutputMedia>;
   readonly environmentId: EnvironmentId;
   readonly pending: boolean;
   readonly error: string | null;
@@ -184,18 +186,86 @@ interface ToolOutputState {
   readonly onImageExpand?: ((preview: ExpandedImagePreview) => void) | undefined;
 }
 
-function ToolOutputImages(props: ToolOutputState) {
+function ToolOutputMedia(props: ToolOutputState) {
   const gt = useGT();
-  return props.images.map((resource) => (
-    <ChatMarkdownAssetImage
-      key={resource.index}
-      environmentId={props.environmentId}
-      resource={resource}
-      alt={gt`Tool output image`}
-      maxHeightRem={16}
-      onImageExpand={props.onImageExpand}
-    />
-  ));
+  const { media, environmentId } = props;
+  if (!media || props.pending) return null;
+  return (
+    <>
+      {media.previews.map(({ block, blockIndex, resource, attachment }) => {
+        const visual =
+          block.kind === "image" || block.kind === "video" ? (attachment ?? resource) : null;
+        const name = block.name || block.title || block.uri || block.mimeType || gt`Media`;
+        if (visual)
+          return (
+            <ChatMarkdownAssetImage
+              key={blockIndex}
+              environmentId={environmentId}
+              kind={block.kind === "video" ? "video" : "image"}
+              resource={visual}
+              alt={block.kind === "image" ? (block.name ?? gt`Tool output image`) : name}
+              maxHeightRem={16}
+              onImageExpand={props.onImageExpand}
+            />
+          );
+        const href = resolveExternalWebLinkHref(block.uri);
+        if (block.kind === "audio" && attachment)
+          return (
+            <InlineAudioPreview
+              key={blockIndex}
+              name={name}
+              environmentId={environmentId}
+              resource={attachment}
+            />
+          );
+        const src =
+          block.data && block.mimeType && /^(audio|video)\/[\w.+-]+$/i.test(block.mimeType)
+            ? `data:${block.mimeType};base64,${block.data}`
+            : href;
+        if (block.kind === "audio" && src)
+          return <InlineAudioPreview key={blockIndex} name={name} src={src} />;
+        if (block.kind === "video" && src)
+          return (
+            <MediaVideoPlayer
+              key={blockIndex}
+              label={name}
+              src={src}
+              videoClassName="max-h-64 max-w-full rounded-md"
+            />
+          );
+        if (href)
+          return (
+            <WebSearchResultLink
+              key={blockIndex}
+              href={href}
+              threadRef={{ environmentId, threadId: media.threadId }}
+            >
+              {name}
+            </WebSearchResultLink>
+          );
+        if (block.type === "image" || block.text !== undefined) return null;
+        return block.data ? (
+          <a
+            key={blockIndex}
+            className="block truncate underline"
+            download={name}
+            href={`data:application/octet-stream;base64,${block.data}`}
+          >
+            {name}
+          </a>
+        ) : (
+          <p key={blockIndex} className="wrap-anywhere">
+            {name}
+          </p>
+        );
+      })}
+      {media.totalMediaCount > media.previews.length && (
+        <p className="text-xs text-muted-foreground tabular-nums">
+          {gt`Media`} · {media.previews.length} / {media.totalMediaCount}
+        </p>
+      )}
+    </>
+  );
 }
 
 export function TurnItemDetailStatus(props: {
@@ -243,7 +313,7 @@ function ToolOutput(props: ToolOutputState) {
         Couldn&apos;t load output: <Var>{props.error}</Var>
       </T>
     </div>
-  ) : props.empty && props.images.length === 0 ? (
+  ) : props.empty && !props.media ? (
     <div className="text-muted-foreground italic">
       <T>No output.</T>
     </div>
@@ -267,13 +337,11 @@ export function FetchedToolOutput(props: {
     props.source,
   );
   const excerpt =
-    props.fileRead && !props.showsViewedImage && output.images.length === 0
-      ? fileReadExcerpt(item)
-      : null;
+    props.fileRead && !props.showsViewedImage && !output.media ? fileReadExcerpt(item) : null;
   if (excerpt) return <FileReadResult excerpt={excerpt} workspaceRoot={props.workspaceRoot} />;
 
   const missingFile = props.fileRead ? fileReadNotFoundText(item, output.output, props.cwd) : null;
-  if (missingFile && output.images.length === 0) {
+  if (missingFile && !output.media) {
     return <p className={cn(monoClassName, "wrap-anywhere text-destructive")}>{missingFile}</p>;
   }
 
@@ -282,7 +350,7 @@ export function FetchedToolOutput(props: {
     <>
       {showFallback ? props.fallbackBody : null}
       <div className={cn("mt-1.5 space-y-1.5", monoClassName)}>
-        <ToolOutputImages {...output} onImageExpand={props.onImageExpand} />
+        <ToolOutputMedia {...output} onImageExpand={props.onImageExpand} />
         <ToolOutput
           {...output}
           empty={output.empty && !props.showsViewedImage}
@@ -338,7 +406,7 @@ function ToolCallBody(
   const call = toolCallLines({ args: props.tool.input });
   return (
     <div className={cn("space-y-1.5", monoClassName)}>
-      <ToolOutputImages {...props} />
+      <ToolOutputMedia {...props} />
       {call.args ? (
         <div className="text-foreground/85">
           {call.args.map((argument) => {

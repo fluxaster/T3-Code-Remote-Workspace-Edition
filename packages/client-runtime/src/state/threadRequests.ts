@@ -14,12 +14,16 @@ import type {
   RuntimeRequestId,
 } from "@t3tools/contracts";
 import { Atom } from "effect/reactivity";
+import {
+  isProviderNativeSubagentThread,
+  ProviderApprovalDecision as ApprovalDecision,
+} from "@t3tools/contracts";
 import { parseThreadKey, threadKey } from "./entities.ts";
 import {
   getProjectionArrayReplacementIndex,
   replaceProjectionArrayItem,
 } from "./orchestrationV2Projection.ts";
-import type { EnvironmentThreadShell } from "./models.ts";
+import { isApprovalRequestKind, type EnvironmentThreadShell } from "./models.ts";
 import type { PendingUserInputDraftAnswer } from "./pendingUserInput.ts";
 import * as DateTime from "effect/DateTime";
 import type { AtomCommandResult } from "./runtime.ts";
@@ -39,7 +43,7 @@ export async function sendApprovalFeedback(
   feedback: string,
   respond: ApprovalResponder,
 ): Promise<boolean> {
-  if (!approval.supportsFeedback || approval.responseCapability !== "live" || !feedback.trim())
+  if (!approval.supportsFeedback || !approvalAllows(approval, "decline") || !feedback.trim())
     return false;
   return (await respond(approval.requestId, "decline", feedback.trim()))?._tag === "Success";
 }
@@ -49,6 +53,12 @@ export async function declinePendingApprovals(
   approvals: ReadonlyArray<ThreadPendingApproval>,
   respond: ApprovalResponder,
 ): Promise<boolean> {
+  if (
+    approvals.some(
+      (approval) => approval.responseCapability === "live" && !approvalAllows(approval, "decline"),
+    )
+  )
+    return false;
   for (const approval of approvals) {
     // A request the provider can no longer answer has nothing to decline.
     if (approval.responseCapability !== "live") continue;
@@ -68,8 +78,49 @@ export interface ThreadPendingApproval {
   /** Set when T3 Code itself asks to run a repository's push hooks; `detail` is the same in one sentence. */
   readonly pushHooks?: ProviderApprovalPushHooks;
   readonly options?: ReadonlyArray<ProviderApprovalOption>;
+  readonly allowedDecisions?: ReadonlyArray<ProviderApprovalDecision>;
   readonly responseCapability: "live" | "not_resumable";
   readonly supportsFeedback?: boolean;
+}
+
+// During a rolling upgrade the provider, the request and its item can each
+// narrow the available decisions. A present empty list is authoritative.
+function allowedApprovalDecisions(...sources: readonly unknown[]) {
+  const lists = sources.flatMap((source) =>
+    source &&
+    typeof source === "object" &&
+    "allowedDecisions" in source &&
+    Array.isArray(source.allowedDecisions)
+      ? [source.allowedDecisions as readonly unknown[]]
+      : [],
+  );
+  if (lists.length === 0) return undefined;
+  return ApprovalDecision.literals.filter((decision) =>
+    lists.every((list) => list.includes(decision)),
+  );
+}
+
+export function approvalAllows(
+  approval: Pick<ThreadPendingApproval, "responseCapability" | "options" | "allowedDecisions">,
+  decision: ProviderApprovalDecision,
+) {
+  return (
+    approval.responseCapability === "live" &&
+    (approval.allowedDecisions === undefined || approval.allowedDecisions.includes(decision)) &&
+    (approval.options === undefined ||
+      approval.options.some((option) => option.decision === decision))
+  );
+}
+
+export function approvalSendImpact(approvals: ReadonlyArray<ThreadPendingApproval>) {
+  const live = approvals.filter((approval) => approval.responseCapability === "live");
+  const feedback = live[0]?.supportsFeedback ? live[0] : undefined;
+  const affected = feedback ? [feedback] : live;
+  return {
+    feedback,
+    affected,
+    blocked: affected.some((approval) => !approvalAllows(approval, "decline")),
+  };
 }
 
 export interface ApprovalTextPart {
@@ -566,10 +617,11 @@ export function derivePendingThreadRequests(
       continue;
     }
 
-    if (request.kind === "auth_refresh" || request.kind === "dynamic_tool_call") continue;
+    if (!isApprovalRequestKind(request.kind)) continue;
     const item = projection.turnItems.findLast(
       (candidate) => candidate.type === "approval_request" && candidate.requestId === request.id,
     );
+    const allowedDecisions = allowedApprovalDecisions(request, request.responseCapability, item);
     approvals.push({
       requestId: request.id,
       requestKind: request.kind,
@@ -581,8 +633,13 @@ export function derivePendingThreadRequests(
         : {}),
       ...(item?.type === "approval_request" && item.appName ? { appName: item.appName } : {}),
       ...(item?.type === "approval_request" && item.pushHooks ? { pushHooks: item.pushHooks } : {}),
+      ...(allowedDecisions !== undefined ? { allowedDecisions } : {}),
       ...(item?.type === "approval_request" && item.options !== undefined
-        ? { options: item.options }
+        ? {
+            options: allowedDecisions
+              ? item.options.filter((option) => allowedDecisions.includes(option.decision))
+              : item.options,
+          }
         : {}),
       responseCapability: responseCapability === "live" ? "live" : "not_resumable",
       ...(request.responseCapability.type === "live" && request.responseCapability.supportsFeedback
@@ -591,7 +648,19 @@ export function derivePendingThreadRequests(
     });
   }
 
-  return { approvals, userInputs };
+  return {
+    approvals: approvals.sort(compareRequests),
+    userInputs: userInputs.sort(compareRequests),
+  };
+}
+
+function compareRequests(
+  left: Pick<ThreadPendingApproval, "createdAt" | "requestId">,
+  right: Pick<ThreadPendingApproval, "createdAt" | "requestId">,
+) {
+  return (
+    left.createdAt.localeCompare(right.createdAt) || left.requestId.localeCompare(right.requestId)
+  );
 }
 
 export function createQuestionHistoryProjector<
@@ -675,47 +744,96 @@ export function createQuestionHistoryProjector<
   };
 }
 
-export interface ChildThreadApproval {
+interface ChildRequestSource {
   readonly thread: ScopedThreadRef;
   readonly title: string;
+  readonly shell: EnvironmentThreadShell;
+}
+
+export interface ChildThreadApproval extends ChildRequestSource {
   readonly approval: ThreadPendingApproval;
 }
 
-export function createChildThreadApprovalsAtom(input: {
+export interface ChildThreadQuestion extends ChildRequestSource {
+  readonly userInput: ThreadPendingUserInput;
+}
+
+interface ChildRequestsSource {
   readonly childThreadInputsAtom: (
     ref: ScopedThreadRef,
   ) => Atom.Atom<ReadonlyArray<EnvironmentThreadShell>>;
   readonly pendingRequestsAtom: (ref: ScopedThreadRef) => Atom.Atom<PendingThreadRequests | null>;
-}) {
+}
+
+export interface ChildThreadRequests {
+  readonly children: ReadonlyArray<EnvironmentThreadShell>;
+  readonly approvals: ReadonlyArray<ChildThreadApproval>;
+  readonly questions: ReadonlyArray<ChildThreadQuestion>;
+  readonly approvalCount: number;
+  readonly questionCount: number;
+}
+
+const emptyChildRequests: ChildThreadRequests = {
+  children: [],
+  approvals: [],
+  questions: [],
+  approvalCount: 0,
+  questionCount: 0,
+};
+
+export function createChildThreadRequestsAtom(input: ChildRequestsSource) {
   const family = Atom.family((key: string) => {
-    let previous: ReadonlyArray<ChildThreadApproval> = [];
-    return Atom.make((get) => {
-      const next = get(input.childThreadInputsAtom(parseThreadKey(key))).flatMap((child) => {
-        if (!child.hasPendingApprovals) return [];
-        const thread = { environmentId: child.environmentId, threadId: child.id };
-        // Only children asking for approval need a detail subscription.
-        return (get(input.pendingRequestsAtom(thread))?.approvals ?? []).map((approval) => ({
-          thread,
-          title: child.title,
-          approval,
-        }));
-      });
-      if (
-        next.length === previous.length &&
-        next.every((entry, index) => {
-          const old = previous[index]!;
-          return (
-            old.approval === entry.approval &&
-            old.title === entry.title &&
-            threadKey(old.thread) === threadKey(entry.thread)
-          );
-        })
-      )
-        return previous;
-      previous = next;
-      return next;
+    const owner = parseThreadKey(key);
+    return Atom.make((get): ChildThreadRequests => {
+      const children = get(input.childThreadInputsAtom(owner));
+      if (children.length === 0) return emptyChildRequests;
+      const approvals: ChildThreadApproval[] = [];
+      const questions: ChildThreadQuestion[] = [];
+      let approvalCount = 0;
+      let questionCount = 0;
+      for (const shell of children) {
+        const thread = { environmentId: shell.environmentId, threadId: shell.id };
+        const native = isProviderNativeSubagentThread(shell.source);
+        // Background waits do not have cards. Only subscribe while a shell advertises a request.
+        const detail =
+          shell.hasPendingApprovals || shell.source.pendingRuntimeRequest != null
+            ? get(input.pendingRequestsAtom(thread))
+            : null;
+        approvalCount += Math.max(Number(shell.hasPendingApprovals), detail?.approvals.length ?? 0);
+        questionCount += Math.max(
+          Number(shell.hasPendingUserInput),
+          detail?.userInputs.length ?? 0,
+        );
+        if (!detail) continue;
+        // The projection holding the request is its RPC address. The parent is its UI host.
+        const source = { thread, title: shell.title, shell };
+        for (const approval of detail.approvals) approvals.push({ ...source, approval });
+        if (native) {
+          for (const userInput of detail.userInputs) questions.push({ ...source, userInput });
+        }
+      }
+      approvals.sort(
+        (a, b) =>
+          compareRequests(a.approval, b.approval) ||
+          threadKey(a.thread).localeCompare(threadKey(b.thread)),
+      );
+      questions.sort(
+        (a, b) =>
+          compareRequests(a.userInput, b.userInput) ||
+          threadKey(a.thread).localeCompare(threadKey(b.thread)),
+      );
+      return { children, approvals, questions, approvalCount, questionCount };
     });
   });
+  const empty = Atom.make(emptyChildRequests);
+  return (ref: ScopedThreadRef | null) => (ref === null ? empty : family(threadKey(ref)));
+}
+
+export function createChildThreadApprovalsAtom(input: ChildRequestsSource) {
+  const requests = createChildThreadRequestsAtom(input);
+  const family = Atom.family((key: string) =>
+    Atom.make((get) => get(requests(parseThreadKey(key))).approvals),
+  );
   const empty = Atom.make<ReadonlyArray<ChildThreadApproval>>([]);
   return (ref: ScopedThreadRef | null) => (ref === null ? empty : family(threadKey(ref)));
 }

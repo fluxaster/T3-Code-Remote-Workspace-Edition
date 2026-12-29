@@ -5,11 +5,16 @@ import {
   compactDynamicToolOutput,
   compactT3McpToolOutput,
   homeWidgetIdFromToolItem,
+  MAX_TOOL_OUTPUT_IMAGE_BASE64_LENGTH,
   mcpToolResultOutput,
+  omitToolOutputImageData,
+  readToolOutputMedia,
   SEND_TO_USER_MAX_LENGTH,
   sentMessageFromToolItem,
+  toolOutputImageBlocks,
   toolOutputImages,
   toolOutputIndicatesFailure,
+  toolOutputMedia,
 } from "./toolOutput.ts";
 
 describe("compactDynamicToolOutput", () => {
@@ -79,7 +84,7 @@ describe("compactDynamicToolOutput", () => {
   });
 
   it("bounds parsing and envelope scanning while preserving an outer failure marker", () => {
-    const oversizedJson = JSON.stringify({ threadId: "hidden", body: "😄".repeat(5_000) });
+    const oversizedJson = JSON.stringify({ threadId: "hidden", body: "x".repeat(1024 * 1024) });
     for (const content of [
       "x".repeat(1_000_000),
       oversizedJson,
@@ -92,6 +97,77 @@ describe("compactDynamicToolOutput", () => {
     expect(compactDynamicToolOutput({ threadId: "known", body: "x".repeat(1_000_000) })).toEqual({
       threadId: "known",
     });
+  });
+
+  it("keeps top-level identifiers before and after large text bodies across MCP envelopes", () => {
+    const ids = {
+      taskId: "task-1",
+      subagentId: "child-1",
+      status: "in_progress",
+      opId: "op-1",
+      threadId: "thread-1",
+      scheduledTaskId: "schedule-1",
+      messageId: "msg-1",
+    };
+    for (const body of ["x".repeat(64 * 1024), "界".repeat(6_000), "😄".repeat(5_000)]) {
+      const { taskId, ...otherIds } = ids;
+      const text = JSON.stringify({
+        taskId,
+        body: body + '{"taskId":"wrong","status":"failed"}',
+        nested: { taskId: "wrong", subagentId: "wrong" },
+        ...otherIds,
+        sentMessage: "Not a user message",
+      });
+      for (const envelope of [
+        text,
+        { type: "text", text },
+        [{ type: "text", text }],
+        { content: [{ type: "text", text: { text } }] },
+        { structuredContent: {}, content: [{ type: "text", text }] },
+        { output: `exit: 0\nCommand output:\n${text}` },
+      ]) {
+        const compact = compactDynamicToolOutput(envelope);
+        expect(compact).toEqual(ids);
+        expect(compactDynamicToolOutput(compact)).toEqual(ids);
+      }
+      expect(
+        compactT3McpToolOutput("mcp__workspace__workspace_exec", {
+          isError: true,
+          content: [{ type: "text", text }],
+        }),
+      ).toEqual({ ...ids, isError: true });
+    }
+  });
+
+  it("rejects malformed or nested-only oversized identifiers and keeps batch counts atomic", () => {
+    const body = "x".repeat(20_000);
+    const nested = { body, nested: { taskId: "wrong", status: "failed", subagentId: "wrong" } };
+    for (const text of [
+      JSON.stringify(nested),
+      JSON.stringify({ ...nested, taskId: " ", subagentId: "a".repeat(257), status: "free text" }),
+      JSON.stringify({ ...nested, taskId: "unfinished" }).slice(0, -1),
+      JSON.stringify({ body, threadId: "first", threads: [{ threadId: "1" }, {}] }),
+    ]) {
+      expect(compactDynamicToolOutput([{ type: "text", text }])).toBeUndefined();
+    }
+    expect(
+      compactDynamicToolOutput(
+        JSON.stringify({ body, isError: true, status: "failed", taskId: "abc" }),
+      ),
+    ).toEqual({ isError: true, status: "failed", taskId: "abc" });
+    expect(
+      compactDynamicToolOutput({
+        status: "working",
+        taskId: "outer",
+        content: [{ type: "text", text: "{}" }],
+      }),
+    ).toEqual({ status: "working", taskId: "outer" });
+    expect(compactDynamicToolOutput({ taskId: "outer", content: body })).toEqual({
+      taskId: "outer",
+    });
+    expect(
+      compactDynamicToolOutput({ taskId: "outer", content: [{ text: '{"taskId":"inner"}' }] }),
+    ).toEqual({ taskId: "outer" });
   });
 });
 
@@ -179,5 +255,346 @@ describe("toolOutputImages", () => {
         { type: "image", source: { type: "url", url: "https://example.com/a.png" } },
       ]),
     ).toEqual([]);
+  });
+});
+
+describe("toolOutputMedia", () => {
+  const text = { type: "text", text: "Tool description" };
+  const image = { type: "image", mimeType: "image/png", data: "AAAA" };
+  const claude = {
+    type: "image",
+    source: { type: "base64", media_type: "image/JPEG", data: "BBBB" },
+  };
+  const audio = { type: "audio", mimeType: "Audio/WAV", data: "CCCC" };
+  const video = { type: "video", mimeType: "video/mp4", data: "DDDD" };
+
+  it("normalizes MCP and Claude data in content order without numbering text blocks as media", () => {
+    const content = [text, image, claude, text, audio, video];
+    const output = toolOutputMedia({ content });
+    expect(output.previews).toEqual([
+      { ...image, kind: "image" },
+      { type: "image", kind: "image", mimeType: "image/jpeg", data: "BBBB" },
+      { ...audio, kind: "audio", mimeType: "audio/wav" },
+      { ...video, kind: "video" },
+    ]);
+    expect(output.mediaIndex.map((item) => item.blockIndex)).toEqual([1, 2, 4, 5]);
+    expect(output).toMatchObject({ totalMediaCount: 4, truncatedMediaCount: 0 });
+    expect(output.mediaIndex.every((item) => !("data" in item) && !("text" in item))).toBe(true);
+    expect(toolOutputImages({ content })).toEqual([
+      { mimeType: "image/png", data: "AAAA" },
+      { mimeType: "image/jpeg", data: "BBBB" },
+    ]);
+  });
+
+  it.each([
+    ["image/png", "image"],
+    ["audio/mpeg", "audio"],
+    ["video/webm", "video"],
+    ["application/pdf", "document"],
+  ])(
+    "preserves embedded %s bytes and linked metadata with structured content",
+    (mimeType, kind) => {
+      const uri = "sediment://file/123";
+      const resource = { type: "resource", resource: { uri, mimeType, blob: "AQID" } };
+      const link = {
+        type: "resource_link",
+        name: "asset",
+        title: "Sample",
+        description: "Result",
+        uri,
+        mimeType,
+        size: 3,
+      };
+      const structuredContent = { taskId: "abc" };
+      const content = [text, resource, link];
+      const result = mcpToolResultOutput({ content, structuredContent });
+      if (kind === "image") {
+        const owner = { ...resource.resource, type: "image" };
+        expect(result).toEqual({
+          content: [text, { type: "resource", resource: owner }, link],
+          structuredContent,
+        });
+        expect(resource.resource).not.toHaveProperty("type");
+        expect(toolOutputImageBlocks(result)).toEqual([owner]);
+      } else {
+        expect(result).toEqual({ content, structuredContent });
+      }
+      expect(toolOutputMedia(result)).toEqual({
+        totalMediaCount: 2,
+        truncatedMediaCount: 0,
+        previews: [
+          { type: "resource", uri, mimeType, kind, data: "AQID" },
+          {
+            type: "resource_link",
+            uri,
+            mimeType,
+            kind,
+            name: "asset",
+            title: "Sample",
+            description: "Result",
+            sizeBytes: 3,
+          },
+        ],
+        mediaIndex: [
+          { blockIndex: 1, type: "resource", uri, mimeType, kind },
+          {
+            blockIndex: 2,
+            type: "resource_link",
+            uri,
+            mimeType,
+            kind,
+            name: "asset",
+            title: "Sample",
+            description: "Result",
+            sizeBytes: 3,
+          },
+        ],
+      });
+      expect(toolOutputImages(result)).toEqual(
+        kind === "image" ? [{ mimeType, data: "AQID" }] : [],
+      );
+      const projected = compactDynamicToolOutput(result);
+      expect(projected).toEqual({
+        taskId: "abc",
+        totalMediaCount: 2,
+        truncatedMediaCount: 0,
+        mediaIndex: toolOutputMedia(result).mediaIndex,
+      });
+      expect(compactDynamicToolOutput(projected)).toEqual(projected);
+      expect(toolOutputMedia(projected).mediaIndex).toEqual(toolOutputMedia(result).mediaIndex);
+      expect(JSON.stringify(projected)).not.toContain("AQID");
+    },
+  );
+
+  it("preserves non-image content on its own, including text resources and links without a MIME", () => {
+    const structuredContent = { ok: true };
+    const resource = {
+      type: "resource",
+      resource: { uri: "file:///readme", mimeType: "text/plain; charset=UTF-8", text: "notes" },
+    };
+    const link = { type: "resource_link", uri: "file:///video.mp4?download=1", name: "Video" };
+    for (const block of [audio, video, resource, link]) {
+      const content = [text, block];
+      const output = mcpToolResultOutput({ content, structuredContent });
+      expect(output).toEqual({ content, structuredContent });
+      expect(toolOutputMedia(output).totalMediaCount).toBe(1);
+      expect(toolOutputMedia(output).previews).toEqual([readToolOutputMedia(block)]);
+      expect(toolOutputImages(output)).toEqual([]);
+    }
+    expect(readToolOutputMedia(resource)).toEqual({
+      type: "resource",
+      uri: "file:///readme",
+      kind: "text",
+      mimeType: "text/plain",
+      text: "notes",
+    });
+    expect(readToolOutputMedia(link)).toEqual({ ...link, kind: "video", mimeType: "video/mp4" });
+    expect(readToolOutputMedia({ type: "resource_link", uri: "doc://opaque" })).toEqual({
+      type: "resource_link",
+      kind: "document",
+      uri: "doc://opaque",
+    });
+    expect(toolOutputMedia(resource).mediaIndex[0]).not.toHaveProperty("text");
+    const plain = { type: "resource", resource: { uri: "doc://plain", text: "Long body" } };
+    const projected = compactDynamicToolOutput({ content: plain, structuredContent });
+    expect(compactDynamicToolOutput(projected)).toEqual(projected);
+    expect(toolOutputMedia(projected).mediaIndex).toEqual([
+      { blockIndex: 0, type: "resource", kind: "text", mimeType: "text/plain", uri: "doc://plain" },
+    ]);
+    const jsonResource = {
+      type: "resource",
+      resource: { uri: "doc://note", mimeType: "application/json", text: '{"status":"private"}' },
+    };
+    const jsonIndex = compactDynamicToolOutput([jsonResource]);
+    expect(jsonIndex?.mediaIndex?.[0]?.kind).toBe("text");
+    expect(JSON.stringify(jsonIndex)).not.toContain("private");
+    expect(compactDynamicToolOutput(jsonIndex)).toEqual(jsonIndex);
+    expect(
+      readToolOutputMedia({ type: "resource_link", uri: "file:///manual.PDF#page=1" }),
+    ).toMatchObject({ mimeType: "application/pdf", kind: "document" });
+    expect(
+      toolOutputMedia(mcpToolResultOutput({ content: audio, structuredContent })).previews,
+    ).toEqual([readToolOutputMedia(audio)]);
+  });
+
+  it("keeps the full index for ten images and pages beyond the eight-preview window", () => {
+    const images = Array.from({ length: 10 }, (_, index) => ({ ...image, data: `bytes-${index}` }));
+    const content = [text, ...images.slice(0, 5), text, ...images.slice(5)];
+    const result = mcpToolResultOutput({ content, structuredContent: { gallery: true } });
+    const first = toolOutputMedia(result);
+    expect(first.totalMediaCount).toBe(10);
+    expect(first.truncatedMediaCount).toBe(2);
+    expect(first.previews.map((entry) => entry.data)).toEqual(
+      images.slice(0, 8).map((entry) => entry.data),
+    );
+    expect(first.mediaIndex).toHaveLength(10);
+    expect(first.mediaIndex.map(({ blockIndex }) => content[blockIndex])).toEqual(images);
+    expect(JSON.stringify(first.mediaIndex)).not.toContain("bytes-");
+    const rest = toolOutputMedia(result, 8);
+    expect(rest.mediaIndex).toEqual(first.mediaIndex);
+    expect(rest.previews.map((entry) => entry.data)).toEqual(["bytes-8", "bytes-9"]);
+    expect(rest.truncatedMediaCount).toBe(0);
+    expect(toolOutputImageBlocks(result)).toEqual(images);
+    expect(toolOutputImages(result)).toHaveLength(8);
+    const stripped = omitToolOutputImageData(result);
+    expect(toolOutputImageBlocks(stripped)).toHaveLength(8);
+    expect(toolOutputMedia(stripped).mediaIndex).toEqual(first.mediaIndex);
+    expect(JSON.stringify(stripped)).not.toContain("bytes-");
+    const projected = compactDynamicToolOutput(result);
+    expect(projected).toEqual({
+      mediaIndex: first.mediaIndex,
+      totalMediaCount: 10,
+      truncatedMediaCount: 2,
+    });
+    expect(compactDynamicToolOutput(projected)).toEqual(projected);
+    expect(compactDynamicToolOutput(content)).toEqual(projected);
+  });
+
+  it("preserves the aggregate image byte budget independently of preview count", () => {
+    const data = "A".repeat(MAX_TOOL_OUTPUT_IMAGE_BASE64_LENGTH);
+    const content = Array.from({ length: 10 }, () => ({ ...image, data }));
+    expect(toolOutputImageBlocks(content)).toEqual(content.slice(0, 8));
+    expect(toolOutputImages(content)).toHaveLength(8);
+    expect(toolOutputMedia(content).mediaIndex).toHaveLength(10);
+    expect(toolOutputMedia(content).truncatedMediaCount).toBe(2);
+  });
+
+  it("keeps exact counts when a snapshot must defer its entire index to the original output", () => {
+    const content = Array.from({ length: 200 }, (_, i) => ({
+      type: "resource_link",
+      uri: `file:///example/${i}.wav`,
+      mimeType: "audio/wav",
+    }));
+    const output = mcpToolResultOutput({ content, structuredContent: { taskId: "job-1" } });
+    expect(toolOutputMedia(output).mediaIndex).toHaveLength(200);
+    expect(toolOutputMedia(output, 192).previews.at(-1)?.uri).toBe("file:///example/199.wav");
+    const wire = compactDynamicToolOutput(output);
+    expect(wire).toEqual({
+      taskId: "job-1",
+      totalMediaCount: 200,
+      truncatedMediaCount: 192,
+      mediaIndexOmitted: true,
+    });
+    expect(compactDynamicToolOutput(wire)).toEqual(wire);
+    expect(toolOutputMedia(wire)).toMatchObject({
+      mediaIndexOmitted: true,
+      totalMediaCount: 200,
+      truncatedMediaCount: 192,
+    });
+    expect(
+      compactDynamicToolOutput({
+        content: [
+          audio,
+          { type: "resource", resource: { uri: "res://a", text: "x".repeat(100_000) } },
+        ],
+      }),
+    ).toMatchObject({
+      totalMediaCount: 2,
+      mediaIndex: [
+        { type: "audio", blockIndex: 0 },
+        { type: "resource", blockIndex: 1, kind: "text" },
+      ],
+    });
+  });
+
+  it("does not copy bodies from retained metadata or accept a partial index as complete", () => {
+    const item = { ...image, kind: "image", blockIndex: 4, text: "private" };
+    const projected = compactDynamicToolOutput({ totalMediaCount: 1, mediaIndex: [item] });
+    expect(projected).toEqual({
+      totalMediaCount: 1,
+      truncatedMediaCount: 0,
+      mediaIndex: [{ type: "image", kind: "image", blockIndex: 4, mimeType: "image/png" }],
+    });
+    for (const mediaIndex of [[item], [item, item]]) {
+      expect(compactDynamicToolOutput({ totalMediaCount: 2, mediaIndex })).toEqual({
+        totalMediaCount: 2,
+        truncatedMediaCount: 0,
+        mediaIndexOmitted: true,
+      });
+    }
+    expect(() => toolOutputMedia([], -1)).toThrow(RangeError);
+  });
+
+  it("retains stable media IDs and filenames through compaction and image byte omission", () => {
+    const content = [
+      { ...image, attachmentId: "attachment-1", name: "screen.png", sizeBytes: 3 },
+      { ...audio, id: "clip", name: "clip.wav" },
+      {
+        type: "resource",
+        artifactId: "file-2",
+        resource: {
+          uri: "res://stored",
+          name: "report.pdf",
+          mimeType: "application/pdf",
+          blob: "AAAA",
+        },
+      },
+    ];
+    const index = toolOutputMedia(content).mediaIndex;
+    expect(index).toMatchObject([
+      { attachmentId: "attachment-1", name: "screen.png", sizeBytes: 3 },
+      { id: "clip", name: "clip.wav" },
+      { artifactId: "file-2", name: "report.pdf" },
+    ]);
+    expect(toolOutputMedia(omitToolOutputImageData(content)).mediaIndex).toEqual(index);
+    const projected = compactDynamicToolOutput(content);
+    expect(projected?.mediaIndex).toEqual(index);
+    expect(compactDynamicToolOutput(projected)).toEqual(projected);
+  });
+
+  it("only strips inline raster bytes and keeps embedded and linked asset identities separate", () => {
+    const resource = {
+      type: "resource",
+      resource: { uri: "res://preview", mimeType: "image/png", blob: "AAAA" },
+    };
+    const link = { type: "resource_link", uri: "res://other", mimeType: "image/png" };
+    const value = [audio, resource, link, claude];
+    const stripped = omitToolOutputImageData(value);
+    expect(stripped).toEqual([
+      audio,
+      { type: "resource", resource: { uri: "res://preview", mimeType: "image/png" } },
+      link,
+      { type: "image", mimeType: "image/jpeg" },
+    ]);
+    expect(resource.resource.blob).toBe("AAAA");
+    expect(toolOutputImages(stripped)).toEqual([
+      { mimeType: "image/png" },
+      { mimeType: "image/jpeg" },
+    ]);
+    expect(toolOutputImageBlocks(value)[0]).toBe(resource);
+    const normalized = mcpToolResultOutput({ content: value });
+    expect(Array.isArray(normalized)).toBe(true);
+    if (!Array.isArray(normalized)) throw new Error("Expected MCP blocks");
+    expect(toolOutputImageBlocks(normalized)[0]).toBe(normalized[1].resource);
+    expect(toolOutputImages(normalized)[0]?.data).toBe("AAAA");
+    expect(mcpToolResultOutput({ content: normalized })).toBe(normalized);
+    expect(toolOutputImages(omitToolOutputImageData(normalized))).toEqual(
+      toolOutputImages(stripped),
+    );
+    expect(
+      toolOutputImages([
+        { type: "resource", resource: { mimeType: "image/svg+xml", blob: "AAAA" } },
+        link,
+      ]),
+    ).toEqual([]);
+  });
+
+  it("ignores malformed blocks and ordinary text without replacing the structured value", () => {
+    const content = [
+      null,
+      text,
+      { type: "resource" },
+      { type: "resource_link", uri: "" },
+      { type: "audio", mimeType: "text/plain", data: "AAAA" },
+      { type: "image", source: { type: "url", url: "https://example.test/a.png" } },
+    ];
+    const structuredContent = { answer: 42 };
+    expect(mcpToolResultOutput({ content, structuredContent })).toBe(structuredContent);
+    expect(toolOutputMedia(content)).toEqual({
+      previews: [],
+      mediaIndex: [],
+      totalMediaCount: 0,
+      truncatedMediaCount: 0,
+    });
   });
 });

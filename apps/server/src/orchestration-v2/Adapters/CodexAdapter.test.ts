@@ -18,6 +18,7 @@ import {
   type OrchestrationV2ProviderThread,
   type OrchestrationV2ProviderTurn,
   type OrchestrationV2RuntimeRequest,
+  OrchestrationV2TurnItemJson,
   type ProviderApprovalDecision,
   ProviderInstanceId,
   ProviderSessionId,
@@ -61,7 +62,6 @@ import { MCP_APP_OUTPUT_KEY, readMcpAppReference } from "@t3tools/shared/mcpApp"
 
 import { resolveAttachmentPath, resolveAttachmentPathById } from "../../attachmentStore.ts";
 import * as PortScanner from "../../preview/PortScanner.ts";
-import { isCodexAudio } from "../../provider/CodexAudio.ts";
 import * as ModelManifest from "../../provider/ModelManifest.ts";
 import { resolveProviderCompatibility } from "../../provider/providerCompatibility.ts";
 import * as ProviderReplayHarness from "../../../testkit/ProviderReplayHarness.ts";
@@ -79,6 +79,8 @@ const isProviderAdapterEventStreamError = Schema.is(
   ProviderAdapter.ProviderAdapterEventStreamError,
 );
 const encodeUnknownJson = Schema.encodeUnknownSync(Schema.fromJsonString(Schema.Unknown));
+const decodeTurnStart = Schema.decodeUnknownSync(CodexSchema.V2TurnStartParams);
+const encodeTurnItem = Schema.encodeEffect(OrchestrationV2TurnItemJson);
 const decodeTurnCompletedNotification = Schema.decodeEffect(
   CodexSchema.V2TurnCompletedNotification,
 );
@@ -324,6 +326,9 @@ describe("CodexAdapter runtime policy", () => {
         value: "Filtered to overdue",
       });
       assert.isDefined(withT3.additionalContext?.["t3_code_runtime"]);
+      const context = encodeUnknownJson(withT3.additionalContext);
+      assert.notInclude(context, "Start no subagents");
+      assert.notInclude(context, "Never switch unasked");
     }),
   );
 });
@@ -541,6 +546,7 @@ const openCodexHarness = Effect.fn("CodexAdapter.test.openCodexHarness")(functio
     readonly promptSuggestions?: Effect.Effect<boolean>;
     readonly backgroundCompaction?: Effect.Effect<boolean>;
     readonly attachmentsDir?: string;
+    readonly remote?: boolean;
     readonly runtimePolicy?: Partial<ProviderAdapter.ProviderAdapterRuntimePolicy>;
     readonly ensureThread?: boolean;
   } = {},
@@ -559,7 +565,9 @@ const openCodexHarness = Effect.fn("CodexAdapter.test.openCodexHarness")(functio
     : baseServerConfig;
   const adapter = yield* CodexAdapter.makeCodexAdapter({
     instanceId: CODEX_DEFAULT_INSTANCE_ID,
-    settings: DEFAULT_CODEX_SETTINGS,
+    settings: options.remote
+      ? { ...DEFAULT_CODEX_SETTINGS, remoteExecutionMode: "remote" }
+      : DEFAULT_CODEX_SETTINGS,
     environment: {},
     clientFactory: {
       open: () =>
@@ -1309,6 +1317,32 @@ describe("CodexAdapter model, approvals, MCP & steering", () => {
         start?.params as { readonly input?: ReadonlyArray<{ readonly text?: string }> }
       )?.input;
       assert.isTrue(input?.some((item) => item.text?.includes(prompt)) ?? false);
+    }).pipe(Effect.scoped, Effect.provide(layerAdapterTest)),
+  );
+
+  it.effect("skips sampling on the remote proxy and remembers method-not-found per session", () =>
+    Effect.gen(function* () {
+      for (const remote of [false, true]) {
+        let samples = 0;
+        const { thread } = yield* openCodexHarness({
+          remote,
+          promptSuggestions: Effect.succeed(true),
+          client: {
+            onRequest: (method, _params, _controller, fallback) => {
+              if (method !== "thread/sample") return fallback();
+              samples++;
+              return samples === 1
+                ? Effect.fail(codexRpcError(method, -32000, "Turn changed"))
+                : Effect.fail(codexRpcError(method, -32601, "Method not found"));
+            },
+          },
+        });
+        yield* thread.turn("Update the tests.");
+        yield* thread.turn("Run the tests.");
+        yield* thread.turn("Review results.");
+        yield* thread.turn("Prepare a summary.");
+        assert.equal(samples, remote ? 0 : 2);
+      }
     }).pipe(Effect.scoped, Effect.provide(layerAdapterTest)),
   );
 
@@ -2098,42 +2132,80 @@ describe("CodexAdapter model, approvals, MCP & steering", () => {
       }).pipe(Effect.scoped, Effect.provide(layerAdapterTest)),
   );
 
-  it.effect("returns a Codex question's answer under its native question id", () =>
-    Effect.gen(function* () {
-      let answerPayload: unknown;
-      const { harness, thread } = yield* openCodexHarness({
-        scenario: "question-native-id",
-        client: {
-          onTurnStart: ({ threadId, turnId, controller }) =>
-            Effect.gen(function* () {
-              answerPayload = yield* controller.sendServerRequest("item/tool/requestUserInput", {
-                threadId,
-                turnId,
-                itemId: "question-id-item",
-                isBlocking: true,
-                questions: [
-                  {
-                    id: " choice ",
-                    header: "Choice",
-                    question: "Which option?",
-                    options: [{ label: "A", description: "Option A" }],
-                  },
-                ],
-              });
-              yield* controller.completeTurn({ threadId, turnId, status: "completed" });
-            }),
-        },
-      });
-      const turn = yield* thread.startTurn("Pick one.");
-      const request = yield* turn.awaitRequest();
-      const questionItem = harness.turnItems().find((item) => item.type === "user_input_request");
-      assert.equal(questionItem?.type, "user_input_request");
-      const publishedId =
-        questionItem?.type === "user_input_request" ? questionItem.questions[0]!.id : "";
-      yield* turn.respond({ requestId: request.id, answers: { [publishedId]: ["A"] } });
-      yield* turn.awaitTerminal();
-      assert.deepEqual(answerPayload, { answers: { " choice ": { answers: ["A"] } } });
-    }).pipe(Effect.scoped, Effect.provide(layerAdapterTest)),
+  it.effect.each([false, true])(
+    "routes Codex questions and answers through the owner (siblings=%s)",
+    (siblings) =>
+      Effect.gen(function* () {
+        const replies = new Map<string, unknown>();
+        const sources = siblings ? ["alpha", "beta"] : ["root"];
+        const { harness, thread } = yield* openCodexHarness({
+          scenario: "question-native-id",
+          client: {
+            onTurnStart: ({ threadId, turnId, controller }) =>
+              Effect.gen(function* () {
+                const ask = Effect.fnUntraced(function* (name: string) {
+                  const source = siblings
+                    ? { threadId: name, turnId: `turn-${name}` }
+                    : { threadId, turnId };
+                  if (siblings)
+                    yield* controller.emitSubagentStarted({
+                      parentThreadId: threadId,
+                      parentTurnId: turnId,
+                      childThreadId: source.threadId,
+                      childTurnId: source.turnId,
+                      agentPath: `/root/${name}`,
+                    });
+                  const response = yield* controller.sendServerRequest(
+                    "item/tool/requestUserInput",
+                    {
+                      ...source,
+                      itemId: "question-id-item",
+                      isBlocking: true,
+                      questions: [
+                        { id: " choice ", header: name, question: "Which option?", options: null },
+                      ],
+                    },
+                  );
+                  replies.set(name, response);
+                  if (siblings) yield* controller.completeTurn(source);
+                });
+                yield* Effect.forEach(sources, ask, { concurrency: "unbounded" });
+                yield* controller.completeTurn({ threadId, turnId });
+              }),
+          },
+        });
+        const turn = yield* thread.startTurn("Pick one.");
+        const first = yield* turn.awaitRequest();
+        const requests = siblings
+          ? [yield* turn.awaitRequest((r) => r.id !== first.id), first]
+          : [first];
+        for (const request of requests) {
+          const item = harness.turnItems().find((entry) => entry.nodeId === request.nodeId);
+          if (item?.type !== "user_input_request") assert.fail("Missing question on the owner.");
+          const question = item.questions[0]!;
+          assert.equal(item.threadId, thread.threadId);
+          assert.equal(item.runId, turn.runId);
+          assert.equal(request.providerTurnId, yield* turn.providerTurnId);
+          assert.equal(request.nativeRequestRef?.nativeId, "question-id-item");
+          if (siblings) {
+            const parent = harness.turnItems().find((entry) => entry.id === item.parentItemId);
+            assert.equal(parent?.type, "subagent");
+            assert.equal(item.title, `/root/${question.header}`);
+            const origin = harness
+              .eventsOf("node.updated")
+              .find(({ node }) => node.id === item.nodeId);
+            assert.equal(origin?.node.parentNodeId, parent?.nodeId);
+          }
+          yield* turn.respond({
+            requestId: request.id,
+            answers: { [question.id]: [question.header] },
+          });
+        }
+        yield* turn.awaitTerminal();
+        for (const name of sources) {
+          assert.deepEqual(replies.get(name), { answers: { " choice ": { answers: [name] } } });
+        }
+      }).pipe(Effect.scoped, Effect.provide(layerAdapterTest)),
   );
 
   it.effect("signs a Codex MCP server in only while it isn't connected in the thread", () =>
@@ -2248,6 +2320,61 @@ describe("CodexAdapter model, approvals, MCP & steering", () => {
             ],
           ],
         );
+      }).pipe(Effect.scoped, Effect.provide(layerAdapterTest)),
+  );
+
+  it.effect.each([
+    {
+      kind: "commandExecution",
+      itemId: "local_appr_command",
+      allowedDecisions: ["decline", "accept"],
+    },
+    {
+      kind: "fileChange",
+      itemId: "remote-edit",
+      allowedDecisions: ["acceptForSession", "decline"],
+    },
+    { kind: "fileChange", itemId: "local_appr_empty", allowedDecisions: [] },
+  ] as const)(
+    "preserves the bridge choices for $itemId through approval serialization",
+    ({ kind, itemId, allowedDecisions }) =>
+      Effect.gen(function* () {
+        const { harness, thread } = yield* openCodexHarness({
+          scenario: itemId,
+          client: {
+            onTurnStart: ({ threadId, turnId, controller }) =>
+              Effect.gen(function* () {
+                yield* controller.sendServerRequest(`item/${kind}/requestApproval`, {
+                  threadId,
+                  turnId,
+                  itemId,
+                  allowedDecisions,
+                  startedAtMs: 1_782_622_441_000,
+                });
+                yield* controller.completeTurn({ threadId, turnId, status: "completed" });
+              }),
+          },
+        });
+        const turn = yield* thread.startTurn("Review the remote operation", {
+          runtimePolicy: { runtimeMode: "full-access" },
+        });
+        const request = yield* harness.awaitRequest((candidate) => candidate.status === "pending");
+        assert.deepPropertyVal(request, "allowedDecisions", allowedDecisions);
+        const item = harness
+          .turnItems()
+          .find((entry) => entry.type === "approval_request" && entry.requestId === request.id);
+        assert.isDefined(item);
+        const wire = yield* encodeTurnItem(item!);
+        assert.deepEqual(
+          wire.type === "approval_request" && wire.options?.map((option) => option.decision),
+          [...allowedDecisions],
+        );
+        if (allowedDecisions.length === 0) return;
+        yield* harness.session.respondToRuntimeRequest({
+          requestId: request.id,
+          decision: "decline",
+        });
+        yield* turn.awaitTerminal();
       }).pipe(Effect.scoped, Effect.provide(layerAdapterTest)),
   );
 
@@ -2729,6 +2856,22 @@ describe("CodexAdapter compaction, hooks, audio, effort & thread resume", () => 
   );
 
   const audioBudget = 50 * 1024 * 1024;
+  const audioModels = (enabled: boolean) =>
+    Effect.succeed([
+      {
+        slug: CODEX_TEST_MODEL_SELECTION.model,
+        name: "Test model",
+        isCustom: false,
+        capabilities: null,
+        supportsAudioInput: enabled || undefined,
+      },
+    ]);
+  const sentInput = (
+    controller: Effect.Success<ReturnType<typeof openCodexHarness>>["controller"],
+  ) =>
+    decodeTurnStart(
+      controller.requests().find((request) => request.method === "turn/start")?.params,
+    ).input;
   const mp3 = Buffer.alloc(417);
   mp3.writeUInt32BE(0xfffb9000);
   const webp = Buffer.from("RIFF\x26\0\0\0WEBP".padEnd(46, "\0"));
@@ -2741,6 +2884,7 @@ describe("CodexAdapter compaction, hooks, audio, effort & thread resume", () => 
   it.effect.each([
     // The largest PCM16 WAV whose data URL fits Codex's 52,428,800 characters, and the next one.
     { name: "mislabeled.wav", bytes: webp, wavSize: 39_321_582, native: 1, noAudio: false },
+    { name: "remote.png", bytes: webp, wavSize: 46, native: 0, noAudio: false },
     { name: "url-limit.wav", bytes: webp, wavSize: 39_321_584, native: 0, noAudio: false },
     { name: "over-budget.mp3", bytes: mp3, wavSize: audioBudget, native: 0, noAudio: false },
     { name: "music.MP3", bytes: mp3, wavSize: 46, native: 0, noAudio: true },
@@ -2784,87 +2928,30 @@ describe("CodexAdapter compaction, hooks, audio, effort & thread resume", () => 
         yield* fs.writeFile(wavPath, header);
         yield* fs.truncate(wavPath, wavSize);
         yield* fs.writeFile(otherPath, bytes);
+        const remote = name === "remote.png";
         const { thread, controller } = yield* openCodexHarness({
           scenario: `codex-wav-${name}`,
           attachmentsDir,
-          models: Effect.succeed([
-            {
-              slug: CODEX_TEST_MODEL_SELECTION.model,
-              name: "Test model",
-              isCustom: false,
-              capabilities: null,
-              supportsAudioInput: noAudio ? undefined : true,
-            },
-          ]),
+          remote,
+          models: audioModels(!noAudio),
         });
-        yield* thread.turn("", { attachments: [wav, file] });
-        const turnStart = controller.requests().find((request) => request.method === "turn/start")
-          ?.params as {
-          readonly input?: ReadonlyArray<{ readonly type?: string; readonly path?: string }>;
-        };
-        const audioItems = (turnStart?.input ?? []).filter((item) => item.type === "localAudio");
+        yield* thread.turn(remote ? "Listen and look." : "", {
+          attachments: [wav, remote ? { ...file, type: "image", mimeType: "image/png" } : file],
+        });
+        const input = sentInput(controller);
+        if (remote) {
+          assert.deepEqual(
+            input.map((item) => item.type),
+            ["text", "image"],
+          );
+          assert.include(encodeUnknownJson(input), "@attachments/voice.wav");
+        }
+        const audioItems = input.filter((item) => item.type === "localAudio");
         assert.deepEqual(
           audioItems.map((item) => item.path),
           [wavPath, otherPath].slice(0, native),
         );
       }).pipe(Effect.scoped, Effect.provide(layerAdapterTest)),
-  );
-
-  it.effect("checks 64-bit ISO box sizes in M4A audio files", () =>
-    Effect.gen(function* () {
-      const fs = yield* FileSystem.FileSystem;
-      const dir = yield* fs.makeTempDirectoryScoped();
-      const box64 = (type: string, data: string | Buffer = "", largeSize?: bigint) => {
-        const payload = Buffer.isBuffer(data) ? data : Buffer.from(data, "latin1");
-        const header = Buffer.alloc(16);
-        header.writeUInt32BE(1, 0);
-        header.write(type, 4, 4, "latin1");
-        header.writeBigUInt64BE(largeSize ?? BigInt(16 + payload.length), 8);
-        return Buffer.concat([header, payload]);
-      };
-      const check = (bytes: Buffer) =>
-        fs.writeFile(`${dir}/sample.m4a`, bytes).pipe(
-          Effect.andThen(fs.open(`${dir}/sample.m4a`)),
-          Effect.flatMap((file) => isCodexAudio(file, ".m4a", bytes.length)),
-          Effect.scoped,
-        );
-      const ftyp = Buffer.from(box("ftyp", "isom\0\0\0\0"), "latin1");
-      const audioMoov = Buffer.from(box("moov", track("soun")), "latin1");
-      const videoMoov = Buffer.from(box("moov", track("soun") + track("vide")), "latin1");
-      const hdlr64 = box64("hdlr", "\0".repeat(8) + "soun");
-      const moov64 = box64("moov", box64("trak", box64("mdia", hdlr64)));
-      assert.isTrue(yield* check(Buffer.concat([ftyp, box64("mdat", "abc"), audioMoov])));
-      assert.isTrue(yield* check(Buffer.concat([ftyp, box64("mdat"), moov64])));
-      assert.isFalse(yield* check(Buffer.concat([ftyp, box64("mdat", "abc"), videoMoov])));
-      assert.isFalse(
-        yield* check(Buffer.concat([ftyp, box64("mdat", "", 0x100000010n), audioMoov])),
-      );
-      assert.isFalse(yield* check(Buffer.concat([ftyp, box64("mdat").subarray(0, 12)])));
-    }).pipe(Effect.scoped, Effect.provide(layerAdapterTest)),
-  );
-
-  it.effect("accepts a trailing size-0 moov box in M4A audio files", () =>
-    Effect.gen(function* () {
-      const fs = yield* FileSystem.FileSystem;
-      const dir = yield* fs.makeTempDirectoryScoped();
-      // ISO BMFF size 0: the box runs to the end of the file.
-      const box0 = (type: string, data = "") => "\0\0\0\0" + type + data;
-      const check = (data: string) =>
-        fs.writeFile(`${dir}/sample.m4a`, Buffer.from(data, "latin1")).pipe(
-          Effect.andThen(fs.open(`${dir}/sample.m4a`)),
-          Effect.flatMap((file) => isCodexAudio(file, ".m4a", data.length)),
-          Effect.scoped,
-        );
-      const head = box("ftyp", "isom\0\0\0\0") + box("mdat", "abc");
-      assert.isTrue(yield* check(head + box0("moov", track("soun"))));
-      assert.isFalse(yield* check(head + box0("moov", track("soun") + track("vide"))));
-      assert.isFalse(yield* check(head + box0("moov", box0("trak", track("soun")))));
-      assert.isFalse(
-        yield* check(
-          box("ftyp", "isom\0\0\0\0") + box0("mdat", "abc") + box("moov", track("soun")),
-        ),
-      );
-    }).pipe(Effect.scoped, Effect.provide(layerAdapterTest)),
   );
 
   // regression: #60027 five 16 kHz recordings fit in 50 MiB on disk but not Codex's decoded budget
@@ -2902,23 +2989,10 @@ describe("CodexAdapter compaction, hooks, audio, effort & thread resume", () => 
       const { thread, controller } = yield* openCodexHarness({
         scenario: `codex-${format}-decoded-budget`,
         attachmentsDir,
-        models: Effect.succeed([
-          {
-            slug: CODEX_TEST_MODEL_SELECTION.model,
-            name: "Test model",
-            isCustom: false,
-            capabilities: null,
-            supportsAudioInput: true,
-          },
-        ]),
+        models: audioModels(true),
       });
       yield* thread.turn("", { attachments: clips });
-      const turnStart = controller.requests().find((request) => request.method === "turn/start")
-        ?.params as { readonly input?: ReadonlyArray<{ readonly type?: string }> };
-      assert.deepEqual(
-        (turnStart?.input ?? []).filter((item) => item.type === "localAudio"),
-        [],
-      );
+      assert.isEmpty(sentInput(controller).filter((item) => item.type === "localAudio"));
     }).pipe(Effect.scoped, Effect.provide(layerAdapterTest)),
   );
 
@@ -2948,23 +3022,10 @@ describe("CodexAdapter compaction, hooks, audio, effort & thread resume", () => 
       const { thread, controller } = yield* openCodexHarness({
         scenario: "codex-wav-data-url-limit",
         attachmentsDir,
-        models: Effect.succeed([
-          {
-            slug: CODEX_TEST_MODEL_SELECTION.model,
-            name: "Test model",
-            isCustom: false,
-            capabilities: null,
-            supportsAudioInput: true,
-          },
-        ]),
+        models: audioModels(true),
       });
       yield* thread.turn("", { attachments: [clip] });
-      const turnStart = controller.requests().find((request) => request.method === "turn/start")
-        ?.params as { readonly input?: ReadonlyArray<{ readonly type?: string }> };
-      assert.deepEqual(
-        (turnStart?.input ?? []).filter((item) => item.type === "localAudio"),
-        [],
-      );
+      assert.isEmpty(sentInput(controller).filter((item) => item.type === "localAudio"));
     }).pipe(Effect.scoped, Effect.provide(layerAdapterTest)),
   );
 
@@ -3003,23 +3064,11 @@ describe("CodexAdapter compaction, hooks, audio, effort & thread resume", () => 
       const { thread, controller } = yield* openCodexHarness({
         scenario: "codex-wav-under-decoded-budget",
         attachmentsDir,
-        models: Effect.succeed([
-          {
-            slug: CODEX_TEST_MODEL_SELECTION.model,
-            name: "Test model",
-            isCustom: false,
-            capabilities: null,
-            supportsAudioInput: true,
-          },
-        ]),
+        models: audioModels(true),
       });
       yield* thread.turn("", { attachments: clips });
-      const turnStart = controller.requests().find((request) => request.method === "turn/start")
-        ?.params as {
-        readonly input?: ReadonlyArray<{ readonly type?: string; readonly path?: string }>;
-      };
       assert.deepEqual(
-        (turnStart?.input ?? [])
+        sentInput(controller)
           .filter((item) => item.type === "localAudio")
           .map((item) => item.path),
         paths,

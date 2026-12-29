@@ -1,11 +1,12 @@
 import { optionalFields } from "../optionalFields.ts";
+import { CODEX_AGENT_LIMITS } from "../shared/codexThreadConfig.ts";
 import { workspacePrompt } from "./workspacePrompt.ts";
 import { StandaloneCodexMeter, type CodexRunnerMeter } from "./codexRunnerMeter.ts";
 import { codexChildDeclaration } from "./codexChildTurns.ts";
 import {
   codexOutcomeUnconfirmed,
   CodexStartRecovery,
-  hasCodexWork,
+  confirmsCodexTerminal,
   identifySubmittedTurn,
 } from "./codexStartRecovery.ts";
 import type { AgentRunner } from "./runnerTypes.ts";
@@ -22,11 +23,7 @@ import type {
   WorkspaceRootDescriptor,
 } from "../protocol/types.ts";
 import type { EgressGuard } from "./egressGuard.ts";
-import {
-  commitUpdatedAuthSnapshot,
-  prepareAuthSnapshotSync,
-  type AuthSyncSnapshot,
-} from "./accountAuthSync.ts";
+import { prepareCodexChat, type CodexAuthWriteback } from "./accountAuthSync.ts";
 
 export interface RunnerStartOptions {
   hostId?: string;
@@ -47,6 +44,7 @@ export interface RunnerStartOptions {
   /** Logical account ID for auth CAS / epoch tracking */
   accountId?: string;
   codexExecutable?: string;
+  onAuthWriteback?: (result: CodexAuthWriteback) => void;
   /** Mandatory egress proxy guard (fail-closed before spawn when configured!) */
   egressGuard?: EgressGuard;
   /** Allow direct egress only when explicitly enabled and no egressGuard is configured */
@@ -175,7 +173,7 @@ export class CodexAppServerRunner implements AgentRunner {
   private readonly sandboxBaseDir: string;
   private readonly emptyCwd: string;
   private readonly shadowCodexHome: string;
-  private authSnapshot: AuthSyncSnapshot | null = null;
+  private writeBackAuth?: () => Promise<void>;
   private proc: ChildProcess | null = null;
   private procExited = true;
   private procClosedPromise: Promise<void> = Promise.resolve();
@@ -232,12 +230,12 @@ export class CodexAppServerRunner implements AgentRunner {
           `Codex auth.json not found in host auth dir: ${this.opts.codexAuthSourceDir}`,
         );
       }
-      this.authSnapshot = prepareAuthSnapshotSync({
-        engine: "codex",
-        accountId: this.opts.accountId ?? "default",
-        sourceDir: this.opts.codexAuthSourceDir,
-        shadowDir: this.shadowCodexHome,
-      });
+      this.writeBackAuth = prepareCodexChat(
+        this.opts.codexAuthSourceDir,
+        this.shadowCodexHome,
+        this.opts.accountId ?? "default",
+        this.opts.onAuthWriteback,
+      );
 
       const mcpArgs = [this.opts.mcpBridgeScriptPath];
       const configToml = [
@@ -254,9 +252,7 @@ export class CodexAppServerRunner implements AgentRunner {
         "memories = false",
         "plugins = false",
         "",
-        "[agents]",
-        "max_threads = 6",
-        "max_depth = 2",
+        ...CODEX_AGENT_LIMITS,
         "",
         "[mcp_servers.workspace]",
         `command = ${JSON.stringify(process.execPath)}`,
@@ -439,7 +435,6 @@ export class CodexAppServerRunner implements AgentRunner {
       if (this.activeRootTurn === tracked && !tracked.settled) {
         const current = this.meter.current();
         if (!this.closed && tracked.startRpcId !== undefined && codexOutcomeUnconfirmed(err)) {
-          if (hasCodexWork(current)) throw err;
           tracked.recovery = new CodexStartRecovery(
             () => this.expireUnconfirmed(tracked),
             () => this.checkUnconfirmed(tracked),
@@ -464,20 +459,15 @@ export class CodexAppServerRunner implements AgentRunner {
     const found = identifySubmittedTurn(result, threadId, turn.nativeTurnId, this.recentByNativeId);
     if (!found) return;
     if (found.status === "inProgress") {
-      // The read confirms an identity, not a healthy event stream. Keep the
-      // deadline until the actual turn produces a matching notification.
+      // Identification leaves both the status probe and the hard deadline live.
       this.bindNativeTurn(turn, found.id);
-    } else if (
-      this.getCurrentTurnUsage() &&
-      ["completed", "interrupted", "failed"].includes(found.status)
-    ) {
+    } else if (confirmsCodexTerminal(turn.nativeTurnId, found, this.meter.current())) {
       this.handleCodexMessage({ method: "turn/completed", params: { threadId, turn: found } });
     }
   }
 
   private expireUnconfirmed(turn: TrackedTurn): void {
-    if (this.closed || this.activeRootTurn !== turn || turn.settled || this.resumeWorkingTurn(turn))
-      return;
+    if (this.closed || this.activeRootTurn !== turn || turn.settled) return;
     const usage = this.getCurrentTurnUsage();
     this.retireTurn(turn);
     this.meter.complete?.("failed");
@@ -564,8 +554,6 @@ export class CodexAppServerRunner implements AgentRunner {
   async close(): Promise<void> {
     this.activeRootTurn?.recovery?.stop();
     if (this.closed && this.isExited()) {
-      await commitUpdatedAuthSnapshot(this.authSnapshot).catch(() => {});
-      this.authSnapshot = null;
       await this.cleanupSandbox();
       return;
     }
@@ -605,12 +593,12 @@ export class CodexAppServerRunner implements AgentRunner {
       return;
     }
     this.proc = null;
-    await commitUpdatedAuthSnapshot(this.authSnapshot).catch(() => {});
-    this.authSnapshot = null;
     await this.cleanupSandbox();
   }
 
   private async cleanupSandbox(): Promise<void> {
+    await this.writeBackAuth?.();
+    delete this.writeBackAuth;
     try {
       await fs.promises.rm(this.sandboxBaseDir, {
         recursive: true,
@@ -638,16 +626,6 @@ export class CodexAppServerRunner implements AgentRunner {
       outputTokens: turn.outputTokens,
       cachedInputTokens: turn.cachedTokens,
     };
-  }
-
-  private resumeWorkingTurn(turn: TrackedTurn): boolean {
-    const current = this.meter.current();
-    if (!turn.recovery || !current || !hasCodexWork(current)) return false;
-    turn.recovery.stop();
-    if (current.codexStartRecovery === turn.recovery) delete current.codexStartRecovery;
-    delete turn.recovery;
-    current.codexSubmission = "confirmed";
-    return true;
   }
 
   private bindNativeTurn(turn: TrackedTurn, nativeId: string): void {
@@ -878,7 +856,6 @@ export class CodexAppServerRunner implements AgentRunner {
       method.startsWith("item/")
     ) {
       this.meter.observe(method, params);
-      if (this.activeRootTurn?.recovery) this.resumeWorkingTurn(this.activeRootTurn);
       if (method === "thread/tokenUsage/updated") return;
     }
 
@@ -1001,7 +978,7 @@ export class CodexAppServerRunner implements AgentRunner {
       const status =
         statusRaw === "interrupted" || statusRaw === "cancelled"
           ? "interrupted"
-          : statusRaw === "failed"
+          : statusRaw === "failed" || statusRaw === "error"
             ? "failed"
             : "completed";
       const errObj = turn.error as { message?: string } | null | undefined;

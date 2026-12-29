@@ -181,6 +181,33 @@ it.effect("a backward wall clock step neither extends nor revives credentials", 
   }),
 );
 
+it.effect("keeps liveness scoped to one runtime even when two servers share a thread id", () =>
+  Effect.gen(function* () {
+    let timestamp = 1_000;
+    const first = yield* makeRegistry(() => timestamp);
+    const second = yield* makeRegistry(() => timestamp);
+    const threadId = ThreadId.make("same-thread");
+    const input = { threadId, providerInstanceId: ProviderInstanceId.make("codex") };
+    const one = (yield* first.issue(input)).config.authorizationHeader.slice("Bearer ".length);
+    const two = (yield* second.issue(input)).config.authorizationHeader.slice("Bearer ".length);
+    const touchFirst = yield* McpSessionRegistry.threadLiveness.pipe(
+      Effect.provideService(McpSessionRegistry.McpSessionRegistry, first),
+    );
+    timestamp += 99;
+    yield* touchFirst(threadId).pipe(
+      Effect.provideService(McpSessionRegistry.McpSessionRegistry, second),
+    );
+    yield* McpSessionRegistry.touchActiveMcpThread(threadId);
+    timestamp += 2;
+    expect((yield* first.resolve(one))?.thread.threadId).toBe(threadId);
+    expect(yield* second.resolve(two)).toBeUndefined();
+    yield* McpSessionRegistry.touchActiveMcpThread(threadId).pipe(
+      Effect.provideService(McpSessionRegistry.McpSessionRegistry, second),
+    );
+    expect((yield* second.resolve(two))?.thread.threadId).toBe(threadId);
+  }),
+);
+
 it.effect("does not keep credentials of other threads alive", () =>
   Effect.gen(function* () {
     let timestamp = 1_000;

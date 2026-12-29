@@ -109,7 +109,13 @@ vi.mock(import("../../state/use-atom-command"), () => ({
   useAtomCommand: (() => async () =>
     state.commandSucceeds
       ? AsyncResult.success(undefined)
-      : AsyncResult.failure(Cause.fail(new Error("Connection lost")))) as never,
+      : AsyncResult.failure(
+          Cause.fail(
+            Object.assign(new Error("Merge failed"), {
+              detail: "The target already has pending merge context.",
+            }),
+          ),
+        )) as never,
 }));
 
 import { scopeThreadRef } from "@t3tools/client-runtime/environment";
@@ -178,6 +184,9 @@ it.each([["merge", "Could not merge back"]])(
 
     await runAction();
     await expect.element(page.getByText(title, { exact: true })).toBeVisible();
+    await expect
+      .element(page.getByText("The target already has pending merge context."))
+      .toBeVisible();
     expect(screen.router?.state.location.pathname).toBe("/environment/fork");
 
     state.commandSucceeds = true;

@@ -1,4 +1,18 @@
 import { optionalFields } from "../optionalFields.ts";
+import {
+  allowedApprovalDecisions,
+  approvalBudgetMs,
+  APPROVAL_ERRORS,
+} from "../protocol/approval.ts";
+import type { RunnerSlots } from "./runnerSlots.ts";
+import {
+  mcpHeaders,
+  mcpTimeoutMs,
+  McpToolHeaders,
+  validateMcpRequest,
+  MCP_WINDOW_BYTES,
+} from "../protocol/mcpHttp.ts";
+import { dispatchMcpStream } from "./mcpHttpStream.ts";
 import { pageBytes } from "../outputBudget.ts";
 import { taskQueryWaitMs } from "../protocol/taskQuery.ts";
 import {
@@ -48,6 +62,7 @@ import {
 } from "./adminStore.ts";
 import {
   forkRemoteClaudeSession,
+  IncompleteHistoryError,
   getRemoteClaudeSessionMessages,
   getRemoteClaudeSessionMessagesAsync,
   getRemoteClaudeSubagentMessages,
@@ -80,7 +95,6 @@ import {
   type MediaOpCommitUnknownEntry,
   type MediaOpCompletedEntry,
   type MediaOpInFlightEntry,
-  type PendingT3McpStream,
   type RemoteWorkspaceHostOptions,
   type SideEffectRpcOutcomeEntry,
 } from "./serverTypes.ts";
@@ -92,6 +106,7 @@ interface FileDispatch extends DispatchedSideEffectRpcEntry {
 
 export interface HostWorkspaceBridgeHost {
   readonly hostId: string;
+  readonly runnerSlots: RunnerSlots;
   readonly adminStore: AdminStore;
   readonly adminToken: string;
   readonly opts: RemoteWorkspaceHostOptions;
@@ -161,7 +176,10 @@ type TaskCapabilities = Readonly<{
 type TaskLease = ActiveLease & { taskCapabilities?: TaskCapabilities };
 
 export class HostWorkspaceBridge {
-  constructor(private readonly host: HostWorkspaceBridgeHost) {
+  private readonly host: HostWorkspaceBridgeHost;
+
+  constructor(host: HostWorkspaceBridgeHost) {
+    this.host = host;
     if (host.leasesById) {
       for (const lease of host.leasesById.values()) this.snapshotTaskCapabilities(lease);
     }
@@ -230,12 +248,8 @@ export class HostWorkspaceBridge {
     const bucketKey = auth.syncBucketKey;
 
     if (pathname === "/api/sync/quota" && method === "GET") {
-      let activeKeySessions = 0;
-      for (const l of this.host.leasesById.values()) {
-        if (!l.destroyed && (auth.keyId ? l.keyId === auth.keyId : l.deviceId === auth.ownerId)) {
-          activeKeySessions += 1;
-        }
-      }
+      const occupied = this.host.runnerSlots.counts({ keyId: auth.keyId, deviceId: auth.ownerId });
+      const activeKeySessions = auth.keyId ? occupied.key : occupied.device;
       sendSyncJson(200, {
         ok: true,
         hostId: this.host.hostId,
@@ -462,6 +476,16 @@ export class HostWorkspaceBridge {
         sendSyncJson(200, { ok: true, result: forked });
         return;
       } catch (err) {
+        if (err instanceof IncompleteHistoryError) {
+          sendSyncJson(409, {
+            ok: false,
+            code: err.code,
+            errorCode: err.code,
+            error: err.message,
+            diagnostic: err.diagnostic,
+          });
+          return;
+        }
         sendSyncJson(404, {
           ok: false,
           error: err instanceof Error ? err.message : String(err),
@@ -1241,7 +1265,7 @@ export class HostWorkspaceBridge {
         }
         const conn = this.host.getBoundConnection(lease);
         if (conn) {
-          this.host.send(conn, {
+          const cancelSent = this.host.send(conn, {
             type: "ws.rpc.cancel",
             opId,
             threadId: lease.threadId,
@@ -1249,13 +1273,15 @@ export class HostWorkspaceBridge {
             leaseGeneration: lease.leaseGeneration,
             ...(cancelBody.reason ? { reason: cancelBody.reason } : {}),
           });
-          // Resolve any Host-side pending HTTP callback immediately as EXEC_CANCELLED
-          // (for dispatched side-effecting file ops, mark outcomeUnconfirmed=true and retain dispatchedSideEffectRpcs so late ok receipts populate cache)
-          for (const [rpcId, pending] of conn.pendingRpcs.entries()) {
-            if (pending.leaseId === lease.leaseId && pending.opId === opId) {
+          // An active approver acknowledges cancellation through its original RPC.
+          // A file operation already executing may still return a late commit receipt.
+          const related = [...conn.pendingRpcs].filter(
+            ([, pending]) => pending.leaseId === lease.leaseId && pending.opId === opId,
+          );
+          if (!cancelSent || !related.some(([, pending]) => pending.awaitingApproval)) {
+            for (const [rpcId, pending] of related) {
               conn.pendingRpcs.delete(rpcId);
               clearTimeout(pending.timer);
-              const cancelReason = cancelBody.reason ?? "Cancelled by upstream MCP client";
               const unconfirmed = Boolean(pending.isSideEffectFileOp);
               pending.resolve({
                 type: "ws.rpc.res",
@@ -1264,8 +1290,8 @@ export class HostWorkspaceBridge {
                 ok: false,
                 errorCode: "EXEC_CANCELLED",
                 errorMessage: unconfirmed
-                  ? buildUnconfirmedSideEffectMessage(cancelReason, opId)
-                  : cancelReason,
+                  ? buildUnconfirmedSideEffectMessage(normalizedCancelReason, opId)
+                  : normalizedCancelReason,
                 ...(unconfirmed ? { outcomeUnconfirmed: true } : {}),
               });
             }
@@ -1370,18 +1396,22 @@ export class HostWorkspaceBridge {
         return;
       }
 
-      const fwdHeaders: Record<string, string> = {};
-      for (const h of [
-        "accept",
-        "content-type",
-        "mcp-session-id",
-        "mcp-protocol-version",
-        "last-event-id",
-        "x-t3-direct-tools",
-      ]) {
-        const v = req.headers[h];
-        if (typeof v === "string" && v) fwdHeaders[h] = v;
+      const fwdHeaders = mcpHeaders(req.headers);
+      const catalogs = (liveLease.mcpToolHeaders ??= new Map());
+      const tools = catalogs.get(routeId) ?? new McpToolHeaders();
+      catalogs.set(routeId, tools);
+      const checked = validateMcpRequest(req.method, fwdHeaders, rawBody, tools);
+      if (!checked.ok) {
+        res.writeHead(checked.status, checked.headers);
+        res.end(checked.body);
+        return;
       }
+      const proxy = liveLease.claudeProxy ?? liveLease.agyProxy ?? liveLease.codexProxy;
+      const timeoutMs = mcpTimeoutMs(
+        routeId,
+        proxy?.mcpTimeouts?.get(routeId),
+        this.host.opts.mcpStreamTimeoutMs,
+      );
       const reqId = `t3mcp_${crypto.randomBytes(8).toString("hex")}`;
       const wireReq: T3McpHttpRequestMessage = {
         type: "t3mcp.http.req",
@@ -1392,98 +1422,22 @@ export class HostWorkspaceBridge {
         method: req.method,
         ...(pathSuffix ? { pathSuffix } : {}),
         headers: fwdHeaders,
+        timeoutMs,
+        ...(liveConn.capabilities.supportsMcpFlowControl
+          ? { responseWindowBytes: MCP_WINDOW_BYTES }
+          : {}),
         ...(rawBody.length > 0 ? { bodyBase64: rawBody.toString("base64") } : {}),
       };
-      const sendAbortToClient = (reason: string) => {
-        const curConn = this.host.getBoundConnection(liveLease) ?? liveConn;
-        this.host.send(curConn, {
-          type: "t3mcp.http.abort",
-          reqId,
-          leaseId: liveLease.leaseId,
-          leaseGeneration: liveLease.leaseGeneration,
-          reason,
-        });
-      };
-      const onClientClose = () => {
-        if (res.writableEnded) return;
-        const st = liveConn.pendingT3McpStreams.get(reqId);
-        if (!st || st.ended) return;
-        liveConn.pendingT3McpStreams.delete(reqId);
-        clearTimeout(st.timer);
-        st.ended = true;
-        sendAbortToClient("Upstream MCP client closed connection");
-      };
-      // P2-10: Check concurrent stream cap BEFORE allocating a 30-minute timer!
-      if (liveConn.pendingT3McpStreams.size >= 16) {
-        const body = Buffer.from(
-          JSON.stringify({
-            ok: false,
-            error: "Too many concurrent T3 MCP streams on this connection",
-          }),
-          "utf8",
-        );
-        res.writeHead(429, {
-          "content-type": "application/json",
-          "content-length": String(body.length),
-        });
-        res.end(body);
-        return;
-      }
-      const t3McpTimeoutMs =
-        routeId === "t3-code" || routeId === "t3-code-direct" ? 3_900_000 : 1_800_000;
-      const timer = setTimeout(() => {
-        const st = liveConn.pendingT3McpStreams.get(reqId);
-        if (!st || st.ended) return;
-        liveConn.pendingT3McpStreams.delete(reqId);
-        res.off("close", onClientClose);
-        st.ended = true;
-        sendAbortToClient("Timed out waiting for client T3 MCP server response");
-        if (!res.writableEnded && !res.destroyed) {
-          if (!st.headersSent) {
-            const body = Buffer.from(
-              JSON.stringify({
-                ok: false,
-                error: "Timed out waiting for client T3 MCP server response",
-              }),
-              "utf8",
-            );
-            res.writeHead(504, {
-              "content-type": "application/json",
-              "content-length": String(body.length),
-            });
-            res.end(body);
-          } else {
-            res.end();
-          }
-        }
-      }, t3McpTimeoutMs);
-      res.once("close", onClientClose);
-      liveConn.pendingT3McpStreams.set(reqId, {
-        leaseId: liveLease.leaseId,
-        leaseGeneration: liveLease.leaseGeneration,
-        routeId,
-        res,
-        state: "WAIT_HEAD",
-        headersSent: false,
-        ended: false,
-        totalBytes: 0,
-        timer,
-        onClientClose,
-      });
-      if (!this.host.send(liveConn, wireReq)) {
-        liveConn.pendingT3McpStreams.delete(reqId);
-        clearTimeout(timer);
-        res.off("close", onClientClose);
-        const body = Buffer.from(
-          JSON.stringify({ ok: false, error: "Failed to dispatch T3 MCP request over WebSocket" }),
-          "utf8",
-        );
-        res.writeHead(503, {
-          "content-type": "application/json",
-          "content-length": String(body.length),
-        });
-        res.end(body);
-      }
+      dispatchMcpStream(
+        {
+          streams: liveConn.pendingT3McpStreams,
+          req: wireReq,
+          res,
+          send: (frame) => this.host.send(liveConn, frame),
+          ...optionalFields({ beginList: checked.beginList }),
+        },
+        checked.rpc,
+      );
       return;
     }
 
@@ -2023,6 +1977,7 @@ export class HostWorkspaceBridge {
         body.args?.action === "status" ||
         body.args?.action === "tail");
     const rpcId = `rpc_${crypto.randomBytes(8).toString("hex")}`;
+    const timeoutMs = this.host.opts.rpcTimeoutMs ?? 300_000;
     const rpcReq: WorkspaceRpcRequest = {
       type: "ws.rpc.req",
       rpcId,
@@ -2034,6 +1989,8 @@ export class HostWorkspaceBridge {
       ...(subagentThreadId ? { subagentThreadId } : {}),
       tool: body.tool,
       args: taskWaitMs ? { ...body.args, waitMs: taskWaitMs } : (body.args ?? {}),
+      allowedDecisions: allowedApprovalDecisions(body.tool, body.args ?? {}, !!subagentThreadId),
+      approvalTimeoutMs: approvalBudgetMs(timeoutMs),
       ...(allowSilentTaskForward ? { silentIfApprovalRequired: true } : {}),
     };
 
@@ -2042,7 +1999,6 @@ export class HostWorkspaceBridge {
     const reqBytes = Buffer.byteLength(JSON.stringify(rpcReq), "utf8");
     const activeTurnRef = lease.activeTurn;
     this.host.beginTurnRpc(activeTurnRef, rpcId, rpcStartMs);
-    const timeoutMs = this.host.opts.rpcTimeoutMs ?? 300_000;
     // The live RPC owns the metadata even if the bounded late-response
     // index evicts its entry. Retention starts when the RPC settles.
     const dispatch: FileDispatch | undefined = isSideEffectFileOp
@@ -2402,7 +2358,9 @@ export class HostWorkspaceBridge {
         finish({
           ...ackIdentity,
           ok: false,
-          errorCode: "EXEC_CANCELLED",
+          errorCode: conn.pendingMediaAcks.get(key)?.awaitingApproval
+            ? "APPROVAL_CANCELLED"
+            : "EXEC_CANCELLED",
           errorMessage:
             signal?.reason instanceof Error ? signal.reason.message : "Media transfer aborted",
         });
@@ -2538,7 +2496,18 @@ export class HostWorkspaceBridge {
         opId: body.opId,
         ok: false,
         errorCode: "PATH_INVALID",
-        errorMessage: "workspace_save_media requires both sedimentUri and path",
+        errorMessage: "Provide sedimentUri from the resource_link and a destination file path.",
+      };
+    }
+    if (/^https?:\/\//i.test(sedimentUri) || Object.keys(args).some((key) => /url$/i.test(key))) {
+      return {
+        type: "ws.rpc.res",
+        rpcId: body.opId,
+        opId: body.opId,
+        ok: false,
+        errorCode: "MEDIA_SOURCE_INVALID",
+        errorMessage:
+          "Use the sediment:// URI from resource_link as sedimentUri and a workspace file path as path.",
       };
     }
 
@@ -2692,6 +2661,8 @@ export class HostWorkspaceBridge {
             expectedBytes: captured.size,
             mimeType: captured.mimeType,
             overwrite,
+            allowedDecisions: allowedApprovalDecisions("workspace_save_media", args, true),
+            approvalTimeoutMs: approvalBudgetMs(startTimeoutMs),
           },
           startTimeoutMs,
           opAbort.signal,
@@ -2878,8 +2849,10 @@ export class HostWorkspaceBridge {
         }
         if (!commitAck.ok) {
           const explicitClientRejection =
+            commitAck.errorCode === "MEDIA_CHECKSUM_MISMATCH" ||
             commitAck.errorCode === "VERSION_CONFLICT" ||
             commitAck.errorCode === "PERMISSION_DENIED" ||
+            commitAck.errorCode === "PATH_DENIED" ||
             commitAck.errorCode === "PATH_INVALID" ||
             commitAck.errorCode === "NOT_FOUND" ||
             commitAck.errorCode === "FILE_TOO_LARGE" ||
@@ -2943,6 +2916,11 @@ export class HostWorkspaceBridge {
           opId: body.opId,
           ok: false,
           errorCode: errCode,
+          ...(this.host.mediaOpsCommitUnknown.has(ledgerKey)
+            ? { outcomeUnconfirmed: true }
+            : errCode === "MEDIA_CHECKSUM_MISMATCH"
+              ? { outcomeUnconfirmed: false }
+              : {}),
           errorMessage: `Media save failed: ${sanitizedErrMsg}`,
           durationMs: Math.max(0, Date.now() - rpcStartMs),
         };
@@ -3109,6 +3087,7 @@ export class HostWorkspaceBridge {
       "LEASE_STALE",
       "PERMISSION_DENIED",
       "APPROVAL_REQUIRED",
+      ...APPROVAL_ERRORS,
       "PATH_DENIED",
       "PATH_INVALID",
     ]);
@@ -3196,6 +3175,7 @@ export class HostWorkspaceBridge {
         code === "LEASE_STALE" ||
         code === "PERMISSION_DENIED" ||
         code === "APPROVAL_REQUIRED" ||
+        APPROVAL_ERRORS.some((item) => item === code) ||
         code === "PATH_DENIED" ||
         code === "PATH_INVALID"
       ) {

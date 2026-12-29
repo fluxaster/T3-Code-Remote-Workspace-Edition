@@ -11,7 +11,10 @@ import {
   type OrchestrationV2TurnItem,
   OrchestratorMcpThreadReadResult,
   ProjectId,
+  ProviderDriverKind,
   ProviderInstanceId,
+  ProviderSessionId,
+  RuntimeRequestId,
   RunAttemptId,
   RunId,
   SECRET_REQUEST_UNSAVED_NOTE,
@@ -31,6 +34,7 @@ import * as Layer from "effect/Layer";
 import * as Schema from "effect/Schema";
 import * as TestClock from "effect/testing/TestClock";
 
+import { makeNode } from "../../testkit/PersistenceFixtures.ts";
 import * as McpToolkitSupport from "../../testkit/McpToolkitSupport.ts";
 import * as Orchestrator from "../orchestration-v2/Orchestrator.ts";
 import * as ThreadManagementService from "../orchestration-v2/ThreadManagementService.ts";
@@ -815,6 +819,166 @@ it.layer(layerBase)("OrchestratorMcpService activity", (it) => {
     }),
   );
 
+  it.effect(
+    "keeps tool text after large media, returns pure media results and scopes questions to their task",
+    () =>
+      Effect.gen(function* () {
+        const shell = makeShell({ threadId: childThreadId, title: "Child" });
+        const queuedId = NodeId.make("node:queued");
+        const queuedRunId = RunId.make("run:queued");
+        const root = NodeId.make("node:active");
+        const activeTask = {
+          id: taskId,
+          threadId: parentThreadId,
+          childThreadId,
+          origin: "app_owned" as const,
+          parentNodeId: root,
+          runId: activeRunId,
+          createdBy: "agent" as const,
+          driver: ProviderDriverKind.make("codex"),
+          providerInstanceId: parentInstanceId,
+          providerThreadId: null,
+          nativeTaskRef: null,
+          prompt: "Media",
+          title: null,
+          status: "running" as const,
+          result: null,
+          model: "fixture",
+          startedAt: now,
+          completedAt: null,
+          updatedAt: now,
+        };
+        const owner = makeProjection(makeShell({ threadId: parentThreadId, title: "Parent" }), {
+          subagents: [activeTask, { ...activeTask, id: queuedId }],
+        });
+        const data = Buffer.alloc(1024 * 1024, 0x31).toString("base64");
+        const row = makeDynamicToolTimelineRow({
+          position: 0,
+          sourceThreadId: childThreadId,
+          sourceItemId: TurnItemId.make("media"),
+          runId: activeRunId,
+          toolName: "render",
+          toolInput: {},
+          toolOutput: {
+            content: [
+              { type: "image", mimeType: "image/png", data },
+              { type: "audio", mimeType: "audio/wav", data: "YWJj" },
+              { type: "text", text: "Text after both files." },
+            ],
+          },
+        });
+        const wrapped = makeDynamicToolTimelineRow({
+          position: 1,
+          sourceThreadId: childThreadId,
+          sourceItemId: TurnItemId.make("legacy-media"),
+          runId: activeRunId,
+          toolName: "export",
+          toolInput: {},
+          toolOutput: JSON.stringify({
+            payload: { mimeType: "video/mp4", data },
+            pdf: "data:application/pdf;base64,YWJj",
+            note: "This text survives wrapped media.",
+          }),
+        });
+        let finished = false;
+        const child = () =>
+          makeProjection(shell, {
+            runs: [
+              {
+                ...makeRun({
+                  threadId: childThreadId,
+                  id: activeRunId,
+                  ordinal: 1,
+                  status: finished ? "completed" : "running",
+                  rootNodeId: root,
+                }),
+                delegatedTaskId: taskId,
+              },
+              {
+                ...makeRun({
+                  threadId: childThreadId,
+                  id: queuedRunId,
+                  ordinal: 2,
+                  status: "queued",
+                }),
+                delegatedTaskId: queuedId,
+              },
+            ],
+            turnItems: [row.item],
+            nodes: [makeNode(childThreadId, root, now, { runId: activeRunId })],
+            runtimeRequests: finished
+              ? []
+              : [
+                  {
+                    id: RuntimeRequestId.make("question"),
+                    nodeId: root,
+                    providerTurnId: null,
+                    nativeRequestRef: null,
+                    kind: "user_input",
+                    status: "pending",
+                    responseCapability: {
+                      type: "live",
+                      providerSessionId: ProviderSessionId.make("live"),
+                    },
+                    createdAt: now,
+                    resolvedAt: null,
+                  },
+                ],
+          });
+        const layer = layerService({
+          getThreadRecords: (id) => Effect.succeed(id === parentThreadId ? owner : child()),
+          getProjectThreadRecords: () => Effect.succeed(child()),
+          getRunCount: () => Effect.succeed(2),
+          getThreadShell: () => Effect.succeed(shell),
+          getTimelinePage: () =>
+            Effect.succeed({
+              items: [row, wrapped],
+              totalItems: 2,
+              hasMore: false,
+              hasEarlier: false,
+            }),
+          delegatedTaskResultPending: () => Effect.succeed(false),
+          dispatch: () => Effect.succeed(emptyDispatchResult),
+        });
+        yield* Effect.gen(function* () {
+          const service = yield* OrchestratorMcpService.OrchestratorMcpService;
+          const active = yield* service.taskStatus(makeScope(), taskId);
+          expect(active.hasPendingQuestion).toBe(true);
+          expect(active.pendingRequests).toMatchObject([
+            { requestId: "question", runId: activeRunId },
+          ]);
+          const queued = yield* service.taskStatus(makeScope(), queuedId);
+          expect(queued).toMatchObject({
+            hasPendingQuestion: false,
+            pendingApproval: null,
+            pendingRequests: [],
+          });
+          const result = yield* service.readThread(makeScope(), {
+            threadId: childThreadId,
+            view: "activity",
+            maxCharsPerItem: 4000,
+          });
+          expect(result.items[0]?.text).toContain("Text after both files.");
+          expect(result.items[0]?.textTruncated).toBe(false);
+          expect(result.items[0]?.artifacts).toMatchObject([
+            { artifactId: expect.any(String), mimeType: "image/png", sizeBytes: 1024 * 1024 },
+            { artifactId: expect.any(String), mimeType: "audio/wav", sizeBytes: 3 },
+          ]);
+          expect(result.items[1]?.text).toContain("This text survives wrapped media.");
+          expect(result.items[1]?.artifacts).toMatchObject([
+            { mimeType: "video/mp4", sizeBytes: 1024 * 1024 },
+            { mimeType: "application/pdf", sizeBytes: 3 },
+          ]);
+          expect(JSON.stringify(result)).not.toContain(data.slice(0, 200));
+          finished = true;
+          const media = yield* service.taskStatus(makeScope(), taskId);
+          expect(media.summary).toContain("Produced 2 artifacts");
+          expect(media.artifacts).toHaveLength(2);
+          expect(media.artifacts?.[0]?.sourceRunId).toBe(activeRunId);
+        }).pipe(Effect.provide(layer));
+      }),
+  );
+
   it.effect("readThread returns the newest items that fit the response budget", () =>
     Effect.gen(function* () {
       const shell = makeShell({ threadId: parentThreadId, title: "Parent" });
@@ -1142,6 +1306,11 @@ it.layer(layerBase)("OrchestratorMcpService activity", (it) => {
           ...liveThreadShell(parentThreadId, { activeRunId: null }),
           pendingBackgroundTasks: backgroundTasks,
         };
+        const capabilities = yield* service.capabilities({
+          ...makeScope(),
+          capabilities: new Set(["orchestration", "background-wait"]),
+        });
+        expect(capabilities.features.appOwnedSubagents).toBe(false);
         const backgroundSent = yield* service.sendToThread(makeScope(), {
           threadId: foreignThreadId,
           message: "background",
@@ -1150,7 +1319,8 @@ it.layer(layerBase)("OrchestratorMcpService activity", (it) => {
         const delegate = yield* service
           .delegateTask(makeScope(), { task: "requires a run" })
           .pipe(Effect.flip);
-        expect(delegate.code).toBe("parent_not_active");
+        expect(delegate.reasonCode).toBe("NESTED_SUBAGENT_NOT_ALLOWED");
+        expect(delegate.message).toContain(parentThreadId);
         const create = yield* service
           .createThreads(makeScope(), { threads: [{ prompt: "requires a run" }] })
           .pipe(Effect.flip);

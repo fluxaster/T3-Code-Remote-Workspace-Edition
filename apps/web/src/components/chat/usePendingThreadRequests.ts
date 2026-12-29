@@ -12,6 +12,7 @@ import {
   type UserInputAttachments,
 } from "@t3tools/contracts";
 import {
+  approvalAllows,
   derivePendingThreadRequests,
   questionAnswerModel,
   seedUserInputDraftAnswers,
@@ -371,11 +372,8 @@ export function usePendingThreadRequests(input: {
   ) => {
     if (!activeThreadId || !readEnvironmentScope(environmentId, AuthOrchestrationOperateScope))
       return;
-    if (
-      pendingApprovals.find((approval) => approval.requestId === requestId)?.responseCapability !==
-      "live"
-    )
-      return;
+    const pending = pendingApprovals.find((approval) => approval.requestId === requestId);
+    if (!pending || !approvalAllows(pending, decision)) return;
 
     setRespondingRequestIds((existing) =>
       existing.includes(requestId) ? existing : [...existing, requestId],

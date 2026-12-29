@@ -713,7 +713,9 @@ function QueuedMessage(props: {
                     className="size-8 overflow-hidden rounded-md border border-border/70 bg-background enabled:cursor-zoom-in"
                     onPointerDown={(event) => event.preventDefault()}
                     onClick={() => {
-                      const preview = buildExpandedImagePreview(props.thumbnails, thumbnail.id);
+                      const preview = buildExpandedImagePreview(props.thumbnails, thumbnail.id, {
+                        environmentId: props.environmentId,
+                      });
                       if (preview) props.onImageExpand(preview);
                     }}
                   >

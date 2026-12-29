@@ -2,9 +2,15 @@ import type { ClaudeCheckpoint } from "./claudeUsageTracking.ts";
 import type { CodexCumulativeSnapshot } from "./turnTypes.ts";
 import type { UsageRecord } from "./usageTypes.ts";
 
+// Retain the idempotency key even when detail recording is disabled or a
+// daily log has aged out. The three fields are committed with the counters.
+export type BillingReceipt = [keyId: string, day: string, recordId: string | null];
+
 export interface QuotaLedgerFile {
   version: 1;
   commitSeq: number;
+  receiptPages?: number;
+  settledTurns?: Record<string, BillingReceipt>;
   claudeBaselines?: ClaudeCheckpoint[];
   codexBaselines?: CodexCheckpoints;
   codexBaselineReview?: CodexBaselineReview;
@@ -154,6 +160,25 @@ export function parseCodexCheckpoints(raw: unknown): CodexCheckpoints {
   return result;
 }
 
+export function parseBillingReceipts(value: unknown): Record<string, BillingReceipt> {
+  if (!value || typeof value !== "object" || Array.isArray(value))
+    throw new Error("Invalid billing receipts");
+  for (const [id, receipt] of Object.entries(value)) {
+    if (
+      !id ||
+      !Array.isArray(receipt) ||
+      receipt.length !== 3 ||
+      typeof receipt[0] !== "string" ||
+      typeof receipt[1] !== "string" ||
+      !/^\d{4}-\d\d-\d\d$/.test(receipt[1]) ||
+      (receipt[2] !== null && typeof receipt[2] !== "string")
+    ) {
+      throw new Error("Invalid billing receipt");
+    }
+  }
+  return value as Record<string, BillingReceipt>;
+}
+
 export function parseQuotaLedger(raw: unknown): QuotaLedgerFile {
   if (!raw || typeof raw !== "object" || Array.isArray(raw)) {
     throw new Error("Quota ledger must be a JSON object");
@@ -261,9 +286,18 @@ export function parseQuotaLedger(raw: unknown): QuotaLedgerFile {
   if (commitSeq < 0) {
     throw new Error("Invalid commitSeq in quota ledger");
   }
+  if (
+    p.receiptPages !== undefined &&
+    (typeof p.receiptPages !== "number" ||
+      !Number.isSafeInteger(p.receiptPages) ||
+      p.receiptPages < 0)
+  )
+    throw new Error("Invalid billing page count");
   return {
     version: 1,
     commitSeq,
+    ...(p.receiptPages !== undefined ? { receiptPages: p.receiptPages } : {}),
+    ...(p.settledTurns !== undefined ? { settledTurns: parseBillingReceipts(p.settledTurns) } : {}),
     ...(p.codexBaselines !== undefined
       ? { codexBaselines: parseCodexCheckpoints(p.codexBaselines) }
       : {}),

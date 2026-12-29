@@ -161,7 +161,12 @@ export function buildAttachmentVideoPreview(
 export function expandedImageKey(preview: ExpandedImagePreview): string {
   const item = preview.images[preview.index];
   const asset = item?.actionsSource?.asset;
-  return `${item?.src ?? (asset ? JSON.stringify([asset.environmentId, asset.resource]) : "image")}:${preview.index}`;
+  return JSON.stringify([
+    asset?.environmentId,
+    asset?.resource ?? item?.src,
+    item?.srcFragment,
+    preview.index,
+  ]);
 }
 
 export function attachVideoThumbnail(video: HTMLVideoElement, file: File): () => void {
@@ -173,8 +178,15 @@ export function attachVideoThumbnail(video: HTMLVideoElement, file: File): () =>
 export function buildExpandedImagePreview(
   images: ReadonlyArray<ChatImageAttachment | ComposerFileAttachment>,
   selectedImageId: string,
-  onCopySnapshot?: (id: string) => Promise<void>,
-  onSaveImageEdit?: (id: string, file: File) => Promise<EditedImage | null>,
+  {
+    onCopySnapshot,
+    onSaveImageEdit,
+    environmentId,
+  }: {
+    onCopySnapshot?: ((id: string) => Promise<void>) | undefined;
+    onSaveImageEdit?: ((id: string, file: File) => Promise<EditedImage | null>) | undefined;
+    environmentId?: EnvironmentId | undefined;
+  } = {},
 ): ExpandedImagePreview | null {
   const selected = images.find((image) => image.id === selectedImageId);
   if (selected?.type === "file" && selected.file && isVideoAttachment(selected)) {
@@ -223,6 +235,19 @@ export function buildExpandedImagePreview(
       src: image.src,
       name: image.name,
       mimeType: image.mimeType,
+      ...(environmentId && !image.file && !/^(?:blob:|data:)/i.test(image.src)
+        ? {
+            actionsSource: {
+              src: image.src,
+              name: image.name,
+              kind: "image" as const,
+              asset: {
+                environmentId,
+                resource: { _tag: "attachment" as const, attachmentId: image.id },
+              },
+            },
+          }
+        : {}),
       ...(onSaveImageEdit && image.file
         ? {
             edit: {

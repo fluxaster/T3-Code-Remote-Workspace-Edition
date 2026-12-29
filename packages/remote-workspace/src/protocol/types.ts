@@ -1,3 +1,5 @@
+import type { ApprovalDecision, ApprovalError, ApprovalPolicy } from "./approval.ts";
+
 export const PROTOCOL_VERSION = 2 as const;
 
 export type PlatformKind = "win32" | "linux" | "darwin";
@@ -27,6 +29,7 @@ export interface ClientCapabilities {
   hasPython: boolean;
   caseInsensitiveFs: boolean;
   supportsCompression: boolean;
+  supportsMcpFlowControl?: boolean;
   /** Client supports chunked ws.media.transfer / ws.media.ack binary media delivery (Fixes P2-04) */
   supportsMediaTransfer?: boolean;
   /** Client supports zero-RCE reverse local hook execution (ws.hook.exec / ws.hook.res) */
@@ -56,6 +59,8 @@ export interface HostCapabilities {
   supportsAccountSelection?: boolean;
   /** Host supports true SSE chunked streaming (t3mcp.http.head/chunk/end/abort) */
   supportsT3McpStreaming?: boolean;
+  /** Clients may report waiting for a human decision before executing a workspace RPC. */
+  supportsApprovalState?: boolean;
   /** Host enforces `purpose` & `allowWorkspaceTools` isolation on proxy open requests */
   supportsSessionPurpose?: boolean;
   /** Host has compiled hookBridge.js available and supports reverse local hook execution */
@@ -326,6 +331,7 @@ export type AgentEventPayload =
       kind: "approval.requested";
       turnId: string;
       approvalId: string;
+      allowedDecisions?: readonly ApprovalDecision[];
       toolName: string;
       arguments: Record<string, unknown>;
       reason?: string;
@@ -390,6 +396,13 @@ export interface LeaseExpiredMessage {
   reason: string;
 }
 
+export interface WorkspaceApprovalState {
+  type: "ws.approval.state";
+  /** Connection-scoped RPC ID or media start transfer ID. */
+  requestId: string;
+  state: "waiting" | "approved";
+}
+
 export interface WorkspaceRpcCancelMessage {
   type: "ws.rpc.cancel";
   opId: string;
@@ -399,7 +412,7 @@ export interface WorkspaceRpcCancelMessage {
   reason?: string;
 }
 
-export interface WorkspaceMediaTransferMessage {
+export interface WorkspaceMediaTransferMessage extends ApprovalPolicy {
   type: "ws.media.transfer";
   transferId: string;
   phase: "start" | "chunk" | "commit" | "abort";
@@ -534,6 +547,7 @@ export interface CodexProxyOpenRequest {
   autoCompactWindow?: number;
   /** Client-registered MCP reverse-tunnel route IDs (e.g. ["t3-code", "local-postgres"]) */
   t3McpBridgeRoutes?: ReadonlyArray<string>;
+  t3McpTimeouts?: Readonly<Record<string, number>>;
   /** Engine-scoped personal skills synced from this client machine */
   localSkills?: ReadonlyArray<LocalSkillPayload>;
   /** Engine-scoped local hook descriptors (opaque IDs only — commands stay strictly on the client!) */
@@ -656,6 +670,7 @@ export interface ClaudeProxyOpenRequest {
   mcpConnectionNonblocking?: "0" | "1";
   /** Local loopback T3 MCP route IDs (e.g. ["t3-code"]) registered on the client to bridge over WS */
   t3McpBridgeRoutes?: ReadonlyArray<string>;
+  t3McpTimeouts?: Readonly<Record<string, number>>;
   /** Engine-scoped personal skills synced from this client machine */
   localSkills?: ReadonlyArray<LocalSkillPayload>;
   /** Engine-scoped local hook descriptors (opaque IDs only — commands stay strictly on the client!) */
@@ -776,6 +791,7 @@ export interface AgyProxyOpenRequest {
   mode?: "acp" | "login";
   /** Client-registered MCP reverse-tunnel route IDs (e.g. ["t3-code", "local-postgres"]) */
   t3McpBridgeRoutes?: ReadonlyArray<string>;
+  t3McpTimeouts?: Readonly<Record<string, number>>;
   /** Engine-scoped personal skills synced from this client machine */
   localSkills?: ReadonlyArray<LocalSkillPayload>;
   /** Engine-scoped local hook descriptors (opaque IDs only — commands stay strictly on the client!) */
@@ -847,7 +863,7 @@ export type WorkspaceToolName =
   | "workspace_exec"
   | "workspace_task_control";
 
-export interface WorkspaceRpcRequest {
+export interface WorkspaceRpcRequest extends ApprovalPolicy {
   type: "ws.rpc.req";
   rpcId: string;
   /** Deterministic idempotency key for side-effecting ops */
@@ -875,6 +891,9 @@ export interface WorkspaceRpcResponse {
     base64Data: string;
   };
   errorCode?:
+    | ApprovalError
+    | "MEDIA_CHECKSUM_MISMATCH"
+    | "MEDIA_SOURCE_INVALID"
     | "PATH_DENIED"
     | "PATH_INVALID"
     | "NOT_FOUND"
@@ -918,6 +937,27 @@ export interface T3McpHttpRequestMessage {
   pathSuffix?: string;
   headers: Record<string, string>;
   bodyBase64?: string;
+  /** Outstanding decoded response bytes allowed until the HTTP consumer drains. */
+  responseWindowBytes?: number;
+  /** Execution budget at dispatch. The host owns expiry across network delay. */
+  timeoutMs?: number;
+}
+
+export interface T3McpHttpInteractionMessage {
+  type: "t3mcp.http.interaction";
+  reqId: string;
+  leaseId: string;
+  leaseGeneration: number;
+  waiting: boolean;
+}
+
+export interface T3McpHttpCreditMessage {
+  type: "t3mcp.http.credit";
+  reqId: string;
+  leaseId: string;
+  leaseGeneration: number;
+  /** Cumulative boundary, so duplicate or reordered credits never expand the window. */
+  consumedBytes: number;
 }
 
 export interface T3McpHttpResponseMessage {
@@ -984,12 +1024,14 @@ export interface SharedMcpMeta {
 }
 
 export interface LocalHttpMcpTargetSpec {
+  timeout?: number;
   transport?: "http";
   url: string;
   headers?: Record<string, string>;
 }
 
 export interface LocalStdioMcpTargetSpec {
+  timeout?: number;
   transport: "stdio";
   command: string;
   args?: ReadonlyArray<string>;
@@ -1051,12 +1093,15 @@ export type WireMessage =
   | WorkspaceRpcRequest
   | WorkspaceRpcResponse
   | WorkspaceRpcCancelMessage
+  | WorkspaceApprovalState
   | WorkspaceMediaTransferMessage
   | WorkspaceMediaAckMessage
   | WorkspaceHookExecMessage
   | WorkspaceHookResMessage
   | WorkspaceHookCancelMessage
   | T3McpHttpRequestMessage
+  | T3McpHttpInteractionMessage
+  | T3McpHttpCreditMessage
   | T3McpHttpResponseMessage
   | T3McpHttpHeadMessage
   | T3McpHttpChunkMessage

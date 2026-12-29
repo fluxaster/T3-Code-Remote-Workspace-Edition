@@ -1,4 +1,6 @@
 import { optionalFields } from "../optionalFields.ts";
+import { RunnerSlots, runnerCapacityError } from "./runnerSlots.ts";
+import { rememberLegacyWorkspace } from "./persistentWorkspace.ts";
 import * as crypto from "node:crypto";
 import * as fs from "node:fs";
 import * as http from "node:http";
@@ -101,7 +103,7 @@ import {
   type SideEffectRpcOutcomeEntry,
 } from "./serverTypes.ts";
 import { CodexTurnTracker, codexOutcomeUnconfirmed } from "./codexTurnTracking.ts";
-import { CodexStartRecovery, hasCodexWork } from "./codexStartRecovery.ts";
+import { CodexStartRecovery } from "./codexStartRecovery.ts";
 import { awaitingProxyOutcome, recoverProxyStart, reserveCodexStart } from "./codexProxyStart.ts";
 import { codexBaselineKey } from "./quotaLedgerFormat.ts";
 import { HostTurnAccounting } from "./hostTurnAccounting.ts";
@@ -292,14 +294,7 @@ export class RemoteWorkspaceHost {
   /** Tracks latest open sequence per (deviceId, threadId) so superseded queued opens skip spawning */
   private readonly latestOpenTicket = new Map<string, number>();
   private openTicketCounter = 0;
-  /** Reserved Runner slots per device during async init (fixes concurrent quota bypass!) */
-  private readonly reservedRunnersByDevice = new Map<string, number>();
-  /** Reserved Runner slots per API key during async init (prevents multi-device key concurrency race!) */
-  private readonly reservedRunnersByKey = new Map<string, number>();
-  /** Closing Runner slots per API key during async shutdown (Fixes P1-01!) */
-  private readonly closingRunnersByKey = new Map<string, number>();
-  /** Number of leases currently shutting down (Fixes P1-12 closing-peak OOM bypass!) */
-  private closingLeasesCount = 0;
+  private readonly runnerSlots = new RunnerSlots(this.leasesById);
   /** P0-R4-02 + P1-04: Stubborn runners whose close() timed out retain closing slots, workspace refs, login locks & background reaper until confirmed exited! */
   private readonly leakedClosingRunners = new Map<
     string,
@@ -417,9 +412,6 @@ export class RemoteWorkspaceHost {
     });
     this.httpServer.keepAliveTimeout = 60_000;
     this.httpServer.headersTimeout = 65_000;
-    this.httpServer.on("connection", (socket) => {
-      socket.setNoDelay(true);
-    });
 
     this.wss = new WebSocketServer({
       server: this.httpServer,
@@ -535,13 +527,7 @@ export class RemoteWorkspaceHost {
       set openTicketCounter(v: number) {
         hostSelf.openTicketCounter = v;
       },
-      closingRunnersByKey: this.closingRunnersByKey,
-      get closingLeasesCount() {
-        return hostSelf.closingLeasesCount;
-      },
-      set closingLeasesCount(v: number) {
-        hostSelf.closingLeasesCount = v;
-      },
+      runnerSlots: this.runnerSlots,
       leakedClosingRunners: this.leakedClosingRunners,
       get stopping() {
         return hostSelf.stopping;
@@ -561,7 +547,6 @@ export class RemoteWorkspaceHost {
         this.ensureFreshAccountAuthBeforeLease(...args),
       prepareWorkspaceRootForOpen: (input) => this.prepareWorkspaceRootForOpen(input),
       tryReserveRunnerSlot: (...args) => this.tryReserveRunnerSlot(...args),
-      releaseRunnerSlot: (conn) => this.releaseRunnerSlot(conn),
       validateOpenCommit: (...args) => this.validateOpenCommit(...args),
       releaseWorkspaceDir: (dir) => this.releaseWorkspaceDir(dir),
       recoverInterruptedStart: (lease) => this.codexTurnTracker.recoverInterruptedStart(lease),
@@ -584,6 +569,7 @@ export class RemoteWorkspaceHost {
       },
       connectionsByDevice: this.connectionsByDevice,
       leasesById: this.leasesById,
+      runnerSlots: this.runnerSlots,
       activeMediaOps: this.activeMediaOps,
       cancelledMediaOps: this.cancelledMediaOps,
       mediaOpsInFlight: this.mediaOpsInFlight,
@@ -625,9 +611,8 @@ export class RemoteWorkspaceHost {
       this.sessionLifecycle.handleHttp(res, () => this.handleInternalHttp(req, res));
     });
     this.internalCallbackServer.keepAliveTimeout = 60_000;
-    this.internalCallbackServer.on("connection", (socket) => {
-      socket.setNoDelay(true);
-    });
+    this.sessionLifecycle.trackConnections(this.httpServer);
+    this.sessionLifecycle.trackConnections(this.internalCallbackServer);
   }
 
   get port(): number {
@@ -800,6 +785,7 @@ export class RemoteWorkspaceHost {
         await deleting.catch(() => {});
         continue;
       }
+      rememberLegacyWorkspace(targetDir, input);
       const retainedWorkspaceDir = this.retainWorkspaceDir(targetDir);
       return { workspaceRootDir, retainedWorkspaceDir, persistNativeHistory: true };
     }
@@ -1388,6 +1374,7 @@ export class RemoteWorkspaceHost {
           return;
         }
       }
+      const occupancy = this.runnerSlots.counts();
       res.writeHead(200, { "content-type": "application/json" });
       res.end(
         JSON.stringify({
@@ -1395,9 +1382,9 @@ export class RemoteWorkspaceHost {
           hostId: this.hostId,
           protocolVersion: PROTOCOL_VERSION,
           connectedDevices: this.connectionsByDevice.size,
-          activeLeases: this.leasesById.size,
-          startingLeases: this.totalReservedRunners(),
-          closingLeases: this.closingLeasesCount,
+          activeLeases: occupancy.total - occupancy.starting - occupancy.closing,
+          startingLeases: occupancy.starting,
+          closingLeases: occupancy.closing,
           egress: this.egressGuard?.getStatus() ?? { enabled: false },
           uptimeSec: Math.floor(process.uptime()),
         }),
@@ -2167,30 +2154,10 @@ export class RemoteWorkspaceHost {
       }
       const conn = this.getBoundConnection(lease);
       if (conn) {
-        for (const [reqId, st] of [...conn.pendingT3McpStreams.entries()]) {
+        for (const st of conn.pendingT3McpStreams.values()) {
           if (st.leaseId !== lease.leaseId || st.ended || !isLocalCustomMcpRouteId(st.routeId))
             continue;
-          conn.pendingT3McpStreams.delete(reqId);
-          clearTimeout(st.timer);
-          st.res.off("close", st.onClientClose);
-          st.ended = true;
-          this.send(conn, {
-            type: "t3mcp.http.abort",
-            reqId,
-            leaseId: lease.leaseId,
-            leaseGeneration: lease.leaseGeneration,
-            reason: "Local MCP bridge disabled by host policy",
-          });
-          if (!st.res.writableEnded && !st.res.destroyed) {
-            if (!st.headersSent) {
-              st.res.writeHead(403, { "content-type": "application/json" });
-              st.res.end(
-                JSON.stringify({ ok: false, error: "Local MCP bridge disabled by host policy" }),
-              );
-            } else {
-              st.res.end();
-            }
-          }
+          st.abort("Local MCP bridge disabled by host policy", 403, "MCP_ROUTE_DISABLED");
           aborted += 1;
         }
       }
@@ -2413,6 +2380,7 @@ export class RemoteWorkspaceHost {
       supportsResume: true,
       supportsAccountSelection: true,
       supportsT3McpStreaming: true,
+      supportsApprovalState: true,
       supportsSessionPurpose: true,
       supportsHookBridge: Boolean(this.resolveHookBridgeScriptPath()),
     };
@@ -2902,25 +2870,9 @@ export class RemoteWorkspaceHost {
       });
     }
     conn.pendingHooks.clear();
-    for (const [reqId, stream] of conn.pendingT3McpStreams.entries()) {
-      clearTimeout(stream.timer);
-      stream.res.off("close", stream.onClientClose);
-      if (!stream.ended) {
-        stream.ended = true;
-        if (!stream.headersSent && !stream.res.writableEnded && !stream.res.destroyed) {
-          const body = Buffer.from(JSON.stringify({ ok: false, error: reason }), "utf8");
-          stream.res.writeHead(503, {
-            "content-type": "application/json",
-            "content-length": String(body.length),
-          });
-          stream.res.end(body);
-        } else if (!stream.res.destroyed) {
-          stream.res.destroy();
-        }
-      }
-      conn.pendingT3McpStreams.delete(reqId);
+    for (const stream of conn.pendingT3McpStreams.values()) {
+      stream.abort(reason, 503, "MCP_DISCONNECTED", false);
     }
-    conn.pendingT3McpStreams.clear();
   }
 
   private async handleAuthedMessage(conn: ClientConnection, msg: WireMessage): Promise<void> {
@@ -2952,6 +2904,13 @@ export class RemoteWorkspaceHost {
         }
         lease.lastActivityMs = Date.now();
       }
+      return;
+    }
+
+    if (msg.type === "ws.approval.state") {
+      const pending =
+        conn.pendingRpcs.get(msg.requestId) ?? conn.pendingMediaAcks.get(msg.requestId);
+      if (pending) pending.awaitingApproval = msg.state === "waiting";
       return;
     }
 
@@ -3016,182 +2975,17 @@ export class RemoteWorkspaceHost {
       return;
     }
 
-    if (msg.type === "t3mcp.http.head") {
-      const stream = conn.pendingT3McpStreams.get(msg.reqId);
-      if (
-        !stream ||
-        stream.state !== "WAIT_HEAD" ||
-        stream.res.writableEnded ||
-        stream.res.destroyed
-      ) {
-        return;
-      }
-      const outHeaders: Record<string, string> = {};
-      for (const [k, v] of Object.entries(msg.headers ?? {})) {
-        const lk = k.toLowerCase();
-        if (
-          lk === "content-type" ||
-          lk === "mcp-session-id" ||
-          lk === "mcp-protocol-version" ||
-          lk === "cache-control"
-        ) {
-          outHeaders[lk] = v;
-        }
-      }
-      stream.state = "STREAMING";
-      stream.headersSent = true;
-      stream.res.writeHead(msg.status || (msg.ok ? 200 : 502), outHeaders);
-      stream.res.flushHeaders?.();
+    if (msg.type === "t3mcp.http.interaction") {
+      conn.pendingT3McpStreams.get(msg.reqId)?.interaction(msg);
       return;
     }
-
-    if (msg.type === "t3mcp.http.chunk") {
-      const stream = conn.pendingT3McpStreams.get(msg.reqId);
-      if (
-        !stream ||
-        stream.state !== "STREAMING" ||
-        stream.res.writableEnded ||
-        stream.res.destroyed
-      ) {
-        // P1-13: Strictly reject out-of-order chunk before head (WAIT_HEAD) or after end (ENDED)!
-        if (stream && stream.state === "WAIT_HEAD") {
-          conn.pendingT3McpStreams.delete(msg.reqId);
-          clearTimeout(stream.timer);
-          stream.res.off("close", stream.onClientClose);
-          stream.state = "ENDED";
-          stream.ended = true;
-          this.send(conn, {
-            type: "t3mcp.http.abort",
-            reqId: msg.reqId,
-            leaseId: stream.leaseId,
-            leaseGeneration: stream.leaseGeneration,
-            reason: "Protocol violation: received chunk before head",
-          });
-          if (!stream.res.writableEnded && !stream.res.destroyed) {
-            const body = Buffer.from(
-              JSON.stringify({ ok: false, error: "Invalid stream framing (chunk before head)" }),
-              "utf8",
-            );
-            stream.res.writeHead(502, {
-              "content-type": "application/json",
-              "content-length": String(body.length),
-            });
-            stream.res.end(body);
-          }
-        }
-        return;
-      }
-      if (msg.chunkBase64) {
-        const decoded = Buffer.from(msg.chunkBase64, "base64");
-        stream.totalBytes += decoded.length;
-        // P1-12: Host independently enforces 16 MiB cumulative byte cap on streamed responses!
-        if (stream.totalBytes > 16 * 1024 * 1024) {
-          conn.pendingT3McpStreams.delete(msg.reqId);
-          clearTimeout(stream.timer);
-          stream.res.off("close", stream.onClientClose);
-          stream.state = "ENDED";
-          stream.ended = true;
-          this.send(conn, {
-            type: "t3mcp.http.abort",
-            reqId: msg.reqId,
-            leaseId: stream.leaseId,
-            leaseGeneration: stream.leaseGeneration,
-            reason: "Streamed T3 MCP response exceeded 16 MiB host limit",
-          });
-          try {
-            stream.res.destroy();
-          } catch {
-            // ignore
-          }
-          return;
-        }
-        try {
-          const okWrite = stream.res.write(decoded);
-          // P1-12: Abort stream if slow HTTP consumer builds excessive socket buffer (>4 MiB)!
-          if (!okWrite && stream.res.writableLength > 4 * 1024 * 1024) {
-            conn.pendingT3McpStreams.delete(msg.reqId);
-            clearTimeout(stream.timer);
-            stream.res.off("close", stream.onClientClose);
-            stream.state = "ENDED";
-            stream.ended = true;
-            this.send(conn, {
-              type: "t3mcp.http.abort",
-              reqId: msg.reqId,
-              leaseId: stream.leaseId,
-              leaseGeneration: stream.leaseGeneration,
-              reason: "Upstream HTTP consumer backpressure limit exceeded",
-            });
-            stream.res.destroy();
-          }
-        } catch {
-          // ignore write error on closing response
-        }
-      }
-      return;
-    }
-
-    if (msg.type === "t3mcp.http.end") {
-      const stream = conn.pendingT3McpStreams.get(msg.reqId);
-      if (!stream) return;
-      conn.pendingT3McpStreams.delete(msg.reqId);
-      clearTimeout(stream.timer);
-      stream.res.off("close", stream.onClientClose);
-      if (stream.ended || stream.state === "ENDED") return;
-      stream.state = "ENDED";
-      stream.ended = true;
-      if (stream.res.writableEnded || stream.res.destroyed) return;
-      if (!stream.headersSent) {
-        const body = msg.error
-          ? Buffer.from(JSON.stringify({ ok: false, error: msg.error }), "utf8")
-          : Buffer.alloc(0);
-        stream.res.writeHead(msg.ok ? 200 : 502, {
-          "content-type": "application/json",
-          "content-length": String(body.length),
-        });
-        stream.res.end(body);
-      } else if (!msg.ok) {
-        // P1-13: Abort stream on error after headersSent instead of clean EOF!
-        try {
-          stream.res.destroy();
-        } catch {
-          // ignore
-        }
-      } else {
-        stream.res.end();
-      }
-      return;
-    }
-
-    if (msg.type === "t3mcp.http.res") {
-      const stream = conn.pendingT3McpStreams.get(msg.reqId);
-      if (!stream || stream.state !== "WAIT_HEAD") return;
-      conn.pendingT3McpStreams.delete(msg.reqId);
-      clearTimeout(stream.timer);
-      stream.res.off("close", stream.onClientClose);
-      if (stream.ended || stream.res.writableEnded || stream.res.destroyed) return;
-      stream.state = "ENDED";
-      stream.ended = true;
-      const outHeaders: Record<string, string> = {};
-      for (const [k, v] of Object.entries(msg.headers ?? {})) {
-        const lk = k.toLowerCase();
-        if (
-          lk === "content-type" ||
-          lk === "mcp-session-id" ||
-          lk === "mcp-protocol-version" ||
-          lk === "cache-control"
-        ) {
-          outHeaders[lk] = v;
-        }
-      }
-      const bodyBuf = msg.bodyBase64
-        ? Buffer.from(msg.bodyBase64, "base64")
-        : msg.error
-          ? Buffer.from(JSON.stringify({ ok: false, error: msg.error }), "utf8")
-          : Buffer.alloc(0);
-      outHeaders["content-length"] = String(bodyBuf.length);
-      stream.headersSent = true;
-      stream.res.writeHead(msg.status || (msg.ok ? 200 : 502), outHeaders);
-      stream.res.end(bodyBuf);
+    if (
+      msg.type === "t3mcp.http.head" ||
+      msg.type === "t3mcp.http.chunk" ||
+      msg.type === "t3mcp.http.end" ||
+      msg.type === "t3mcp.http.res"
+    ) {
+      conn.pendingT3McpStreams.get(msg.reqId)?.receive(msg);
       return;
     }
 
@@ -3246,17 +3040,19 @@ export class RemoteWorkspaceHost {
               lease.accountId,
               conn.keyId,
             );
-            const verdict = !acctVerdict.ok
-              ? { allowed: false as const, code: acctVerdict.code, message: acctVerdict.message }
-              : this.adminStore.checkQuotaAndEngineAllowed({
-                  keyId: conn.keyId,
-                  isStandardKey: conn.keyId !== null,
-                  clientIp: conn.clientIp,
-                  isDirectLoopback: conn.isDirectLoopback,
-                  engine: "claude",
-                  currentKeyActiveSessions: 0,
-                  checkConcurrency: false,
-                });
+            const verdict =
+              lease.claudeProxy.checkStdin?.(subLine) ??
+              (!acctVerdict.ok
+                ? { allowed: false as const, code: acctVerdict.code, message: acctVerdict.message }
+                : this.adminStore.checkQuotaAndEngineAllowed({
+                    keyId: conn.keyId,
+                    isStandardKey: conn.keyId !== null,
+                    clientIp: conn.clientIp,
+                    isDirectLoopback: conn.isDirectLoopback,
+                    engine: "claude",
+                    currentKeyActiveSessions: 0,
+                    checkConcurrency: false,
+                  }));
             if (!verdict.allowed) {
               this.adminStore.safeRecordAudit(
                 "quota",
@@ -3360,17 +3156,19 @@ export class RemoteWorkspaceHost {
               lease.accountId,
               conn.keyId,
             );
-            const verdict = !acctVerdict.ok
-              ? { allowed: false as const, code: acctVerdict.code, message: acctVerdict.message }
-              : this.adminStore.checkQuotaAndEngineAllowed({
-                  keyId: conn.keyId,
-                  isStandardKey: conn.keyId !== null,
-                  clientIp: conn.clientIp,
-                  isDirectLoopback: conn.isDirectLoopback,
-                  engine: "agy",
-                  currentKeyActiveSessions: 0,
-                  checkConcurrency: false,
-                });
+            const verdict =
+              lease.agyProxy.checkStdin?.(subLine) ??
+              (!acctVerdict.ok
+                ? { allowed: false as const, code: acctVerdict.code, message: acctVerdict.message }
+                : this.adminStore.checkQuotaAndEngineAllowed({
+                    keyId: conn.keyId,
+                    isStandardKey: conn.keyId !== null,
+                    clientIp: conn.clientIp,
+                    isDirectLoopback: conn.isDirectLoopback,
+                    engine: "agy",
+                    currentKeyActiveSessions: 0,
+                    checkConcurrency: false,
+                  }));
             if (!verdict.allowed) {
               this.adminStore.safeRecordAudit(
                 "quota",
@@ -3786,6 +3584,16 @@ export class RemoteWorkspaceHost {
         this.sendControlAck(conn, msg.requestId, false, "LEASE_STALE", "Unknown or stale lease");
         return;
       }
+      if (lease.settledRunnerTurns?.has(msg.turnId)) {
+        this.sendControlAck(
+          conn,
+          msg.requestId,
+          false,
+          "TURN_ALREADY_SETTLED",
+          "Turn ID has already completed on this lease",
+        );
+        return;
+      }
       const acctVerdict = this.checkAccountAuthorizedReadOnly(
         lease.engine,
         lease.accountId,
@@ -3864,15 +3672,11 @@ export class RemoteWorkspaceHost {
         const uncertain =
           startedTurn.codexSubmission === "unconfirmed" ||
           (lease.engine === "codex" && codexOutcomeUnconfirmed(err));
-        if (lease.activeTurn === startedTurn && uncertain && !hasCodexWork(startedTurn)) {
+        if (lease.activeTurn === startedTurn && uncertain) {
           startedTurn.codexSubmission = "unconfirmed";
           startedTurn.codexStartRecovery ??= new CodexStartRecovery(() => {
-            if (
-              !lease.destroyed &&
-              lease.activeTurn === startedTurn &&
-              !startedTurn.flushed &&
-              !hasCodexWork(startedTurn)
-            ) {
+            if (!lease.destroyed && lease.activeTurn === startedTurn && !startedTurn.flushed) {
+              startedTurn.endReason = "unreconciled";
               void this.destroyLease(lease, "TURN_OUTCOME_UNRECONCILED");
             }
           });
@@ -4101,28 +3905,25 @@ export class RemoteWorkspaceHost {
     }
   }
 
-  private totalReservedRunners(): number {
-    let total = 0;
-    for (const v of this.reservedRunnersByDevice.values()) total += v;
-    return total;
-  }
-
-  private countActiveAndReservedForKey(keyId: string | null): number {
-    if (!keyId) return 0;
-    let active = 0;
-    for (const lease of this.leasesById.values()) {
-      if (!lease.destroyed && lease.keyId === keyId) active += 1;
-    }
-    return (
-      active +
-      (this.reservedRunnersByKey.get(keyId) ?? 0) +
-      (this.closingRunnersByKey.get(keyId) ?? 0)
-    );
+  private runnerLimits() {
+    if (!this.adminStore.getSwitches().enforceQuotas) return { device: 32, total: 64 };
+    const quota = this.adminStore.getGlobalQuota();
+    return {
+      device:
+        quota.maxSessionsPerDevice > 0
+          ? quota.maxSessionsPerDevice
+          : (this.opts.maxActiveRunnersPerDevice ?? 6),
+      total:
+        quota.maxTotalConcurrentSessions > 0
+          ? quota.maxTotalConcurrentSessions
+          : (this.opts.maxTotalActiveRunners ?? 8),
+    };
   }
 
   private tryReserveRunnerSlot(
     conn: ClientConnection,
     requestId: string,
+    leaseId: string,
     engine: AgentEngineKind,
     proxy = false,
   ): boolean {
@@ -4137,13 +3938,14 @@ export class RemoteWorkspaceHost {
       );
       return false;
     }
+    const occupancy = this.runnerSlots.counts(conn);
     const policy = this.adminStore.checkQuotaAndEngineAllowed({
       keyId: conn.keyId,
       isStandardKey: conn.keyId !== null,
       clientIp: conn.clientIp,
       isDirectLoopback: conn.isDirectLoopback,
       engine,
-      currentKeyActiveSessions: this.countActiveAndReservedForKey(conn.keyId),
+      currentKeyActiveSessions: occupancy.key,
       checkConcurrency: true,
     });
     if (!policy.allowed) {
@@ -4161,36 +3963,12 @@ export class RemoteWorkspaceHost {
       return false;
     }
 
-    const switches = this.adminStore.getSwitches();
-    const globalQuota = this.adminStore.getGlobalQuota();
-    const currentDevLeases = this.leasesByDevice.get(conn.deviceId);
-    const activeDevCount = currentDevLeases?.size ?? 0;
-    const defaultMaxPerDevice = this.opts.maxActiveRunnersPerDevice ?? 6;
-    const maxPerDevice = switches.enforceQuotas
-      ? globalQuota.maxSessionsPerDevice > 0
-        ? globalQuota.maxSessionsPerDevice
-        : defaultMaxPerDevice
-      : 32;
-    const devReserved = this.reservedRunnersByDevice.get(conn.deviceId) ?? 0;
-    if (activeDevCount + devReserved >= maxPerDevice) {
-      this.sendControlAck(
-        conn,
-        requestId,
-        false,
-        "RUNNER_LIMIT_REACHED",
-        `Device already has ${activeDevCount + devReserved} active/starting remote sessions (limit ${maxPerDevice}). Close an idle session first.`,
-      );
+    const capacity = runnerCapacityError(occupancy, this.runnerLimits(), 1);
+    if (capacity) {
+      this.sendControlAck(conn, requestId, false, capacity.code, capacity.message);
       return false;
     }
-    const defaultMaxTotal = this.opts.maxTotalActiveRunners ?? 8;
-    const maxTotal = switches.enforceQuotas
-      ? globalQuota.maxTotalConcurrentSessions > 0
-        ? globalQuota.maxTotalConcurrentSessions
-        : defaultMaxTotal
-      : 64;
-    const totalActiveAndReserved =
-      this.leasesById.size + this.totalReservedRunners() + this.closingLeasesCount;
-    if (proxy && !this.terminalReplay.canAdmit(totalActiveAndReserved)) {
+    if (proxy && !this.terminalReplay.canAdmit(occupancy.total)) {
       this.sendControlAck(
         conn,
         requestId,
@@ -4200,35 +3978,8 @@ export class RemoteWorkspaceHost {
       );
       return false;
     }
-    if (totalActiveAndReserved >= maxTotal) {
-      this.sendControlAck(
-        conn,
-        requestId,
-        false,
-        "HOST_CAPACITY_REACHED",
-        `Remote host already has ${totalActiveAndReserved} active/starting sessions across all devices (host limit ${maxTotal}). Close an idle session first.`,
-      );
-      return false;
-    }
-    this.reservedRunnersByDevice.set(conn.deviceId, devReserved + 1);
-    if (conn.keyId) {
-      this.reservedRunnersByKey.set(
-        conn.keyId,
-        (this.reservedRunnersByKey.get(conn.keyId) ?? 0) + 1,
-      );
-    }
+    this.runnerSlots.reserve(leaseId, conn);
     return true;
-  }
-
-  private releaseRunnerSlot(conn: ClientConnection): void {
-    const cur = (this.reservedRunnersByDevice.get(conn.deviceId) ?? 1) - 1;
-    if (cur <= 0) this.reservedRunnersByDevice.delete(conn.deviceId);
-    else this.reservedRunnersByDevice.set(conn.deviceId, cur);
-    if (conn.keyId) {
-      const kCur = (this.reservedRunnersByKey.get(conn.keyId) ?? 1) - 1;
-      if (kCur <= 0) this.reservedRunnersByKey.delete(conn.keyId);
-      else this.reservedRunnersByKey.set(conn.keyId, kCur);
-    }
   }
 
   private validateOpenCommit(
@@ -4287,13 +4038,16 @@ export class RemoteWorkspaceHost {
       return { ok: false, code: acctCheck.code, message: acctCheck.message, stillConnected: true };
     }
     // P1-R2-10 + P1-R3-02: Re-verify key status, IP policy, engine permissions & live concurrency cap (excluding our own reserved slot)!
+    const occupancy = this.runnerSlots.counts(conn);
+    const capacity = runnerCapacityError(occupancy, this.runnerLimits(), 0);
+    if (capacity) return { ok: false, ...capacity, stillConnected: true };
     const policy = this.adminStore.checkQuotaAndEngineAllowed({
       keyId: conn.keyId,
       isStandardKey: conn.keyId !== null,
       clientIp: conn.clientIp,
       isDirectLoopback: conn.isDirectLoopback,
       engine,
-      currentKeyActiveSessions: Math.max(0, this.countActiveAndReservedForKey(conn.keyId) - 1),
+      currentKeyActiveSessions: Math.max(0, occupancy.key - 1),
       checkConcurrency: true,
     });
     if (!policy.allowed) {

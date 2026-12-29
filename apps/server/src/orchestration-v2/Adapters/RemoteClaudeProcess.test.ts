@@ -4,12 +4,14 @@ import * as NodeOS from "node:os";
 import * as NodePath from "node:path";
 
 import * as NodeServices from "@effect/platform-node/NodeServices";
+import type { CanUseTool } from "@anthropic-ai/claude-agent-sdk";
 import { ClaudeSettings } from "@t3tools/contracts";
 import * as Effect from "effect/Effect";
 import * as Schema from "effect/Schema";
 import { afterEach, describe, expect, it } from "@effect/vitest";
 
 import { checkClaudeProviderStatus } from "../../provider/ClaudeProvider.ts";
+import { RemoteApprovalError } from "../../remote/remoteApprovalOutcome.ts";
 import { isRemoteExecution } from "../../remote/remoteExecutionPolicy.ts";
 import { createRemoteClaudeSpawnProcess } from "./RemoteClaudeProcess.ts";
 import {
@@ -22,6 +24,9 @@ import {
   makeRemoteWorkspaceRuntime,
   makeScopedRemoteWorkspaceRuntime,
   remoteLimitsFromSnapshot,
+  type RemoteApprovalHandler,
+  type RemoteClaudeMcpTarget,
+  type RemoteClaudeProxyHandleLike,
 } from "../../remote/remoteWorkspaceRuntime.ts";
 import { resolveUsageLimitsAfterProbe } from "@t3tools/provider-core/server/usageLimits";
 
@@ -41,6 +46,122 @@ afterEach(() => {
 });
 
 describe("Native T3 RemoteClaudeProcess Integration (Egress-Gated)", () => {
+  it("passes per-route timeouts, separates errors from refusals and interrupts a waiting callback on exit", async () => {
+    const opened = Promise.withResolvers<void>();
+    const confirmed = Promise.withResolvers<void>();
+    const waiting = Promise.withResolvers<AbortSignal>();
+    const answer = Promise.withResolvers<Awaited<ReturnType<CanUseTool>>>();
+    let approve!: RemoteApprovalHandler;
+    let terminate!: Parameters<RemoteClaudeProxyHandleLike["onTerminated"]>[0];
+    let targets: Record<string, RemoteClaudeMcpTarget> | undefined;
+    class LocalClient {
+      readonly isConnected = true;
+      constructor(options: { onApprovalRequired: RemoteApprovalHandler }) {
+        approve = options.onApprovalRequired;
+      }
+      async openClaudeProxy(input: { t3McpTargets?: Record<string, RemoteClaudeMcpTarget> }) {
+        targets = input.t3McpTargets;
+        return {
+          onStdoutLine: () => () => {},
+          onStderrLine: () => () => {},
+          onTerminated(listener: typeof terminate) {
+            terminate = listener;
+            opened.resolve();
+            return () => {};
+          },
+          close: async () => {},
+        };
+      }
+      async disconnect() {}
+    }
+    const runtime = makeRemoteWorkspaceRuntime(undefined, async () => ({
+      RemoteWorkspaceClient: LocalClient as never,
+    }));
+    const settings = decodeClaudeSettings({
+      enabled: true,
+      remoteWorkspaceUrl: "ws://127.0.0.1:19876/ws",
+      remoteDeviceId: "fixture",
+      remotePairingToken: "test",
+      remoteSyncLocalSkills: false,
+    });
+    const url = "http://127.0.0.1:19876/mcp";
+    const spawn = createRemoteClaudeSpawnProcess({
+      remoteWorkspace: runtime,
+      settings,
+      onAccountConfirmed: () => confirmed.promise,
+      cwd: ".",
+      threadId: "thread",
+      runtimeMode: "approval-required",
+      t3McpTargets: {
+        "t3-code": { url, timeout: 3_900_000 },
+        "t3-code-direct": { url, timeout: 12_345 },
+      },
+      canUseTool: async (_name, args, options) => {
+        if (args.action === "error") throw new Error("callback failed");
+        if (args.action === "route")
+          throw new RemoteApprovalError({ code: "APPROVAL_ROUTE_UNAVAILABLE" });
+        if (args.action === "decline")
+          return { behavior: "deny", message: "no", decisionClassification: "user_reject" };
+        if (args.action === "deny" || args.action === "cancel")
+          return { behavior: "deny", message: "no", interrupt: args.action === "cancel" };
+        if (args.action === "choices") {
+          expect(options.allowedDecisions).toEqual(["accept", "decline"]);
+          expect(args).not.toHaveProperty("allowedDecisions");
+          return { behavior: "allow" };
+        }
+        if (args.action === "missing") return null;
+        waiting.resolve(options.signal);
+        return answer.promise;
+      },
+    });
+    const process = spawn({
+      command: "claude",
+      env: {},
+      cwd: ".",
+      signal: new AbortController().signal,
+      args: [],
+    });
+    process.once("error", opened.reject);
+    try {
+      await opened.promise;
+      expect(targets).toEqual({
+        "t3-code": { url, timeout: 3_900_000 },
+        "t3-code-direct": { url, timeout: 12_345 },
+      });
+      const ask = (action: string) =>
+        approve({
+          threadId: "thread",
+          leaseId: "lease",
+          workspaceDir: ".",
+          tool: "workspace_exec",
+          args: { action },
+          allowedDecisions: action === "empty" ? [] : ["accept", "decline"],
+          signal: new AbortController().signal,
+        });
+      await expect(ask("error")).rejects.toMatchObject({ code: "APPROVAL_CALLBACK_FAILED" });
+      await expect(ask("missing")).rejects.toMatchObject({ code: "APPROVAL_CALLBACK_FAILED" });
+      await expect(ask("choices")).resolves.toBe("accept");
+      await expect(ask("decline")).resolves.toBe("decline");
+      await expect(ask("deny")).rejects.toMatchObject({ code: "APPROVAL_UNAVAILABLE" });
+      await expect(ask("route")).rejects.toMatchObject({ code: "APPROVAL_UNAVAILABLE" });
+      await expect(ask("empty")).rejects.toMatchObject({ code: "APPROVAL_UNAVAILABLE" });
+      await expect(ask("cancel")).rejects.toMatchObject({ code: "APPROVAL_CANCELLED" });
+      const cancelled = expect(ask("pending")).rejects.toMatchObject({
+        code: "APPROVAL_CANCELLED",
+      });
+      const signal = await waiting.promise;
+      terminate({ code: 1, reason: "closed" });
+      await cancelled;
+      expect(signal.aborted).toBe(true);
+      expect(process.exitCode).toBe(1);
+      answer.resolve({ behavior: "allow" });
+    } finally {
+      confirmed.resolve();
+      process.kill("SIGTERM");
+      await runtime.close();
+    }
+  });
+
   it.live(
     "reports locked warning when egress is unverified, and ready + streams NDJSON over spawnClaudeCodeProcess with ZERO local claude CLI when egress is verified",
     () =>
@@ -70,6 +191,10 @@ process.stdout.write(JSON.stringify({
 rl.on("line", (line) => {
   if (!line.trim()) return;
   const msg = JSON.parse(line);
+  if (msg.type === "control_request" && msg.request.subtype === "apply_flag_settings") {
+    process.stdout.write(JSON.stringify({ type: "control_response", timeout: msg.request.settings.env.MCP_TOOL_TIMEOUT }) + "\\n");
+    return;
+  }
   process.stdout.write(JSON.stringify({ type: "result", subtype: "success", echo: msg }) + "\\n");
   process.exit(0);
 });
@@ -182,7 +307,16 @@ rl.on("line", (line) => {
             child.once("exit", (code) => resolve(code));
           });
 
-          // Write early line immediately (even before async openClaudeProxy finishes — tests buffering!)
+          child.stdin.write(
+            `${JSON.stringify({
+              type: "control_request",
+              request_id: "mcp-timeout",
+              request: {
+                subtype: "apply_flag_settings",
+                settings: { env: { MCP_TOOL_TIMEOUT: "3900000" } },
+              },
+            })}\n`,
+          );
           child.stdin.write(`${JSON.stringify({ type: "user", text: "hi remote claude" })}\n`);
           const exitCode = yield* Effect.promise(() => exited);
 
@@ -198,6 +332,9 @@ rl.on("line", (line) => {
           expect(init.hasHttpProxy).toBe(true);
           expect(init.args as string[]).toContain("--disallowedTools");
           expect(init.args as string[]).not.toContain("/etc/passwd");
+          expect(stdoutLines.find((line) => line.type === "control_response")?.timeout).toBe(
+            "3900000",
+          );
           const res = stdoutLines.find((l) => l.type === "result")!;
           expect((res.echo as { text: string }).text).toBe("hi remote claude");
         } finally {

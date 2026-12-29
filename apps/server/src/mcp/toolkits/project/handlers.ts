@@ -30,6 +30,9 @@ import * as HandoffImport from "../../../peer/handoff/HandoffImport.ts";
 import { resolveTarget } from "../../../pullRequest/pullRequestTarget.ts";
 import * as ThreadMessageIntake from "../../../orchestration-v2/ThreadMessageIntake.ts";
 import * as Claims from "../../../orchestration-v2/AttachmentClaims.ts";
+import * as PendingUploadOwners from "../../../assets/PendingUploadOwners.ts";
+import { claimFailure, requireUploadOwner, validateReferences } from "../../TaskArtifactBridge.ts";
+import { collaborationError, failure } from "../../CollaborationErrorMapper.ts";
 import * as Project from "../../../project/ProjectService.ts";
 import * as ProjectCloneTracker from "../../../project/ProjectCloneTracker.ts";
 import { mutateProjectWithClone } from "../../../project/ProjectMutation.ts";
@@ -53,7 +56,7 @@ import {
 } from "../../delegatedTaskModes.ts";
 import * as McpInvocationContext from "../../McpInvocationContext.ts";
 import * as McpToolAccess from "../../McpToolAccess.ts";
-import * as OrchestrationMcp from "../../OrchestratorMcpService.ts";
+import * as ModelCatalog from "../../McpModelCatalog.ts";
 import { firstLineTitle } from "../../firstLineTitle.ts";
 import * as PeerForwarding from "../../../peer/PeerForwarding.ts";
 import * as SpawnGroup from "../../spawnGroup.ts";
@@ -71,6 +74,7 @@ import { ProjectToolkit } from "./tools.ts";
 const isAboveCeilingError = Schema.is(OrchestratorRuntimeModeAboveCeilingError);
 
 function projectFailure(error: Project.ProjectServiceError) {
+  if (error._tag === "TaskPolicyError") return collaborationError(error, "invalid_request");
   if (error._tag === "ProjectOperationError") return unavailable();
   const message =
     error._tag === "ProjectInvalidError"
@@ -357,6 +361,17 @@ const launchesThread = McpToolAccess.startsThreads(
       const threadId = ThreadId.make(commandId);
       const messageId = MessageId.make(commandId);
       const attachments = input.attachments ?? [];
+      const invalid = validateReferences(input);
+      if (invalid) return yield* invalid;
+      if (
+        input.artifactRefs?.some((ref) => !attachments.some((file) => file.id === ref.artifactId))
+      ) {
+        return yield* failure(
+          "invalid_request",
+          "Stage the referenced file in this environment before launching.",
+          "ARTIFACT_NOT_FOUND",
+        );
+      }
       if (input.generateTitle === true && !input.message?.trim() && attachments.length === 0)
         return yield* new OrchestratorMcpFailure({
           code: "invalid_request",
@@ -411,6 +426,13 @@ const launchesThread = McpToolAccess.startsThreads(
       const launchedModel =
         launched === null || launched.deletedAt !== null ? undefined : launched.modelSelection;
       const replaying = launchedModel !== undefined;
+      if (!replaying && scope.client?.linked && attachments.length) {
+        yield* requireUploadOwner(
+          yield* PendingUploadOwners.PendingUploadOwners,
+          scope,
+          attachments,
+        );
+      }
       if (launched !== null && replaying && launched.projectId !== projectId)
         return yield* new OrchestratorMcpFailure({
           code: "invalid_request",
@@ -497,7 +519,7 @@ const launchesThread = McpToolAccess.startsThreads(
         const validateSelection = Effect.fn("mcp.validateLaunchModelSelection")(function* (
           providers: ReadonlyArray<ServerProvider>,
         ): Effect.fn.Return<ModelSelection, OrchestratorMcpFailure> {
-          const provider = OrchestrationMcp.withWorkspaceModels(providers, cwd).find(
+          const provider = ModelCatalog.withWorkspaceModels(providers, cwd).find(
             (candidate) => candidate.instanceId === instanceId,
           );
           // Checked with the same provider snapshot that validates the options below.
@@ -511,15 +533,15 @@ const launchesThread = McpToolAccess.startsThreads(
                 : undefined,
           });
           if (provider === undefined) return requestedSelection;
-          const optionCatalogModel = OrchestrationMcp.modelCatalogSwitchedByOptions(
+          const optionCatalogModel = ModelCatalog.modelCatalogSwitchedByOptions(
             provider,
             model,
             requestedSelection.options,
           );
           if (optionCatalogModel === undefined) {
-            yield* OrchestrationMcp.requireAdvertisedModel(provider, model);
+            yield* ModelCatalog.requireAdvertisedModel(provider, model);
           }
-          const options = yield* OrchestrationMcp.validateModelOptions(
+          const options = yield* ModelCatalog.validateModelOptions(
             provider,
             model,
             requestedSelection.options,
@@ -675,12 +697,7 @@ const launchesThread = McpToolAccess.startsThreads(
           : { workflowRun: input.workflowRun }),
       }).pipe(
         Effect.mapError((error) => {
-          if (error._tag === "AttachmentClaimError") {
-            return new OrchestratorMcpFailure({
-              code: "orchestration_error",
-              message: error.message,
-            });
-          }
+          if (error._tag === "AttachmentClaimError") return claimFailure(error);
           if (error._tag === "ThreadManagementProviderInstanceDisabledError") {
             return new OrchestratorMcpFailure({
               code: "invalid_request",
@@ -822,7 +839,7 @@ export const layer = McpToolAccess.toLayer(ProjectToolkit, {
           const scanCwd = yield* projects.workspaceScanDirectory(cwd);
           providers = yield* registry.refreshWorkspaceSnapshot({ instanceId, cwd, scanCwd });
         }
-        const provider = OrchestrationMcp.withWorkspaceModels(providers, cwd).find(
+        const provider = ModelCatalog.withWorkspaceModels(providers, cwd).find(
           (candidate) => candidate.instanceId === instanceId,
         );
         yield* refuseAgentModePick({

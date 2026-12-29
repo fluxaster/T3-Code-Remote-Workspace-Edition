@@ -884,6 +884,38 @@ describe("Antigravity tool results", () => {
     );
   });
 
+  it("retains complete content-only media through both Antigravity and ACP normalization", () => {
+    const image = { type: "image", mimeType: "image/png", data: "iVBORw0KGgo=" } as const;
+    const audio = {
+      type: "audio",
+      mimeType: "audio/wav",
+      data: Buffer.alloc(64 * 1024, 0x7a).toString("base64"),
+    } as const;
+    const normalized = normalizeAntigravitySessionUpdate({
+      sessionId: "one",
+      update: {
+        sessionUpdate: "tool_call_update",
+        toolCallId: "media",
+        status: "completed",
+        content: [
+          { type: "content", content: image },
+          { type: "content", content: audio },
+        ],
+      },
+    });
+    expect(isSessionNotification(normalized)).toBe(true);
+    expect(normalized.update).toMatchObject({
+      content: [
+        { type: "content", content: image },
+        { type: "content", content: audio },
+      ],
+    });
+    const { data } = normalizeAntigravityToolCall(parseToolUpdate(normalized).toolCall);
+    const output = data.rawOutput ?? data.content;
+    expect(output).toEqual([image, audio]);
+    expect(toolOutputImages(output)).toEqual([{ mimeType: image.mimeType, data: image.data }]);
+  });
+
   it("keeps bounded screenshot bytes from T3 MCP tool results", () => {
     const png =
       "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+jRZkAAAAASUVORK5CYII=";

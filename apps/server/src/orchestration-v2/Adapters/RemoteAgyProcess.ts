@@ -21,8 +21,12 @@ import * as Stream from "effect/Stream";
 import * as ChildProcessSpawner from "effect/process/ChildProcessSpawner";
 
 import { resolveRemoteWorkspaceConfig } from "../../remote/remoteWorkspaceConfig.ts";
+import { RemoteApprovalError } from "../../remote/remoteApprovalOutcome.ts";
+import { fitRemoteAcpPrompt } from "../../remote/remoteAcpFrame.ts";
 import {
   acquireRemoteResource,
+  permitsSessionApproval,
+  type RemoteApprovalHandler,
   type RemoteWorkspaceRuntime,
   type RemoteAgyProxyHandleLike,
   type RemoteFilesystemScope,
@@ -30,6 +34,18 @@ import {
 } from "../../remote/remoteWorkspaceRuntime.ts";
 
 const textEncoder = new TextEncoder();
+
+function acpMessage(line: string): Record<string, unknown> | undefined {
+  try {
+    const value: unknown = JSON.parse(line);
+    return value && typeof value === "object" && !Array.isArray(value)
+      ? (value as Record<string, unknown>)
+      : undefined;
+  } catch (error) {
+    if (error instanceof SyntaxError) return undefined;
+    throw error;
+  }
+}
 
 /** Virtual PID base outside realistic low local PIDs; taskkill is intercepted as a no-op anyway. */
 let nextVirtualPid = 900_000;
@@ -421,10 +437,10 @@ function extractModeFromSessionUpdate(params: Record<string, unknown>): Extracte
 }
 
 interface PendingAcpPermission {
-  readonly toolName: string;
-  readonly targetKey: string;
+  readonly operation: string;
+  readonly sessionId: string;
   readonly leaseGeneration: number;
-  readonly allowOptionIds: Set<string>;
+  readonly options: Map<string, "allow_once" | "allow_always">;
 }
 
 interface PendingModeRequest {
@@ -434,10 +450,7 @@ interface PendingModeRequest {
 }
 
 interface ApprovalTicket {
-  readonly leaseId: string;
-  readonly leaseGeneration: number;
-  readonly toolName: string;
-  readonly targetKey: string;
+  readonly operation: string;
   readonly expiresAtMs: number;
 }
 
@@ -533,10 +546,14 @@ export function makeRemoteAgyChildProcessSpawner(input: {
       const pendingPerms = new Map<string, PendingAcpPermission>();
       const pendingModeRequests = new Map<string, PendingModeRequest>();
       const approvalTickets: ApprovalTicket[] = [];
+      const sessionGrants = new Map<string, "selected" | "active">();
+      let activeSessionId: string | undefined;
+      let activation: { requestId: string; sessionId?: string } | undefined;
       let activeSessionMode: AgyModeLevel = "default";
       let modeRevision = 0;
       let liveProxyRef: RemoteAgyProxyHandleLike | null = null;
       let lastObservedGen = 0;
+      let lastLeaseId: string | undefined;
 
       const syncBridgeRuntimeMode = () => {
         const mapped =
@@ -550,9 +567,14 @@ export function makeRemoteAgyChildProcessSpawner(input: {
         pooled.entry.client.bridge?.updateRuntimeMode?.(threadId, mapped);
       };
 
-      const invalidateTransientAuthState = () => {
+      const clearApprovals = (keepSession = false) => {
         approvalTickets.length = 0;
         pendingPerms.clear();
+        if (!keepSession) sessionGrants.clear();
+      };
+
+      const invalidateTransientAuthState = (keepSession = false) => {
+        clearApprovals(keepSession);
         pendingModeRequests.clear();
         modeRevision++;
       };
@@ -560,45 +582,47 @@ export function makeRemoteAgyChildProcessSpawner(input: {
       const syncLiveGeneration = (): { leaseId: string; leaseGeneration: number } | null => {
         const p = liveProxyRef;
         if (!p) return null;
-        if (p.leaseGeneration !== lastObservedGen) {
+        if (p.leaseId !== lastLeaseId || p.leaseGeneration !== lastObservedGen) {
+          lastLeaseId = p.leaseId;
           lastObservedGen = p.leaseGeneration;
           invalidateTransientAuthState();
         }
         return { leaseId: p.leaseId, leaseGeneration: p.leaseGeneration };
       };
 
-      const approvalHandler = async (req: {
-        leaseId: string;
-        leaseGeneration?: number;
-        tool: string;
-        args: Record<string, unknown>;
-        isOutsideWorkspace?: boolean;
-        signal: AbortSignal;
-      }): Promise<"accept" | "acceptForSession" | "decline"> => {
-        if (req.signal.aborted) return "decline";
-        // Always read LIVE proxy.leaseGeneration instead of waiting for next stdout! (Fixes P0-R6-03!)
+      const operationKey = (tool: string, target: string) =>
+        JSON.stringify([lastLeaseId, lastObservedGen, activeSessionId, tool, target]);
+
+      const approvalHandler: RemoteApprovalHandler = async (req) => {
+        if (req.signal.aborted) throw new RemoteApprovalError({ code: "OPERATION_CANCELLED" });
         const live = syncLiveGeneration();
-        if (!live || req.leaseId !== live.leaseId) return "decline";
-        if (req.leaseGeneration !== undefined && req.leaseGeneration !== live.leaseGeneration) {
-          return "decline";
+        if (
+          !live ||
+          req.threadId !== threadId ||
+          req.leaseId !== live.leaseId ||
+          (req.leaseGeneration !== undefined && req.leaseGeneration !== live.leaseGeneration)
+        ) {
+          throw new RemoteApprovalError({ code: "APPROVAL_ROUTE_UNAVAILABLE" });
         }
 
         const now = clock.currentTimeMillisUnsafe();
-        while (approvalTickets.length > 0 && approvalTickets[0]!.expiresAtMs < now) {
+        while (approvalTickets.length > 0 && approvalTickets[0]!.expiresAtMs <= now) {
           approvalTickets.shift();
         }
         const toolNorm = req.tool.toLowerCase();
         const targetKey = computeWorkspaceOperationTargetKey(toolNorm, req.args, livePathMapper);
 
-        // 1. Require EXACT (leaseId, liveLeaseGeneration, toolName, fullParamDigest) match! (Fixes P0-R6-03!)
-        if (targetKey) {
-          const idx = approvalTickets.findIndex(
-            (t) =>
-              t.leaseId === live.leaseId &&
-              t.leaseGeneration === live.leaseGeneration &&
-              t.toolName === toolNorm &&
-              t.targetKey === targetKey,
-          );
+        // Keep exact grants here: the workspace bridge's "acceptForSession" cache is tool-wide.
+        if (targetKey && !req.subagentThreadId) {
+          const operation = operationKey(toolNorm, targetKey);
+          const grant = sessionGrants.get(operation);
+          const reusable = permitsSessionApproval(req);
+          if (grant && (reusable || grant === "selected")) {
+            if (reusable) sessionGrants.set(operation, "active");
+            else sessionGrants.delete(operation);
+            return "accept";
+          }
+          const idx = approvalTickets.findIndex((ticket) => ticket.operation === operation);
           if (idx >= 0) {
             approvalTickets.splice(idx, 1);
             return "accept";
@@ -618,7 +642,7 @@ export function makeRemoteAgyChildProcessSpawner(input: {
         ) {
           return "accept";
         }
-        return "decline";
+        throw new RemoteApprovalError({ code: "APPROVAL_ROUTE_UNAVAILABLE" });
       };
 
       pooled.registerApproval(threadId, approvalHandler);
@@ -671,6 +695,7 @@ export function makeRemoteAgyChildProcessSpawner(input: {
       ).pipe(Effect.onError(() => Effect.sync(pooled.release)));
       liveProxyRef = proxy;
       lastObservedGen = proxy.leaseGeneration;
+      lastLeaseId = proxy.leaseId;
 
       // Reliable non-dropping stdout queue (with hard fail-closed overflow cap — Fixes P0-R6-06!)
       // Diagnostic stderr keeps bounded sliding queue.
@@ -692,6 +717,7 @@ export function makeRemoteAgyChildProcessSpawner(input: {
         if (cleanedUp) return;
         cleanedUp = true;
         running = false;
+        liveProxyRef = null;
         unsubScope();
         invalidateTransientAuthState();
         const exitCode = ChildProcessSpawner.ExitCode(code === null ? 1 : code);
@@ -708,8 +734,7 @@ export function makeRemoteAgyChildProcessSpawner(input: {
         if (MODE_RANK[serverMode] < MODE_RANK[activeSessionMode]) {
           activeSessionMode = serverMode;
           syncBridgeRuntimeMode();
-          approvalTickets.length = 0;
-          pendingPerms.clear();
+          clearApprovals();
         }
         for (const pending of pendingModeRequests.values()) {
           if (MODE_RANK[serverMode] < MODE_RANK[pending.targetMode]) {
@@ -720,89 +745,92 @@ export function makeRemoteAgyChildProcessSpawner(input: {
 
       const unsubOut = proxy.onStdoutLine((line) => {
         syncLiveGeneration();
-        if (!isLogin) {
-          try {
-            const parsed = JSON.parse(line) as Record<string, unknown>;
-            // Only the current revision may upgrade. An unsolicited response may only tighten the mode.
-            if (parsed && parsed.id !== undefined && parsed.method === undefined) {
-              const reqKey = String(parsed.id);
-              const pending = pendingModeRequests.get(reqKey);
-              if (pending !== undefined) {
-                pendingModeRequests.delete(reqKey);
-                if (
-                  !parsed.error &&
-                  pending.revision === modeRevision &&
-                  pending.leaseGeneration === proxy.leaseGeneration
+        const parsed = isLogin ? undefined : acpMessage(line);
+        if (parsed) {
+          // Only the current revision may upgrade. An unsolicited response may only tighten the mode.
+          if (parsed.id !== undefined && parsed.method === undefined) {
+            const reqKey = String(parsed.id);
+            if (activation?.requestId === reqKey) {
+              const result = parsed.result as Record<string, unknown> | undefined;
+              activeSessionId = parsed.error
+                ? undefined
+                : typeof result?.sessionId === "string"
+                  ? result.sessionId
+                  : activation.sessionId;
+              activation = undefined;
+            }
+            const pending = pendingModeRequests.get(reqKey);
+            if (pending !== undefined) {
+              pendingModeRequests.delete(reqKey);
+              if (
+                !parsed.error &&
+                pending.revision === modeRevision &&
+                pending.leaseGeneration === proxy.leaseGeneration
+              ) {
+                const extracted = extractConfirmedModeFromResponse(parsed.result);
+                let effectiveMode: AgyModeLevel;
+                if (extracted.kind === "unknown") {
+                  effectiveMode = "default";
+                } else if (
+                  extracted.kind === "known" &&
+                  MODE_RANK[extracted.mode] < MODE_RANK[pending.targetMode]
                 ) {
-                  const extracted = extractConfirmedModeFromResponse(parsed.result);
-                  let effectiveMode: AgyModeLevel;
-                  if (extracted.kind === "unknown") {
-                    effectiveMode = "default";
-                  } else if (
-                    extracted.kind === "known" &&
-                    MODE_RANK[extracted.mode] < MODE_RANK[pending.targetMode]
-                  ) {
-                    effectiveMode = extracted.mode;
-                  } else {
-                    effectiveMode = pending.targetMode;
-                  }
-                  if (MODE_RANK[effectiveMode] < MODE_RANK[activeSessionMode]) {
-                    approvalTickets.length = 0;
-                    pendingPerms.clear();
-                  }
-                  activeSessionMode = effectiveMode;
-                  syncBridgeRuntimeMode();
+                  effectiveMode = extracted.mode;
+                } else {
+                  effectiveMode = pending.targetMode;
                 }
-              } else if (!parsed.error) {
-                applyServerTightenOnlyMode(extractConfirmedModeFromResponse(parsed.result));
-              }
-            }
-            // A2. Synchronize server-initiated ACP mode updates (`current_mode_update` / `config_option_update`)!
-            //     Server-pushed notifications can ONLY tighten local authorization (NEVER raise above user ceiling!),
-            //     unrecognized mode -> default, and also clamp any in-flight pending request targetMode! (Fixes P0-R8-01!)
-            if (
-              parsed &&
-              parsed.method === "session/update" &&
-              parsed.params &&
-              typeof parsed.params === "object"
-            ) {
-              applyServerTightenOnlyMode(
-                extractModeFromSessionUpdate(parsed.params as Record<string, unknown>),
-              );
-            }
-            // B. Track ACP `session/request_permission` with full-parameter digest!
-            if (
-              parsed &&
-              parsed.id !== undefined &&
-              parsed.method === "session/request_permission" &&
-              parsed.params &&
-              typeof parsed.params === "object"
-            ) {
-              const params = parsed.params as Record<string, unknown>;
-              const binding = extractWorkspacePermissionBinding(params, livePathMapper);
-              if (binding && binding.targetKey) {
-                const options = Array.isArray(params.options)
-                  ? (params.options as Array<Record<string, unknown>>)
-                  : [];
-                const allowOptionIds = new Set<string>();
-                for (const opt of options) {
-                  if (
-                    typeof opt.optionId === "string" &&
-                    (opt.kind === "allow_once" || opt.kind === "allow_always")
-                  ) {
-                    allowOptionIds.add(opt.optionId);
-                  }
+                if (MODE_RANK[effectiveMode] < MODE_RANK[activeSessionMode]) {
+                  clearApprovals();
                 }
-                pendingPerms.set(String(parsed.id), {
-                  toolName: binding.toolName,
-                  targetKey: binding.targetKey,
-                  leaseGeneration: proxy.leaseGeneration,
-                  allowOptionIds,
-                });
+                activeSessionMode = effectiveMode;
+                syncBridgeRuntimeMode();
               }
+            } else if (!parsed.error) {
+              applyServerTightenOnlyMode(extractConfirmedModeFromResponse(parsed.result));
             }
-          } catch {
-            // non-JSON stdout line
+          }
+          // A2. Synchronize server-initiated ACP mode updates (`current_mode_update` / `config_option_update`)!
+          //     Server-pushed notifications can ONLY tighten local authorization (NEVER raise above user ceiling!),
+          //     unrecognized mode -> default, and also clamp any in-flight pending request targetMode! (Fixes P0-R8-01!)
+          if (
+            parsed.method === "session/update" &&
+            parsed.params &&
+            typeof parsed.params === "object"
+          ) {
+            applyServerTightenOnlyMode(
+              extractModeFromSessionUpdate(parsed.params as Record<string, unknown>),
+            );
+          }
+          // B. Track ACP `session/request_permission` with full-parameter digest!
+          if (
+            parsed.id !== undefined &&
+            parsed.method === "session/request_permission" &&
+            parsed.params &&
+            typeof parsed.params === "object"
+          ) {
+            const params = parsed.params as Record<string, unknown>;
+            pendingPerms.delete(String(parsed.id));
+            const binding = extractWorkspacePermissionBinding(params, livePathMapper);
+            if (binding?.targetKey && activeSessionId && params.sessionId === activeSessionId) {
+              const options = Array.isArray(params.options)
+                ? (params.options as Array<Record<string, unknown>>)
+                : [];
+              const choices = new Map<string, "allow_once" | "allow_always">();
+              for (const opt of options) {
+                if (
+                  typeof opt?.optionId === "string" &&
+                  (opt.kind === "allow_once" || opt.kind === "allow_always")
+                ) {
+                  choices.set(opt.optionId, opt.kind);
+                }
+              }
+              pendingPerms.set(String(parsed.id), {
+                operation: operationKey(binding.toolName, binding.targetKey),
+                sessionId: activeSessionId,
+                leaseGeneration: proxy.leaseGeneration,
+                options: choices,
+              });
+            }
           }
         }
         const bytes = textEncoder.encode(`${line}\n`);
@@ -838,6 +866,7 @@ export function makeRemoteAgyChildProcessSpawner(input: {
           unsubOut();
           unsubErr();
           unsubTerm();
+          liveProxyRef = null;
           try {
             if (running) await closeProxy(proxy);
           } finally {
@@ -853,10 +882,9 @@ export function makeRemoteAgyChildProcessSpawner(input: {
         // Supersede ALL older unconfirmed mode requests immediately so an earlier yolo response can NEVER fire after a newer auto request! (Fixes P0-02!)
         pendingModeRequests.clear();
         if (MODE_RANK[targetMode] <= MODE_RANK[activeSessionMode]) {
+          clearApprovals(targetMode === activeSessionMode);
           activeSessionMode = targetMode;
           syncBridgeRuntimeMode();
-          approvalTickets.length = 0;
-          pendingPerms.clear();
         }
         // ALWAYS retain pending record (for upgrade, same-level, AND downgrade!) so if the server confirms
         // a STRICTER mode (e.g. yolo -> req auto -> server returns default), local authorization tightens immediately! (Fixes P0-R8-01!)
@@ -871,97 +899,115 @@ export function makeRemoteAgyChildProcessSpawner(input: {
 
       const handleClientLine = (line: string) => {
         syncLiveGeneration();
-        if (!isLogin) {
-          try {
-            const parsed = JSON.parse(line) as Record<string, unknown>;
-            if (parsed && parsed.id !== undefined && parsed.method === undefined) {
-              const perm = pendingPerms.get(String(parsed.id));
-              if (perm) {
-                pendingPerms.delete(String(parsed.id));
-                const outcome = (parsed.result as Record<string, unknown> | undefined)?.outcome as
-                  | Record<string, unknown>
-                  | undefined;
-                if (
-                  perm.leaseGeneration === proxy.leaseGeneration &&
-                  outcome?.outcome === "selected" &&
-                  typeof outcome.optionId === "string" &&
-                  perm.allowOptionIds.has(outcome.optionId)
-                ) {
-                  approvalTickets.push({
-                    leaseId: proxy.leaseId,
-                    leaseGeneration: proxy.leaseGeneration,
-                    toolName: perm.toolName,
-                    targetKey: perm.targetKey,
-                    expiresAtMs: clock.currentTimeMillisUnsafe() + APPROVAL_TICKET_TTL_MS,
-                  });
-                }
-              }
-            } else if (
-              parsed &&
-              (parsed.method === "session/cancel" ||
-                parsed.method === "session/new" ||
-                parsed.method === "session/load" ||
-                parsed.method === "session/resume" ||
-                parsed.method === "session/fork")
-            ) {
-              // Cancel or new/loaded session invalidates all stale tickets & pending mode upgrades! (Fixes P0-R6-04!)
-              invalidateTransientAuthState();
-              if (parsed.method !== "session/cancel") {
-                activeSessionMode = "default";
-                syncBridgeRuntimeMode();
-              }
-            } else if (
-              parsed &&
-              parsed.method === "session/set_mode" &&
-              parsed.params &&
-              typeof parsed.params === "object"
-            ) {
-              const rawMode = (parsed.params as Record<string, unknown>).modeId;
-              if (rawMode !== undefined) {
-                applyOutgoingModeChange(parsed.id, parseAgyModeLevel(rawMode) ?? "default");
-              }
-            } else if (
-              parsed &&
-              parsed.method === "session/set_config_option" &&
-              parsed.params &&
-              typeof parsed.params === "object"
-            ) {
-              const p = parsed.params as Record<string, unknown>;
-              const cfgId = typeof p.configId === "string" ? p.configId.toLowerCase() : "";
-              if (cfgId === "mode" || cfgId === "permission_mode" || cfgId === "permissionmode") {
-                if (p.value !== undefined) {
-                  applyOutgoingModeChange(parsed.id, parseAgyModeLevel(p.value) ?? "default");
-                }
+        const parsed = isLogin ? undefined : acpMessage(line);
+        if (parsed) {
+          if (parsed.id !== undefined && parsed.method === undefined) {
+            const perm = pendingPerms.get(String(parsed.id));
+            if (perm) {
+              pendingPerms.delete(String(parsed.id));
+              const outcome = (parsed.result as Record<string, unknown> | undefined)?.outcome as
+                | Record<string, unknown>
+                | undefined;
+              const choice =
+                !parsed.error &&
+                perm.sessionId === activeSessionId &&
+                perm.leaseGeneration === proxy.leaseGeneration &&
+                outcome?.outcome === "selected" &&
+                typeof outcome.optionId === "string"
+                  ? perm.options.get(outcome.optionId)
+                  : undefined;
+              if (choice === "allow_always") {
+                sessionGrants.set(perm.operation, "selected");
+              } else if (choice === "allow_once") {
+                sessionGrants.delete(perm.operation);
+                approvalTickets.push({
+                  operation: perm.operation,
+                  expiresAtMs: clock.currentTimeMillisUnsafe() + APPROVAL_TICKET_TTL_MS,
+                });
+              } else {
+                sessionGrants.delete(perm.operation);
               }
             }
-          } catch {
-            // non-JSON stdin line
+          } else if (
+            parsed.method === "session/cancel" ||
+            parsed.method === "session/new" ||
+            parsed.method === "session/load" ||
+            parsed.method === "session/resume" ||
+            parsed.method === "session/fork"
+          ) {
+            invalidateTransientAuthState(parsed.method === "session/cancel");
+            if (parsed.method !== "session/cancel") {
+              const params = parsed.params as Record<string, unknown> | undefined;
+              activeSessionId = undefined;
+              activation = {
+                requestId: String(parsed.id),
+                ...((parsed.method === "session/load" || parsed.method === "session/resume") &&
+                typeof params?.sessionId === "string"
+                  ? { sessionId: params.sessionId }
+                  : {}),
+              };
+              activeSessionMode = "default";
+              syncBridgeRuntimeMode();
+            }
+          } else if (
+            parsed.method === "session/set_mode" &&
+            parsed.params &&
+            typeof parsed.params === "object"
+          ) {
+            const rawMode = (parsed.params as Record<string, unknown>).modeId;
+            if (rawMode !== undefined) {
+              applyOutgoingModeChange(parsed.id, parseAgyModeLevel(rawMode) ?? "default");
+            }
+          } else if (
+            parsed.method === "session/set_config_option" &&
+            parsed.params &&
+            typeof parsed.params === "object"
+          ) {
+            const p = parsed.params as Record<string, unknown>;
+            const cfgId = typeof p.configId === "string" ? p.configId.toLowerCase() : "";
+            if (cfgId === "mode" || cfgId === "permission_mode" || cfgId === "permissionmode") {
+              if (p.value !== undefined) {
+                applyOutgoingModeChange(parsed.id, parseAgyModeLevel(p.value) ?? "default");
+              }
+            }
           }
         }
-        proxy.writeLine(line);
+        proxy.writeLine(
+          parsed?.method === "session/prompt" ? fitRemoteAcpPrompt(line, parsed, proxy) : line,
+        );
       };
 
+      const stdinError = (cause: unknown) => {
+        invalidateTransientAuthState();
+        return makeSystemPlatformError("write", cause);
+      };
       const stdinSink: Sink.Sink<void, Uint8Array, never, PlatformError.PlatformError> =
-        Sink.forEach<Uint8Array, void, never, never>((chunk) =>
-          Effect.sync(() => {
-            stdinPartial += localTextDecoder.decode(chunk, { stream: true });
-            let idx = stdinPartial.indexOf("\n");
-            while (idx >= 0) {
-              const line = stdinPartial.slice(0, idx).replace(/\r$/, "");
-              stdinPartial = stdinPartial.slice(idx + 1);
-              if (line.length > 0) handleClientLine(line);
-              idx = stdinPartial.indexOf("\n");
-            }
+        Sink.forEach<Uint8Array, void, PlatformError.PlatformError, never>((chunk) =>
+          Effect.try({
+            try: () => {
+              stdinPartial += localTextDecoder.decode(chunk, { stream: true });
+              let idx = stdinPartial.indexOf("\n");
+              while (idx >= 0) {
+                const line = stdinPartial.slice(0, idx).replace(/\r$/, "");
+                stdinPartial = stdinPartial.slice(idx + 1);
+                if (line.length > 0) handleClientLine(line);
+                idx = stdinPartial.indexOf("\n");
+              }
+            },
+            catch: stdinError,
           }),
         ).pipe(
           Sink.mapEffect(() =>
-            Effect.sync(() => {
-              const flushed = stdinPartial + localTextDecoder.decode();
-              stdinPartial = "";
-              if (flushed.trim().length > 0) {
-                handleClientLine(flushed.replace(/\r$/, ""));
-              }
-              proxy.endStdin();
+            Effect.try({
+              try: () => {
+                const flushed = stdinPartial + localTextDecoder.decode();
+                stdinPartial = "";
+                if (flushed.trim().length > 0) {
+                  handleClientLine(flushed.replace(/\r$/, ""));
+                }
+                proxy.endStdin();
+              },
+              catch: stdinError,
             }),
           ),
         );
@@ -990,6 +1036,7 @@ export function makeRemoteAgyChildProcessSpawner(input: {
         kill: () =>
           Effect.promise(async () => {
             if (!running) return;
+            liveProxyRef = null;
             await closeProxy(proxy);
             finish(0);
           }),

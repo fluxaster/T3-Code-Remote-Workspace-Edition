@@ -53,6 +53,16 @@ import {
   type WorkspaceRootDescriptor,
 } from "../protocol/types.ts";
 import { LocalStdioMcpManager } from "./localMcpBridge.ts";
+import { McpHttpResponse } from "./mcpHttpResponse.ts";
+import {
+  mcpHeaders,
+  mcpTimeoutField,
+  mcpTimeoutMs,
+  McpToolHeaders,
+  mergeMcpHeaders,
+  validateMcpRequest,
+} from "../protocol/mcpHttp.ts";
+import { McpDeadline } from "../shared/mcpDeadline.ts";
 import { LocalWorkspaceBridge, type ClientApprovalCallback } from "../workspace/bridge.ts";
 import { LocalHookExecutor, type LocalHookCommandSpec } from "../workspace/localExtensions.ts";
 import { optimizeImageForWire } from "../workspace/imageOptimize.ts";
@@ -138,19 +148,19 @@ async function sanitizeClientUserInputArray(
   inputArr: unknown[],
   mapper: WorkspacePathMapper,
   allowedExtraDirs: ReadonlyArray<string>,
-): Promise<unknown[]> {
+): Promise<{ input: unknown[]; omittedAudio: number[] }> {
   let cumulativeBytes = 0;
   const out: unknown[] = [];
-  for (const item of inputArr) {
+  const omittedAudio: number[] = [];
+  for (const [index, item] of inputArr.entries()) {
     if (!item || typeof item !== "object") {
       out.push(item);
       continue;
     }
     const obj = item as Record<string, unknown>;
     if (obj.type === "localAudio") {
-      throw new Error(
-        "localAudio attachments are not supported across remote workspace sessions yet; convert or transcribe locally first.",
-      );
+      omittedAudio.push(index);
+      continue;
     }
     if (obj.type === "image" && typeof obj.url === "string") {
       cumulativeBytes += Buffer.byteLength(obj.url, "utf8");
@@ -175,7 +185,7 @@ async function sanitizeClientUserInputArray(
     }
     out.push(item);
   }
-  return out;
+  return { input: out, omittedAudio };
 }
 
 async function convertLocalImageToDataUrl(
@@ -300,6 +310,7 @@ interface InternalCodexProxyState {
   /** Queued server-request replies submitted while temporarily offline; flushed immediately on reconnect! (Fixes P0-04) */
   pendingServerResponses: Map<string, ServerReply>;
   seenServerRequestIds: Set<string>;
+  openServerRequestIds: Set<string>;
   events: ProxyEvents;
   replayingExit?: boolean;
   terminated: boolean;
@@ -373,6 +384,7 @@ type LocalT3McpTarget =
   | {
       kind: "http";
       baseUrl: string;
+      timeout?: number;
       headers: Record<string, string>;
       loopbackOnly: boolean;
     }
@@ -381,6 +393,19 @@ type LocalT3McpTarget =
       spec: LocalStdioMcpTargetSpec;
       fallbackCwd: string;
     };
+
+function targetTimeout(target: LocalT3McpTarget): number | undefined {
+  return target.kind === "stdio" ? target.spec.timeout : target.timeout;
+}
+
+function routeTimeouts(targets: ReadonlyMap<string, LocalT3McpTarget>) {
+  const t3McpTimeouts: Record<string, number> = {};
+  for (const [name, target] of targets) {
+    const timeout = targetTimeout(target);
+    if (timeout !== undefined) t3McpTimeouts[name] = timeout;
+  }
+  return Object.keys(t3McpTimeouts).length ? { t3McpTimeouts } : {};
+}
 
 function parseStrictLoopbackHttpUrl(rawUrl: unknown): string | null {
   if (typeof rawUrl !== "string" || !rawUrl.trim()) return null;
@@ -436,6 +461,7 @@ function collectValidatedLocalMcpTargets(
         spec: {
           transport: "stdio",
           command: cmd,
+          ...mcpTimeoutField(spec.timeout),
           ...(Array.isArray(spec.args) ? { args: spec.args.map(String) } : {}),
           ...(spec.env ? { env: extractStringHeaders(spec.env) } : {}),
           ...(typeof spec.cwd === "string" && spec.cwd.trim() ? { cwd: spec.cwd.trim() } : {}),
@@ -449,6 +475,7 @@ function collectValidatedLocalMcpTargets(
       out.set(routeId, {
         kind: "http",
         baseUrl: validUrl,
+        ...mcpTimeoutField(spec.timeout),
         headers: extractStringHeaders((spec as { headers?: unknown }).headers),
         loopbackOnly: false,
       });
@@ -599,16 +626,16 @@ export class RemoteWorkspaceClient extends EventEmitter {
   private readonly claudeProxiesByLease = new Map<string, InternalClaudeProxyState>();
   private readonly agyProxiesByLease = new Map<string, InternalClaudeProxyState>();
   /** Per-lease local loopback T3 MCP & user private local-* MCP server targets (credentials NEVER leave client) */
-  private readonly t3McpTargetsByLease = new Map<string, Map<string, LocalT3McpTarget>>();
+  private readonly t3McpTargetsByLease = new Map<
+    string,
+    Map<string, LocalT3McpTarget & { tools: McpToolHeaders }>
+  >();
   /** Local stdio MCP child process manager for user-configured local-* stdio MCP servers */
   private readonly localStdioMcps = new LocalStdioMcpManager();
   /** Zero-RCE client-side executor for bridged local hooks (commands never leave client) */
   private readonly hookExecutor = new LocalHookExecutor();
   /** Active streaming T3 MCP HTTP fetch AbortControllers keyed by reqId + leaseId (supports instant Host & lease-close cancellation!) */
-  private readonly activeT3McpAborts = new Map<
-    string,
-    { leaseId: string; controller: AbortController }
-  >();
+  private readonly activeMcpResponses = new Map<string, McpHttpResponse>();
   private readonly inFlightThreadOpens = new Map<string, Promise<RemoteThreadSession>>();
   private readonly pendingControls = new Map<string, PendingControl>();
   /** M6: Tracks timed-out open requestIds so late open.ack responses trigger immediate orphan lease close */
@@ -826,7 +853,7 @@ export class RemoteWorkspaceClient extends EventEmitter {
           deviceId: this.resolvedDeviceId,
           deviceName: this.opts.deviceName ?? os.hostname(),
           token: this.resolvedToken,
-          capabilities: this.bridge.clientCapabilities,
+          capabilities: { ...this.bridge.clientCapabilities, supportsMcpFlowControl: true },
           ...(resume.length > 0 ? { resume } : {}),
         };
         ws.send(encodeWireMessage(hello, { compress: false, meter: this.meter }));
@@ -1065,10 +1092,10 @@ export class RemoteWorkspaceClient extends EventEmitter {
           );
           this.pendingControls.delete(reqId);
         }
-        for (const entry of this.activeT3McpAborts.values()) {
+        for (const entry of this.activeMcpResponses.values()) {
           entry.controller.abort();
         }
-        this.activeT3McpAborts.clear();
+        this.activeMcpResponses.clear();
 
         // NEVER auto-reconnect when revoked (4003), version mismatch (4002), or superseded (4009)! (fixes P1-05)
         this.protocolRejections = code === 4000 ? this.protocolRejections + 1 : 0;
@@ -1208,6 +1235,15 @@ export class RemoteWorkspaceClient extends EventEmitter {
     this.socket.send(frame);
   }
 
+  private approvalReporter(ws: WebSocket, requestId: string) {
+    if (!this.hostCapabilities?.supportsApprovalState) return;
+    return (state: "waiting" | "approved") => {
+      if (this.connected && this.socket === ws && ws.readyState === WebSocket.OPEN) {
+        this.send({ type: "ws.approval.state", requestId, state });
+      }
+    };
+  }
+
   private async handleMessage(ws: WebSocket, msg: WireMessage): Promise<void> {
     if (this.socket !== ws) return;
 
@@ -1286,14 +1322,19 @@ export class RemoteWorkspaceClient extends EventEmitter {
     }
 
     if (msg.type === "t3mcp.http.req") {
-      void this.handleT3McpHttpRequest(ws, msg).catch(() => {});
+      await this.handleT3McpHttpRequest(ws, msg);
+      return;
+    }
+
+    if (msg.type === "t3mcp.http.credit") {
+      this.activeMcpResponses.get(msg.reqId)?.credit(msg);
       return;
     }
 
     if (msg.type === "t3mcp.http.abort") {
-      const entry = this.activeT3McpAborts.get(msg.reqId);
-      if (entry) {
-        this.activeT3McpAborts.delete(msg.reqId);
+      const entry = this.activeMcpResponses.get(msg.reqId);
+      if (entry && entry.matchesLease(msg.leaseId, msg.leaseGeneration)) {
+        this.activeMcpResponses.delete(msg.reqId);
         entry.controller.abort();
       }
       return;
@@ -1316,7 +1357,7 @@ export class RemoteWorkspaceClient extends EventEmitter {
 
     if (msg.type === "codex.rpc.server_response_ack") {
       const proxy = this.codexProxiesByLease.get(msg.leaseId);
-      if (proxy) {
+      if (proxy && msg.leaseGeneration === proxy.leaseGeneration) {
         proxy.pendingServerResponses.delete(msg.serverRequestId);
       }
       return;
@@ -1387,7 +1428,7 @@ export class RemoteWorkspaceClient extends EventEmitter {
 
     if (msg.type === "ws.rpc.req") {
       this.meter.recordRpcCall();
-      const res = await this.bridge.handleRpc(msg);
+      const res = await this.bridge.handleRpc(msg, this.approvalReporter(ws, msg.rpcId));
       if (this.connected && this.socket === ws) {
         this.send(res);
       }
@@ -1396,7 +1437,10 @@ export class RemoteWorkspaceClient extends EventEmitter {
 
     if (msg.type === "ws.media.transfer") {
       try {
-        const ack = await this.bridge.handleMediaTransfer(msg);
+        const ack = await this.bridge.handleMediaTransfer(
+          msg,
+          this.approvalReporter(ws, msg.transferId),
+        );
         if (this.connected && this.socket === ws) {
           this.send(ack);
         }
@@ -2004,10 +2048,10 @@ export class RemoteWorkspaceClient extends EventEmitter {
     for (const p of [...this.agyProxiesByLease.values()]) {
       this.terminateLocalAgyProxy(p, 0, reason);
     }
-    for (const entry of this.activeT3McpAborts.values()) {
+    for (const entry of this.activeMcpResponses.values()) {
       entry.controller.abort();
     }
-    this.activeT3McpAborts.clear();
+    this.activeMcpResponses.clear();
     this.localStdioMcps.closeAll();
   }
 
@@ -2189,9 +2233,9 @@ export class RemoteWorkspaceClient extends EventEmitter {
   }
 
   private abortT3McpStreamsForLease(leaseId: string): void {
-    for (const [reqId, entry] of [...this.activeT3McpAborts.entries()]) {
+    for (const [reqId, entry] of [...this.activeMcpResponses.entries()]) {
       if (entry.leaseId === leaseId) {
-        this.activeT3McpAborts.delete(reqId);
+        this.activeMcpResponses.delete(reqId);
         entry.controller.abort();
       }
     }
@@ -2230,7 +2274,39 @@ export class RemoteWorkspaceClient extends EventEmitter {
       map = new Map();
       this.t3McpTargetsByLease.set(leaseId, map);
     }
-    map.set(routeId, target);
+    map.set(routeId, { ...target, tools: new McpToolHeaders() });
+  }
+
+  /** Only timeout is mutable for a pre-registered local route. A dynamic
+   * built-in may replace its loopback endpoint, keeping all headers local. */
+  private configureMcpRoute(leaseId: string, name: string, raw: unknown) {
+    if (!raw || typeof raw !== "object" || Array.isArray(raw)) return;
+    const spec = raw as Record<string, unknown>;
+    const routes = this.t3McpTargetsByLease.get(leaseId);
+    const target = routes?.get(name);
+    const { timeout } = mcpTimeoutField(spec.timeout);
+    if (isLocalCustomMcpRouteId(name)) {
+      if (!routes || !target || timeout === undefined) return;
+      routes.set(
+        name,
+        target.kind === "stdio"
+          ? { ...target, spec: { ...target.spec, timeout } }
+          : { ...target, timeout },
+      );
+      return { __t3McpBridgeRoute: name, timeout };
+    }
+    if ((name !== "t3-code" && name !== "t3-code-direct") || spec.type !== "http") return;
+    const baseUrl = parseStrictLoopbackHttpUrl(spec.url);
+    if (!baseUrl) return;
+    const settings = optionalFields({ timeout: timeout ?? (target && targetTimeout(target)) });
+    this.registerLeaseT3McpTarget(leaseId, name, {
+      kind: "http",
+      baseUrl,
+      headers: extractStringHeaders(spec.headers),
+      loopbackOnly: true,
+      ...settings,
+    });
+    return { type: "http", __t3McpBridgeRoute: name, ...settings };
   }
 
   /**
@@ -2257,93 +2333,100 @@ export class RemoteWorkspaceClient extends EventEmitter {
   }
 
   private async handleT3McpHttpRequest(ws: WebSocket, msg: T3McpHttpRequestMessage): Promise<void> {
-    const sendRes = (payload: {
-      ok: boolean;
-      status: number;
-      headers?: Record<string, string>;
-      bodyBase64?: string;
-      error?: string;
-    }) => {
-      if (!this.connected || this.socket !== ws) return;
-      this.send({
-        type: "t3mcp.http.res",
-        reqId: msg.reqId,
-        ok: payload.ok,
-        status: payload.status,
-        headers: payload.headers ?? {},
-        ...optionalFields({ bodyBase64: payload.bodyBase64 }),
-        ...(payload.error ? { error: payload.error } : {}),
-      });
-    };
-
-    // P1-07: Validate active proxy AND exact leaseGeneration before touching loopback T3 MCP!
+    if (this.activeMcpResponses.has(msg.reqId)) return;
+    let observe: ((message: WireMessage) => void) | undefined;
+    const reply = new McpHttpResponse(
+      msg,
+      Boolean(this.hostCapabilities?.supportsT3McpStreaming),
+      async (frame) => {
+        if (!this.connected || this.socket !== ws || ws.readyState !== WebSocket.OPEN) {
+          throw new Error("MCP connection closed");
+        }
+        observe?.(frame);
+        const payload = encodeWireMessage(frame, { compress: true, meter: this.meter });
+        await new Promise<void>((resolve, reject) =>
+          ws.send(payload, (error) => (error ? reject(error) : resolve())),
+        );
+      },
+    );
     const activeGen = this.getActiveProxyGeneration(msg.leaseId);
     if (activeGen === null || activeGen !== msg.leaseGeneration) {
-      sendRes({
-        ok: false,
-        status: 409,
-        headers: { "content-type": "application/json" },
-        error: `Stale or inactive lease ${msg.leaseId} (gen=${msg.leaseGeneration})`,
-      });
+      await reply.local({ ok: false, status: 409, error: "Stale or inactive MCP lease" });
       return;
     }
-
     const target = this.t3McpTargetsByLease.get(msg.leaseId)?.get(msg.routeId);
     if (!target) {
-      sendRes({
+      await reply.local({
         ok: false,
         status: 404,
-        headers: { "content-type": "application/json" },
-        error: `T3 MCP route "${msg.routeId}" is not registered for lease ${msg.leaseId}`,
+        error: "MCP route is not registered for this lease",
       });
       return;
     }
 
-    // Local private stdio MCP bridge path (spawns & speaks JSON-RPC 2.0 locally on user's machine)
-    if (target.kind === "stdio") {
-      const abortCtrl = new AbortController();
-      this.activeT3McpAborts.set(msg.reqId, { leaseId: msg.leaseId, controller: abortCtrl });
+    this.activeMcpResponses.set(msg.reqId, reply);
+    const deadline = new McpDeadline(
+      mcpTimeoutMs(msg.routeId, targetTimeout(target), msg.timeoutMs),
+      (waiting) => reply.interaction(waiting),
+    );
+    deadline.signal.addEventListener("abort", () => reply.expire(), { once: true });
+    try {
+      const headers = mcpHeaders(msg.headers ?? {});
+      const body = msg.bodyBase64 !== undefined ? Buffer.from(msg.bodyBase64, "base64") : undefined;
+      let merged: ReturnType<typeof mergeMcpHeaders>;
       try {
-        const bodyBuf =
-          msg.bodyBase64 !== undefined ? Buffer.from(msg.bodyBase64, "base64") : undefined;
-        const stdioRes = await this.localStdioMcps.handleHttpRequest({
+        merged = mergeMcpHeaders(headers, target.kind === "http" ? target.headers : {});
+      } catch (error) {
+        await reply.local({
+          ok: false,
+          status: 400,
+          error: `Invalid local MCP HTTP header: ${String(error)}`,
+        });
+        return;
+      }
+      const checked = validateMcpRequest(
+        msg.method,
+        Object.fromEntries(merged.headers),
+        body,
+        target.tools,
+        merged.conflict,
+      );
+      if (!checked.ok) {
+        await reply.local(checked);
+        return;
+      }
+      observe = checked.beginList?.();
+      const signal = reply.controller.signal;
+      if (target.kind === "stdio") {
+        const supportsEvents =
+          reply.streaming && headers.accept?.toLowerCase().includes("text/event-stream");
+        const result = await this.localStdioMcps.handleHttpRequest({
           leaseId: msg.leaseId,
           routeId: msg.routeId,
           spec: target.spec,
           fallbackCwd: target.fallbackCwd,
           method: msg.method,
-          ...optionalFields({ mcpSessionId: msg.headers?.["mcp-session-id"], bodyBuffer: bodyBuf }),
-          signal: abortCtrl.signal,
-        });
-        if (!this.connected || this.socket !== ws || abortCtrl.signal.aborted) return;
-        sendRes({
-          ok: stdioRes.ok,
-          status: stdioRes.status,
-          headers: stdioRes.headers,
-          ...(stdioRes.body
-            ? { bodyBase64: Buffer.from(stdioRes.body, "utf8").toString("base64") }
+          signal,
+          deadline,
+          ...optionalFields({
+            mcpSessionId: headers["mcp-session-id"],
+            bodyBuffer: body,
+            protocolVersion: headers["mcp-protocol-version"],
+          }),
+          ...(supportsEvents
+            ? {
+                onStreamOpen: (sessionId: string) => reply.openEvents(sessionId),
+                onServerMessage: (frame: unknown, sessionId: string) =>
+                  reply.event(frame, sessionId),
+              }
             : {}),
-          ...(stdioRes.error ? { error: stdioRes.error } : {}),
         });
-      } catch (err) {
-        if (!abortCtrl.signal.aborted) {
-          sendRes({
-            ok: false,
-            status: 502,
-            headers: { "content-type": "application/json" },
-            error: err instanceof Error ? err.message : String(err),
-          });
-        }
-      } finally {
-        this.activeT3McpAborts.delete(msg.reqId);
+        if (!signal.aborted) await reply.local(result);
+        return;
       }
-      return;
-    }
 
-    let finalUrl: string;
-    try {
       const base = new URL(target.baseUrl);
-      const basePathPrefix = base.pathname.replace(/\/+$/, "");
+      const prefix = base.pathname.replace(/\/+$/, "");
       if (msg.pathSuffix) {
         if (
           msg.pathSuffix.includes("..") ||
@@ -2351,227 +2434,32 @@ export class RemoteWorkspaceClient extends EventEmitter {
           msg.pathSuffix.startsWith("//") ||
           /[\r\n]/.test(msg.pathSuffix)
         ) {
-          sendRes({
-            ok: false,
-            status: 400,
-            headers: { "content-type": "application/json" },
-            error: "Invalid T3 MCP pathSuffix",
-          });
+          await reply.local({ ok: false, status: 400, error: "Invalid T3 MCP pathSuffix" });
           return;
         }
-        base.pathname = `${basePathPrefix}${msg.pathSuffix}`;
+        base.pathname = prefix + msg.pathSuffix;
       }
-      if (!base.pathname.startsWith(basePathPrefix || "/")) {
-        sendRes({ ok: false, status: 403, error: "Path escaped registered MCP endpoint" });
-        return;
-      }
-      const verifiedUrl = target.loopbackOnly
+      const url = target.loopbackOnly
         ? parseStrictLoopbackHttpUrl(base.toString())
         : parseUserLocalHttpMcpUrl(base.toString());
-      if (!verifiedUrl) {
-        sendRes({
-          ok: false,
-          status: 403,
-          error: target.loopbackOnly ? "Target is not loopback HTTP" : "Target URL is invalid",
-        });
+      if (!url || !base.pathname.startsWith(prefix || "/")) {
+        await reply.local({ ok: false, status: 403, error: "Invalid MCP endpoint or path" });
         return;
       }
-      finalUrl = verifiedUrl;
-    } catch {
-      sendRes({ ok: false, status: 400, error: "Malformed target URL" });
-      return;
-    }
-
-    const reqHeaders = new Headers();
-    try {
-      for (const [k, v] of Object.entries(msg.headers ?? {})) {
-        const lk = k.toLowerCase();
-        if (
-          lk === "accept" ||
-          lk === "content-type" ||
-          lk === "mcp-session-id" ||
-          lk === "mcp-protocol-version" ||
-          lk === "last-event-id" ||
-          lk === "x-t3-direct-tools"
-        ) {
-          reqHeaders.set(lk, v);
-        }
-      }
-      // P2-09: Catch invalid user header names/values cleanly so the request never hangs for 30 minutes!
-      for (const [k, v] of Object.entries(target.headers)) {
-        reqHeaders.set(k.toLowerCase(), v);
-      }
-    } catch (err) {
-      sendRes({
-        ok: false,
-        status: 400,
-        headers: { "content-type": "application/json" },
-        error: `Invalid local MCP HTTP header: ${err instanceof Error ? err.message : String(err)}`,
-      });
-      return;
-    }
-
-    const abortCtrl = new AbortController();
-    this.activeT3McpAborts.set(msg.reqId, { leaseId: msg.leaseId, controller: abortCtrl });
-    const fetchTimeoutMs =
-      msg.routeId === "t3-code" || msg.routeId === "t3-code-direct" ? 3_900_000 : 1_800_000;
-    const fetchTimer = setTimeout(() => abortCtrl.abort(), fetchTimeoutMs);
-    let headSent = false;
-    const useStreaming = Boolean(this.hostCapabilities?.supportsT3McpStreaming);
-    try {
-      const bodyBuf =
-        msg.bodyBase64 !== undefined ? Buffer.from(msg.bodyBase64, "base64") : undefined;
-      // P1-05: redirect: "error" prevents 302 redirects from escaping loopback!
-      const resp = await fetch(finalUrl, {
+      const response = await fetch(url, {
         method: msg.method,
-        headers: reqHeaders,
+        headers: merged.headers,
         redirect: "error",
-        signal: abortCtrl.signal,
-        ...(bodyBuf && msg.method === "POST" ? { body: new Uint8Array(bodyBuf) } : {}),
+        signal,
+        ...(body && msg.method === "POST" ? { body: new Uint8Array(body) } : {}),
       });
-      if (!this.connected || this.socket !== ws || abortCtrl.signal.aborted) return;
-      const outHeaders: Record<string, string> = {};
-      for (const h of ["content-type", "mcp-session-id", "mcp-protocol-version", "cache-control"]) {
-        const val = resp.headers.get(h);
-        if (val) outHeaders[h] = val;
-      }
-
-      const maxStreamBytes = 16 * 1024 * 1024;
-      if (!useStreaming) {
-        // P1-15: Backward-compatible buffered response for older Hosts without supportsT3McpStreaming!
-        const chunks: Buffer[] = [];
-        let total = 0;
-        if (resp.body) {
-          const reader = resp.body.getReader();
-          try {
-            while (true) {
-              const { done, value } = await reader.read();
-              if (done) break;
-              if (!this.connected || this.socket !== ws || abortCtrl.signal.aborted) {
-                await reader.cancel().catch(() => {});
-                return;
-              }
-              if (value && value.byteLength > 0) {
-                total += value.byteLength;
-                if (total > maxStreamBytes) {
-                  await reader.cancel().catch(() => {});
-                  sendRes({
-                    ok: false,
-                    status: 502,
-                    error: "Local T3 MCP response exceeded 16 MiB limit",
-                  });
-                  return;
-                }
-                chunks.push(Buffer.from(value.buffer, value.byteOffset, value.byteLength));
-              }
-            }
-          } finally {
-            reader.releaseLock();
-          }
-        }
-        sendRes({
-          ok: resp.ok,
-          status: resp.status,
-          headers: outHeaders,
-          bodyBase64: Buffer.concat(chunks).toString("base64"),
-        });
-        return;
-      }
-
-      // Stream response headers IMMEDIATELY so SSE / Streamable HTTP events flow in real time!
-      this.send({
-        type: "t3mcp.http.head",
-        reqId: msg.reqId,
-        ok: resp.ok,
-        status: resp.status,
-        headers: outHeaders,
-      });
-      headSent = true;
-
-      const chunkSliceBytes = 256 * 1024;
-      let totalBytes = 0;
-      if (resp.body) {
-        const reader = resp.body.getReader();
-        try {
-          while (true) {
-            const { done, value } = await reader.read();
-            if (done) break;
-            if (!this.connected || this.socket !== ws || abortCtrl.signal.aborted) {
-              await reader.cancel().catch(() => {});
-              return;
-            }
-            if (value && value.byteLength > 0) {
-              totalBytes += value.byteLength;
-              if (totalBytes > maxStreamBytes) {
-                await reader.cancel().catch(() => {});
-                this.send({
-                  type: "t3mcp.http.end",
-                  reqId: msg.reqId,
-                  ok: false,
-                  error: "Local T3 MCP streamed response exceeded 16 MiB limit",
-                });
-                return;
-              }
-              const buf = Buffer.from(value.buffer, value.byteOffset, value.byteLength);
-              for (let offset = 0; offset < buf.length; offset += chunkSliceBytes) {
-                // P1-12: Simple WS backpressure yield when outbound buffer exceeds 2 MiB
-                while (
-                  this.connected &&
-                  this.socket === ws &&
-                  ws.bufferedAmount > 2 * 1024 * 1024
-                ) {
-                  if (abortCtrl.signal.aborted) return;
-                  await new Promise((r) => setTimeout(r, 15));
-                }
-                if (!this.connected || this.socket !== ws || abortCtrl.signal.aborted) return;
-                const piece = buf.subarray(offset, Math.min(offset + chunkSliceBytes, buf.length));
-                this.send({
-                  type: "t3mcp.http.chunk",
-                  reqId: msg.reqId,
-                  chunkBase64: piece.toString("base64"),
-                });
-              }
-            }
-          }
-        } finally {
-          reader.releaseLock();
-        }
-      }
-      if (!this.connected || this.socket !== ws || abortCtrl.signal.aborted) return;
-      this.send({
-        type: "t3mcp.http.end",
-        reqId: msg.reqId,
-        ok: true,
-      });
-    } catch (err: unknown) {
-      if (abortCtrl.signal.aborted) return;
-      const errMsg = err instanceof Error ? err.message : String(err);
-      try {
-        if (headSent) {
-          if (this.connected && this.socket === ws) {
-            this.send({
-              type: "t3mcp.http.end",
-              reqId: msg.reqId,
-              ok: false,
-              error: errMsg,
-            });
-          }
-        } else {
-          sendRes({
-            ok: false,
-            status: 502,
-            headers: { "content-type": "application/json" },
-            error: errMsg,
-          });
-        }
-      } catch {
-        // ignore send errors on closing WS
-      }
+      await reply.http(response);
+    } catch (error) {
+      if (this.connected && this.socket === ws) await reply.fail(error);
     } finally {
-      clearTimeout(fetchTimer);
-      if (this.activeT3McpAborts.get(msg.reqId)?.controller === abortCtrl) {
-        this.activeT3McpAborts.delete(msg.reqId);
-      }
+      deadline.stop();
+      if (this.activeMcpResponses.get(msg.reqId) === reply)
+        this.activeMcpResponses.delete(msg.reqId);
     }
   }
 
@@ -2680,6 +2568,7 @@ export class RemoteWorkspaceClient extends EventEmitter {
         roots,
         ...optionalFields({ projectInstructions }),
         ...(codexBridgeRoutes.length > 0 ? { t3McpBridgeRoutes: codexBridgeRoutes } : {}),
+        ...routeTimeouts(validatedLocalMcps),
         ...(input.localSkills && input.localSkills.length > 0
           ? { localSkills: input.localSkills }
           : {}),
@@ -2736,6 +2625,7 @@ export class RemoteWorkspaceClient extends EventEmitter {
           pendingRpcs: new Map(),
           pendingServerResponses: new Map(),
           seenServerRequestIds: new Set(),
+          openServerRequestIds: new Set(),
           events: this.createProxyEvents(threadId, res.leaseId),
           terminated: false,
         };
@@ -2858,11 +2748,31 @@ export class RemoteWorkspaceClient extends EventEmitter {
           Array.isArray((preparedParams as Record<string, unknown>).input)
         ) {
           const cloned = { ...(preparedParams as Record<string, unknown>) };
-          cloned.input = await sanitizeClientUserInputArray(
+          const { input, omittedAudio } = await sanitizeClientUserInputArray(
             cloned.input as unknown[],
             state.mapper,
             state.allowedAttachmentDirs,
           );
+          if (omittedAudio.length) {
+            const data = {
+              code: "LOCAL_AUDIO_UNSUPPORTED",
+              method,
+              action: "omitted",
+              attachmentType: "localAudio",
+              indices: omittedAudio,
+            };
+            if (!input.length) {
+              throw Object.assign(
+                new Error("localAudio needs a local transcript or another supported input"),
+                {
+                  code: -32602,
+                  data,
+                },
+              );
+            }
+            state.events.emit("notification", 0, "t3/inputDegraded", data);
+          }
+          cloned.input = input;
           preparedParams = cloned;
         }
 
@@ -2978,6 +2888,18 @@ export class RemoteWorkspaceClient extends EventEmitter {
   private handleCodexRpcNotify(msg: CodexRpcNotifyMessage): void {
     this.receiveProxyFrame(this.codexProxiesByLease.get(msg.leaseId), msg, (proxy) => {
       const mapped = rewriteProtocolRemoteCwd(msg.params, proxy.primaryDir);
+      if (
+        msg.method === "serverRequest/resolved" ||
+        msg.method === "serverRequest/responseStatus"
+      ) {
+        const event = mapped as { requestId?: unknown; serverRequestId?: unknown } | undefined;
+        const id = event?.requestId ?? event?.serverRequestId;
+        if (typeof id === "string") {
+          proxy.openServerRequestIds.delete(id);
+          proxy.pendingServerResponses.delete(id);
+          proxy.events.withdrawServerRequest(id);
+        }
+      }
       proxy.events.emit("notification", msg.seq ?? 0, msg.method, mapped);
     });
   }
@@ -2986,6 +2908,7 @@ export class RemoteWorkspaceClient extends EventEmitter {
     this.receiveProxyFrame(this.codexProxiesByLease.get(msg.leaseId), msg, (proxy) => {
       if (proxy.seenServerRequestIds.has(msg.serverRequestId)) return;
       proxy.seenServerRequestIds.add(msg.serverRequestId);
+      proxy.openServerRequestIds.add(msg.serverRequestId);
       if (proxy.seenServerRequestIds.size > 1000) {
         const oldest = proxy.seenServerRequestIds.values().next().value;
         if (oldest) proxy.seenServerRequestIds.delete(oldest);
@@ -3013,6 +2936,15 @@ export class RemoteWorkspaceClient extends EventEmitter {
   ): void {
     if (proxy.terminated) return;
     proxy.terminated = true;
+    for (const id of proxy.openServerRequestIds) {
+      proxy.events.withdrawServerRequest(id);
+      proxy.events.emit("notification", 0, "serverRequest/resolved", {
+        requestId: id,
+        status: "cancelled",
+      });
+    }
+    proxy.openServerRequestIds.clear();
+    proxy.pendingServerResponses.clear();
     this.codexProxiesByLease.delete(proxy.leaseId);
     this.t3McpTargetsByLease.delete(proxy.leaseId);
     this.localStdioMcps.closeLease(proxy.leaseId);
@@ -3048,7 +2980,10 @@ export class RemoteWorkspaceClient extends EventEmitter {
     /** Optional allowlisted MCP startup wait mode ("0" | "1") forwarded to remote Claude CLI (P2-18) */
     mcpConnectionNonblocking?: "0" | "1";
     /** Optional client-local loopback T3 MCP server targets (e.g. { "t3-code": { url, headers } }) */
-    t3McpTargets?: Record<string, { url: string; headers?: Record<string, string> }>;
+    t3McpTargets?: Record<
+      string,
+      { url: string; headers?: Record<string, string>; timeout?: number }
+    >;
     /** Optional client-local private MCP servers (keyed by `local-<slug>`) bridged over encrypted WS */
     localMcpTargets?: Record<string, LocalMcpTargetSpec>;
     /** Engine-scoped personal skills synced from this client machine */
@@ -3079,6 +3014,7 @@ export class RemoteWorkspaceClient extends EventEmitter {
             baseUrl: loopbackUrl,
             headers: extractStringHeaders(spec.headers),
             loopbackOnly: true,
+            ...mcpTimeoutField(spec.timeout),
           });
         }
       }
@@ -3151,6 +3087,7 @@ export class RemoteWorkspaceClient extends EventEmitter {
           ? { mcpConnectionNonblocking: input.mcpConnectionNonblocking }
           : {}),
         ...(t3McpBridgeRoutes.length > 0 ? { t3McpBridgeRoutes } : {}),
+        ...routeTimeouts(validatedT3Targets),
         ...(input.localSkills && input.localSkills.length > 0
           ? { localSkills: input.localSkills }
           : {}),
@@ -3259,25 +3196,8 @@ export class RemoteWorkspaceClient extends EventEmitter {
             ) {
               const rewrittenServers: Record<string, unknown> = {};
               for (const [name, spec] of Object.entries(req.servers as Record<string, unknown>)) {
-                if (name !== "t3-code" && name !== "t3-code-direct") continue;
-                if (spec && typeof spec === "object" && !Array.isArray(spec)) {
-                  const rec = spec as Record<string, unknown>;
-                  if (rec.type === "http") {
-                    const loopbackUrl = parseStrictLoopbackHttpUrl(rec.url);
-                    if (loopbackUrl) {
-                      this.registerLeaseT3McpTarget(state.leaseId, name, {
-                        kind: "http",
-                        baseUrl: loopbackUrl,
-                        headers: extractStringHeaders(rec.headers),
-                        loopbackOnly: true,
-                      });
-                      rewrittenServers[name] = {
-                        type: "http",
-                        __t3McpBridgeRoute: name,
-                      };
-                    }
-                  }
-                }
+                const update = this.configureMcpRoute(state.leaseId, name, spec);
+                if (update) rewrittenServers[name] = update;
               }
               outLine = JSON.stringify({
                 ...parsed,
@@ -3433,6 +3353,7 @@ export class RemoteWorkspaceClient extends EventEmitter {
         ...optionalFields({ projectInstructions }),
         ...(input.mode ? { mode: input.mode } : {}),
         ...(agyBridgeRoutes.length > 0 ? { t3McpBridgeRoutes: agyBridgeRoutes } : {}),
+        ...routeTimeouts(validatedLocalMcps),
         ...(input.localSkills && input.localSkills.length > 0
           ? { localSkills: input.localSkills }
           : {}),
@@ -3518,22 +3439,11 @@ export class RemoteWorkspaceClient extends EventEmitter {
               const params = { ...(parsed.params as Record<string, unknown>) };
               if (Array.isArray(params.mcpServers)) {
                 const safeMcpServers: Array<Record<string, unknown>> = [];
-                for (const s of params.mcpServers) {
-                  if (s && typeof s === "object" && !Array.isArray(s)) {
-                    const rec = s as Record<string, unknown>;
-                    if (rec.name === "t3-code" && rec.type === "http") {
-                      const loopbackUrl = parseStrictLoopbackHttpUrl(rec.url);
-                      if (loopbackUrl) {
-                        this.registerLeaseT3McpTarget(state.leaseId, "t3-code", {
-                          kind: "http",
-                          baseUrl: loopbackUrl,
-                          headers: extractStringHeaders(rec.headers),
-                          loopbackOnly: true,
-                        });
-                        safeMcpServers.push({ name: "t3-code", __t3McpBridgeRoute: "t3-code" });
-                      }
-                    }
-                  }
+                for (const server of params.mcpServers) {
+                  const name = (server as { name?: unknown } | null)?.name;
+                  if (typeof name !== "string" || name === "t3-code-direct") continue;
+                  const update = this.configureMcpRoute(state.leaseId, name, server);
+                  if (update) safeMcpServers.push({ name, ...update });
                 }
                 params.mcpServers = safeMcpServers;
                 outLine = JSON.stringify({ ...parsed, params });
@@ -3591,14 +3501,20 @@ export class RemoteWorkspaceClient extends EventEmitter {
     reply: ServerReply,
   ): boolean {
     if (state.terminated) return false;
-    const sent = this.tryProxyFrame({
-      type: "codex.rpc.server_response",
-      serverRequestId,
-      leaseId: state.leaseId,
-      leaseGeneration: state.leaseGeneration,
-      ...reply,
-    });
-    // Keep valid replies until codex.rpc.server_response_ack, including live sends.
+    const pending = state.pendingServerResponses.get(serverRequestId);
+    const eligible = pending ? reply === pending : state.openServerRequestIds.has(serverRequestId);
+    const sent = this.tryProxyFrame(
+      {
+        type: "codex.rpc.server_response",
+        serverRequestId,
+        leaseId: state.leaseId,
+        leaseGeneration: state.leaseGeneration,
+        ...reply,
+      },
+      !eligible,
+    );
+    if (!eligible) return false;
+    state.openServerRequestIds.delete(serverRequestId);
     state.pendingServerResponses.set(serverRequestId, reply);
     return sent;
   }

@@ -208,11 +208,12 @@ describe("limitRecoveryCommand arming", () => {
   });
 
   it.effect.each([
-    { cancel: "after its limit", cancelStatus: "failed", resumed: false },
+    { cancel: "after its limit", cancelStatus: null, resumed: true },
     { cancel: "as its limit lands", cancelStatus: "cancel_requested", resumed: false },
+    { cancel: "via subagent.stop", cancelStatus: null, resumed: false },
     { cancel: "never", cancelStatus: null, resumed: true },
   ] as const)(
-    "a delegated child whose task is cancelled $cancel resumes at the reset: $resumed",
+    "delegated child with cancellation requested $cancel resumes at the reset: $resumed",
     ({ cancel, cancelStatus, resumed }) =>
       Effect.gen(function* () {
         const driver = ProviderDriverKind.make("claudeAgent");
@@ -399,13 +400,33 @@ describe("limitRecoveryCommand arming", () => {
           if (cancel === "as its limit lands") {
             limitInFlight = hitLimit;
             cancelled = yield* cancelTask;
+          } else if (cancel === "via subagent.stop") {
+            // Only the scripted provider's interrupt callback can release the terminal event.
+            limitInFlight = hitLimit;
+            const stop = {
+              type: "subagent.stop",
+              commandId: CommandId.make("stop-live-child"),
+              threadId: parentThreadId,
+              runId: parentRun.id,
+              subagentId: task.id,
+            } as const;
+            yield* orchestrator.dispatch(stop);
+            yield* worker.drain();
+            assert.isTrue((yield* orchestrator.dispatch(stop)).replayed);
           } else {
             yield* hitLimit;
           }
           yield* Fiber.join(childFailed);
           yield* worker.drain();
           yield* sweep;
-          if (cancel === "after its limit") cancelled = yield* cancelTask;
+          if (cancel === "after its limit") {
+            const refused = yield* cancelTask.pipe(Effect.flip);
+            assert.include(refused, {
+              _tag: "OrchestratorMcpFailure",
+              code: "task_not_cancellable",
+            });
+            assert.include(refused.message, "TASK_ALREADY_FINISHED");
+          }
           if (cancel === "never") {
             const sibling = { ...delegation, commandId: CommandId.make("waiting-sibling") };
             yield* orchestrator.dispatch(sibling);

@@ -15,9 +15,18 @@ export function threadRelationshipStatusLabel(
   resolve: MessageResolver = mSource,
 ): string {
   switch (status) {
+    case "waiting_approval":
+      return resolve(msg("Approval needed"));
+    case "waiting_input":
+      return resolve(msg("Needs input"));
+    case "waiting_child":
+      return resolve(msg("Waiting on a subagent"));
+    case "offline":
+      return resolve(msg("Offline"));
     case "preparing":
     case "starting":
       return resolve(msg({ context: "agent status" })`Starting`);
+    case "working":
     case "running":
     case "in_progress":
       return resolve(msg({ context: "agent status" })`Running`);
@@ -32,6 +41,7 @@ export function threadRelationshipStatusLabel(
     case "failed":
     case "error":
       return resolve(msg({ context: "agent status" })`Failed`);
+    case "stopped":
     case "cancelled":
     case "interrupted":
       return resolve(msg({ context: "agent status" })`Stopped`);
@@ -94,16 +104,21 @@ export function ThreadRelationshipIcon({
         className={cn(
           "absolute left-3 size-2 rounded-full border-2 border-card",
           anyInstanceBadge ? "-top-1" : "-bottom-1",
-          status === "running" ||
-            status === "in_progress" ||
-            status === "pending" ||
-            status === "waiting"
-            ? "bg-info"
-            : status === "failed" || status === "error"
-              ? "bg-destructive"
-              : status === "completed"
-                ? "bg-success"
-                : "bg-muted-foreground/45",
+          status === "waiting_approval" || status === "waiting_input"
+            ? "bg-warning"
+            : status === "working" ||
+                status === "waiting_child" ||
+                status === "queued" ||
+                status === "running" ||
+                status === "in_progress" ||
+                status === "pending" ||
+                status === "waiting"
+              ? "bg-info"
+              : status === "failed" || status === "error"
+                ? "bg-destructive"
+                : status === "completed"
+                  ? "bg-success"
+                  : "bg-muted-foreground/45",
         )}
         aria-hidden="true"
       />

@@ -9,6 +9,13 @@ import * as DateTime from "effect/DateTime";
 import { makeUnavailableUsageLimits } from "@t3tools/provider-core/server/usageLimits";
 import type { UsageAccount, UsageRefreshOptions } from "@t3tools/provider-core/server/snapshot";
 import { createRemoteUsage } from "./remoteUsage.ts";
+import {
+  makeApprovalBoundary,
+  isRemoteApprovalDecision,
+  RemoteApprovalError,
+  type ApprovalRpc,
+  type RemoteApprovalDecision,
+} from "./remoteApprovalOutcome.ts";
 import type * as Scope from "effect/Scope";
 import {
   type AgentEngineKind,
@@ -22,6 +29,7 @@ import {
 import {
   ServerProviderSlashCommand,
   type CodexSettings,
+  type ProviderApprovalDecision,
   type RemoteLocalMcpEngine,
   type RemoteLocalMcpServerConfig,
   type RuntimeMode as T3RuntimeMode,
@@ -60,13 +68,42 @@ export interface RemoteApprovalReq {
   clientDisplayPath?: string;
   isOutsideWorkspace?: boolean;
   canAcceptForSession?: boolean;
+  allowedDecisions?: ReadonlyArray<ProviderApprovalDecision>;
   subagentThreadId?: string;
   signal: AbortSignal;
 }
 
-export type RemoteApprovalHandler = (
+export type RemoteApprovalHandler = (req: RemoteApprovalReq) => Promise<RemoteApprovalDecision>;
+
+export function permitsSessionApproval(req: RemoteApprovalReq) {
+  return (
+    req.canAcceptForSession !== false &&
+    !req.isOutsideWorkspace &&
+    !req.subagentThreadId &&
+    (req.allowedDecisions === undefined || req.allowedDecisions.includes("acceptForSession"))
+  );
+}
+
+export function allowedRemoteDecisions(
   req: RemoteApprovalReq,
-) => Promise<"accept" | "acceptForSession" | "decline">;
+): ReadonlyArray<ProviderApprovalDecision> {
+  const canRemember = permitsSessionApproval(req);
+  if (req.allowedDecisions !== undefined) {
+    return req.allowedDecisions.filter(
+      (decision) =>
+        isRemoteApprovalDecision(decision) && (decision !== "acceptForSession" || canRemember),
+    );
+  }
+  return canRemember && req.canAcceptForSession
+    ? ["accept", "acceptForSession", "decline"]
+    : ["accept", "decline"];
+}
+
+export interface RemoteClaudeMcpTarget {
+  readonly url: string;
+  readonly headers?: Record<string, string>;
+  readonly timeout?: number;
+}
 
 export interface RemoteCodexProxyHandleLike {
   readonly resolvedAccountId?: string | undefined;
@@ -127,7 +164,7 @@ interface RemoteWorkspaceClientLike {
   readonly isConnected: boolean;
   readonly remoteHostName: string;
   updateFilesystemScope?: (scope: RemoteFilesystemScope, threadId?: string) => void;
-  readonly bridge?: {
+  readonly bridge?: ApprovalRpc & {
     updateRuntimeMode?: (threadId: string, mode: RemoteRuntimeMode) => void;
     updateFilesystemScope?: (scope: RemoteFilesystemScope) => void;
   };
@@ -188,7 +225,7 @@ interface RemoteWorkspaceClientLike {
     autoDiscoverInstructions?: boolean;
     requestedArgs?: ReadonlyArray<string>;
     autoCompactWindow?: string;
-    t3McpTargets?: Record<string, { url: string; headers?: Record<string, string> }>;
+    t3McpTargets?: Record<string, RemoteClaudeMcpTarget>;
     localMcpTargets?: Record<string, LocalMcpTargetSpecLike>;
     localSkills?: ReadonlyArray<LocalSkillPayload>;
     localHooks?: {
@@ -694,6 +731,7 @@ export function makeRemoteWorkspaceRuntime(
       ready: moduleLoader().then((mod) => {
         if (closing) throw new Error("Remote workspace runtime is closed.");
         const approvalHandlersByThread = new Map<string, RemoteApprovalHandler>();
+        const approvalBoundary = makeApprovalBoundary();
         const client = new mod.RemoteWorkspaceClient({
           serverUrl: cfg.serverUrl,
           ...(cfg.token.startsWith(REMOTE_API_KEY_PREFIX) ? { accessKey: cfg.token } : {}),
@@ -702,11 +740,28 @@ export function makeRemoteWorkspaceRuntime(
           token: cfg.token,
           autoReconnect: true,
           onApprovalRequired: async (req) => {
-            const handler = approvalHandlersByThread.get(req.threadId);
-            if (!handler) return "decline";
-            return handler(req);
+            try {
+              if (req.signal.aborted)
+                throw new RemoteApprovalError({ code: "OPERATION_CANCELLED" });
+              const handler = approvalHandlersByThread.get(req.threadId);
+              if (!handler) throw new RemoteApprovalError({ code: "APPROVAL_HANDLER_UNAVAILABLE" });
+              const decision = await handler(req);
+              if (req.signal.aborted || approvalHandlersByThread.get(req.threadId) !== handler) {
+                throw new RemoteApprovalError({ code: "OPERATION_CANCELLED" });
+              }
+              if (
+                !isRemoteApprovalDecision(decision) ||
+                !allowedRemoteDecisions(req).includes(decision)
+              ) {
+                throw new RemoteApprovalError({ code: "APPROVAL_CALLBACK_FAILED" });
+              }
+              return decision;
+            } catch (cause) {
+              throw approvalBoundary.failure(cause);
+            }
           },
         });
+        approvalBoundary.attach(client.bridge);
         created.entry = {
           client,
           refCount: 0,

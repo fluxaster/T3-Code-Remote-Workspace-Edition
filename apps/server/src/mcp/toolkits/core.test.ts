@@ -244,7 +244,11 @@ it.effect("checks capability through the production registration", () =>
       );
     expect(declaredFailure(result)).toMatchObject({ code: "capability_denied" });
     expect(result.isError).toBe(true);
-    expect(result.structuredContent).toBeUndefined();
+    expect(result.structuredContent).toMatchObject({
+      code: "capability_denied",
+      reasonCode: "PERMISSION_ESCALATION_BLOCKED",
+      commitState: "not_submitted",
+    });
   }).pipe(
     Effect.provide(
       layerThreadServer({ seedThreads: [McpToolAccessTestkit.liveThreadShell(threadId)] }),

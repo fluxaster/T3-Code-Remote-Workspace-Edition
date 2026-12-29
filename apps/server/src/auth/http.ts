@@ -4,6 +4,7 @@ import {
   AuthAccessWriteScope,
   AuthStandardClientScopes,
   AuthGrantScope,
+  type CollaborationFailure,
   EnvironmentAuthInvalidError,
   type EnvironmentAuthCredentialFailureReason,
   type EnvironmentAuthInvalidReason,
@@ -121,10 +122,25 @@ export function failEnvironmentAuthInvalid(
   );
 }
 
-export function failEnvironmentInvalidRequest(reason: EnvironmentRequestInvalidReason) {
+export function failEnvironmentInvalidRequest(
+  reason: EnvironmentRequestInvalidReason,
+  failure?: CollaborationFailure,
+) {
   return currentEnvironmentTraceId.pipe(
     Effect.flatMap((traceId) =>
-      Effect.fail(new EnvironmentRequestInvalidError({ code: "invalid_request", reason, traceId })),
+      Effect.fail(
+        new EnvironmentRequestInvalidError({
+          code: "invalid_request",
+          reason,
+          traceId,
+          ...(failure && {
+            reasonCode: failure.reasonCode,
+            stage: failure.stage,
+            commitState: failure.commitState,
+            retryable: failure.retryable,
+          }),
+        }),
+      ),
     ),
   );
 }

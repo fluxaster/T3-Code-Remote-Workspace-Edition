@@ -20,7 +20,7 @@ import {
   splitUserMessageFileQuotes,
 } from "@t3tools/client-runtime/user-message";
 import { Link } from "@tanstack/react-router";
-import { useQuietThreadShell, useQuietThreadShellSelector } from "../../state/entities";
+import { useQuietThreadShell } from "../../state/entities";
 import {
   classifyCrossThreadSender,
   type CrossThreadSenderRelation,
@@ -169,10 +169,6 @@ function LoneMessageImage({
 
 // A scroller's own border-radius does not clip its classic scrollbar; an ancestor's clip does.
 const FOLDED_BODY_CLIP_CLASS_NAME = "overflow-hidden rounded-b-2xl";
-
-const selectShellAttachedParentId = (
-  shell: { readonly attachedParentThreadId?: ThreadId | null } | null,
-) => shell?.attachedParentThreadId ?? null;
 
 const BUBBLE_CHIP_CLASS_NAME =
   "[&_[data-slot=context-chip]]:[--context-chip-message-ink:var(--context-chip-message)]";
@@ -705,10 +701,7 @@ function UserTimelineRow({
   const revealFoldRef = findRevealRef(() => setExpanded(true));
   // Resolve sender metadata for BOTH agent-folded and human-initiated cross-thread messages.
   const senderShell = useQuietThreadShell(senderRef);
-  const currentAttachedParentThreadId = useQuietThreadShellSelector(
-    ctx.threadRef,
-    selectShellAttachedParentId,
-  );
+  const currentShell = useQuietThreadShell(senderRef ? ctx.threadRef : null);
   const senderTitle = senderShell?.title.trim() || row.message.linkedSender?.title.trim() || "";
   const senderLabel =
     senderTitle || gt({ context: "sender of a message from another agent" })`Agent`;
@@ -722,8 +715,10 @@ function UserTimelineRow({
     senderRef !== null &&
     senderRef.environmentId === ctx.activeThreadEnvironmentId;
   const senderRelation: CrossThreadSenderRelation | null = classifyCrossThreadSender({
+    current: currentShell,
+    sender: senderShell,
     currentThreadId: ctx.threadRef?.threadId ?? null,
-    currentAttachedParentThreadId,
+    currentAttachedParentThreadId: currentShell?.attachedParentThreadId,
     senderThreadId: senderRef?.threadId ?? null,
     senderAttachedParentThreadId: senderShell?.attachedParentThreadId ?? null,
     isLinkedEnvironment:
@@ -972,7 +967,10 @@ function UserTimelineRow({
           annotationImage={annotationImage}
           attachment={attachment}
           onExpandImage={(image) => {
-            const preview = buildExpandedImagePreview(userImages, image.id, copySnapshot);
+            const preview = buildExpandedImagePreview(userImages, image.id, {
+              onCopySnapshot: copySnapshot,
+              environmentId: ctx.activeThreadEnvironmentId,
+            });
             if (preview) onImageExpand(preview);
           }}
           onOpenFile={onFileOpen}
@@ -1048,7 +1046,10 @@ function UserTimelineRow({
                 className="block h-full w-full cursor-zoom-in"
                 aria-label={gt`Preview ${{ label: image.name }}`}
                 onClick={() => {
-                  const preview = buildExpandedImagePreview(regularImages, image.id, copySnapshot);
+                  const preview = buildExpandedImagePreview(regularImages, image.id, {
+                    onCopySnapshot: copySnapshot,
+                    environmentId: ctx.activeThreadEnvironmentId,
+                  });
                   if (!preview) return;
                   ctx.onImageExpand(preview);
                 }}

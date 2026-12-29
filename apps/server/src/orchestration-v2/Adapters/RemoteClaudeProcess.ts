@@ -24,16 +24,90 @@ import {
 import * as NodeOS from "node:os";
 
 import { resolveRemoteWorkspaceConfig } from "../../remote/remoteWorkspaceConfig.ts";
+import {
+  approvalCallbackFailure,
+  RemoteApprovalError,
+} from "../../remote/remoteApprovalOutcome.ts";
 import type { UsageAccount } from "@t3tools/provider-core/server/snapshot";
 import {
+  allowedRemoteDecisions,
   claudeSessionAccount,
   logRemoteHookTruncation,
   mapT3RuntimeMode,
   reportClientFailure,
+  type RemoteApprovalHandler,
+  type RemoteClaudeMcpTarget,
   type RemoteWorkspaceRuntime,
   type RemoteClaudeProxyHandleLike,
   type RemoteFilesystemScope,
 } from "../../remote/remoteWorkspaceRuntime.ts";
+
+export type ClaudePermissionOptions = Parameters<CanUseTool>[2] & {
+  readonly allowedDecisions?: ReturnType<typeof allowedRemoteDecisions>;
+};
+
+type ClaudePermissionCallback = (
+  name: string,
+  input: Record<string, unknown>,
+  options: ClaudePermissionOptions,
+) => ReturnType<CanUseTool>;
+
+export function claudeApprovalHandler(
+  canUseTool: ClaudePermissionCallback,
+  processSignal: AbortSignal,
+): RemoteApprovalHandler {
+  return async (req) => {
+    const signal = AbortSignal.any([req.signal, processSignal]);
+    if (signal.aborted) throw new RemoteApprovalError({ code: "APPROVAL_CANCELLED" });
+    const cancelled = Promise.withResolvers<never>();
+    const onAbort = () => cancelled.reject(new RemoteApprovalError({ code: "APPROVAL_CANCELLED" }));
+    signal.addEventListener("abort", onAbort, { once: true });
+    try {
+      const toolUseID = `local_claude_appr_${NodeCrypto.randomBytes(6).toString("hex")}`;
+      const allowedDecisions = allowedRemoteDecisions(req);
+      if (!allowedDecisions.length) throw new RemoteApprovalError({ code: "APPROVAL_UNAVAILABLE" });
+      const res = await Promise.race([
+        cancelled.promise,
+        canUseTool(
+          `mcp__workspace__${req.tool}`,
+          {
+            ...req.args,
+            ...(req.clientDisplayPath ? { clientPath: req.clientDisplayPath } : {}),
+            workspaceDir: req.workspaceDir,
+          },
+          {
+            requestId: toolUseID,
+            allowedDecisions,
+            signal,
+            toolUseID,
+            ...(req.subagentThreadId ? { agentID: req.subagentThreadId } : {}),
+          },
+        ),
+      ]);
+      if (signal.aborted) throw new RemoteApprovalError({ code: "APPROVAL_CANCELLED" });
+      if (res?.behavior === "deny") {
+        if (res.decisionClassification === "user_reject") return "decline";
+        throw new RemoteApprovalError({
+          code: res.interrupt ? "APPROVAL_CANCELLED" : "APPROVAL_UNAVAILABLE",
+        });
+      }
+      if (res?.behavior !== "allow")
+        throw new RemoteApprovalError({ code: "APPROVAL_CALLBACK_FAILED" });
+      return res.updatedPermissions?.length && allowedDecisions.includes("acceptForSession")
+        ? "acceptForSession"
+        : "accept";
+    } catch (cause) {
+      if (signal.aborted) throw new RemoteApprovalError({ code: "APPROVAL_CANCELLED", cause });
+      const error = approvalCallbackFailure(cause);
+      if (error.code === "APPROVAL_ROUTE_UNAVAILABLE") {
+        throw new RemoteApprovalError({ code: "APPROVAL_UNAVAILABLE", cause });
+      }
+      throw error;
+    } finally {
+      signal.removeEventListener("abort", onAbort);
+    }
+  };
+}
 
 /**
  * Virtual `SpawnedProcess` for `@anthropic-ai/claude-agent-sdk`'s `spawnClaudeCodeProcess` hook!
@@ -54,8 +128,8 @@ export function createRemoteClaudeSpawnProcess(input: {
   readonly cwd: string;
   readonly extraRoots?: ReadonlyArray<string>;
   readonly attachmentsDir?: string;
-  readonly t3McpTargets?: Record<string, { url: string; headers?: Record<string, string> }>;
-  readonly canUseTool?: CanUseTool;
+  readonly t3McpTargets?: Record<string, RemoteClaudeMcpTarget>;
+  readonly canUseTool?: ClaudePermissionCallback;
   readonly stderr?: (data: string) => void;
 }): (spawnOptions: ClaudeSpawnOptions) => ClaudeSpawnedProcess {
   const runtime = input.remoteWorkspace;
@@ -63,6 +137,7 @@ export function createRemoteClaudeSpawnProcess(input: {
     const emitter = new NodeEvents.EventEmitter();
     const stdin = new NodeStream.PassThrough();
     const stdout = new NodeStream.PassThrough();
+    const processLifetime = new AbortController();
 
     let killed = false;
     let exited = false;
@@ -80,6 +155,7 @@ export function createRemoteClaudeSpawnProcess(input: {
     const emitExit = (code: number | null, signal: NodeJS.Signals | null) => {
       if (exited) return;
       exited = true;
+      processLifetime.abort();
       exitCode = code;
       signalCode = signal;
       // P2-06: Always detach abort listener and clear proxy reference on exit to prevent listener leaks & duplicate closes.
@@ -131,6 +207,7 @@ export function createRemoteClaudeSpawnProcess(input: {
     const closeRemote = (sig: NodeJS.Signals = "SIGTERM") => {
       if (killed || exited) return true;
       killed = true;
+      processLifetime.abort();
       signalCode = sig;
       if (onAbort && spawnOptions.signal) {
         spawnOptions.signal.removeEventListener("abort", onAbort);
@@ -179,50 +256,11 @@ export function createRemoteClaudeSpawnProcess(input: {
           return;
         }
         releasePool = pooled.release;
-        // Bridge local LocalWorkspaceBridge approval gates directly into T3's native Claude `canUseTool` UI!
         if (input.canUseTool) {
-          const canUseToolFn = input.canUseTool;
-          const handler = async (req: {
-            threadId: string;
-            leaseId: string;
-            workspaceDir: string;
-            tool: string;
-            args: Record<string, unknown>;
-            clientDisplayPath?: string;
-            subagentThreadId?: string;
-            signal: AbortSignal;
-          }): Promise<"accept" | "acceptForSession" | "decline"> => {
-            if (req.signal.aborted || exited || killed) return "decline";
-            try {
-              const toolUseID = `local_claude_appr_${NodeCrypto.randomBytes(6).toString("hex")}`;
-              const res = await canUseToolFn(
-                `mcp__workspace__${req.tool}`,
-                {
-                  ...req.args,
-                  ...(req.clientDisplayPath ? { clientPath: req.clientDisplayPath } : {}),
-                  workspaceDir: req.workspaceDir,
-                },
-                {
-                  requestId: toolUseID,
-                  signal: req.signal,
-                  toolUseID,
-                  ...(req.subagentThreadId ? { agentID: req.subagentThreadId } : {}),
-                },
-              );
-              if (!res || res.behavior !== "allow") return "decline";
-              if (
-                "updatedPermissions" in res &&
-                Array.isArray(res.updatedPermissions) &&
-                res.updatedPermissions.length > 0
-              ) {
-                return "acceptForSession";
-              }
-              return "accept";
-            } catch {
-              return "decline";
-            }
-          };
-          pooled.registerApproval(input.threadId, handler);
+          pooled.registerApproval(
+            input.threadId,
+            claudeApprovalHandler(input.canUseTool, processLifetime.signal),
+          );
         }
         const extraRootEntries: Array<{ id: string; dir: string; readOnly?: boolean }> = (
           input.extraRoots ?? []
@@ -302,6 +340,17 @@ export function createRemoteClaudeSpawnProcess(input: {
           return;
         }
         proxy = opened;
+        // Account confirmation can still be pending when the Host closes the lease.
+        const offTerminated = opened.onTerminated((info) => {
+          if (info.reason) input.stderr?.(`${info.reason}\n`);
+          // The SDK cannot settle waitForExit on a null exit code unless it killed the process.
+          emitExit(info.code ?? (killed ? 0 : 1), null);
+        });
+        if (exited) {
+          offTerminated();
+          return;
+        }
+        subscriptions.push(offTerminated);
         if (input.onAccountConfirmed) {
           await input.onAccountConfirmed(claudeSessionAccount(opened));
           if (killed || exited) return;
@@ -317,16 +366,6 @@ export function createRemoteClaudeSpawnProcess(input: {
         subscriptions.push(
           opened.onStderrLine((line) => {
             input.stderr?.(`${line}\n`);
-          }),
-        );
-        subscriptions.push(
-          opened.onTerminated((info) => {
-            if (info.reason) input.stderr?.(`${info.reason}\n`);
-            // Never emit (null, null) on unexpected remote termination (e.g. host restart / lease expiry):
-            // @anthropic-ai/claude-agent-sdk's ProcessTransport treats (null, null) as no error while
-            // waitForExit() refuses to resolve when exitCode === null && !killed, deadlocking readMessages().
-            const resolvedCode = info.code !== null ? info.code : killed ? 0 : 1;
-            emitExit(resolvedCode, null);
           }),
         );
         for (const pending of bufferedLines) {

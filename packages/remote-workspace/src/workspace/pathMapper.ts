@@ -32,7 +32,11 @@ export interface ResolvedWorkspacePath {
 export class WorkspacePathError extends Error {
   readonly code: "PATH_DENIED" | "PATH_INVALID";
   constructor(code: "PATH_DENIED" | "PATH_INVALID", message: string) {
-    super(message);
+    const hint =
+      code === "PATH_DENIED"
+        ? " Check workspace_info for registered roots and choose a permitted relative path."
+        : " Use a valid workspace-relative path, for example src/file.txt.";
+    super(message + hint);
     this.name = "WorkspacePathError";
     this.code = code;
   }

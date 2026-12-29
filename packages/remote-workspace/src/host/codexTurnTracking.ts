@@ -26,7 +26,7 @@ import {
   type RecentCompletedCodexTurn,
 } from "./serverTypes.ts";
 
-import { codexRpcFailure, hasCodexWork, isCodexWorkItem } from "./codexStartRecovery.ts";
+import { codexRpcFailure, isCodexWorkItem } from "./codexStartRecovery.ts";
 export { codexOutcomeUnconfirmed } from "./codexStartRecovery.ts";
 
 export type CodexState = Pick<
@@ -120,7 +120,11 @@ export interface CodexTurnTrackingHost<State extends CodexState = ActiveLease> {
 }
 
 export class CodexTurnTracker<State extends CodexState = ActiveLease> {
-  constructor(private readonly host: CodexTurnTrackingHost<State>) {}
+  private readonly host: CodexTurnTrackingHost<State>;
+
+  constructor(host: CodexTurnTrackingHost<State>) {
+    this.host = host;
+  }
 
   private children(lease: State): CodexChildTurns {
     return (lease.codexChildOwners ??= new CodexChildTurns((batch) =>
@@ -2922,7 +2926,6 @@ export class CodexTurnTracker<State extends CodexState = ActiveLease> {
       turn.outputTokens += dOut;
       turn.cachedTokens += dCached;
       turn.totalTokens += dTot;
-      this.resumeProxyStream(lease, turn);
       return;
     }
 
@@ -3003,7 +3006,6 @@ export class CodexTurnTracker<State extends CodexState = ActiveLease> {
     if (isCodexWorkItem(method, p) && lease.activeTurn && !lease.activeTurn.flushed) {
       lease.activeTurn.codexHasActualWorkEvidence = true;
       lease.activeTurn.codexColdSingleUsageProvisional = false;
-      this.resumeProxyStream(lease, lease.activeTurn);
     }
 
     if (method === "item/agentMessage/delta" || method === "item/outputText/delta") {
@@ -3118,11 +3120,5 @@ export class CodexTurnTracker<State extends CodexState = ActiveLease> {
       }
       this.host.flushLeaseTurn(lease, status, model !== undefined ? { model } : {});
     }
-  }
-
-  private resumeProxyStream(lease: State, turn: ActiveTurnTracker): void {
-    if (!lease.codexProxy || !turn.codexStartRecovery || !hasCodexWork(turn)) return;
-    turn.codexStartRecovery.stop();
-    delete turn.codexStartRecovery;
   }
 }

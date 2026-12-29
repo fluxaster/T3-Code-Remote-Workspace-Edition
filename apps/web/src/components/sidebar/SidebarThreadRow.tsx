@@ -116,6 +116,7 @@ import {
 } from "../Icons";
 import {
   hasUnseenCompletion,
+  resolveThreadActivityStatus,
   resolveThreadListRowStatus,
   shouldRecedeThreadListRow,
   type ThreadListStatus,
@@ -829,6 +830,7 @@ export function resolveSidebarThreadStatus(
 ) {
   const isUnread = hasUnseenCompletion({ ...thread, lastVisitedAt });
   const status = resolveThreadListRowStatus({ ...thread, lastVisitedAt });
+  const activity = resolveThreadActivityStatus(thread);
   const wokeAtDate = wokeAt === null ? null : parseTimestampDate(wokeAt);
   const lastVisitedDate = lastVisitedAt === undefined ? null : parseTimestampDate(lastVisitedAt);
   const isWoke =
@@ -836,23 +838,34 @@ export function resolveSidebarThreadStatus(
     (lastVisitedDate === null || lastVisitedDate < wokeAtDate) &&
     thread.settledOverride !== "settled";
   const topStatus =
-    status === "connecting" || status === "reconnecting" || status === "offline"
+    activity === "queued" || activity === "stopped" || activity === "waiting_child"
       ? {
           label:
-            status === "connecting"
-              ? gt`Connecting`
-              : status === "reconnecting"
-                ? gt`Reconnecting`
-                : gt`Offline`,
-          icon: "connection" as const,
+            activity === "queued"
+              ? gt({ context: "agent status" })`Queued`
+              : activity === "stopped"
+                ? gt({ context: "agent status" })`Stopped`
+                : gt`Waiting on a subagent`,
+          icon: "waiting" as const,
           className: "text-muted-foreground",
         }
-      : resolveThreadStatusPresentation(gt, {
-          status,
-          goal: thread.goal?.status === "active",
-          woke: isWoke,
-          unread: isUnread,
-        });
+      : status === "connecting" || status === "reconnecting" || status === "offline"
+        ? {
+            label:
+              status === "connecting"
+                ? gt`Connecting`
+                : status === "reconnecting"
+                  ? gt`Reconnecting`
+                  : gt`Offline`,
+            icon: "connection" as const,
+            className: "text-muted-foreground",
+          }
+        : resolveThreadStatusPresentation(gt, {
+            status,
+            goal: thread.goal?.status === "active",
+            woke: isWoke,
+            unread: isUnread,
+          });
   return { status, topStatus, isWoke, isUnread };
 }
 

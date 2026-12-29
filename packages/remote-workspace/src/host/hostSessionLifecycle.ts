@@ -1,6 +1,7 @@
 import { optionalFields } from "../optionalFields.ts";
 import * as crypto from "node:crypto";
 import type { Server, ServerResponse } from "node:http";
+import type { Socket } from "node:net";
 import * as fs from "node:fs";
 import * as path from "node:path";
 import { HostProxyDelivery, type DeliveryHost } from "./hostProxyDelivery.ts";
@@ -21,12 +22,14 @@ import {
 } from "../protocol/types.ts";
 import {
   bumpAccountAuthEpoch,
+  type CodexAuthWriteback,
   isAccountLoginActive,
   releaseAccountLogin,
   resolvePrimaryWorkspaceKey,
   tryAcquireAccountLogin,
 } from "./accountAuthSync.ts";
 import type { AdminStore } from "./adminStore.ts";
+import type { RunnerSlots } from "./runnerSlots.ts";
 import { AgyProxySession } from "./agyProxySession.ts";
 import { ClaudeProxySession, normalizeClaudeAutoCompactWindow } from "./claudeProxySession.ts";
 import { claudeResumeId } from "./claudeUsageTracking.ts";
@@ -61,8 +64,7 @@ export interface HostSessionLifecycleHost extends DeliveryHost {
   readonly closingLeasesByThread: Map<string, Promise<unknown>>;
   readonly latestOpenTicket: Map<string, number>;
   openTicketCounter: number;
-  readonly closingRunnersByKey: Map<string, number>;
-  closingLeasesCount: number;
+  readonly runnerSlots: RunnerSlots;
   readonly leakedClosingRunners: Map<string, LeakedClosingRunnerEntry>;
   readonly stopping: boolean;
   readonly egressGeneration: number;
@@ -109,10 +111,10 @@ export interface HostSessionLifecycleHost extends DeliveryHost {
   tryReserveRunnerSlot(
     conn: ClientConnection,
     requestId: string,
+    leaseId: string,
     engine: AgentEngineKind,
     proxy?: boolean,
   ): boolean;
-  releaseRunnerSlot(conn: ClientConnection): void;
   validateOpenCommit(
     conn: ClientConnection,
     engine: AgentEngineKind,
@@ -139,6 +141,7 @@ export interface HostSessionLifecycleHost extends DeliveryHost {
 }
 
 export class HostSessionLifecycle {
+  private readonly host: HostSessionLifecycleHost;
   private readonly closingByLeaseId = new Map<
     string,
     {
@@ -149,9 +152,45 @@ export class HostSessionLifecycle {
     }
   >();
   private readonly httpTasks = new Set<Promise<void>>();
+  private readonly preconnections = new Set<Socket>();
   private readonly retries = new WeakMap<LeakedClosingRunnerEntry, Promise<void>>();
   private shutdown?: Promise<void>;
-  constructor(private readonly host: HostSessionLifecycleHost) {}
+
+  constructor(host: HostSessionLifecycleHost) {
+    this.host = host;
+  }
+
+  private authAudit(leaseId: string, accountId: string) {
+    return (result: CodexAuthWriteback) =>
+      this.host.adminStore.safeRecordAudit(
+        "engine",
+        `codex.auth_writeback.${result.status}`,
+        result.status === "failed" || result.status === "conflict" ? "warn" : "info",
+        "system",
+        "127.0.0.1",
+        JSON.stringify({ leaseId, accountId, ...result }),
+      );
+  }
+
+  trackConnections(server: Server): void {
+    server.on("connection", (socket) => {
+      if (this.host.stopping) {
+        socket.destroy();
+        return;
+      }
+      socket.setNoDelay(true);
+      // A client may open a replacement TCP connection after cancelling SSE
+      // without ever issuing a request on it. Retire it on first input or close.
+      this.preconnections.add(socket);
+      const retire = () => {
+        this.preconnections.delete(socket);
+        socket.off("data", retire);
+        socket.off("close", retire);
+      };
+      socket.once("data", retire);
+      socket.once("close", retire);
+    });
+  }
 
   handleHttp(res: ServerResponse, handle: () => Promise<void>): void {
     if (this.host.stopping) {
@@ -187,6 +226,7 @@ export class HostSessionLifecycle {
             server.closeIdleConnections();
           }),
       );
+      for (const socket of this.preconnections) socket.destroy();
       const drained = Promise.all(this.httpTasks).then(() => {
         for (const server of servers) server.closeIdleConnections();
         return cleanup();
@@ -306,8 +346,6 @@ export class HostSessionLifecycle {
       }
     }
 
-    // Re-read current device + global lease counts AFTER async destroyLease so concurrent opens NEVER bypass quota! (Fixes P0-12 & P1-R8!)
-    if (!this.host.tryReserveRunnerSlot(conn, msg.requestId, "codex", true)) return;
     const snapEgressGen = this.host.egressGeneration;
 
     const leaseId = `lease_${crypto.randomBytes(10).toString("hex")}`;
@@ -326,6 +364,7 @@ export class HostSessionLifecycle {
       codexPurpose === "chat"
         ? sanitizeAllowedMcpBridgeRoutes(msg.t3McpBridgeRoutes, allowLocalMcp)
         : [];
+    const codexRouteAccess = new Set(["t3-code", "t3-code-direct", ...codexMcpRoutes]);
     const codexSharedSkills =
       codexPurpose === "chat"
         ? this.host.adminStore.getEffectiveSharedSkills("codex", conn.keyId)
@@ -336,6 +375,7 @@ export class HostSessionLifecycle {
         : [];
     let proxy: CodexProxySession | null = null;
     let retainedWorkspaceDir: string | null = null;
+    if (!this.host.tryReserveRunnerSlot(conn, msg.requestId, leaseId, "codex", true)) return;
     try {
       const wsPrep = await this.host.prepareWorkspaceRootForOpen({
         engine: "codex",
@@ -417,6 +457,8 @@ export class HostSessionLifecycle {
         callbackSecret,
         t3McpBaseUrl,
         t3McpBridgeRoutes: codexMcpRoutes,
+        ...optionalFields({ t3McpTimeouts: msg.t3McpTimeouts }),
+        isBridgeRouteActive: (route) => codexRouteAccess.has(route),
         sharedSkills: codexSharedSkills,
         sharedMcps: codexSharedMcps,
         ...(codexPurpose === "chat" && msg.localSkills?.length
@@ -449,6 +491,7 @@ export class HostSessionLifecycle {
               },
             }
           : {}),
+        onAuthWriteback: this.authAudit(leaseId, acct.accountId),
         onNotification: (method, params) =>
           delivery.emit({ type: "codex.rpc.notify", method, params }),
         onServerRequest: (serverRequestId, method, params) =>
@@ -537,7 +580,7 @@ export class HostSessionLifecycle {
         lastActivityMs: Date.now(),
         destroyed: false,
         retainedWorkspaceDir,
-        allowedMcpBridgeRoutes: new Set(["t3-code", "t3-code-direct", ...codexMcpRoutes]),
+        allowedMcpBridgeRoutes: codexRouteAccess,
       };
       retainedWorkspaceDir = null;
       this.host.getDeviceLeaseMap(conn.deviceId).set(msg.threadId, lease);
@@ -588,7 +631,7 @@ export class HostSessionLifecycle {
         err instanceof Error ? err.message : String(err),
       );
     } finally {
-      this.host.releaseRunnerSlot(conn);
+      this.host.runnerSlots.finishOpening(leaseId);
     }
   }
 
@@ -683,7 +726,6 @@ export class HostSessionLifecycle {
       }
     }
 
-    if (!this.host.tryReserveRunnerSlot(conn, msg.requestId, "claude", true)) return;
     const snapEgressGen = this.host.egressGeneration;
 
     const leaseId = `lease_${crypto.randomBytes(10).toString("hex")}`;
@@ -706,6 +748,7 @@ export class HostSessionLifecycle {
     const stableWorkspaceKey = resolvePrimaryWorkspaceKey(msg.roots);
     let claudeProxy: ClaudeProxySession | null = null;
     let retainedWorkspaceDir: string | null = null;
+    if (!this.host.tryReserveRunnerSlot(conn, msg.requestId, leaseId, "claude", true)) return;
     try {
       const wsPrep = await this.host.prepareWorkspaceRootForOpen({
         engine: "claude",
@@ -797,6 +840,7 @@ export class HostSessionLifecycle {
           ? { mcpConnectionNonblocking: msg.mcpConnectionNonblocking }
           : {}),
         t3McpBridgeRoutes: claudePurpose === "chat" ? claudeMcpRoutes : [],
+        ...optionalFields({ t3McpTimeouts: msg.t3McpTimeouts }),
         t3McpBaseUrl,
         sharedSkills: claudePurpose === "chat" ? claudeSharedSkills : [],
         sharedMcps: claudeSharedMcps,
@@ -979,7 +1023,7 @@ export class HostSessionLifecycle {
         err instanceof Error && "diagnostics" in err ? { diagnostics: err.diagnostics } : undefined,
       );
     } finally {
-      this.host.releaseRunnerSlot(conn);
+      this.host.runnerSlots.finishOpening(leaseId);
     }
   }
 
@@ -1115,10 +1159,6 @@ export class HostSessionLifecycle {
       }
     }
 
-    if (!this.host.tryReserveRunnerSlot(conn, msg.requestId, "agy", true)) {
-      releaseAgyLoginIfHeld();
-      return;
-    }
     const snapEgressGen = this.host.egressGeneration;
 
     const leaseId = `lease_${crypto.randomBytes(10).toString("hex")}`;
@@ -1145,6 +1185,10 @@ export class HostSessionLifecycle {
         : [];
     let agyProxy: AgyProxySession | null = null;
     let retainedWorkspaceDir: string | null = null;
+    if (!this.host.tryReserveRunnerSlot(conn, msg.requestId, leaseId, "agy", true)) {
+      releaseAgyLoginIfHeld();
+      return;
+    }
     try {
       const wsPrep = await this.host.prepareWorkspaceRootForOpen({
         engine: "agy",
@@ -1220,6 +1264,7 @@ export class HostSessionLifecycle {
         callbackSecret,
         t3McpBaseUrl,
         t3McpBridgeRoutes: agyMcpRoutes,
+        ...optionalFields({ t3McpTimeouts: msg.t3McpTimeouts }),
         sharedSkills: agySharedSkills,
         sharedMcps: agySharedMcps,
         ...(agyPurpose === "chat" && msg.localSkills?.length
@@ -1380,7 +1425,7 @@ export class HostSessionLifecycle {
         err instanceof Error ? err.message : String(err),
       );
     } finally {
-      this.host.releaseRunnerSlot(conn);
+      this.host.runnerSlots.finishOpening(leaseId);
     }
   }
 
@@ -1438,8 +1483,6 @@ export class HostSessionLifecycle {
       }
     }
 
-    // Re-read current device + global lease counts AFTER async destroyLease so concurrent opens NEVER bypass quota! (Fixes P0-12 & P1-R8!)
-    if (!this.host.tryReserveRunnerSlot(conn, msg.requestId, engine)) return;
     const snapEgressGen = this.host.egressGeneration;
 
     const leaseId = `lease_${crypto.randomBytes(10).toString("hex")}`;
@@ -1480,6 +1523,7 @@ export class HostSessionLifecycle {
     };
 
     let runner: AgentRunner | null = null;
+    if (!this.host.tryReserveRunnerSlot(conn, msg.requestId, leaseId, engine)) return;
     try {
       if (this.host.opts.runnerFactory) {
         runner = await this.host.opts.runnerFactory({
@@ -1532,6 +1576,7 @@ export class HostSessionLifecycle {
           mcpBridgeScriptPath: this.host.opts.mcpBridgeScriptPath,
           codexAuthSourceDir: acct.authDir ?? this.host.opts.codexAuthSourceDir,
           accountId: acct.accountId,
+          onAuthWriteback: this.authAudit(leaseId, acct.accountId),
           ...optionalFields({ codexExecutable: this.host.opts.codexExecutable }),
           codexMeter: {
             current: () => this.host.leasesById.get(leaseId)?.activeTurn,
@@ -1699,7 +1744,7 @@ export class HostSessionLifecycle {
         err instanceof Error ? err.message : String(err),
       );
     } finally {
-      this.host.releaseRunnerSlot(conn);
+      this.host.runnerSlots.finishOpening(leaseId);
     }
   }
 
@@ -1724,6 +1769,7 @@ export class HostSessionLifecycle {
     runner: AgentRunner,
     onCleaned: () => void,
   ): Promise<boolean> {
+    const release = this.host.runnerSlots.closing(info);
     let closeErr: string | undefined;
     try {
       await runner.close();
@@ -1732,36 +1778,20 @@ export class HostSessionLifecycle {
     }
     const stillAlive = Boolean(closeErr) || Boolean(runner.isExited && !runner.isExited());
     if (!stillAlive) {
+      release();
       onCleaned();
       return false;
-    }
-    // Transfer an active closing slot until this stubborn process actually exits!
-    this.host.closingLeasesCount += 1;
-    if (info.keyId) {
-      this.host.closingRunnersByKey.set(
-        info.keyId,
-        (this.host.closingRunnersByKey.get(info.keyId) ?? 0) + 1,
-      );
     }
     this.trackLeakedClosingRunner(
       info,
       runner,
       closeErr ?? "Orphan process did not exit after close()",
       () => {
+        release();
         onCleaned();
-        this.releaseClosingSlot(info.keyId);
       },
     );
     return true;
-  }
-
-  releaseClosingSlot(keyId: string | null): void {
-    this.host.closingLeasesCount = Math.max(0, this.host.closingLeasesCount - 1);
-    if (keyId) {
-      const nextC = (this.host.closingRunnersByKey.get(keyId) ?? 1) - 1;
-      if (nextC <= 0) this.host.closingRunnersByKey.delete(keyId);
-      else this.host.closingRunnersByKey.set(keyId, nextC);
-    }
   }
 
   async retryIncompleteCloses(): Promise<boolean> {
@@ -1812,6 +1842,7 @@ export class HostSessionLifecycle {
     onRealExit: () => void,
   ): void {
     if (this.host.leakedClosingRunners.has(info.leaseId)) return;
+    this.host.runnerSlots.cleanupPending(info.leaseId);
     const entry: LeakedClosingRunnerEntry & { workspaceId?: string } = {
       ...optionalFields({ workspaceId: this.closingByLeaseId.get(info.leaseId)?.workspaceId }),
       leaseId: info.leaseId,
@@ -1875,6 +1906,7 @@ export class HostSessionLifecycle {
     const boundConn = this.host.getBoundConnection(lease);
     const snapGenBeforeDestroy = lease.leaseGeneration;
     const liveConn = notifyReason ? boundConn : null;
+    const releaseSlot = this.host.runnerSlots.closing(lease);
     lease.destroyed = true;
     const reason = this.host.stopping
       ? "host_shutdown"
@@ -1939,31 +1971,11 @@ export class HostSessionLifecycle {
     }
     // P1-14: Immediately abort any in-flight SSE/HTTP T3 MCP streams scoped to this lease!
     if (boundConn) {
-      for (const [reqId, stream] of [...boundConn.pendingT3McpStreams.entries()]) {
-        if (stream.leaseId !== lease.leaseId) continue;
-        boundConn.pendingT3McpStreams.delete(reqId);
-        clearTimeout(stream.timer);
-        stream.res.off("close", stream.onClientClose);
-        if (!stream.ended) {
-          stream.state = "ENDED";
-          stream.ended = true;
-          this.host.send(boundConn, {
-            type: "t3mcp.http.abort",
-            reqId,
-            leaseId: lease.leaseId,
-            leaseGeneration: lease.leaseGeneration,
-            reason: notifyReason ?? "Lease destroyed",
-          });
-          if (!stream.res.writableEnded && !stream.res.destroyed) {
-            try {
-              stream.res.destroy();
-            } catch {
-              // ignore
-            }
-          }
-        }
+      for (const stream of boundConn.pendingT3McpStreams.values()) {
+        if (stream.leaseId === lease.leaseId) stream.abort(notifyReason ?? "Lease destroyed");
       }
     }
+    lease.claudeTracking?.releaseWaiting();
     if (lease.engine === "codex") this.host.recoverInterruptedStart(lease);
     if (lease.activeTurn) lease.activeTurn.endReason ??= reason;
     if (lease.pendingCodexTurn) {
@@ -2030,14 +2042,6 @@ export class HostSessionLifecycle {
       clearTimeout(lease.expiryTimer);
       delete lease.expiryTimer;
     }
-    // P1-01 + P0-R4-02: Transfer key concurrency slot synchronously to closingRunnersByKey BEFORE deleting from leasesById!
-    this.host.closingLeasesCount += 1;
-    if (lease.keyId) {
-      this.host.closingRunnersByKey.set(
-        lease.keyId,
-        (this.host.closingRunnersByKey.get(lease.keyId) ?? 0) + 1,
-      );
-    }
     this.host.leasesById.delete(lease.leaseId);
     const devMap = this.host.leasesByDevice.get(lease.deviceId);
     if (devMap?.get(lease.threadId)?.leaseId === lease.leaseId) {
@@ -2081,7 +2085,7 @@ export class HostSessionLifecycle {
       }
       this.host.releaseWorkspaceDir(lease.retainedWorkspaceDir);
       lease.retainedWorkspaceDir = null;
-      this.releaseClosingSlot(lease.keyId);
+      releaseSlot();
     };
 
     let retainedClosingSlot = false;

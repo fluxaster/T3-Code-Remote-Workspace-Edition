@@ -226,3 +226,32 @@ export const isCodexAudio = Effect.fn("CodexAudio.isCodexAudio")(function* (
       return false;
   }
 });
+
+const audioRequestBytes = 50 * 1024 * 1024;
+// The per-clip cap includes the data URL prefix, rounded up to a Base64 quartet.
+const audioFileBytes = ((audioRequestBytes - 24) / 4) * 3;
+
+export function makeCodexAudioBatch() {
+  let rawBytes = 0;
+  let decodedBytes = 0;
+  let largestClip = 0;
+  const overBudget = () =>
+    largestClip > audioFileBytes ||
+    rawBytes > audioRequestBytes ||
+    decodedBytes > codexDecodedAudioBudget;
+  return {
+    get overBudget() {
+      return overBudget();
+    },
+    add: Effect.fn("CodexAudio.add")(function* (file: FileSystem.File, extension: string) {
+      const size = Number((yield* file.stat).size);
+      if (!(yield* isCodexAudio(file, extension, size))) return false;
+      rawBytes += size;
+      largestClip = Math.max(largestClip, size);
+      if (!overBudget()) {
+        decodedBytes += yield* codexDecodedAudioBytes(file, extension, size);
+      }
+      return true;
+    }),
+  };
+}

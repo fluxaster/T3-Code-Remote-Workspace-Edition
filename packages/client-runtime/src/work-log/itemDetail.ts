@@ -15,6 +15,9 @@ import {
 import {
   compactDynamicToolOutput,
   mcpToolResultOutput,
+  readToolOutputImage,
+  readToolOutputMedia,
+  toolOutputMedia,
   toolOutputImageBlocks,
   toolOutputImages,
 } from "@t3tools/shared/toolOutput";
@@ -92,11 +95,13 @@ function textFromBlocks(
     return textFromBlocks(value.content, depth + 1, imageBlocks);
   }
   if (value.type === "image") return imageBlocks.includes(value) ? "" : "[image]";
+  if ((value.type === "audio" || value.type === "video") && readToolOutputMedia(value)) return "";
   if (value.type === "resource_link" && typeof value.uri === "string") return value.uri;
   if (value.type === "resource" && isRecord(value.resource)) {
     const resource = value.resource;
     if (typeof resource.text === "string") return resource.text;
     if (typeof resource.uri === "string") return resource.uri;
+    if (readToolOutputMedia(value)) return "";
   }
   const keys = Object.keys(value).filter(
     (key) => key !== "isError" && key !== "is_error" && key !== "_meta",
@@ -641,6 +646,45 @@ export function turnItemOutputText(item: OrchestrationV2TurnItem): string | null
   }
 }
 
+export function turnItemOutputMedia(item: OrchestrationV2TurnItem) {
+  if (item.type !== "dynamic_tool") return null;
+  const media = toolOutputMedia(item.output);
+  if (!media.totalMediaCount) return null;
+  let imageIndex = 0;
+  const previews = media.previews.map((block, index) => {
+    // Image assets have their own dense index. Interleaved audio, links and text
+    // count toward the preview limit but never advance the image resource index.
+    const image = readToolOutputImage(
+      block.type === "resource" ? { type: "resource", resource: block } : block,
+    );
+    const attachment = block.attachmentId
+      ? {
+          _tag: "attachment" as const,
+          attachmentId: block.attachmentId,
+          ...(block.name && block.name.length <= 255 ? { fileName: block.name } : {}),
+          ...(block.mimeType && block.mimeType.length <= 100 ? { mimeType: block.mimeType } : {}),
+          disposition: "inline" as const,
+        }
+      : undefined;
+    const resource =
+      image && !item.outputOmitted && !viewedImagePreviewPath(item.viewedImagePath)
+        ? {
+            _tag: "tool-output-image" as const,
+            threadId: item.threadId,
+            itemId: item.id,
+            index: imageIndex++,
+          }
+        : null;
+    return {
+      block,
+      resource,
+      attachment,
+      blockIndex: media.mediaIndex[index]?.blockIndex ?? index,
+    };
+  });
+  return { ...media, previews, threadId: item.threadId };
+}
+
 export function turnItemOutputImages(
   item: OrchestrationV2TurnItem,
 ): ReadonlyArray<Extract<AssetResource, { readonly _tag: "tool-output-image" }>> {
@@ -680,7 +724,11 @@ export function turnItemHasDetail(item: OrchestrationV2TurnItem): boolean {
     case "web_search":
       return (item.results?.length ?? 0) > 0 || (item.patterns?.length ?? 0) > 0;
     case "dynamic_tool":
-      return item.outputOmitted === true || toolCallHasLines(toolCallLines({ args: item.input }));
+      return (
+        item.outputOmitted === true ||
+        toolCallHasLines(toolCallLines({ args: item.input })) ||
+        turnItemOutputMedia(item) !== null
+      );
     case "approval_request":
       return Boolean(item.prompt?.trim());
     case "user_input_request":

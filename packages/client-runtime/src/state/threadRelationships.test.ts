@@ -1,5 +1,7 @@
 import { describe, expect, it } from "vite-plus/test";
-import { ThreadId } from "@t3tools/contracts";
+import { RuntimeRequestId, ThreadId } from "@t3tools/contracts";
+import { v2ThreadShell, v2Now } from "./orchestrationV2TestFixtures.ts";
+import { resolveThreadActivityStatus, subagentActivityStatus } from "./threadStatus.ts";
 import * as DateTime from "effect/DateTime";
 
 import {
@@ -11,6 +13,29 @@ import {
 } from "./threadRelationships.ts";
 
 describe("thread relationships", () => {
+  it("prefers pending approvals over questions on linked tasks and ignores expired requests", () => {
+    const question = { requestId: RuntimeRequestId.make("q"), kind: "question" as const };
+    const approval = { requestId: RuntimeRequestId.make("a"), kind: "approval" as const };
+    const running = { status: "running" as const };
+    for (const pendingRequests of [
+      [question, approval],
+      [approval, question],
+    ]) {
+      expect(subagentActivityStatus({ ...running, pendingRequests }, null, true)).toBe(
+        "waiting_approval",
+      );
+    }
+    expect(
+      subagentActivityStatus(
+        { ...running, pendingRequests: [{ ...approval, status: "expired" }, question] },
+        null,
+        true,
+      ),
+    ).toBe("waiting_input");
+    expect(subagentActivityStatus(running, null, false)).toBe("offline");
+    expect(subagentActivityStatus(running, null, true)).toBe("working");
+  });
+
   it.each([["running", "completed"]])(
     "keeps parent %s independent of child %s",
     (parentStatus, childStatus) => {
@@ -34,12 +59,61 @@ describe("thread relationships", () => {
       });
       expect(
         threadRelationshipRowStatus(graph, immediateThreadRelationships(graph, child)[0]!),
-      ).toBe(parentStatus);
+      ).toBe("working");
       expect(
         threadRelationshipRowStatus(graph, immediateThreadRelationships(graph, parent)[0]!),
       ).toBe(childStatus);
     },
   );
+
+  it("keeps an approval above running work in both directions and includes manual links", () => {
+    const parent = {
+      ...v2ThreadShell,
+      activityRunStatus: "running" as const,
+      pendingRuntimeRequest: {
+        kind: "command" as const,
+        id: RuntimeRequestId.make("approve"),
+        createdAt: v2Now,
+      },
+    };
+    const attached = {
+      ...v2ThreadShell,
+      id: ThreadId.make("attached"),
+      attachedParentThreadId: parent.id,
+      status: "running" as const,
+      blockedOnThreadWait: true,
+    };
+    const graph = deriveThreadRelationshipGraph({ threads: [attached, parent], projection: null });
+    expect(
+      threadRelationshipRowStatus(graph, immediateThreadRelationships(graph, attached.id)[0]!),
+    ).toBe("waiting_approval");
+    expect(
+      threadRelationshipRowStatus(graph, immediateThreadRelationships(graph, parent.id)[0]!),
+    ).toBe("waiting_child");
+    expect(
+      resolveThreadActivityStatus({
+        ...parent,
+        pendingRuntimeRequest: null,
+        connectionPhase: "offline",
+      }),
+    ).toBe("offline");
+    expect(resolveThreadActivityStatus({ ...parent, hasPendingUserInput: true })).toBe(
+      "waiting_approval",
+    );
+    expect(
+      resolveThreadActivityStatus({ status: "running", pendingSubagentRequest: "user_input" }),
+    ).toBe("waiting_input");
+    expect(resolveThreadActivityStatus({ status: "queued" })).toBe("queued");
+    expect(resolveThreadActivityStatus({ status: "interrupted" })).toBe("stopped");
+    expect(resolveThreadActivityStatus({ status: "failed" })).toBe("failed");
+    expect(
+      resolveThreadActivityStatus({
+        status: "completed",
+        pendingBackgroundTasks: [{ kind: "subagent", taskId: "background" }],
+      }),
+    ).toBe("waiting_child");
+    expect(resolveThreadActivityStatus({ status: "completed" })).toBe("completed");
+  });
 
   it.each(["fork", "subagent"] as const)(
     "keeps the parent edge of an opened %s omitted from the shell",

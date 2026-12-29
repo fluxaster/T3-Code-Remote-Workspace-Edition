@@ -21,7 +21,7 @@ import { observeVisibleAnimation } from "../../lib/visibleAnimation";
 import { T, useGT, useMessages, plural, part } from "gt-react";
 import { memo, use, useLayoutEffect, useRef, useState, type ReactNode } from "react";
 import { LegendList, type LegendListRef } from "@legendapp/list/react";
-import { workEntryDisplayIndicatesToolFailure } from "../../session-logic";
+import { withToolFailures } from "@t3tools/client-runtime/work-log/presentation";
 import ChatMarkdown from "../ChatMarkdown";
 import { escapeAsterisksOutsideMath } from "~/markdown/wordsHast";
 import { assetMediaActionsSource } from "./ChatMarkdownMedia";
@@ -524,7 +524,8 @@ export function ThinkingTimelineRow({ row }: { row: Extract<TimelineRow, { kind:
     gt`Thinking`;
   const activity = (
     <LiveActivityRow
-      label={label}
+      label={withToolFailures(label, row.failedCount ?? 0, m)}
+      failed={row.hasFailure === true}
       dir={textDirection(label)}
       iconName={row.label === undefined ? "brain" : "bot"}
       iconNode={
@@ -697,7 +698,11 @@ export function LiveWorkEntryTimelineRow({
     ctx.activeThreadEnvironmentId,
     ctx.threadRef !== null,
   );
-  const label = liveWorkEntryLabel(row.entry, ctx.workspaceRoot, row.active, m, ctx.windowsHost);
+  const label = withToolFailures(
+    liveWorkEntryLabel(row.entry, ctx.workspaceRoot, row.active, m, ctx.windowsHost),
+    row.failedCount,
+    m,
+  );
   const threadLabel = threadReadLabel(label, row.entry, threadTarget, m);
 
   const item = row.entry.projectedItem?.item;
@@ -705,7 +710,7 @@ export function LiveWorkEntryTimelineRow({
     item?.type === "approval_request" ? ctx.pendingApprovals.get(item.requestId) : undefined;
   if (pendingApproval) return <TimelinePendingApprovalRow approval={pendingApproval} />;
 
-  const failed = workEntryDisplayIndicatesToolFailure(row.entry);
+  const failed = row.hasFailure;
   const thoughtLine =
     row.thought && !row.expanded
       ? liveThoughtLine(sliceThoughtPreviewSource(row.thought.detail ?? ""))

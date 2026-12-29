@@ -4,6 +4,8 @@ import { setTimeout as delay } from "node:timers/promises";
 import * as fs from "node:fs";
 import * as path from "node:path";
 import type { AgentEngineKind, SessionPurpose } from "../protocol/types.ts";
+import { computePersistentWorkspaceDir } from "./persistentWorkspace.ts";
+export { computePersistentWorkspaceDir, normalizeWorkspaceKey } from "./persistentWorkspace.ts";
 
 /**
  * Per-(engine, accountId) coordinator managing:
@@ -1014,6 +1016,61 @@ function publishClaudeMetadata(
   }
 }
 
+export interface CodexAuthWriteback {
+  status: "unchanged" | "committed" | "stale" | "conflict" | "failed";
+  updated: number;
+  conflicts: number;
+  errors: number;
+}
+
+/** Only non-sensitive counts leave the account synchronization boundary. */
+export async function commitCodexChat(snapshot: AuthSyncSnapshot): Promise<CodexAuthWriteback> {
+  let result: CommitAuthSnapshotResult;
+  try {
+    result = await commitUpdatedAuthSnapshot(snapshot, { requireAuthIdentityUnchanged: true });
+  } catch {
+    return { status: "failed", updated: 0, conflicts: 0, errors: 1 };
+  }
+  const updated = result.updatedAuthFiles.length;
+  const conflicts = result.skippedConflicts.length;
+  const errors = result.writeErrors.length;
+  const stale = result.aborted || result.skippedConflicts.includes("auth_epoch_changed");
+  const status = errors
+    ? "failed"
+    : stale
+      ? "stale"
+      : conflicts
+        ? "conflict"
+        : !result.authIdentityValid
+          ? "stale"
+          : updated
+            ? "committed"
+            : "unchanged";
+  return { status, updated, conflicts, errors };
+}
+
+/** Bind a single writeback to the snapshot that initialized this CLI process. */
+export function prepareCodexChat(
+  sourceDir: string,
+  shadowDir: string,
+  accountId: string,
+  report?: (result: CodexAuthWriteback) => void,
+): () => Promise<void> {
+  const snapshot = prepareAuthSnapshotSync({
+    sourceDir,
+    shadowDir,
+    accountId,
+    engine: "codex",
+    strictIdentityFiles: true,
+  });
+  let committed: Promise<void> | undefined;
+  return () =>
+    (committed ??= commitCodexChat(snapshot).then((result) => {
+      if (report) report(result);
+      else if (result.status !== "unchanged") console.warn("[codex] auth_writeback", result);
+    }));
+}
+
 export async function commitClaudeChat(snapshot: AuthSyncSnapshot | null): Promise<void> {
   // Chat sessions must never overwrite shared `.claude.json` (which external Claude CLIs may mutate
   // concurrently without holding our lock); only commit refreshed OAuth credential files.
@@ -1452,26 +1509,29 @@ export async function commitUpdatedAuthSnapshot(
       }
       const shadowPath = path.join(snapshot.shadowDir, snapshot.agyCli ? path.basename(rel) : rel);
       const srcPath = path.join(snapshot.sourceDir, rel);
+      const codexIdentity = snapshot.engine === "codex" && isIdentityCredentialFile("codex", rel);
       let shadowSt: fs.Stats;
       let shadowBuf: Buffer;
       try {
         shadowSt = fs.lstatSync(shadowPath);
         if (shadowSt.isSymbolicLink() || !shadowSt.isFile()) {
-          if (singleAgy) writeErrors.push("Invalid Agy credential file");
+          if (codexIdentity || singleAgy) writeErrors.push("Invalid credential file");
           continue;
         }
-        const minBytes = isZeroByteMarkerFile(rel)
-          ? 0
-          : singleAgy || rel === ".claude.json"
-            ? 1
-            : 16;
+        // Compare even tiny Codex files with the captured bytes before validating a changed document.
+        const minBytes =
+          isZeroByteMarkerFile(rel) || codexIdentity
+            ? 0
+            : singleAgy || rel === ".claude.json"
+              ? 1
+              : 16;
         if (shadowSt.size < minBytes || shadowSt.size > maxAllowedSyncFileBytes(rel)) {
-          if (singleAgy) writeErrors.push("Invalid Agy credential size");
+          if (codexIdentity || singleAgy) writeErrors.push("Invalid credential size");
           continue;
         }
         shadowBuf = fs.readFileSync(shadowPath);
       } catch {
-        if (singleAgy) writeErrors.push("Cannot read Agy credential");
+        if (codexIdentity || singleAgy) writeErrors.push("Cannot read credential");
         continue;
       }
 
@@ -1796,34 +1856,6 @@ export function resolvePrimaryWorkspaceKey(
 ): string {
   const primaryRoot = roots.find((r) => r.id === ".") ?? roots[0];
   return primaryRoot?.clientDisplayPath || primaryRoot?.displayName || ".";
-}
-
-/**
- * Single source of truth for computing the persistent workspace base directory
- * for `(engine, accountId, deviceId, workspaceKey)`. Shared by session creation
- * AND remote Claude history lookup so legacy workspaces always resolve identically!
- */
-export function computePersistentWorkspaceDir(input: {
-  workspaceRootDir: string;
-  engine: AgentEngineKind;
-  accountId: string;
-  deviceId: string;
-  workspaceKey: string;
-}): string {
-  const resolvedRoot = path.resolve(input.workspaceRootDir);
-  const stableHash = crypto
-    .createHash("sha256")
-    .update(
-      JSON.stringify([
-        input.engine,
-        (input.accountId || "default").trim().toLowerCase(),
-        input.deviceId,
-        input.workspaceKey || ".",
-      ]),
-    )
-    .digest("hex")
-    .slice(0, 20);
-  return path.join(resolvedRoot, `ws_${stableHash}`);
 }
 
 /**

@@ -12,6 +12,10 @@ import {
 } from "@t3tools/shared/toolActivity";
 import { T3_MCP_TOOL_NAMES } from "@t3tools/shared/t3McpToolPresentation";
 import {
+  MAX_TOOL_OUTPUT_IMAGE_BASE64_LENGTH,
+  MAX_TOOL_OUTPUT_IMAGES,
+} from "@t3tools/shared/toolOutput";
+import {
   acpChangedPathsOfToolCall,
   mergeAcpChangedPaths,
   type AcpChangedPaths,
@@ -356,12 +360,41 @@ export function acpContentBlockDisplayText(
   }
 }
 
+type AcpToolMedia = Extract<EffectAcpSchema.ContentBlock, { type: "image" | "audio" }>;
+
+export const isAcpToolMediaData = (value: unknown): value is string =>
+  typeof value === "string" &&
+  value.length > 0 &&
+  value.length <= MAX_TOOL_OUTPUT_IMAGE_BASE64_LENGTH &&
+  value.length % 4 === 0 &&
+  /^[A-Za-z0-9+/]+={0,2}$/.test(value);
+
 function sanitizeAcpToolCallContent(
   content: ReadonlyArray<EffectAcpSchema.ToolCallContent>,
-): ReadonlyArray<EffectAcpSchema.ToolCallContent> {
+  contentIsOutput: boolean,
+): ReadonlyArray<EffectAcpSchema.ToolCallContent | AcpToolMedia> {
+  let remainingMedia = MAX_TOOL_OUTPUT_IMAGES;
   return content.map((entry) => {
     switch (entry.type) {
-      case "content":
+      case "content": {
+        const block = entry.content;
+        // Without rawOutput the adapter passes this array directly to the tool media index.
+        if (
+          contentIsOutput &&
+          remainingMedia > 0 &&
+          (block.type === "image" || block.type === "audio") &&
+          block.mimeType.toLowerCase().startsWith(`${block.type}/`) &&
+          isAcpToolMediaData(block.data)
+        ) {
+          remainingMedia--;
+          const uri = block.type === "image" ? boundedContentUri(block.uri) : "";
+          return {
+            type: block.type,
+            mimeType: boundedContentMetadata(block.mimeType, 256),
+            data: block.data,
+            ...(uri ? { uri } : {}),
+          };
+        }
         return {
           type: "content",
           content: {
@@ -369,6 +402,7 @@ function sanitizeAcpToolCallContent(
             text: acpContentBlockDisplayText(entry.content) ?? "",
           },
         };
+      }
       case "diff":
         if ("changes" in entry) {
           return {
@@ -841,7 +875,10 @@ function makeToolCallState(
     data.rawOutput = boundToolCallRawOutput(input.rawOutput);
   }
   if (input.content != null) {
-    data.content = sanitizeAcpToolCallContent(extractedContent.content ?? input.content);
+    data.content = sanitizeAcpToolCallContent(
+      extractedContent.content ?? input.content,
+      input.rawOutput == null,
+    );
   }
   const locations = locationsFromToolCallInput(input);
   if (locations !== undefined) {
@@ -1000,6 +1037,29 @@ function toolCallContentTexts(state: AcpToolCallState): string {
     .join("\u0000");
 }
 
+function toolCallMediaChanged(previous: AcpToolCallState, next: AcpToolCallState) {
+  if (previous.data.content === next.data.content) return false;
+  const before: unknown[] = Array.isArray(previous.data.content) ? previous.data.content : [];
+  const after: unknown[] = Array.isArray(next.data.content) ? next.data.content : [];
+  const media = (entry: unknown) =>
+    isRecord(entry) && (entry.type === "image" || entry.type === "audio") ? entry : undefined;
+  for (let i = 0; i < Math.max(before.length, after.length); i++) {
+    const left = media(before[i]);
+    const right = media(after[i]);
+    if (left === right) continue;
+    if (
+      !left ||
+      !right ||
+      left.type !== right.type ||
+      left.mimeType !== right.mimeType ||
+      left.uri !== right.uri ||
+      left.data !== right.data
+    )
+      return true;
+  }
+  return false;
+}
+
 function toolCallLocationsChanged(previous: AcpToolCallState, next: AcpToolCallState): boolean {
   const before = previous.data.locations;
   const after = next.data.locations;
@@ -1013,6 +1073,7 @@ export function toolCallVisibleOutputChanged(
   return (
     previous.detail !== next.detail ||
     toolCallLocationsChanged(previous, next) ||
+    toolCallMediaChanged(previous, next) ||
     toolCallContentTexts(previous) !== toolCallContentTexts(next) ||
     (previous.data.rawOutput !== next.data.rawOutput &&
       JSON.stringify(previous.data.rawOutput) !== JSON.stringify(next.data.rawOutput))
@@ -1030,7 +1091,8 @@ export function decideToolCallUpdateEmission(
     previous === undefined ||
     previous.title !== next.title ||
     previous.status !== next.status ||
-    toolCallLocationsChanged(previous, next)
+    toolCallLocationsChanged(previous, next) ||
+    toolCallMediaChanged(previous, next)
   ) {
     return { emit: true, skippedSinceEmit: 0 };
   }

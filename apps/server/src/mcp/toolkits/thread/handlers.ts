@@ -1,7 +1,8 @@
 import { graphemeSegmenter } from "../../../utils/graphemePrefix.ts";
 
 import {
-  type CommandId,
+  CommandId,
+  canonicalJsonDigest,
   type ProviderUserInputAnswers,
   type RuntimeRequestId,
   ThreadId,
@@ -27,6 +28,12 @@ import {
   unavailable,
 } from "../../threadAccess.ts";
 import { providerOptionDescriptors, refuseAgentModePick } from "../../delegatedTaskModes.ts";
+import {
+  requireAdvertisedModel,
+  modelCatalogSwitchedByOptions,
+  withWorkspaceModels,
+} from "../../McpModelCatalog.ts";
+import { failure } from "../../CollaborationErrorMapper.ts";
 import { firstLineTitle } from "../../firstLineTitle.ts";
 import * as ProviderRegistry from "../../../provider/ProviderRegistry.ts";
 import type * as ThreadManagement from "../../../orchestration-v2/ThreadManagementService.ts";
@@ -56,15 +63,32 @@ function cutQueuedText(text: string, limit: number) {
   return { text, truncated: false };
 }
 
+function queueState(held: boolean, limited: boolean) {
+  if (!held) return { held };
+  return {
+    held,
+    holdReason: limited ? "usage_limit" : "queue_paused",
+    resume: limited
+      ? "Continue the limited thread, then use t3_queue action=resume."
+      : "Use t3_queue action=resume to continue delivery.",
+  };
+}
+
 export function queueEntry(
-  projection: Pick<OrchestrationV2ThreadProjection, "runs" | "messages">,
+  projection: Pick<OrchestrationV2ThreadProjection, "runs" | "messages"> & {
+    readonly limited?: boolean;
+  },
   runId: RunId,
   limit: number,
 ) {
   const run = projection.runs.find((run) => run.id === runId && run.status === "queued");
   const message = projection.messages.find((message) => message.id === run?.userMessageId);
   if (run === undefined || message === undefined) return undefined;
-  return { queuedRunId: run.id, ...cutQueuedText(message.text, limit) };
+  return {
+    queuedRunId: run.id,
+    ...cutQueuedText(message.text, limit),
+    ...queueState(run.queueHeld === true, projection.limited === true),
+  };
 }
 const dispatch = Effect.fn("mcp.dispatchThreadCommand")(function* (
   threadId: ThreadId | undefined,
@@ -272,9 +296,9 @@ export const layer = McpToolAccess.toLayer(ThreadToolkit, {
       (input) =>
         Effect.gen(function* () {
           const sourcePoint = input.sourcePoint ?? { type: "latest_stable" as const };
-          const { threads, projection } = yield* readThread(input.threadId);
-          const commandId = yield* newCommandId();
+          const { scope, threads, projection } = yield* readThread(input.threadId);
           if (input.action === "merge_back") {
+            const commandId = yield* newCommandId();
             const targetThreadId = yield* required(input.targetThreadId, "targetThreadId");
             yield* readThread(targetThreadId);
             const result = yield* threads
@@ -290,12 +314,23 @@ export const layer = McpToolAccess.toLayer(ThreadToolkit, {
               .pipe(Effect.mapError(dispatchFailure));
             return { sequence: result.sequence, targetThreadId };
           }
+          const clientRequestId =
+            input.clientRequestId &&
+            canonicalJsonDigest([
+              McpInvocationContext.businessScope(scope).requestNamespace,
+              "fork",
+              input.clientRequestId,
+            ]);
+          const commandId = clientRequestId
+            ? CommandId.make(`command:mcp:fork:${clientRequestId}`)
+            : yield* newCommandId();
           const targetThreadId = ThreadId.make(`${commandId}:fork`);
           const title = firstLineTitle(input.title);
           const result = yield* threads
             .dispatch({
               type: "thread.fork",
               commandId,
+              clientRequestId,
               sourceThreadId: projection.thread.id,
               targetThreadId,
               sourcePoint,
@@ -331,12 +366,26 @@ export const layer = McpToolAccess.toLayer(ThreadToolkit, {
           projection: { thread },
         } = yield* readThread(input.threadId);
         const providers = yield* (yield* ProviderRegistry.ProviderRegistry).getProviders;
+        const provider = withWorkspaceModels(providers, thread.worktreePath ?? undefined).find(
+          (entry) => entry.instanceId === modelSelection.instanceId,
+        );
+        if (!provider && modelSelection.instanceId !== thread.providerInstanceId) {
+          return yield* failure(
+            "provider_unavailable",
+            `Provider instance ${modelSelection.instanceId} is not registered.`,
+            "PROVIDER_NOT_CONFIGURED",
+          );
+        }
+        if (
+          provider &&
+          !modelCatalogSwitchedByOptions(provider, modelSelection.model, modelSelection.options)
+        ) {
+          yield* requireAdvertisedModel(provider, modelSelection.model);
+        }
         yield* refuseAgentModePick({
           callerRuntimeMode: (yield* readCaller()).limits.runtimeMode,
           picked: modelSelection.options,
-          descriptors: providerOptionDescriptors(
-            providers.find((provider) => provider.instanceId === modelSelection.instanceId),
-          ),
+          descriptors: providerOptionDescriptors(provider),
           held:
             thread.modelSelection.instanceId === modelSelection.instanceId
               ? thread.modelSelection.options
@@ -427,12 +476,20 @@ export const layer = McpToolAccess.toLayer(ThreadToolkit, {
             queued.runs.map((run) => run.userMessageId),
           )
           .pipe(Effect.mapError(unavailable));
-        const projection = { runs: queued.runs, messages: [...messages.values()] };
+        const projection = {
+          runs: queued.runs,
+          messages: [...messages.values()],
+          limited: queued.thread.limitRecovery != null,
+        };
         if (input.action === "list") {
           const runs = queuedRunsInDeliveryOrder(projection);
           const cursor = input.cursor ?? 0;
           const end = cursor + (input.limit ?? 20);
           return {
+            ...queueState(
+              runs.some((run) => run.queueHeld === true),
+              projection.limited,
+            ),
             items: runs.slice(cursor, end).flatMap((run) => {
               const entry = queueEntry(projection, run.id, 1000);
               return entry === undefined ? [] : [entry];
@@ -452,6 +509,9 @@ export const layer = McpToolAccess.toLayer(ThreadToolkit, {
     ),
     writesThread((input) =>
       Effect.gen(function* () {
+        if (input.action === "resume") {
+          return yield* dispatch(input.threadId, (common) => ({ ...common, type: "queue.resume" }));
+        }
         const runId = yield* required(input.queuedRunId, "queuedRunId");
         switch (input.action) {
           case "edit": {

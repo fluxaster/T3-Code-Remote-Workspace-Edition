@@ -9,7 +9,9 @@ import { type EnvironmentThreadShell } from "@t3tools/client-runtime/state/shell
 import type { EnvironmentId, ThreadId } from "@t3tools/contracts";
 import { threadContextRecord } from "@t3tools/shared/composerContextReferences";
 import { Atom } from "effect/reactivity";
-import { T, useGT, Var } from "gt-react";
+import { T, useGT, useMessages, Var } from "gt-react";
+import { resolveThreadActivityStatus } from "@t3tools/client-runtime/state/thread-status";
+import { threadRelationshipStatusLabel } from "./ThreadRelationshipIcon";
 import {
   ArrowUpRightIcon,
   AtSignIcon,
@@ -51,7 +53,7 @@ import { threadEnvironment } from "~/state/threads";
 import { useOrchestrationCommand } from "~/state/use-orchestration-command";
 import { textDirection } from "~/textDirection";
 
-import { useCrossThreadSend } from "./useCrossThreadSend";
+import { directSendRestriction, useCrossThreadSend } from "./useCrossThreadSend";
 import { Badge } from "../ui/badge";
 import { Popover, PopoverPopup, PopoverTrigger } from "../ui/popover";
 import { SharedTooltipTrigger } from "../ui/shared-tooltip";
@@ -183,6 +185,7 @@ export const AttachedParentBanner = memo(function AttachedParentBanner({
   onOpenParent,
 }: AttachedParentBannerProps) {
   const gt = useGT();
+  const messages = useMessages();
   const [unnesting, setUnnesting] = useState(false);
   const [reportOpen, setReportOpen] = useState(false);
   const report = useCrossThreadSend(
@@ -218,6 +221,12 @@ export const AttachedParentBanner = memo(function AttachedParentBanner({
   const parentTitle = parent.kind === "live" ? parent.shell.title : parent.title;
   const parentArchived = parent.kind === "archived";
   const parentStatus = parentShell ? resolveAttachedChildStatus(parentShell) : "idle";
+  const reportRestriction = directSendRestriction(
+    currentShell,
+    parentShell,
+    messages,
+    report.pending,
+  );
   const currentTitle = currentShell?.title.trim() || gt`Nested session`;
   const latestConclusion =
     reportOpen && isServerThread ? readLatestAssistantConclusion(currentRef) : null;
@@ -269,13 +278,22 @@ export const AttachedParentBanner = memo(function AttachedParentBanner({
   };
 
   const handleSendToParent = async () => {
-    if (sendingReport || !canOperateThread || parentArchived || !parentShell) return;
+    if (
+      sendingReport ||
+      !canOperateThread ||
+      parentArchived ||
+      !parentShell ||
+      !currentShell ||
+      reportRestriction
+    )
+      return;
     const bodyText = reportNote.trim() || readLatestAssistantConclusion(currentRef) || "";
     if (!bodyText && !report.retry) return;
     const receipt = await report.submit(
       () =>
         buildCrossThreadStartTurnInput({
           target: parentShell,
+          source: currentShell,
           sourceRef: currentRef,
           sourceParentId: attachedParentThreadId,
           sourceTitle: currentTitle,
@@ -348,6 +366,7 @@ export const AttachedParentBanner = memo(function AttachedParentBanner({
   };
 
   const canSendDirectReport =
+    !reportRestriction &&
     canOperateThread &&
     !parentArchived &&
     (report.retry ||
@@ -368,6 +387,11 @@ export const AttachedParentBanner = memo(function AttachedParentBanner({
           <T>Parent</T>
         </span>
         {parentShell !== null ? <AttachedStatusDot status={parentStatus} /> : null}
+        {parentShell !== null && (
+          <span className="shrink-0 text-2xs">
+            {threadRelationshipStatusLabel(resolveThreadActivityStatus(parentShell), messages)}
+          </span>
+        )}
         {parentTitle !== null ? (
           <SharedTooltipTrigger
             render={
@@ -483,6 +507,9 @@ export const AttachedParentBanner = memo(function AttachedParentBanner({
                       <T>Or send directly to parent</T>
                     </div>
                     {report.notice}
+                    {reportRestriction && (
+                      <p className="mb-1 text-xs text-warning">{reportRestriction}</p>
+                    )}
                     <div className="flex items-center gap-1.5">
                       <input
                         type="text"
@@ -603,6 +630,7 @@ function AttachedChildrenControl({
     canCreateAttachedChild && threadDepth < MAX_ATTACHED_PARENT_DEPTH;
   const parentRef = scopeThreadRef(environmentId, threadId);
   const parentShell = useQuietThreadShell(isServerThread ? parentRef : null);
+  const messages = useMessages();
 
   if (!isServerThread) {
     return null;
@@ -668,6 +696,7 @@ function AttachedChildrenControl({
     const bodyText = childSend.text.trim();
     if (
       !canOperateThread ||
+      !parentShell ||
       childSend.sending ||
       child.id !== messagingChildId ||
       (!bodyText && !childSend.retry)
@@ -678,6 +707,7 @@ function AttachedChildrenControl({
       () =>
         buildCrossThreadStartTurnInput({
           target: child,
+          source: parentShell,
           sourceRef: parentRef,
           sourceTitle: parentTitle,
           bodyText,
@@ -746,6 +776,12 @@ function AttachedChildrenControl({
           <div className="max-h-72 overflow-y-auto px-1 pb-1" role="menu">
             {children.map((child) => {
               const status = resolveAttachedChildStatus(child);
+              const restriction = directSendRestriction(
+                parentShell,
+                child,
+                messages,
+                messagingChildId === child.id ? childSend.pending : undefined,
+              );
               const title = child.title.trim() || gt`Untitled session`;
               const engineBadge = resolveThreadEngineBadge(child);
               const isMessaging = messagingChildId === child.id;
@@ -767,6 +803,12 @@ function AttachedChildrenControl({
                       className="flex min-w-0 flex-1 cursor-pointer items-center gap-2 rounded-md text-left text-sm text-foreground/90 outline-none hover:text-foreground focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring"
                     >
                       <AttachedStatusDot status={status} />
+                      <span className="shrink-0 text-2xs text-muted-foreground">
+                        {threadRelationshipStatusLabel(
+                          resolveThreadActivityStatus(child),
+                          messages,
+                        )}
+                      </span>
                       <bdi className="min-w-0 flex-1 truncate" dir={textDirection(title)}>
                         {title}
                       </bdi>
@@ -853,6 +895,9 @@ function AttachedChildrenControl({
                   </div>
 
                   {isMessaging ? childSend.notice : null}
+                  {isMessaging && restriction && (
+                    <p className="px-2 pb-1 text-xs text-warning">{restriction}</p>
+                  )}
                   {isMessaging ? (
                     <div className="flex items-center gap-1.5 px-2 pb-2">
                       <input
@@ -879,7 +924,9 @@ function AttachedChildrenControl({
                       <button
                         type="button"
                         disabled={
-                          isSending || (!childSend.retry && childSend.text.trim().length === 0)
+                          Boolean(restriction) ||
+                          isSending ||
+                          (!childSend.retry && childSend.text.trim().length === 0)
                         }
                         onClick={() => void handleSendToChild(child)}
                         aria-label={childSend.retry ? gt`Retry` : gt`Send message`}

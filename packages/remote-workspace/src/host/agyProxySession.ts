@@ -6,6 +6,7 @@ import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
 import { guardChildPipes } from "./childPipes.ts";
+import { ChildStdin } from "./childStdin.ts";
 import { spawn, type ChildProcess } from "node:child_process";
 import type {
   ClientCapabilities,
@@ -20,6 +21,7 @@ import type { SharedMcpServerRecord, SharedSkillRecord } from "./adminStore.ts";
 import { materializeEffectiveSkills } from "./hookMaterializer.ts";
 import { terminateProxyProcessTree } from "./processTree.ts";
 import { isLocalCustomMcpRouteId } from "../protocol/types.ts";
+import { McpRouteTimeouts } from "../protocol/mcpHttp.ts";
 import {
   commitUpdatedAuthSnapshot,
   prepareAuthSnapshotSync,
@@ -47,6 +49,7 @@ export interface AgyProxySessionOptions {
   callbackSecret: string;
   t3McpBaseUrl?: string;
   t3McpBridgeRoutes?: ReadonlyArray<string>;
+  t3McpTimeouts?: Readonly<Record<string, number>>;
   sharedSkills?: ReadonlyArray<SharedSkillRecord>;
   sharedMcps?: ReadonlyArray<SharedMcpServerRecord>;
   /** Engine-scoped personal skills synced from this client machine (chat only) */
@@ -341,6 +344,7 @@ class SessionRegistrations {
  */
 export class AgyProxySession {
   private readonly opts: AgyProxySessionOptions;
+  readonly mcpTimeouts: McpRouteTimeouts;
   private readonly registrations = new SessionRegistrations();
   private readonly purpose: SessionPurpose;
   private readonly enableWorkspaceTools: boolean;
@@ -353,6 +357,10 @@ export class AgyProxySession {
   private readonly remotePrompt: string;
   private authSnapshot: AuthSyncSnapshot | null = null;
   private proc: ChildProcess | null = null;
+  private readonly input = new ChildStdin(() => this.proc?.stdin);
+  checkStdin(line: string) {
+    return this.input.admission(line);
+  }
   private procExited = true;
   private processTreeCleaned = true;
   private treeKillConfirmed = true;
@@ -363,6 +371,7 @@ export class AgyProxySession {
   private closeInFlight: Promise<void> | null = null;
 
   constructor(opts: AgyProxySessionOptions) {
+    this.mcpTimeouts = new McpRouteTimeouts(opts);
     this.opts = opts;
     this.purpose = opts.mode === "login" ? "login" : (opts.purpose ?? "chat");
     this.enableWorkspaceTools =
@@ -534,39 +543,32 @@ export class AgyProxySession {
         params.additionalDirectories = [];
       }
       const requestedServers = Array.isArray(params.mcpServers) ? params.mcpServers : [];
-      const wantsT3CodeMcp =
-        Boolean(this.opts.t3McpBaseUrl) &&
-        requestedServers.some(
-          (s) =>
-            s &&
-            typeof s === "object" &&
-            !Array.isArray(s) &&
-            (s as Record<string, unknown>).__t3McpBridgeRoute === "t3-code",
-        );
+      const dynamic = new Map<string, unknown>();
+      for (const server of requestedServers) {
+        if (!server || typeof server !== "object" || Array.isArray(server)) continue;
+        const route = server as Record<string, unknown>;
+        const name = route.__t3McpBridgeRoute;
+        if (typeof name === "string" && (route.name === name || route.name === undefined))
+          dynamic.set(name, route.timeout);
+      }
       const nextMcpServers: Array<Record<string, unknown>> = [];
       const eagerNames: string[] = [];
       if (this.enableWorkspaceTools) {
         nextMcpServers.push(this.buildWorkspaceMcpServerSpec());
         eagerNames.push("workspace");
       }
-      if (this.purpose === "chat" && wantsT3CodeMcp && this.opts.t3McpBaseUrl) {
-        nextMcpServers.push({
-          type: "http",
-          name: "t3-code",
-          url: `${this.opts.t3McpBaseUrl}/t3-code`,
-          headers: [{ name: "X-T3RW-Secret", value: this.opts.callbackSecret }],
-        });
-        eagerNames.push("t3-code");
-      }
       if (this.purpose === "chat" && this.opts.t3McpBaseUrl) {
         const sortedRoutes = (this.opts.t3McpBridgeRoutes ?? [])
           .filter((routeId) => isLocalCustomMcpRouteId(routeId))
           .slice()
           .sort();
+        if (dynamic.has("t3-code")) sortedRoutes.unshift("t3-code");
         for (const routeId of sortedRoutes) {
+          this.mcpTimeouts.update(routeId, dynamic.get(routeId));
           nextMcpServers.push({
             type: "http",
             name: routeId,
+            timeout: this.mcpTimeouts.get(routeId),
             url: `${this.opts.t3McpBaseUrl}/${routeId}`,
             headers: [{ name: "X-T3RW-Secret", value: this.opts.callbackSecret }],
           });
@@ -687,7 +689,7 @@ export class AgyProxySession {
 
   private writeRawUpstream(payload: string): void {
     if (this.closed || !this.proc?.stdin || this.proc.stdin.destroyed) return;
-    this.proc.stdin.write(payload, "utf8");
+    this.input.write(payload);
   }
 
   async start(): Promise<void> {
@@ -796,6 +798,7 @@ export class AgyProxySession {
 
     proc.once("close", (code, signal) => {
       this.procExited = true;
+      this.input.close();
       resolveClosed();
       const safeTail = stderrTail.trim().slice(-300);
       const reason = `agy acp exited (code=${code}, signal=${signal})${safeTail ? `: ${safeTail}` : ""}`;
@@ -810,15 +813,11 @@ export class AgyProxySession {
     if (this.closed || !this.proc?.stdin || this.proc.stdin.destroyed) return;
     const outgoing = this.opts.mode === "login" ? line : this.sanitizeClientAcpLine(line);
     const payload = outgoing.endsWith("\n") ? outgoing : `${outgoing}\n`;
-    this.proc.stdin.write(payload, "utf8");
+    this.writeRawUpstream(payload);
   }
 
   endStdin(): void {
-    try {
-      this.proc?.stdin?.end();
-    } catch {
-      // ignore
-    }
+    this.input.end();
   }
 
   isExited(): boolean {
@@ -841,6 +840,7 @@ export class AgyProxySession {
 
   private async doClose(): Promise<void> {
     this.closed = true;
+    this.input.close();
     const proc = this.proc;
     if (!this.isExited()) {
       const res = await terminateProxyProcessTree({

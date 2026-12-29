@@ -600,8 +600,7 @@ it.layer(layerMcpSupportBase)("OrchestratorMcpService", (it) => {
       const childRunId = RunId.make("run:mcp-ack-child");
       const taskId = NodeId.make("node:mcp-ack-task");
       const resultTransferId = ContextTransferId.make("transfer:mcp-ack-result");
-      const acknowledgementCommandIds = yield* Ref.make<ReadonlyArray<string>>([]);
-      const acknowledgementAttempts = yield* Ref.make(0);
+      const commandIds: string[] = [];
       const completedTask = makeSubagent({
         id: taskId,
         threadId: parentThreadId,
@@ -677,9 +676,11 @@ it.layer(layerMcpSupportBase)("OrchestratorMcpService", (it) => {
         assert.equal(pending.workState, "waiting_for_children");
         assert.isNull(pending.summary);
         assert.isNull(pending.resultContextTransferId);
-        assert.equal(yield* Ref.get(acknowledgementAttempts), 0);
+        assert.equal(commandIds.length, 0);
         hasNestedWork = false;
-        const error = yield* service.taskStatus(scope, taskId).pipe(Effect.flip);
+        const read = yield* service.taskStatus(scope, taskId);
+        const confirmation = { acknowledge: true, resultId: read.resultId };
+        const error = yield* service.taskStatus(scope, taskId, confirmation).pipe(Effect.flip);
         assert.equal(error.code, "orchestration_error");
 
         // Completion lands after task selection, before the remaining parent/child reads.
@@ -691,7 +692,8 @@ it.layer(layerMcpSupportBase)("OrchestratorMcpService", (it) => {
         assert.equal(result.latestTerminalRunId, childRunId);
         assert.equal(result.latestTerminalStatus, "completed");
         assert.equal(result.resultContextTransferId, resultTransferId);
-        const commandIds = yield* Ref.get(acknowledgementCommandIds);
+        assert.equal(commandIds.length, 1);
+        yield* service.taskStatus(scope, taskId, confirmation);
         assert.equal(commandIds.length, 2);
         assert.notEqual(commandIds[0], commandIds[1]);
 
@@ -737,19 +739,14 @@ it.layer(layerMcpSupportBase)("OrchestratorMcpService", (it) => {
                 delegatedTaskResultPending: () => Effect.succeed(false),
                 findAppOwnedTaskThreadId: () => Effect.succeed(null),
                 dispatch: (command) =>
-                  Ref.update(acknowledgementCommandIds, (commandIds) => [
-                    ...commandIds,
-                    String(command.commandId),
-                  ]).pipe(
-                    Effect.andThen(Ref.updateAndGet(acknowledgementAttempts, (count) => count + 1)),
-                    Effect.flatMap((attempt) =>
-                      attempt === 1
-                        ? Effect.fail(
-                            simulatedDispatchError(command, "simulated acknowledgement failure"),
-                          )
-                        : Effect.succeed(emptyDispatchResult),
-                    ),
-                  ),
+                  Effect.suspend(() => {
+                    commandIds.push(command.commandId);
+                    return commandIds.length === 1
+                      ? Effect.fail(
+                          simulatedDispatchError(command, "simulated acknowledgement failure"),
+                        )
+                      : Effect.succeed(emptyDispatchResult);
+                  }),
               }),
           }),
         ),
@@ -857,7 +854,8 @@ it.layer(layerMcpSupportBase)("OrchestratorMcpService", (it) => {
         assert.equal(settled.status, "cancelled");
         assert.equal(settled.latestTerminalRunId, continuationRunId);
         assert.equal(settled.latestTerminalStatus, "cancelled");
-        assert.equal(yield* Ref.get(dispatched), 1);
+        assert.equal(settled.deliveryState, "pending");
+        assert.equal(yield* Ref.get(dispatched), 0);
 
         // A continuation cancelled before it started leaves the cut run as the result.
         childRuns = [
@@ -1197,13 +1195,7 @@ it.layer(layerMcpSupportBase)("OrchestratorMcpService", (it) => {
           });
           assert.deepEqual(result, { taskId, status: "cancelled" });
           const commands = yield* Ref.get(dispatched);
-          // A child whose run finished can still run another turn's work, so it is stopped too.
-          assert.deepEqual(
-            commands.flatMap((command) =>
-              command.type === "thread.stop" ? [command.threadId] : [],
-            ),
-            childState === "a finished run" ? [childThreadId] : [],
-          );
+          assert.isFalse(commands.some((command) => command.type === "thread.stop"));
           const stop = commands.find((command) => command.type === "subagent.stop");
           if (stop?.type !== "subagent.stop") return;
           assert.deepEqual(
@@ -1890,7 +1882,7 @@ it.layer(layerMcpSupportBase)("OrchestratorMcpService provider resolution", (it)
         });
 
         if (scenario.timeoutMs === undefined) {
-          yield* service.waitForThread(scope, { threadId: parentThreadId });
+          yield* service.waitForThread(scope, { threadId: childThreadId });
           assert.deepEqual(yield* Ref.get(threadWaitBudgets), [scenario.budgetMs]);
         } else {
           const overCap = yield* service
@@ -1906,7 +1898,7 @@ it.layer(layerMcpSupportBase)("OrchestratorMcpService provider resolution", (it)
           assert.deepEqual(yield* Ref.get(threadWaitBudgets), []);
 
           yield* service.waitForThread(scope, {
-            threadId: parentThreadId,
+            threadId: childThreadId,
             timeoutMs: scenario.budgetMs,
           });
           // Older linked peers still send 50 s slices and stay compatible.
@@ -3366,7 +3358,6 @@ it.layer(layerMcpSupportBase)("OrchestratorMcpService provider resolution", (it)
                   ),
                 ),
             }),
-          // Records the task as the real delegation does once the linked environment launched it.
           wrapRemoteDelegation: (real, orchestrator) =>
             RemoteDelegation.RemoteDelegation.of({
               ...real,
@@ -3389,7 +3380,8 @@ it.layer(layerMcpSupportBase)("OrchestratorMcpService provider resolution", (it)
                   const parent = yield* orchestrator.getThreadProjection(parentThreadId);
                   return { taskId: parent.subagents[0]!.id };
                 }).pipe(Effect.orDie),
-              runStatus: () => Effect.succeed(null),
+              waitForTask: () =>
+                Deferred.succeed(waiting, undefined).pipe(Effect.andThen(Effect.never)),
             }),
         });
         yield* Effect.gen(function* () {

@@ -1,5 +1,10 @@
 import { useAtomValue } from "@effect/atom-react";
 import {
+  canReceiveCrossThreadMessage,
+  crossThreadForwardBlock,
+} from "@t3tools/client-runtime/state/cross-thread-targets";
+import type { EnvironmentThreadShell } from "@t3tools/client-runtime/state/shell";
+import {
   createCrossThreadSends,
   type CrossThreadDispatch,
   type CrossThreadReceipt,
@@ -15,6 +20,9 @@ import { msg, T, useGT, useMessages } from "gt-react";
 import { useSyncExternalStore } from "react";
 
 import { requestConfirmDialog } from "../../confirmDialog";
+import { readThreadShell } from "../../state/entities";
+import { runtimeModeConfig } from "./runtimeModeConfig";
+import type { MessageResolver } from "~/i18n/messages";
 import { threadEnvironment } from "../../state/threads";
 import { useOrchestrationCommand } from "../../state/use-orchestration-command";
 import { Button } from "../ui/button";
@@ -25,6 +33,30 @@ const sendsAtom = Atom.make(() => createCrossThreadSends(() => window.sessionSto
 );
 const emptySubscribe = () => () => {};
 const emptySnapshot = () => undefined;
+
+export function directSendRestriction(
+  source: EnvironmentThreadShell | null,
+  target: EnvironmentThreadShell | null,
+  m: MessageResolver,
+  pending?: CrossThreadDispatch,
+) {
+  if (!source || !target || !canReceiveCrossThreadMessage(target))
+    return m(msg("This session cannot receive messages."));
+  const reason = crossThreadForwardBlock(source, target, pending);
+  if (reason === "PERMISSION_ESCALATION_BLOCKED" || reason === "INTERACTION_MODE_BLOCKED") {
+    const requested = pending && !crossThreadForwardBlock(source, target) ? pending : target;
+    const mode = (thread: Pick<EnvironmentThreadShell, "runtimeMode" | "interactionMode">) =>
+      reason === "PERMISSION_ESCALATION_BLOCKED"
+        ? m(runtimeModeConfig[thread.runtimeMode].label)
+        : thread.interactionMode === "plan"
+          ? m(msg({ context: "badge, noun" })`Plan`)
+          : m(msg("Default"));
+    return `${m(msg("Limited permissions"))} · ${mode(source)} < ${m(msg("Destination"))} ${mode(requested)}`;
+  }
+  if (reason || source.environmentId !== target.environmentId)
+    return m(msg("This session cannot receive messages."));
+  return null;
+}
 
 export function useCrossThreadSend(scope: CrossThreadSendScope | null) {
   const gt = useGT();
@@ -68,8 +100,22 @@ export function useCrossThreadSend(scope: CrossThreadSendScope | null) {
     if (!slot || !state || !scope) return;
     const { environmentId } = scope;
     try {
-      const outcome = await slot.submit(state, create, (input) =>
-        startTurn({ environmentId, input }),
+      // Both a stale picker and a replay can still carry a previous target's permission modes.
+      const input = attempt?.input ?? create();
+      const reason = directSendRestriction(
+        readThreadShell({ environmentId, threadId: scope.sourceThreadId }),
+        readThreadShell({ environmentId, threadId: scope.targetThreadId }),
+        m,
+        input,
+      );
+      if (reason) {
+        report(failureTitle, new Error(reason));
+        return;
+      }
+      const outcome = await slot.submit(
+        state,
+        () => input,
+        (dispatch) => startTurn({ environmentId, input: dispatch }),
       );
       if (!outcome) return;
       if (outcome.result._tag === "Failure") {
@@ -98,6 +144,7 @@ export function useCrossThreadSend(scope: CrossThreadSendScope | null) {
     text: state?.text ?? "",
     edit: (text: string) => slot?.edit(text),
     retry: attempt !== null && !sending,
+    pending: attempt?.input,
     notice:
       attempt && !sending ? (
         <div

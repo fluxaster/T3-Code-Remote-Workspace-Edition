@@ -1,4 +1,4 @@
-import { McpAttachmentInput } from "../attachment/input.ts";
+import { collaborationAttachmentFields } from "@t3tools/contracts";
 import {
   clampedPositiveInt,
   GitRefName,
@@ -27,6 +27,7 @@ import {
   OrchestratorMcpThreadImportResult,
 } from "@t3tools/contracts";
 import * as FileSystem from "effect/FileSystem";
+import * as PendingUploadOwners from "../../../assets/PendingUploadOwners.ts";
 import * as DocumentText from "../../../provider/DocumentText.ts";
 import * as ServerConfig from "../../../config.ts";
 import * as ProviderRegistry from "../../../provider/ProviderRegistry.ts";
@@ -194,7 +195,7 @@ const ThreadLaunchTool = Tool.make("t3_thread_launch", {
         description: "First prompt. Omit it and `attachments` for idle.",
       }),
     ),
-    attachments: Schema.optional(Schema.Array(McpAttachmentInput).check(Schema.isMaxLength(8))),
+    ...collaborationAttachmentFields,
     outputSchema: Schema.optional(
       Schema.Record(Schema.String, Schema.Json).annotate({
         description: "As in `t3_thread_send`. Needs `message`.",
@@ -230,6 +231,7 @@ const ThreadLaunchTool = Tool.make("t3_thread_launch", {
     ServerSettings.ServerSettingsService,
     ProviderRegistry.ProviderRegistry,
     DocumentText.DocumentText,
+    PendingUploadOwners.PendingUploadOwners,
     Digest.Digest,
   ],
 })

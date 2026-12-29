@@ -76,8 +76,12 @@ export function findAgyPrompt(
 }
 
 export class AgyTurnAccounting {
+  private readonly sink: TurnSink;
   private readonly states = new WeakMap<ActiveLease, AgyRpcState>();
-  constructor(private readonly sink: TurnSink) {}
+
+  constructor(sink: TurnSink) {
+    this.sink = sink;
+  }
 
   private getState(lease: ActiveLease): AgyRpcState {
     let state = this.states.get(lease);

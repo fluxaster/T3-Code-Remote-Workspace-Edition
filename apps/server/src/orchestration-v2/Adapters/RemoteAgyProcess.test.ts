@@ -4,6 +4,8 @@ import {
   makeRemoteWorkspaceRuntime,
   makeScopedRemoteWorkspaceRuntime,
   probeRemoteEngineHost,
+  type RemoteApprovalHandler,
+  type RemoteApprovalReq,
 } from "../../remote/remoteWorkspaceRuntime.ts";
 import * as NodeFS from "node:fs";
 import * as NodeOS from "node:os";
@@ -18,6 +20,7 @@ import * as Queue from "effect/Queue";
 import * as Schema from "effect/Schema";
 import * as Stream from "effect/Stream";
 import * as ChildProcess from "effect/process/ChildProcess";
+import { TestClock } from "effect/testing";
 
 import {
   computeWorkspaceOperationTargetKey,
@@ -34,6 +37,129 @@ const decodeAgySettings = Schema.decodeUnknownSync(AntigravitySettings);
 const loadRemoteWorkspaceDist = loadRemoteHostRuntime;
 
 describe("RemoteAgyProcess (Native T3 Antigravity via Remote Workspace Host)", () => {
+  it.effect("binds allow_always to the acknowledged session and exact operation across turns", () =>
+    Effect.gen(function* () {
+      let approve!: RemoteApprovalHandler;
+      let stdout!: (line: string) => void;
+      let threadId!: string;
+      let generation = 1;
+      class LocalClient {
+        readonly isConnected = true;
+        constructor(options: { onApprovalRequired: RemoteApprovalHandler }) {
+          approve = options.onApprovalRequired;
+        }
+        async openAgyProxy(input: { threadId: string }) {
+          threadId = input.threadId;
+          return {
+            leaseId: "lease",
+            get leaseGeneration() {
+              return generation;
+            },
+            writeLine() {},
+            endStdin() {},
+            onStdoutLine(listener: typeof stdout) {
+              stdout = listener;
+              return () => {};
+            },
+            onStderrLine: () => () => {},
+            onTerminated: () => () => {},
+            close: async () => {},
+          };
+        }
+        async disconnect() {}
+      }
+      const runtime = makeRemoteWorkspaceRuntime(undefined, async () => ({
+        RemoteWorkspaceClient: LocalClient as never,
+      }));
+      yield* Effect.addFinalizer(() => Effect.promise(runtime.close));
+      const spawn = makeRemoteAgyChildProcessSpawner({
+        settings: decodeAgySettings({
+          enabled: true,
+          remoteWorkspaceUrl: "ws://127.0.0.1:19876/ws",
+          remoteDeviceId: "fixture",
+          remotePairingToken: "test",
+          remoteSyncLocalSkills: false,
+        }),
+        remoteWorkspace: runtime,
+        cwd: ".",
+      });
+      const handle = yield* spawn.spawn(ChildProcess.make("remote-agy", ["acp"]));
+      const send = (message: Record<string, unknown>) =>
+        Stream.make(new TextEncoder().encode(`${JSON.stringify(message)}\n`)).pipe(
+          Stream.run(handle.stdin),
+        );
+      const args = { path: "example.txt", content: "one" };
+      const ask = (overrides: Partial<RemoteApprovalReq> = {}) =>
+        approve({
+          threadId,
+          leaseId: "lease",
+          leaseGeneration: generation,
+          workspaceDir: ".",
+          tool: "workspace_write_file",
+          args,
+          canAcceptForSession: true,
+          signal: new AbortController().signal,
+          ...overrides,
+        });
+      const missing = (overrides?: Partial<RemoteApprovalReq>) =>
+        Effect.promise(() =>
+          expect(ask(overrides)).rejects.toMatchObject({
+            code: "APPROVAL_ROUTE_UNAVAILABLE",
+          }),
+        );
+      const grant = (sessionId: string, kind: "allow_once" | "allow_always") => {
+        stdout(
+          JSON.stringify({
+            id: 2,
+            method: "session/request_permission",
+            params: {
+              sessionId,
+              toolCall: { title: "Run mcp_workspace_workspace_write_file?", rawInput: args },
+              options: [{ optionId: "opaque-option", kind }],
+            },
+          }),
+        );
+        return send({
+          id: 2,
+          result: { outcome: { outcome: "selected", optionId: "opaque-option" } },
+        });
+      };
+      yield* send({ id: 1, method: "session/new", params: {} });
+      stdout(JSON.stringify({ id: 1, result: { sessionId: "first" } }));
+      yield* grant("first", "allow_always");
+      expect(yield* Effect.promise(() => ask())).toBe("accept");
+      yield* TestClock.adjust("2 minutes");
+      yield* send({ id: 3, method: "session/prompt", params: { sessionId: "first", prompt: [] } });
+      yield* missing({ args: { ...args, path: "other.txt" } });
+      yield* missing({ args: { ...args, content: "two" } });
+      yield* missing({ tool: "workspace_delete" });
+      yield* missing({ subagentThreadId: "another-agent" });
+      yield* missing({ isOutsideWorkspace: true });
+      expect(yield* Effect.promise(() => ask())).toBe("accept");
+      yield* send({ id: 4, method: "session/resume", params: { sessionId: "next" } });
+      stdout(JSON.stringify({ id: 4, result: {} }));
+      yield* missing();
+      yield* grant("first", "allow_always");
+      yield* missing();
+      yield* grant("next", "allow_once");
+      yield* missing({ subagentThreadId: "another-agent" });
+      expect(yield* Effect.promise(() => ask())).toBe("accept");
+      yield* missing();
+      yield* grant("next", "allow_always");
+      expect(yield* Effect.promise(() => ask({ canAcceptForSession: false }))).toBe("accept");
+      yield* missing({ canAcceptForSession: false });
+      yield* grant("next", "allow_once");
+      yield* TestClock.adjust("1 minute");
+      yield* missing();
+      yield* grant("next", "allow_always");
+      generation++;
+      yield* missing();
+      yield* grant("next", "allow_always");
+      runtime.setActiveRemoteFilesystemScope("workspace-only");
+      yield* missing();
+    }),
+  );
+
   it.effect("releases an interrupted Antigravity spawn during connect and during proxy open", () =>
     Effect.gen(function* () {
       const started = Promise.withResolvers<void>();
@@ -599,9 +725,11 @@ rl.on("line", async (line) => {
           // P1-05: Zero UTF-8 corruption across interleaved concurrent streams
           expect(results.utf8Text).toBe("中文测试正常");
           // P0-R6-03: Different path AND same-path-different-content BOTH denied; exact content allowed once!
-          expect((results.step1 as { errorCode?: string } | null)?.errorCode).toBe(
-            "PERMISSION_DENIED",
-          );
+          expect(results.step1).toMatchObject({
+            ok: false,
+            errorCode: "PERMISSION_DENIED",
+            reasonCode: "APPROVAL_ROUTE_UNAVAILABLE",
+          });
           const s3 = results.step3 as {
             wrongTarget: { ok: boolean; errorCode?: string };
             samePathWrongContent: { ok: boolean; errorCode?: string };

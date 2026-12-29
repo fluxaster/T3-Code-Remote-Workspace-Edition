@@ -13,7 +13,7 @@ import {
   type CodexSteerUpdate,
 } from "./CodexSteerReceipts.ts";
 import { makeCodexAppServerProtocolLogger } from "../../remote/codexProtocolLogger.ts";
-import * as DocumentText from "../../provider/DocumentText.ts";
+import { makeCodexInputPlanner } from "../MediaDeliveryPlanner.ts";
 import { brokenRuntimeError } from "../../provider/providerCompatibility.ts";
 import {
   revertCodexThread,
@@ -42,6 +42,7 @@ import {
 import type { ManagedServerProvider } from "@t3tools/provider-core/server/snapshot";
 import type { CodexEffectiveRuntime } from "../../provider/CodexManagedRuntime.ts";
 import { classifyCodexManagedError } from "../../provider/CodexManagedErrors.ts";
+import { buildCodexAdditionalContext } from "../../provider/CodexDeveloperInstructions.ts";
 import {
   buildCodexInitializeParams,
   codexAppServerEnvironment,
@@ -67,6 +68,7 @@ import {
   mcpServerVariableRecord,
   OrchestrationV2ProviderGoal,
   parseGoalCommand,
+  ProviderApprovalDecision,
   ProviderMcpSignInError,
   ProviderSetupError,
   type ServerProviderAuth,
@@ -76,8 +78,6 @@ import {
   ThreadId,
   type TurnItemId,
 } from "@t3tools/contracts";
-import { imageMimeTypeFromBytes } from "@t3tools/shared/image";
-import { SKILL_MENTION_PATTERN } from "@t3tools/shared/composerInlineTokens";
 import { trackAgentProcess, AgentScope } from "@t3tools/shared/AgentScope";
 import * as HostProcess from "@t3tools/shared/HostProcess";
 import {
@@ -94,7 +94,6 @@ import { mcpToolResultOutput } from "@t3tools/shared/toolOutput";
 import { terminalOutputPlainText } from "@t3tools/shared/terminalOutput";
 import { oauthCallbackUrl } from "@t3tools/shared/oauthCallback";
 import type {
-  ChatAttachment,
   CodexMcpToolApproval,
   OrchestrationV2AppThread,
   OrchestrationV2ConversationMessage,
@@ -111,7 +110,6 @@ import type {
   OrchestrationV2Subagent,
   OrchestrationV2TurnItem,
   ProviderUserInputAnswers,
-  ProviderApprovalDecision,
   ProviderApprovalOption,
   ProviderApprovalPushHooks,
   ProviderRequestKind,
@@ -149,24 +147,13 @@ import * as Stream from "effect/Stream";
 import { FetchHttpClient, HttpClient } from "effect/http";
 import { ChildProcess, ChildProcessSpawner } from "effect/process";
 
-import {
-  attachmentFileExtension,
-  resolveAttachmentPath,
-  resolveAttachmentPathById,
-} from "../../attachmentStore.ts";
+import { resolveAttachmentPathById } from "../../attachmentStore.ts";
 import * as PortScanner from "../../preview/PortScanner.ts";
 import * as WindowsProcessEnvironment from "../../process/windowsProcessEnvironment.ts";
 import { getCodexServiceTierOptionValue } from "../../codexModelOptions.ts";
 import { ServerConfig } from "../../config.ts";
 import * as ServerSettings from "../../serverSettings.ts";
 import { expandHomePath } from "@t3tools/provider-core/server/pathExpansion";
-import {
-  codexAudioExtensions,
-  codexDecodedAudioBudget,
-  codexDecodedAudioBytes,
-  isCodexAudio,
-} from "../../provider/CodexAudio.ts";
-import { buildCodexAdditionalContext } from "../../provider/CodexDeveloperInstructions.ts";
 import {
   describeMcpElicitation,
   persistableCodexMcpTool,
@@ -210,10 +197,6 @@ import {
   PROVIDER_RETRY_BUDGET_MS,
 } from "@t3tools/provider-core/server/failure";
 import { turnScopedSelectionTransition } from "@t3tools/provider-core/server/selectionTransition";
-import {
-  isProviderNativeImageAttachment,
-  providerMessageTextWithAttachmentPaths,
-} from "@t3tools/provider-core/server/attachmentPrompt";
 import {
   makeSubagentChildThread,
   makeSubagentConversationArtifacts,
@@ -303,6 +286,26 @@ function codexFileChangeApprovalPrompt(input: {
   });
   const grantRoot = input.grantRoot?.trim();
   return [...described, ...(grantRoot ? [`write ${grantRoot}`] : [])].join("\n") || undefined;
+}
+
+const decodeDecisions = Schema.decodeUnknownSync(Schema.Array(ProviderApprovalDecision));
+const decisionLabels = {
+  accept: "Approve",
+  acceptForSession: "Always allow this session",
+  acceptAlways: "Always allow in this project",
+  decline: "Decline",
+  cancel: "Cancel",
+} satisfies Record<ProviderApprovalDecision, string>;
+
+function bridgeApproval(payload: { readonly itemId: string }) {
+  const allowedDecisions =
+    "allowedDecisions" in payload ? decodeDecisions(payload.allowedDecisions) : undefined;
+  // The remote bridge scopes its own grants by tool and subagent.
+  return {
+    allowedDecisions,
+    isRemoteBridgeApproval:
+      allowedDecisions !== undefined || payload.itemId.startsWith("local_appr_"),
+  };
 }
 
 function codexCommandApprovalPrompt(
@@ -523,14 +526,6 @@ function codexItemStatus(status: "inProgress" | "completed" | "failed" | "declin
         completed: true,
       };
   }
-}
-
-/**
- * The composers let a skill be typed with any currency sigil (`€review`), but
- * Codex only parses `$name` as a skill mention.
- */
-function codexSkillMentionText(text: string): string {
-  return text.replace(SKILL_MENTION_PATTERN, "$1$$$2");
 }
 
 const BACKGROUND_COMMAND_DETAIL_COMMAND_MAX_LENGTH = 200;
@@ -1016,22 +1011,20 @@ export const buildCodexTurnStartParams = Effect.fn("CodexAdapter.buildCodexTurnS
         { kind: "untrusted" as const, value: entry.text },
       ]),
     );
-    const t3Context =
-      input.hasT3Mcp === true
-        ? buildCodexAdditionalContext(
-            {
-              model: input.modelSelection.model,
-              reasoningEffort: effort ?? undefined,
-              agentFeedback: input.agentFeedback ?? "off",
-            },
-            {
-              browser: input.browserToolsAvailable ?? true,
-              device: input.deviceToolsAvailable ?? false,
-              nativeSubagents: input.subscriptionSharing !== true,
-              homeWidgets: input.homeWidgetsAvailable === true,
-            },
-          )
-        : undefined;
+    const t3Context = input.hasT3Mcp
+      ? buildCodexAdditionalContext(
+          {
+            model: input.modelSelection.model,
+            reasoningEffort: effort ?? undefined,
+            agentFeedback: input.agentFeedback ?? "off",
+          },
+          {
+            browser: input.browserToolsAvailable !== false,
+            device: input.deviceToolsAvailable === true,
+            homeWidgets: input.homeWidgetsAvailable === true,
+          },
+        )
+      : undefined;
     // Its own entry, so the folder list reaches the model without T3 Code's MCP tools too.
     const workspaceInstructions = buildWorkspaceInstructions(input.runtimePolicy);
     const workspaceContext =
@@ -2330,6 +2323,7 @@ export const makeCodexAdapter = Effect.fn("makeCodexAdapter")(function* (
                 ),
               );
         const effectiveSettings = resolvedRuntime?.config ?? adapterOptions.settings;
+        const remote = isRemoteExecution(effectiveSettings);
         const { client, lease, sourceAccount, nativeTurns } = yield* openCodexSession(
           clientFactory,
           {
@@ -2338,7 +2332,7 @@ export const makeCodexAdapter = Effect.fn("makeCodexAdapter")(function* (
             providerSessionId: input.providerSessionId,
             runtimePolicy: input.runtimePolicy,
             settings: effectiveSettings,
-            ...(isRemoteExecution(effectiveSettings)
+            ...(remote
               ? {
                   remoteWorkspace: serverSettings.remoteWorkspace,
                   attachmentsDir: serverConfig.attachmentsDir,
@@ -2904,8 +2898,8 @@ export const makeCodexAdapter = Effect.fn("makeCodexAdapter")(function* (
           );
 
         const promptSuggestionsEnabled = input.promptSuggestions ?? Effect.succeed(false);
-        // Best effort: older Codex lacks thread/sample, and a sample fails once the user sends again.
-        // Delegated threads share this session but have no one typing, so they never sample.
+        // The workspace proxy's RPC allowlist omits thread/sample. Local versions negotiate on first use.
+        let supportsThreadSample = !remote;
         const samplePromptSuggestion = Effect.fn("CodexAdapter.samplePromptSuggestion")(
           function* (
             context: ActiveCodexTurnContext,
@@ -2913,7 +2907,11 @@ export const makeCodexAdapter = Effect.fn("makeCodexAdapter")(function* (
             nativeTurnId: string,
           ) {
             const source = promptSuggestionSource(context.input, context.lastRecordedSteer);
-            if (!canSuggestPrompt(source) || !(yield* promptSuggestionsEnabled)) {
+            if (
+              !supportsThreadSample ||
+              !canSuggestPrompt(source) ||
+              !(yield* promptSuggestionsEnabled)
+            ) {
               return;
             }
             const response = yield* client.raw.request("thread/sample", {
@@ -2955,6 +2953,13 @@ export const makeCodexAdapter = Effect.fn("makeCodexAdapter")(function* (
               text: suggestion,
             });
           },
+          Effect.catchIf(
+            (error) => isCodexAppServerRequestError(error) && error.code === -32601,
+            () =>
+              Effect.sync(() => {
+                supportsThreadSample = false;
+              }),
+          ),
           Effect.catchCause((cause) =>
             Effect.logDebug("orchestration-v2.codex-prompt-suggestion-failed", { cause }),
           ),
@@ -4509,132 +4514,9 @@ export const makeCodexAdapter = Effect.fn("makeCodexAdapter")(function* (
             return planId;
           });
 
-        const resolveCodexAttachment = Effect.fn("CodexAdapter.resolveCodexAttachment")(function* (
-          attachment: ChatAttachment,
-        ) {
-          const attachmentPath = resolveAttachmentPath({
-            attachmentsDir: serverConfig.attachmentsDir,
-            attachment,
-          });
-          if (attachmentPath === null) {
-            return yield* toProtocolError(`Invalid attachment id '${attachment.id}'`);
-          }
-          const bytes = yield* fileSystem.readFile(attachmentPath).pipe(
-            Effect.mapError(
-              (cause) =>
-                new ProviderAdapter.ProviderAdapterProtocolError({
-                  driver: CODEX_PROVIDER,
-                  detail: `Failed to read attachment '${attachment.id}'.`,
-                  reason: "attachment_unreadable",
-                  payload: cause,
-                }),
-            ),
-          );
-          return {
-            type: "image" as const,
-            url: `data:${imageMimeTypeFromBytes(bytes) ?? attachment.mimeType};base64,${Buffer.from(bytes).toString("base64")}`,
-          } satisfies CodexSchema.V2TurnStartParams__UserInput;
-        });
-
-        const codexEncodedAudioBudget = 50 * 1024 * 1024;
-        // Codex caps each audio data URL at 50 MiB, `data:audio/wav;base64,` prefix included. Base64 comes
-        // in 4-character blocks, so reserving 24 gives the exact boundary for any 21-24 character prefix.
-        const codexAudioFileBudget = ((codexEncodedAudioBudget - 24) / 4) * 3;
-
-        // A queued message can outlive the original file size.
-        const nativeAudioBytes = Effect.fn("CodexAdapter.nativeAudioBytes")(
-          function* (path: string, extension: string, remainingEncodedBytes: number) {
-            const file = yield* fileSystem.open(path);
-            const size = Number((yield* file.stat).size);
-            if (!(yield* isCodexAudio(file, extension, size))) return undefined;
-            return {
-              size,
-              decoded:
-                size > remainingEncodedBytes
-                  ? size
-                  : yield* codexDecodedAudioBytes(file, extension, size),
-            };
-          },
-          Effect.scoped,
-          Effect.orElseSucceed(() => undefined),
-        );
-
-        const toCodexInput = Effect.fn("CodexAdapter.toCodexInput")(function* (
-          message: ProviderAdapter.ProviderAdapterTurnMessage,
-          model: string,
-        ) {
-          const inputItems: Array<CodexSchema.V2TurnStartParams__UserInput> = [];
-          const text = yield* providerMessageTextWithAttachmentPaths({
-            text: codexSkillMentionText(message.text),
-            attachments: message.attachments,
-            resolveExtractedTextPath: (path) =>
-              DocumentText.resolveExtractedTextPath(path).pipe(
-                Effect.provideService(FileSystem.FileSystem, fileSystem),
-              ),
-            resolveAttachmentPath: (attachment) =>
-              resolveAttachmentPath({ attachmentsDir: serverConfig.attachmentsDir, attachment }),
-          });
-          if (text.length > 0) {
-            inputItems.push({
-              type: "text",
-              text,
-            });
-          }
-          let sendAudio: boolean | undefined;
-          let audioBytes = 0;
-          let decodedAudioBytes = 0;
-          let oversizedAudio = false;
-          for (const attachment of message.attachments) {
-            if (isProviderNativeImageAttachment(attachment)) {
-              inputItems.push(yield* resolveCodexAttachment(attachment));
-              continue;
-            }
-            if (attachment.type !== "file") continue;
-            const extension = attachmentFileExtension(attachment.name);
-            if (!codexAudioExtensions.has(extension)) continue;
-            sendAudio ??=
-              adapterOptions.resolveRuntime === undefined &&
-              adapterOptions.models !== undefined &&
-              (yield* adapterOptions.models).some(
-                (candidate) => candidate.slug === model && candidate.supportsAudioInput,
-              );
-            if (!sendAudio) continue;
-            const path = resolveAttachmentPath({
-              attachmentsDir: serverConfig.attachmentsDir,
-              attachment,
-            });
-            if (path === null) continue;
-            if (
-              oversizedAudio ||
-              audioBytes > codexEncodedAudioBudget ||
-              decodedAudioBytes > codexDecodedAudioBudget
-            ) {
-              continue;
-            }
-            const audio = yield* nativeAudioBytes(
-              path,
-              extension,
-              codexEncodedAudioBudget - audioBytes,
-            );
-            if (audio === undefined) continue;
-            oversizedAudio ||= audio.size > codexAudioFileBudget;
-            audioBytes += audio.size;
-            decodedAudioBytes += audio.decoded;
-            inputItems.push({ type: "localAudio", path });
-          }
-          // Send audio natively only when every clip and the request as a whole fit Codex's limits.
-          if (
-            oversizedAudio ||
-            audioBytes > codexEncodedAudioBudget ||
-            decodedAudioBytes > codexDecodedAudioBudget
-          ) {
-            return inputItems.filter((item) => item.type !== "localAudio");
-          }
-          if (inputItems.length === 0) {
-            return yield* toProtocolError("Turn requires non-empty text or attachments.");
-          }
-          return inputItems;
-        });
+        const media = { fileSystem, attachmentsDir: serverConfig.attachmentsDir, remote };
+        const audioModels = adapterOptions.resolveRuntime ? undefined : adapterOptions.models;
+        const toCodexInput = makeCodexInputPlanner(media, audioModels);
 
         // Reasoning and assistant-text coalescers build these artifacts on every streamed update.
         const buildAgentMessageArtifacts = Effect.fnUntraced(function* (
@@ -5596,9 +5478,15 @@ export const makeCodexAdapter = Effect.fn("makeCodexAdapter")(function* (
           readonly appName?: string;
           readonly pushHooks?: ProviderApprovalPushHooks | undefined;
           readonly options?: ReadonlyArray<ProviderApprovalOption>;
+          readonly allowedDecisions?: ReadonlyArray<ProviderApprovalDecision> | undefined;
         }) {
           const createdAt = yield* DateTime.now;
           const reason = trimText(input.reason);
+          const { allowedDecisions } = input;
+          // Keep the same choices on the item for clients whose request codec drops extra fields.
+          const options =
+            allowedDecisions?.map((decision) => ({ decision, label: decisionLabels[decision] })) ??
+            input.options;
           const { owner, subagent } = rootCodexTurn(input.context);
           const parentNodeId =
             subagent?.subagentNodeId ??
@@ -5649,6 +5537,7 @@ export const makeCodexAdapter = Effect.fn("makeCodexAdapter")(function* (
               strength: "strong",
             },
             kind: input.requestKind,
+            ...(allowedDecisions === undefined ? {} : { allowedDecisions }),
             status: "pending",
             responseCapability: {
               type: "live",
@@ -5681,7 +5570,7 @@ export const makeCodexAdapter = Effect.fn("makeCodexAdapter")(function* (
             ...(reason === undefined ? {} : { reason }),
             ...(input.appName === undefined ? {} : { appName: input.appName }),
             ...(input.pushHooks === undefined ? {} : { pushHooks: input.pushHooks }),
-            ...(input.options === undefined ? {} : { options: input.options }),
+            ...(options === undefined ? {} : { options }),
           };
           return { node, request, turnItem };
         });
@@ -5695,16 +5584,17 @@ export const makeCodexAdapter = Effect.fn("makeCodexAdapter")(function* (
           readonly questions: ReadonlyArray<CodexSchema.ToolRequestUserInputParams__ToolRequestUserInputQuestion>;
           readonly responseMode?: "message";
         }) {
+          const { owner, subagent } = rootCodexTurn(input.context);
           const createdAt = yield* DateTime.now;
           const requestId = yield* idAllocator.allocate.runtimeRequest({
             driver: CODEX_PROVIDER,
-            providerTurnId: input.context.providerTurnId,
+            providerTurnId: owner.providerTurnId,
             nativeRequestId: input.nativeRequestId,
           });
-          const providerSessionId = input.context.input.providerThread.providerSessionId;
+          const providerSessionId = owner.input.providerThread.providerSessionId;
           if (providerSessionId === null) {
             return yield* toProtocolError(
-              `Provider thread ${input.context.providerThread.id} is missing a provider session id.`,
+              `Provider thread ${owner.providerThread.id} is missing a provider session id.`,
             );
           }
           const nativeQuestionIds = new Map(
@@ -5723,26 +5613,26 @@ export const makeCodexAdapter = Effect.fn("makeCodexAdapter")(function* (
                 description: nonEmptyText(option.description, option.label),
               })) ?? [],
           }));
-          const nodeId = idAllocator.derive.nodeFromProviderItem({
-            driver: CODEX_PROVIDER,
-            nativeItemId: input.nativeItemId,
-          });
-          const turnItemId = idAllocator.derive.turnItemFromProviderItem({
-            driver: CODEX_PROVIDER,
-            nativeItemId: input.nativeItemId,
-          });
-          const ordinal = yield* resolveItemOrdinal(input.context, input.nativeItemId);
+          // Siblings can use the same native item id. Only a projected request needs a new row.
+          const nativeItem = { driver: CODEX_PROVIDER, nativeItemId: input.nativeItemId };
+          const nodeId = subagent
+            ? idAllocator.derive.approvalNode({ requestId })
+            : idAllocator.derive.nodeFromProviderItem(nativeItem);
+          const ordinal = yield* resolveItemOrdinal(
+            owner,
+            subagent ? requestId : input.nativeItemId,
+          );
           const node: OrchestrationV2ExecutionNode = {
             id: nodeId,
-            threadId: input.context.projectionThreadId,
-            runId: input.context.projectionRunId,
-            parentNodeId: input.context.itemParentNodeId,
-            rootNodeId: input.context.rootNodeId,
+            threadId: owner.projectionThreadId,
+            runId: owner.projectionRunId,
+            parentNodeId: subagent?.subagentNodeId ?? owner.itemParentNodeId,
+            rootNodeId: owner.rootNodeId,
             kind: "user_input_request",
             status: "waiting",
             countsForRun: false,
-            providerThreadId: input.context.providerThread.id,
-            providerTurnId: input.context.providerTurnId,
+            providerThreadId: owner.providerThread.id,
+            providerTurnId: owner.providerTurnId,
             nativeItemRef: codexNativeItemRef(input.nativeItemId),
             runtimeRequestId: requestId,
             checkpointScopeId: null,
@@ -5752,7 +5642,7 @@ export const makeCodexAdapter = Effect.fn("makeCodexAdapter")(function* (
           const request: OrchestrationV2RuntimeRequest = {
             id: requestId,
             nodeId,
-            providerTurnId: input.context.providerTurnId,
+            providerTurnId: owner.providerTurnId,
             nativeRequestRef: {
               driver: CODEX_PROVIDER,
               nativeId: input.nativeRequestId,
@@ -5768,17 +5658,22 @@ export const makeCodexAdapter = Effect.fn("makeCodexAdapter")(function* (
             resolvedAt: null,
           };
           const turnItem: OrchestrationV2TurnItem = {
-            id: turnItemId,
-            threadId: input.context.projectionThreadId,
-            runId: input.context.projectionRunId,
+            id: subagent
+              ? idAllocator.derive.approvalTurnItem({ requestId })
+              : idAllocator.derive.turnItemFromProviderItem(nativeItem),
+            threadId: owner.projectionThreadId,
+            runId: owner.projectionRunId,
             nodeId,
-            providerThreadId: input.context.providerThread.id,
-            providerTurnId: input.context.providerTurnId,
+            providerThreadId: owner.providerThread.id,
+            providerTurnId: owner.providerTurnId,
             nativeItemRef: codexNativeItemRef(input.nativeItemId),
-            parentItemId: null,
+            parentItemId: subagent?.turnItemId ?? null,
             ordinal,
             status: "waiting",
-            title: null,
+            title:
+              input.context.subagent?.task.title ??
+              input.context.subagent?.childThread.title ??
+              null,
             startedAt: createdAt,
             completedAt: null,
             updatedAt: createdAt,
@@ -6978,6 +6873,48 @@ export const makeCodexAdapter = Effect.fn("makeCodexAdapter")(function* (
           }).pipe(Effect.orDie, turnTerminalizationPermit.withPermits(1)),
         );
 
+        const requestToolApproval = Effect.fn("CodexAdapter.requestToolApproval")(function* (
+          input: Parameters<typeof buildApprovalRequestArtifacts>[0],
+        ) {
+          const artifacts = yield* buildApprovalRequestArtifacts(input);
+          const decision = yield* Deferred.make<ProviderApprovalDecision, never>();
+          yield* Ref.update(pendingRuntimeRequests, (current) => {
+            const updated = new Map(current);
+            updated.set(String(artifacts.request.id), {
+              type: "approval",
+              requestKind: input.requestKind,
+              decision,
+            });
+            return updated;
+          });
+          yield* emitProviderEvent({
+            type: "node.updated",
+            driver: CODEX_PROVIDER,
+            node: artifacts.node,
+          });
+          yield* emitProviderEvent({
+            type: "turn_item.updated",
+            driver: CODEX_PROVIDER,
+            turnItem: artifacts.turnItem,
+          });
+          yield* emitProviderEvent({
+            type: "runtime_request.updated",
+            driver: CODEX_PROVIDER,
+            threadId: artifacts.node.threadId,
+            runtimeRequest: artifacts.request,
+          });
+
+          return yield* Deferred.await(decision).pipe(
+            Effect.ensuring(
+              Ref.update(pendingRuntimeRequests, (current) => {
+                const updated = new Map(current);
+                updated.delete(String(artifacts.request.id));
+                return updated;
+              }),
+            ),
+          );
+        });
+
         yield* client.handleServerRequest("item/commandExecution/requestApproval", (payload) =>
           Effect.gen(function* () {
             const context = yield* awaitActiveTurn(payload.turnId);
@@ -6987,9 +6924,11 @@ export const makeCodexAdapter = Effect.fn("makeCodexAdapter")(function* (
                 payload,
               );
             }
+            const { allowedDecisions, isRemoteBridgeApproval } = bridgeApproval(payload);
             // T3's Full access policy is granular, under which Codex still asks before commands it
             // deems dangerous. Managed-network asks enforce the user's allowlist, so they still ask.
             if (
+              !isRemoteBridgeApproval &&
               context.input.runtimePolicy.runtimeMode === "full-access" &&
               context.input.runtimePolicy.approvalPolicy === undefined &&
               context.input.runtimePolicy.sandboxPolicy === undefined &&
@@ -7000,10 +6939,7 @@ export const makeCodexAdapter = Effect.fn("makeCodexAdapter")(function* (
                 decision: "accept",
               } satisfies CodexSchema.CommandExecutionRequestApprovalResponse;
             }
-            const isRemoteBridgeApproval = payload.itemId.startsWith("local_appr_");
             const allowance = sessionAllowance(payload.threadId, context);
-            // Remote bridge enforces authoritative per-tool / per-subagent approval; never auto-grant via
-            // CodexAdapter's coarse "command" session cache! (Fixes P0-06!)
             if (!isRemoteBridgeApproval && allowance.has("command")) {
               return {
                 decision: "acceptForSession",
@@ -7011,7 +6947,8 @@ export const makeCodexAdapter = Effect.fn("makeCodexAdapter")(function* (
             }
 
             const nativeRequestId = payload.approvalId ?? payload.itemId;
-            const artifacts = yield* buildApprovalRequestArtifacts({
+            const resolved = yield* requestToolApproval({
+              allowedDecisions,
               context,
               nativeItemId: payload.itemId,
               nativeRequestId,
@@ -7019,42 +6956,6 @@ export const makeCodexAdapter = Effect.fn("makeCodexAdapter")(function* (
               prompt: codexCommandApprovalPrompt(payload) ?? null,
               reason: payload.reason,
             });
-            const decision = yield* Deferred.make<ProviderApprovalDecision, never>();
-            yield* Ref.update(pendingRuntimeRequests, (current) => {
-              const updated = new Map(current);
-              updated.set(String(artifacts.request.id), {
-                type: "approval",
-                requestKind: "command",
-                decision,
-              });
-              return updated;
-            });
-            yield* emitProviderEvent({
-              type: "node.updated",
-              driver: CODEX_PROVIDER,
-              node: artifacts.node,
-            });
-            yield* emitProviderEvent({
-              type: "turn_item.updated",
-              driver: CODEX_PROVIDER,
-              turnItem: artifacts.turnItem,
-            });
-            yield* emitProviderEvent({
-              type: "runtime_request.updated",
-              driver: CODEX_PROVIDER,
-              threadId: artifacts.node.threadId,
-              runtimeRequest: artifacts.request,
-            });
-
-            const resolved = yield* Deferred.await(decision).pipe(
-              Effect.ensuring(
-                Ref.update(pendingRuntimeRequests, (current) => {
-                  const updated = new Map(current);
-                  updated.delete(String(artifacts.request.id));
-                  return updated;
-                }),
-              ),
-            );
             if (
               !isRemoteBridgeApproval &&
               (resolved === "acceptForSession" || resolved === "acceptAlways")
@@ -7076,17 +6977,16 @@ export const makeCodexAdapter = Effect.fn("makeCodexAdapter")(function* (
                 payload,
               );
             }
-            const isRemoteBridgeApproval = payload.itemId.startsWith("local_appr_");
+            const { allowedDecisions, isRemoteBridgeApproval } = bridgeApproval(payload);
             const allowance = sessionAllowance(payload.threadId, context);
-            // Remote bridge distinguishes write/edit/delete/move per tool; never auto-grant destructive
-            // deletes from a prior file-edit acceptForSession! (Fixes P0-06!)
             if (!isRemoteBridgeApproval && allowance.has("file-change")) {
               return {
                 decision: "acceptForSession",
               } satisfies CodexSchema.FileChangeRequestApprovalResponse;
             }
 
-            const artifacts = yield* buildApprovalRequestArtifacts({
+            const resolved = yield* requestToolApproval({
+              allowedDecisions,
               context,
               nativeItemId: payload.itemId,
               nativeRequestId: payload.itemId,
@@ -7098,42 +6998,6 @@ export const makeCodexAdapter = Effect.fn("makeCodexAdapter")(function* (
                 }) ?? null,
               reason: payload.reason,
             });
-            const decision = yield* Deferred.make<ProviderApprovalDecision, never>();
-            yield* Ref.update(pendingRuntimeRequests, (current) => {
-              const updated = new Map(current);
-              updated.set(String(artifacts.request.id), {
-                type: "approval",
-                requestKind: "file-change",
-                decision,
-              });
-              return updated;
-            });
-            yield* emitProviderEvent({
-              type: "node.updated",
-              driver: CODEX_PROVIDER,
-              node: artifacts.node,
-            });
-            yield* emitProviderEvent({
-              type: "turn_item.updated",
-              driver: CODEX_PROVIDER,
-              turnItem: artifacts.turnItem,
-            });
-            yield* emitProviderEvent({
-              type: "runtime_request.updated",
-              driver: CODEX_PROVIDER,
-              threadId: artifacts.node.threadId,
-              runtimeRequest: artifacts.request,
-            });
-
-            const resolved = yield* Deferred.await(decision).pipe(
-              Effect.ensuring(
-                Ref.update(pendingRuntimeRequests, (current) => {
-                  const updated = new Map(current);
-                  updated.delete(String(artifacts.request.id));
-                  return updated;
-                }),
-              ),
-            );
             if (
               !isRemoteBridgeApproval &&
               (resolved === "acceptForSession" || resolved === "acceptAlways")
@@ -7747,8 +7611,7 @@ export const makeCodexAdapter = Effect.fn("makeCodexAdapter")(function* (
           context: ActiveCodexTurnContext,
           event: CodexRootTerminalEvent,
         ) {
-          const allowActiveQuotaRead =
-            !isRemoteExecution(effectiveSettings) || codexTurnTrigger(context.input) === "user";
+          const allowActiveQuotaRead = !remote || codexTurnTrigger(context.input) === "user";
           let awaitsReset = false;
           if (
             allowActiveQuotaRead &&
@@ -9184,7 +9047,7 @@ export const makeCodexAdapter = Effect.fn("makeCodexAdapter")(function* (
                     ? request
                     : Effect.raceFirst(request, Deferred.await(continuation.unloaded)),
                 (request) =>
-                  isRemoteExecution(effectiveSettings)
+                  remote
                     ? request
                     : request.pipe(
                         Effect.onInterrupt(() => starts.interruptLocalRequest(pendingTurn)),
