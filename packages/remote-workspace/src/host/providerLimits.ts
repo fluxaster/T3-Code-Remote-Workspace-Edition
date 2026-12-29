@@ -449,6 +449,106 @@ async function commitProbeCredentials(
     ctx.onRefreshedAuthFingerprint?.(result.committedAuthFingerprint);
 }
 
+function isClaudeOAuthSubscription(authDir: string | undefined, planLabel?: string): boolean {
+  if (planLabel && /^(?:pro|max|team|enterprise|claude_pro|claude_max)/i.test(planLabel.trim())) {
+    return true;
+  }
+  if (!authDir || readClaudeSetupToken(authDir) !== null) return false;
+  for (const name of [".credentials.json", "credentials.json"]) {
+    const file = path.join(authDir, name);
+    if (!isRegularNonSymlinkFile(file)) continue;
+    try {
+      const parsed = JSON.parse(fs.readFileSync(file, "utf8")) as Record<string, unknown>;
+      const oauth =
+        (parsed.claudeAiOauth &&
+        typeof parsed.claudeAiOauth === "object" &&
+        !Array.isArray(parsed.claudeAiOauth)
+          ? (parsed.claudeAiOauth as Record<string, unknown>)
+          : null) ??
+        (parsed.oauth && typeof parsed.oauth === "object" && !Array.isArray(parsed.oauth)
+          ? (parsed.oauth as Record<string, unknown>)
+          : null);
+      if (!oauth) continue;
+      const hasToken =
+        (typeof oauth.accessToken === "string" && oauth.accessToken.trim().length > 0) ||
+        (typeof oauth.access_token === "string" && oauth.access_token.trim().length > 0) ||
+        (typeof oauth.refreshToken === "string" && oauth.refreshToken.trim().length > 0) ||
+        (typeof oauth.refresh_token === "string" && oauth.refresh_token.trim().length > 0);
+      const hasSub =
+        typeof oauth.subscriptionType === "string" && oauth.subscriptionType.trim().length > 0;
+      if (hasToken || hasSub) return true;
+    } catch {
+      // ignore malformed file
+    }
+  }
+  return false;
+}
+
+function isoFromEpochOrString(raw: unknown): string | undefined {
+  if (typeof raw === "number" && Number.isFinite(raw) && raw > 0) {
+    const ms = raw < 1e12 ? raw * 1000 : raw;
+    return new Date(ms).toISOString();
+  }
+  if (typeof raw === "string") return isoFromString(raw);
+  return undefined;
+}
+
+export function claudeRateLimitEventWindows(
+  info: Record<string, unknown>,
+): RemoteProviderLimitWindow[] {
+  const windows = new Map<string, RemoteProviderLimitWindow>();
+  const addWindow = (rawId: string, utilization: unknown, rawResetsAt: unknown) => {
+    if (typeof utilization !== "number" || !Number.isFinite(utilization)) return;
+    const key = rawId.trim().toLowerCase();
+    const id = key === "5h" ? "five_hour" : key === "7d" ? "seven_day" : key;
+    let label: string;
+    let kind: RemoteProviderLimitWindow["kind"];
+    let duration: number;
+    if (id === "five_hour") {
+      label = "Session";
+      kind = "session";
+      duration = SESSION_MINS;
+    } else if (id === "seven_day") {
+      label = "Weekly";
+      kind = "weekly";
+      duration = WEEK_MINS;
+    } else if (id === "seven_day_opus") {
+      label = "Opus";
+      kind = "weekly";
+      duration = WEEK_MINS;
+    } else if (id === "seven_day_sonnet") {
+      label = "Sonnet";
+      kind = "weekly";
+      duration = WEEK_MINS;
+    } else {
+      return;
+    }
+    const usedPercent = clampPct(utilization * 100);
+    const resetsAt = isoFromEpochOrString(rawResetsAt);
+    const prev = windows.get(id);
+    windows.set(id, {
+      id,
+      label,
+      kind,
+      usedPercent,
+      windowDurationMins: duration,
+      ...(resetsAt ? { resetsAt } : prev?.resetsAt ? { resetsAt: prev.resetsAt } : {}),
+    });
+  };
+  const unified = info.unifiedWindows;
+  if (unified && typeof unified === "object" && !Array.isArray(unified)) {
+    for (const [k, v] of Object.entries(unified as Record<string, unknown>)) {
+      if (!v || typeof v !== "object" || Array.isArray(v)) continue;
+      const entry = v as Record<string, unknown>;
+      addWindow(k, entry.utilization, entry.resetsAt ?? entry.resets_at);
+    }
+  }
+  if (typeof info.rateLimitType === "string") {
+    addWindow(info.rateLimitType, info.utilization, info.resetsAt ?? info.resets_at);
+  }
+  return [...windows.values()];
+}
+
 function claudeWindows(limits: Record<string, unknown>): RemoteProviderLimitWindow[] {
   const windows = new Map<string, RemoteProviderLimitWindow>();
   function add(id: string, label: string, kind: RemoteProviderLimitWindow["kind"], raw: unknown) {
@@ -1128,6 +1228,7 @@ async function probeClaudeLimits(
             const available = payload.rate_limits_available === true;
             const rateLimits = payload.rate_limits as Record<string, unknown> | undefined;
             if (!available || !rateLimits) {
+              const oauthSubscription = isClaudeOAuthSubscription(authDir, planLabel);
               done({
                 engine: "claude",
                 accountId,
@@ -1135,8 +1236,10 @@ async function probeClaudeLimits(
                 ...(planLabel ? { planLabel } : {}),
                 checkedAt: new Date().toISOString(),
                 windows: [],
-                unavailableReason: available ? "probeFailed" : "unsupported",
-                unavailableMessage: "Claude usage limits unavailable for this account.",
+                unavailableReason: available || oauthSubscription ? "probeFailed" : "unsupported",
+                unavailableMessage: oauthSubscription
+                  ? "Claude usage limits temporarily unavailable. Retry or send a message to refresh."
+                  : "Claude usage limits unavailable for this account.",
               });
               return;
             }
@@ -1780,6 +1883,64 @@ export class ProviderLimitsProber {
   getActivityVersion(engine: AgentEngineKind, accountId = "default"): number {
     const cleanId = (accountId || "default").trim().toLowerCase() || "default";
     return this.activityVersions.get(`${engine}:${cleanId}`) ?? 0;
+  }
+
+  /**
+   * Captures live `rate_limit_event` windows streamed during an active Claude chat session so passive
+   * UI reads and Admin Console receive zero-cost real-time limits without hammering `/api/oauth/usage`.
+   */
+  recordLiveClaudeRateLimit(
+    accountId: string,
+    authDir: string,
+    info: Record<string, unknown>,
+  ): void {
+    const cleanId = (accountId || "default").trim().toLowerCase() || "default";
+    if (!authDir) return;
+    const now = Date.now();
+    const incoming = filterExpiredWindows(claudeRateLimitEventWindows(info), now);
+    if (incoming.length === 0) return;
+
+    const key = `claude:${cleanId}`;
+    const authEpoch = getAccountAuthEpoch("claude", cleanId);
+    const authFingerprint = computeAccountAuthFingerprint("claude", authDir);
+    const activityVersion = this.getActivityVersion("claude", cleanId);
+    const prior = this.currentEntry(key, authEpoch, authFingerprint);
+    const merged = new Map<string, RemoteProviderLimitWindow>();
+    if (prior) {
+      for (const w of filterExpiredWindows(prior.snapshot.windows, now)) {
+        merged.set(w.id, w);
+      }
+    }
+    for (const w of incoming) {
+      const existing = merged.get(w.id);
+      merged.set(w.id, {
+        ...w,
+        ...(!w.resetsAt && existing?.resetsAt ? { resetsAt: existing.resetsAt } : {}),
+      });
+    }
+    const email = prior?.snapshot.email ?? this.getClaudeAccountEmail(cleanId, authDir);
+    const planLabel = prior?.snapshot.planLabel;
+    const safeSnap = this.sanitizeSnapshot(
+      {
+        engine: "claude",
+        accountId: cleanId,
+        ...(email ? { email } : {}),
+        ...(planLabel ? { planLabel } : {}),
+        checkedAt: new Date(now).toISOString(),
+        windows: [...merged.values()],
+      },
+      authDir,
+    );
+    this.lastFailure.delete(key);
+    this.cache.set(key, {
+      createdAtMs: now,
+      expiresAtMs: now + CACHE_TTL_MS,
+      activityVersion,
+      authEpoch,
+      authDir,
+      authFingerprint,
+      snapshot: safeSnap,
+    });
   }
 
   private currentEntry(

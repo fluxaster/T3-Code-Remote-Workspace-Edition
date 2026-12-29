@@ -89,6 +89,8 @@ export interface ClaudeProxySessionOptions {
   /** Host-only partial messages when the caller requested complete replies. */
   onMeterLine?: (line: string) => void;
   onStderrLine: (line: string) => void;
+  /** Live `rate_limit_event.rate_limit_info` observed on stdout during an active chat turn. */
+  onRateLimitEvent?: (info: Record<string, unknown>) => void;
   onTerminated: (
     code: number | null,
     reason: string,
@@ -420,6 +422,8 @@ export class ClaudeProxySession {
   private procClosedPromise: Promise<void> = Promise.resolve();
   private closed = false;
   private closeInFlight: Promise<void> | null = null;
+  private credSyncInFlight: Promise<void> | null = null;
+  private lastSyncedCredSig = "";
 
   constructor(opts: ClaudeProxySessionOptions) {
     this.opts = opts;
@@ -602,6 +606,7 @@ export class ClaudeProxySession {
         sourceDir: authDir,
         shadowDir: this.shadowClaudeHome,
       });
+      this.lastSyncedCredSig = this.readShadowCredSig();
     }
 
     // Do NOT duplicate `this.remotePrompt` into CLAUDE.md (it is already passed via `--append-system-prompt`);
@@ -896,6 +901,19 @@ export class ClaudeProxySession {
               obj.cwd = "/remote-sandbox";
               changed = true;
             }
+            if (
+              obj.type === "rate_limit_event" &&
+              obj.rate_limit_info &&
+              typeof obj.rate_limit_info === "object" &&
+              !Array.isArray(obj.rate_limit_info)
+            ) {
+              const rateInfo = obj.rate_limit_info as Record<string, unknown>;
+              this.syncRefreshedCredentials(() => {
+                if (!this.closed) this.opts.onRateLimitEvent?.(rateInfo);
+              });
+            } else if (obj.type === "result") {
+              this.syncRefreshedCredentials();
+            }
           }
           const streamKey = resolveLogicalStreamKey(parsed);
           const scrubbed = scrubVal(
@@ -1051,8 +1069,67 @@ export class ClaudeProxySession {
     }
   }
 
+  private readShadowCredSig(): string {
+    if (!this.authSnapshot) return "";
+    const parts: string[] = [];
+    for (const rel of [".credentials.json", "credentials.json"]) {
+      const st = fs.lstatSync(path.join(this.authSnapshot.shadowDir, rel), {
+        throwIfNoEntry: false,
+      });
+      if (st && st.isFile() && !st.isSymbolicLink()) {
+        parts.push(`${rel}:${st.mtimeMs}:${st.size}`);
+      }
+    }
+    return parts.join("|");
+  }
+
+  /**
+   * Flushes mid-session OAuth token refreshes from the isolated shadow dir back to the shared
+   * account authDir (`.credentials.json` only, never `.claude.json`) so long-running sessions never
+   * leave expired/rotated tokens on disk for usage probes or concurrent sessions.
+   */
+  private syncRefreshedCredentials(afterSync?: () => void): void {
+    const snap = this.authSnapshot;
+    if (!snap || this.closed) {
+      afterSync?.();
+      return;
+    }
+    const sig = this.readShadowCredSig();
+    if (!sig || sig === this.lastSyncedCredSig) {
+      if (this.credSyncInFlight) {
+        if (afterSync) void this.credSyncInFlight.finally(() => afterSync());
+      } else {
+        afterSync?.();
+      }
+      return;
+    }
+    const prev = this.credSyncInFlight ?? Promise.resolve();
+    const run = prev
+      .catch(() => {})
+      .then(async () => {
+        const curSnap = this.authSnapshot;
+        if (!curSnap || this.closed) return;
+        const latestSig = this.readShadowCredSig();
+        if (!latestSig || latestSig === this.lastSyncedCredSig) return;
+        try {
+          await commitClaudeChat(curSnap);
+          this.lastSyncedCredSig = latestSig;
+        } catch (err) {
+          console.warn(
+            `[claude-proxy] mid-session credential sync skipped: ${err instanceof Error ? err.message : String(err)}`,
+          );
+        }
+      })
+      .finally(() => {
+        if (this.credSyncInFlight === run) this.credSyncInFlight = null;
+        afterSync?.();
+      });
+    this.credSyncInFlight = run;
+  }
+
   private async doClose(): Promise<void> {
     this.closed = true;
+    await this.credSyncInFlight?.catch(() => {});
     const proc = this.proc;
     if (!this.isExited()) {
       const res = await terminateProxyProcessTree({

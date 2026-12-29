@@ -83,6 +83,11 @@ export interface HostSessionLifecycleHost extends DeliveryHost {
     | { ok: true; accountId: string; authDir: string | undefined }
     | { ok: false; code: string; message: string };
   getClaudeAccountEmail(accountId: string, authDir: string | undefined): string | undefined;
+  recordLiveClaudeRateLimit(
+    accountId: string,
+    authDir: string,
+    info: Record<string, unknown>,
+  ): void;
   ensureFreshAccountAuthBeforeLease(
     engine: AgentEngineKind,
     accountId: string,
@@ -823,6 +828,11 @@ export class HostSessionLifecycle {
         onStdoutLine: (line) => delivery.emit({ type: "claude.stdio.out", stream: "stdout", line }),
         onMeterLine: (line) => delivery.meterClaude(line),
         onStderrLine: (line) => delivery.emit({ type: "claude.stdio.out", stream: "stderr", line }),
+        onRateLimitEvent: (info) => {
+          if (claudeAuthSourceDir) {
+            this.host.recordLiveClaudeRateLimit(acct.accountId, claudeAuthSourceDir, info);
+          }
+        },
         onTerminated: (code, reason, diagnostics) =>
           delivery.emit({
             type: "claude.proxy.terminated",

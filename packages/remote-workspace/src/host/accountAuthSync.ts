@@ -1698,6 +1698,15 @@ export async function commitUpdatedAuthSnapshot(
                 // best-effort on Windows
               }
               updatedFiles.push(rel);
+              snapshot.entries.set(rel, {
+                relPath: rel,
+                existedAtStart: true,
+                srcSha256: shadowHash,
+                srcIdentityDigest: computeIdentityFileDigest(snapshot.engine, rel, shadowBuf),
+                srcMtimeMs:
+                  fs.lstatSync(srcPath, { throwIfNoEntry: false })?.mtimeMs ?? shadowSt.mtimeMs,
+                copiedToShadow: true,
+              });
               if (isIdentityCredentialFile(snapshot.engine, rel)) {
                 updatedAuthFiles.push(rel);
                 lockedIdentityHashes.set(rel, shadowHash);
@@ -1729,6 +1738,15 @@ export async function commitUpdatedAuthSnapshot(
             // best-effort on Windows
           }
           updatedFiles.push(rel);
+          snapshot.entries.set(rel, {
+            relPath: rel,
+            existedAtStart: true,
+            srcSha256: shadowHash,
+            srcIdentityDigest: computeIdentityFileDigest(snapshot.engine, rel, shadowBuf),
+            srcMtimeMs:
+              fs.lstatSync(srcPath, { throwIfNoEntry: false })?.mtimeMs ?? shadowSt.mtimeMs,
+            copiedToShadow: true,
+          });
           if (isIdentityCredentialFile(snapshot.engine, rel)) {
             updatedAuthFiles.push(rel);
             lockedIdentityHashes.set(

@@ -555,6 +555,8 @@ export class RemoteWorkspaceHost {
       sendControlAck: (...args) => this.sendControlAck(...args),
       resolveAuthorizedAccount: (...args) => this.resolveAuthorizedAccount(...args),
       getClaudeAccountEmail: (id, dir) => this.limitsProber.getClaudeAccountEmail(id, dir),
+      recordLiveClaudeRateLimit: (id, dir, info) =>
+        this.limitsProber.recordLiveClaudeRateLimit(id, dir, info),
       ensureFreshAccountAuthBeforeLease: (...args) =>
         this.ensureFreshAccountAuthBeforeLease(...args),
       prepareWorkspaceRootForOpen: (input) => this.prepareWorkspaceRootForOpen(input),
