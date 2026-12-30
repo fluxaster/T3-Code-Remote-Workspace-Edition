@@ -714,34 +714,32 @@ export function EnvironmentProviderSettings({
     const refreshedEnvironmentId = environmentId;
     let currentPromise: Promise<void> | null = null;
     const promise = (async () => {
-      try {
-        const result = await refreshServerProviders({
-          environmentId: refreshedEnvironmentId,
-          input: { refreshModels: true, reloadSecrets: true },
+      const result = await refreshServerProviders({
+        environmentId: refreshedEnvironmentId,
+        input: { refreshModels: true, reloadSecrets: true },
+      });
+      if (result._tag === "Success") {
+        const serverCheckedAt = latestProviderCheckedAt(
+          registry.get(serverEnvironment.providersValueAtom(refreshedEnvironmentId)) ??
+            EMPTY_SERVER_PROVIDERS,
+        );
+        registry.set(providerManualRefreshStampAtom(refreshedEnvironmentId), {
+          refreshedAt: new Date().toISOString(),
+          serverCheckedAt,
         });
-        if (result._tag === "Success") {
-          const serverCheckedAt = latestProviderCheckedAt(
-            registry.get(serverEnvironment.providersValueAtom(refreshedEnvironmentId)) ??
-              EMPTY_SERVER_PROVIDERS,
-          );
-          registry.set(providerManualRefreshStampAtom(refreshedEnvironmentId), {
-            refreshedAt: new Date().toISOString(),
-            serverCheckedAt,
-          });
-        } else if (!isAtomCommandInterrupted(result)) {
-          console.warn("Failed to refresh providers", {
-            operation: "refresh-providers",
-            environmentId: refreshedEnvironmentId,
-            ...safeErrorLogAttributes(squashAtomCommandFailure(result)),
-          });
-        }
-      } finally {
-        if (refreshPromiseRef.current?.promise === currentPromise) {
-          refreshPromiseRef.current = null;
-        }
-        setIsRefreshingProviders(false);
+      } else if (!isAtomCommandInterrupted(result)) {
+        console.warn("Failed to refresh providers", {
+          operation: "refresh-providers",
+          environmentId: refreshedEnvironmentId,
+          ...safeErrorLogAttributes(squashAtomCommandFailure(result)),
+        });
       }
-    })();
+    })().finally(() => {
+      if (refreshPromiseRef.current?.promise === currentPromise) {
+        refreshPromiseRef.current = null;
+      }
+      setIsRefreshingProviders(false);
+    });
     currentPromise = promise;
     refreshPromiseRef.current = { environmentId: refreshedEnvironmentId, promise };
     return promise;

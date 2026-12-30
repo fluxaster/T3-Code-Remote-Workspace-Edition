@@ -68,7 +68,7 @@ export function PeerTaskActions({
         ...(description ? { description } : {}),
       });
     };
-    try {
+    const runStop = async () => {
       const parent = await loadTask({
         environmentId: owner.environmentId,
         input: { threadId: owner.threadId, subagentId: task.id },
@@ -78,9 +78,10 @@ export function PeerTaskActions({
       if (!stillOwnsSubagentTask(task, live)) return failed();
       const result = await interrupt(stop);
       if (result._tag === "Failure") failed(squashAtomCommandFailure(result));
-    } finally {
+    };
+    await runStop().finally(() => {
       setStopping(false);
-    }
+    });
   };
   const label = canTakeOver ? gt`Resume thread` : gt`Open source session`;
   return (

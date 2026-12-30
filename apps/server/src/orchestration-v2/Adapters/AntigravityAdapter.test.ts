@@ -1294,6 +1294,15 @@ describe("AntigravityAdapter workspace changes", () => {
             name: "diagram.pdf",
             mimeType: "application/pdf",
             size: 8,
+            description: `Delivered as a resource link in the local environment at ${documentPath} (PDF).`,
+            _meta: {
+              t3: {
+                delivery: "resource_link",
+                environment: "local",
+                path: documentPath,
+                reason: "PDF",
+              },
+            },
           },
         ],
       );

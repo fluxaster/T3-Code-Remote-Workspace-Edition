@@ -27,9 +27,9 @@ import {
   type SessionPurpose,
 } from "@t3tools/remote-workspace/client";
 import {
+  ProviderApprovalDecision,
   ServerProviderSlashCommand,
   type CodexSettings,
-  type ProviderApprovalDecision,
   type RemoteLocalMcpEngine,
   type RemoteLocalMcpServerConfig,
   type RuntimeMode as T3RuntimeMode,
@@ -84,6 +84,8 @@ export function permitsSessionApproval(req: RemoteApprovalReq) {
   );
 }
 
+const isProviderApprovalDecision = Schema.is(ProviderApprovalDecision);
+
 export function allowedRemoteDecisions(
   req: RemoteApprovalReq,
 ): ReadonlyArray<ProviderApprovalDecision> {
@@ -91,7 +93,7 @@ export function allowedRemoteDecisions(
   if (req.allowedDecisions !== undefined) {
     return req.allowedDecisions.filter(
       (decision) =>
-        isRemoteApprovalDecision(decision) && (decision !== "acceptForSession" || canRemember),
+        isProviderApprovalDecision(decision) && (decision !== "acceptForSession" || canRemember),
     );
   }
   return canRemember && req.canAcceptForSession

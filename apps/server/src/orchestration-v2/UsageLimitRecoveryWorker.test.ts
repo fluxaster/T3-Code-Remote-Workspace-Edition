@@ -208,7 +208,7 @@ describe("limitRecoveryCommand arming", () => {
   });
 
   it.effect.each([
-    { cancel: "after its limit", cancelStatus: null, resumed: true },
+    { cancel: "after its limit", cancelStatus: "failed", resumed: true },
     { cancel: "as its limit lands", cancelStatus: "cancel_requested", resumed: false },
     { cancel: "via subagent.stop", cancelStatus: null, resumed: false },
     { cancel: "never", cancelStatus: null, resumed: true },
@@ -419,14 +419,7 @@ describe("limitRecoveryCommand arming", () => {
           yield* Fiber.join(childFailed);
           yield* worker.drain();
           yield* sweep;
-          if (cancel === "after its limit") {
-            const refused = yield* cancelTask.pipe(Effect.flip);
-            assert.include(refused, {
-              _tag: "OrchestratorMcpFailure",
-              code: "task_not_cancellable",
-            });
-            assert.include(refused.message, "TASK_ALREADY_FINISHED");
-          }
+          if (cancel === "after its limit") cancelled = yield* cancelTask;
           if (cancel === "never") {
             const sibling = { ...delegation, commandId: CommandId.make("waiting-sibling") };
             yield* orchestrator.dispatch(sibling);
