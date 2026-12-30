@@ -13,6 +13,7 @@ import {
 import {
   amendUsageDetail,
   commitUsageJournal,
+  partitionUnlimitedBootTurns,
   prepareAmendments,
   publishedUsageDay,
   stageBatch,
@@ -1806,8 +1807,9 @@ export class AdminStore {
 
     // Only boot can recover a parent from staged evidence alone (e.g. quotas disabled).
     // Persist the missing marker before a replay can consume the staged identity.
+    const stagedParentMap = stagedParents(this.ledger, this.pendingLedgerDeltas);
     let restored = false;
-    for (const [id, { keyId, startedAt }] of stagedParents(this.ledger, this.pendingLedgerDeltas)) {
+    for (const [id, { keyId, startedAt }] of stagedParentMap) {
       const marker = this.unreconciledTurns.get(id);
       if (
         alreadyCommittedTurnIds.has(id) ||
@@ -1819,6 +1821,31 @@ export class AdminStore {
       restored = true;
     }
     if (restored) this.persistInflightTurns();
+
+    if (!this.ledgerWriteFailed && this.unreconciledTurns.size > 0) {
+      const { clearedIds, remaining, auditDetail } = partitionUnlimitedBootTurns(
+        this.unreconciledTurns,
+        new Set(stagedParentMap.keys()),
+        this.config.globalQuota,
+        (id) => this.keys.get(id),
+      );
+      if (clearedIds.length > 0) {
+        try {
+          this.persistInflightTurns(remaining);
+          this.unreconciledTurns = remaining;
+          this.safeRecordAudit(
+            "quota",
+            "quota.unreconciled_auto_cleared",
+            "info",
+            "system",
+            "127.0.0.1",
+            auditDetail,
+          );
+        } catch {
+          this.ledgerWriteFailed = true;
+        }
+      }
+    }
     if (this.unreconciledTurns.size) this.ledgerWriteFailed = true;
 
     // 3. Reconcile pending deltas independently of unknown turns.

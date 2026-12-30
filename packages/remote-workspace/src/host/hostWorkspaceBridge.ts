@@ -61,11 +61,10 @@ import {
   resolveHttpClientIp,
 } from "./adminStore.ts";
 import {
-  forkRemoteClaudeSession,
+  forkRemoteClaudeSessionAsync,
   IncompleteHistoryError,
-  getRemoteClaudeSessionMessages,
   getRemoteClaudeSessionMessagesAsync,
-  getRemoteClaudeSubagentMessages,
+  getRemoteClaudeSubagentMessagesAsync,
 } from "./claudeHistoryStore.ts";
 import { isAllowedSedimentDownloadUrl } from "./codexProxySession.ts";
 import type { EgressGuard } from "./egressGuard.ts";
@@ -452,7 +451,7 @@ export class HostWorkspaceBridge {
             sendSyncJson(400, { ok: false, error: "agentId is required for getSubagentMessages" });
             return;
           }
-          const messages = getRemoteClaudeSubagentMessages(scope, sessionId, agentId, {
+          const messages = await getRemoteClaudeSubagentMessagesAsync(scope, sessionId, agentId, {
             ...(typeof optionsObj.limit === "number" ? { limit: optionsObj.limit } : {}),
           });
           sendSyncJson(200, { ok: true, result: messages });
@@ -465,7 +464,7 @@ export class HostWorkspaceBridge {
           });
           return;
         }
-        const forked = forkRemoteClaudeSession(scope, sessionId, {
+        const forked = await forkRemoteClaudeSessionAsync(scope, sessionId, {
           ...(typeof optionsObj.upToMessageId === "string" && optionsObj.upToMessageId.trim()
             ? { upToMessageId: optionsObj.upToMessageId.trim() }
             : {}),

@@ -764,3 +764,58 @@ export function amendUsageDetail(
   }
   return next;
 }
+
+export interface BootInflightMarkerLike {
+  readonly keyId?: string;
+  readonly reviewUsage?: unknown;
+}
+
+/**
+ * Partition boot-recovered inflight markers into those safe to auto-clear on unlimited-quota
+ * deployments (global & owning key daily/monthly limits are all 0, no corruption/reviewUsage/staged parent)
+ * versus those that MUST keep the fail-closed ledger lock until admin recovery.
+ */
+export function partitionUnlimitedBootTurns<T extends BootInflightMarkerLike>(
+  unreconciled: ReadonlyMap<string, T>,
+  stagedParentIds: ReadonlySet<string>,
+  globalQuota: { readonly dailyTokenLimit: number; readonly monthlyTokenLimit: number },
+  lookupKeyLimits: (
+    keyId: string,
+  ) => { readonly dailyTokenLimit: number; readonly monthlyTokenLimit: number } | undefined,
+): {
+  readonly clearedIds: string[];
+  readonly remaining: Map<string, T>;
+  readonly auditDetail: string;
+} {
+  const remaining = new Map<string, T>();
+  const clearedIds: string[] = [];
+  const globalUnlimited = globalQuota.dailyTokenLimit === 0 && globalQuota.monthlyTokenLimit === 0;
+  for (const [tid, marker] of unreconciled) {
+    const keyUnlimited =
+      marker.keyId === "" ||
+      (typeof marker.keyId === "string" &&
+        (() => {
+          const limits = lookupKeyLimits(marker.keyId);
+          return (
+            limits !== undefined && limits.dailyTokenLimit === 0 && limits.monthlyTokenLimit === 0
+          );
+        })());
+    const safeToClear =
+      globalUnlimited &&
+      keyUnlimited &&
+      tid !== "corrupt_pending_file" &&
+      tid !== "corrupt_inflight_file" &&
+      !tid.startsWith("unknown_") &&
+      marker.reviewUsage === undefined &&
+      !stagedParentIds.has(tid);
+    if (safeToClear) clearedIds.push(tid);
+    else remaining.set(tid, marker);
+  }
+  return {
+    clearedIds,
+    remaining,
+    auditDetail: clearedIds.length
+      ? `Auto-cleared ${clearedIds.length} unlimited-quota inflight turn(s) on boot (${clearedIds.slice(0, 5).join(",")})`
+      : "",
+  };
+}
