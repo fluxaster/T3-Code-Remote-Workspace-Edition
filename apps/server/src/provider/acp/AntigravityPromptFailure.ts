@@ -1,3 +1,4 @@
+import { isPermissionBlockedPromptError } from "@t3tools/provider-acp/server/promptRetry";
 import { makeProviderFailure } from "@t3tools/provider-core/server/failure";
 import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
@@ -43,13 +44,24 @@ export const diagnoseAntigravityExit = Effect.fnUntraced(function* (
   });
 });
 
-export const antigravityPromptFailure = (cause: unknown) =>
-  isStorageFullExit(cause)
-    ? makeProviderFailure({
-        class: "provider_error",
-        code: "provider_storage_full",
-        message:
-          "Antigravity could not save the turn because its disk or database was full. Check free space on the machine running T3 Code before retrying.",
-        retryable: false,
-      })
-    : undefined;
+export const antigravityPromptFailure = (cause: unknown) => {
+  if (isStorageFullExit(cause)) {
+    return makeProviderFailure({
+      class: "provider_error",
+      code: "provider_storage_full",
+      message:
+        "Antigravity could not save the turn because its disk or database was full. Check free space on the machine running T3 Code before retrying.",
+      retryable: false,
+    });
+  }
+  if (isPermissionBlockedPromptError(cause)) {
+    return makeProviderFailure({
+      class: "provider_error",
+      code: "provider_permission_pending",
+      message:
+        "Antigravity could not accept the message because the running turn is waiting for a permission or question response. Answer the pending prompt or stop the turn, then try again.",
+      retryable: true,
+    });
+  }
+  return undefined;
+};

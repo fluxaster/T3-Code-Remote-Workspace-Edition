@@ -4059,4 +4059,895 @@ describe("AntigravityAdapter forwarded child tool calls", () => {
         assert.deepEqual(rootReadStatuses, ["running", "completed"]);
       }).pipe(Effect.provide(layerSession)),
   );
+
+  it.effect(
+    "retries a mid-turn steer rejected during an in-flight auto-approval round-trip without failing the running turn",
+    () =>
+      Effect.gen(function* () {
+        const permissionRejected = yield* Deferred.make<void>();
+        const steerDelivered = yield* Deferred.make<void>();
+        const agy = yield* openRunningCommand(
+          {},
+          {
+            agentVersion: "1.5.11",
+            holdsFirstPrompt: true,
+            onFollowUpPrompt: ({ attempt, send }) =>
+              attempt === 1
+                ? Deferred.succeed(permissionRejected, undefined).pipe(
+                    Effect.andThen(
+                      Effect.fail(
+                        EffectAcpErrors.AcpRequestError.internalError(
+                          `Can't add this prompt to session ${SESSION_ID}: the running prompt is waiting for a permission or question answer; answer it or send session/cancel, then send this prompt again`,
+                        ),
+                      ),
+                    ),
+                  )
+                : Deferred.succeed(steerDelivered, undefined).pipe(
+                    Effect.andThen(send(u.msg("Steer received after approval settled."))),
+                    Effect.andThen(send(AGY_USAGE)),
+                    Effect.as(undefined),
+                  ),
+          },
+        );
+        const turn = yield* agy.thread.startTurn("chart");
+        yield* agy.harness.awaitEventOf(
+          "turn_item.updated",
+          (e) => e.turnItem.nativeItemRef?.nativeId === agy.command.toolCallId,
+        );
+
+        yield* turn.steer("Check the crop quality");
+        yield* Deferred.await(permissionRejected);
+        yield* TestClock.adjust("1 second");
+        yield* Deferred.await(steerDelivered);
+        yield* agy.send(u.cmdDone(agy.command));
+        yield* agy.releaseSteer;
+
+        const terminal = yield* turn.awaitTerminal();
+        assert.equal(terminal.status, "completed");
+        assert.lengthOf(agy.prompts, 3);
+        assert.include(agy.harness.assistantText(turn), "Steer received after approval settled.");
+      }).pipe(Effect.provide(layerSession)),
+  );
+
+  it.effect(
+    "holds a permission-rejected mid-turn steer while an interactive approval arrives and delivers it once approved",
+    () =>
+      Effect.gen(function* () {
+        const permissionRejected = yield* Deferred.make<void>();
+        const steerDelivered = yield* Deferred.make<void>();
+        const triggerApproval = yield* Deferred.make<void>();
+        const toolCompleted = yield* Deferred.make<void>();
+        let promptCalls = 0;
+
+        const agy = yield* openAgyHarness({
+          agentVersion: "1.5.11",
+          runtimeMode: "approval-required",
+          runtime: {
+            onPrompt: Effect.fn("permissionSteerHold.onPrompt")(function* (_payload, _opts, ctrl) {
+              promptCalls += 1;
+              if (promptCalls === 1) {
+                yield* ctrl.emitSessionUpdate(
+                  u.tc("call_tool", "Run delegate", "execute", "in_progress"),
+                );
+                yield* Deferred.await(triggerApproval);
+                yield* ctrl.requestPermission({
+                  sessionId: SESSION_ID,
+                  toolCall: { toolCallId: "call_tool", title: "Run delegate", kind: "execute" },
+                  options: [{ optionId: "allow-once", name: "Allow", kind: "allow_once" }],
+                });
+                yield* ctrl.emitSessionUpdate(u.tcu("call_tool", "completed"));
+                yield* Deferred.succeed(toolCompleted, undefined);
+                return END_TURN;
+              }
+              if (promptCalls === 2) {
+                // Simulate permission request arriving on client right as steer RPC fails.
+                yield* Deferred.succeed(triggerApproval, undefined);
+                yield* Deferred.succeed(permissionRejected, undefined);
+                return yield* EffectAcpErrors.AcpRequestError.internalError(
+                  `Can't add this prompt to session ${SESSION_ID}: the running prompt is waiting for a permission or question answer; answer it or send session/cancel, then send this prompt again`,
+                );
+              }
+              yield* Deferred.succeed(steerDelivered, undefined);
+              yield* Deferred.await(toolCompleted);
+              yield* ctrl.emitSessionUpdate(u.msg("Continuing with steer after manual approval."));
+              yield* ctrl.emitSessionUpdate(AGY_USAGE);
+              return END_TURN;
+            }),
+          },
+        });
+
+        const turn = yield* agy.thread.startTurn("start work");
+        yield* agy.harness.awaitEventOf(
+          "turn_item.updated",
+          (e) => e.turnItem.nativeItemRef?.nativeId === "call_tool",
+        );
+        yield* turn.steer("Also review crops");
+        yield* Deferred.await(permissionRejected);
+        const approvalRequest = yield* turn.awaitRequest();
+
+        // While the user hasn't answered the approval card, no retry RPCs are sent.
+        yield* TestClock.adjust("10 minutes");
+        assert.equal(promptCalls, 2);
+
+        yield* turn.respond({ requestId: approvalRequest.id, decision: "accept" });
+        yield* Deferred.await(steerDelivered);
+        const terminal = yield* turn.awaitTerminal();
+        assert.equal(terminal.status, "completed");
+        assert.equal(promptCalls, 3);
+        assert.include(
+          agy.harness.assistantText(turn),
+          "Continuing with steer after manual approval.",
+        );
+      }).pipe(Effect.provide(layerSession)),
+  );
+
+  it.effect(
+    "surfaces a curated permission-pending error if an initial prompt never clears permission rejection",
+    () =>
+      Effect.gen(function* () {
+        const agy = yield* openAgyHarness({
+          agentVersion: "1.5.11",
+          runtime: {
+            onPrompt: () =>
+              EffectAcpErrors.AcpRequestError.internalError(
+                `Can't add this prompt to session ${SESSION_ID}: the running prompt is waiting for a permission or question answer; answer it or send session/cancel, then send this prompt again`,
+              ),
+          },
+        });
+        const turn = yield* agy.thread.startTurn("start blocked");
+        yield* TestClock.adjust("20 seconds");
+        const terminal = yield* turn.awaitTerminal();
+        assert.equal(terminal.status, "failed");
+        assert.equal(terminal.failure?.code, "provider_permission_pending");
+        assert.isTrue(terminal.failure?.retryable);
+        assert.include(terminal.failure?.message ?? "", "permission or question response");
+      }).pipe(Effect.provide(layerSession)),
+  );
+
+  it.effect(
+    "preserves the running turn and marks the steer pending when permission retries exhaust (both tracked and untracked steers)",
+    () =>
+      Effect.gen(function* () {
+        for (const mode of ["tracked", "untracked"] as const) {
+          const ready = yield* Deferred.make<void>();
+          const finishFirst = yield* Deferred.make<void>();
+          const steerId = MessageId.make(`message-perm-exhaust-${mode}`);
+          let calls = 0;
+
+          const agy = yield* openAgyHarness({
+            agentVersion: "1.5.11",
+            runtime: {
+              onPrompt: Effect.fn(`permExhaust.${mode}`)(function* (_p, _o, ctrl) {
+                calls += 1;
+                if (calls === 1) {
+                  if (mode === "untracked") {
+                    // Prior reply already completed -> steerBoundary returns finalize_prior_reply (no trackedSteer).
+                    yield* ctrl.emitSessionUpdate(u.msg("Initial reply complete."));
+                    yield* ctrl.emitSessionUpdate(AGY_USAGE);
+                  } else {
+                    yield* ctrl.emitSessionUpdate(u.thought("Working on primary prompt..."));
+                  }
+                  yield* Deferred.succeed(ready, undefined);
+                  yield* Deferred.await(finishFirst);
+                  if (mode === "tracked") {
+                    yield* ctrl.emitSessionUpdate(u.msg("Primary prompt finished cleanly."));
+                    yield* ctrl.emitSessionUpdate(AGY_USAGE);
+                  }
+                  return END_TURN;
+                }
+                return yield* EffectAcpErrors.AcpRequestError.internalError(
+                  `Can't add this prompt to session ${SESSION_ID}: the running prompt is waiting for a permission or question answer; answer it or send session/cancel, then send this prompt again`,
+                );
+              }),
+            },
+          });
+
+          const turn = yield* agy.thread.startTurn("primary task");
+          yield* Deferred.await(ready);
+          yield* turn.steer("Exhausted steer", { messageId: steerId });
+          yield* TestClock.adjust("20 seconds");
+
+          // The running turn must still be alive (not failed) and the steer must be marked pending.
+          const terminalBeforeDone = agy.harness.eventsOf("turn.terminal");
+          assert.lengthOf(terminalBeforeDone, 0);
+          const steerUpdates = agy.harness
+            .eventsOf("steer.updated")
+            .filter((event) => event.messageId === steerId);
+          assert.isTrue(steerUpdates.some((event) => event.status === "pending"));
+
+          yield* Deferred.succeed(finishFirst, undefined);
+          const terminal = yield* turn.awaitTerminal();
+          assert.equal(terminal.status, "completed");
+        }
+      }).pipe(Effect.provide(layerSession)),
+  );
+
+  it.effect(
+    "declines a steer while the initial prompt is retrying a permission rejection so the primary task is never skipped",
+    () =>
+      Effect.gen(function* () {
+        const firstRejected = yield* Deferred.make<void>();
+        const sentPrompts: Array<string> = [];
+        let calls = 0;
+
+        const agy = yield* openAgyHarness({
+          agentVersion: "1.5.11",
+          runtime: {
+            onPrompt: Effect.fn("primaryRetryDeclinesSteer.onPrompt")(
+              function* (payload, _o, ctrl) {
+                calls += 1;
+                sentPrompts.push(JSON.stringify(payload.prompt));
+                if (calls === 1) {
+                  yield* Deferred.succeed(firstRejected, undefined);
+                  return yield* EffectAcpErrors.AcpRequestError.internalError(
+                    `Can't add this prompt to session ${SESSION_ID}: the running prompt is waiting for a permission or question answer; answer it or send session/cancel, then send this prompt again`,
+                  );
+                }
+                yield* ctrl.emitSessionUpdate(u.msg("Primary task completed."));
+                yield* ctrl.emitSessionUpdate(AGY_USAGE);
+                return END_TURN;
+              },
+            ),
+          },
+        });
+
+        const turn = yield* agy.thread.startTurn("PRIMARY_UNIQUE_TASK");
+        yield* Deferred.await(firstRejected);
+        yield* TestClock.adjust("10 millis");
+
+        const steerError = yield* Effect.flip(turn.steer("Early steer"));
+        assert.equal(steerError._tag, "ProviderAdapterSteerDeclinedError");
+
+        yield* TestClock.adjust("1 second");
+        const terminal = yield* turn.awaitTerminal();
+        assert.equal(terminal.status, "completed");
+        assert.lengthOf(sentPrompts, 2);
+        assert.include(sentPrompts[1]!, "PRIMARY_UNIQUE_TASK");
+      }).pipe(Effect.provide(layerSession)),
+  );
+
+  it.effect(
+    "does not finalize interrupted before remote cancel finishes when Stop lands during steer permission retry",
+    () =>
+      Effect.gen(function* () {
+        const ready = yield* Deferred.make<void>();
+        const steerRejected = yield* Deferred.make<void>();
+        const releaseCancel = yield* Deferred.make<void>();
+        let calls = 0;
+
+        const agy = yield* openAgyHarness({
+          agentVersion: "1.5.11",
+          runtime: {
+            onCancel: () => Deferred.await(releaseCancel),
+            onPrompt: Effect.fn("stopWaitsForCancel.onPrompt")(function* (_p, _o, ctrl) {
+              calls += 1;
+              if (calls === 1) {
+                yield* ctrl.emitSessionUpdate(u.thought("Working..."));
+                yield* Deferred.succeed(ready, undefined);
+                yield* Deferred.await(releaseCancel);
+                return { stopReason: "cancelled" as const };
+              }
+              yield* Deferred.succeed(steerRejected, undefined);
+              return yield* EffectAcpErrors.AcpRequestError.internalError(
+                `Can't add this prompt to session ${SESSION_ID}: the running prompt is waiting for a permission or question answer; answer it or send session/cancel, then send this prompt again`,
+              );
+            }),
+          },
+        });
+
+        const turn = yield* agy.thread.startTurn("start");
+        yield* Deferred.await(ready);
+        yield* turn.steer("Blocked steer");
+        yield* Deferred.await(steerRejected);
+        yield* TestClock.adjust("10 millis");
+
+        const stopFiber = yield* turn.interrupt().pipe(Effect.forkScoped);
+        yield* TestClock.adjust("50 millis");
+        // Remote cancel has not finished yet, so turn.terminal must not be emitted prematurely.
+        assert.lengthOf(agy.harness.eventsOf("turn.terminal"), 0);
+
+        yield* Deferred.succeed(releaseCancel, undefined);
+        yield* Fiber.join(stopFiber);
+        const terminal = yield* turn.awaitTerminal();
+        assert.equal(terminal.status, "interrupted");
+      }).pipe(Effect.provide(layerSession)),
+  );
+
+  it.effect(
+    "rolls back offered appContext on rejected steer so a superseding steer still delivers it",
+    () =>
+      Effect.gen(function* () {
+        const ready = yield* Deferred.make<void>();
+        const firstSteerRejected = yield* Deferred.make<void>();
+        const releaseFirst = yield* Deferred.make<void>();
+        const receivedAppContexts: Array<boolean> = [];
+        let calls = 0;
+
+        const agy = yield* openAgyHarness({
+          agentVersion: "1.5.11",
+          runtime: {
+            onPrompt: Effect.fn("appContextRollback.onPrompt")(function* (payload, _o, ctrl) {
+              calls += 1;
+              receivedAppContexts.push(JSON.stringify(payload.prompt).includes("ctxMarker"));
+              if (calls === 1) {
+                yield* ctrl.emitSessionUpdate(u.thought("Working..."));
+                yield* Deferred.succeed(ready, undefined);
+                yield* Deferred.await(releaseFirst);
+                return END_TURN;
+              }
+              if (calls === 2) {
+                yield* Deferred.succeed(firstSteerRejected, undefined);
+                return yield* EffectAcpErrors.AcpRequestError.internalError(
+                  `Can't add this prompt to session ${SESSION_ID}: the running prompt is waiting for a permission or question answer; answer it or send session/cancel, then send this prompt again`,
+                );
+              }
+              yield* ctrl.emitSessionUpdate(u.msg("Second steer accepted with context."));
+              yield* ctrl.emitSessionUpdate(AGY_USAGE);
+              return END_TURN;
+            }),
+          },
+        });
+
+        const turn = yield* agy.thread.startTurn("start");
+        yield* Deferred.await(ready);
+        const appContext = [{ key: "test", text: "ctxMarker" }];
+        yield* turn.steer("First steer", { appContext });
+        yield* Deferred.await(firstSteerRejected);
+        yield* TestClock.adjust("10 millis");
+
+        yield* turn.steer("Second steer", { appContext });
+        yield* Deferred.succeed(releaseFirst, undefined);
+        const terminal = yield* turn.awaitTerminal();
+        assert.equal(terminal.status, "completed");
+        assert.deepEqual(receivedAppContexts, [false, true, true]);
+      }).pipe(Effect.provide(layerSession)),
+  );
+
+  it.effect(
+    "restores settled ancestor state across chained steers when background work finishes",
+    () =>
+      Effect.gen(function* () {
+        const agy = yield* openRunningCommand(
+          {},
+          {
+            agentVersion: "1.5.11",
+            onFollowUpPrompt: () =>
+              EffectAcpErrors.AcpRequestError.internalError(
+                `Can't add this prompt to session ${SESSION_ID}: the running prompt is waiting for a permission or question answer; answer it or send session/cancel, then send this prompt again`,
+              ),
+          },
+        );
+        const turn = yield* agy.thread.startTurn("chart");
+        yield* Queue.take(agy.promptSettledWithBackgroundWork);
+
+        // Chained steers B -> C while A already settled into post-settle command hold.
+        yield* turn.steer("Steer B");
+        yield* TestClock.adjust("10 millis");
+        yield* turn.steer("Steer C");
+        yield* TestClock.adjust("20 seconds");
+
+        yield* agy.send(u.cmdDone(agy.command));
+        yield* agy.send(u.msg("Background work completed cleanly."));
+        yield* agy.send(AGY_USAGE);
+        yield* TestClock.adjust("5 seconds");
+
+        const terminal = yield* turn.awaitTerminal();
+        assert.equal(terminal.status, "completed");
+        assert.include(agy.harness.assistantText(turn), "Background work completed cleanly.");
+      }).pipe(Effect.provide(layerSession)),
+  );
+
+  it.effect(
+    "keeps a follow-up reply open instead of finalizing early when steer exhausts after background command completes",
+    () =>
+      Effect.gen(function* () {
+        const agy = yield* openRunningCommand(
+          {},
+          {
+            agentVersion: "1.5.11",
+            onFollowUpPrompt: () =>
+              EffectAcpErrors.AcpRequestError.internalError(
+                `Can't add this prompt to session ${SESSION_ID}: the running prompt is waiting for a permission or question answer; answer it or send session/cancel, then send this prompt again`,
+              ),
+          },
+        );
+        const turn = yield* agy.thread.startTurn("chart");
+        yield* Queue.take(agy.promptSettledWithBackgroundWork);
+
+        yield* turn.steer("Steer during follow-up");
+        yield* TestClock.adjust("100 millis");
+        yield* agy.send(u.cmdDone(agy.command));
+        yield* agy.send(u.thought("Preparing final summary..."));
+        yield* TestClock.adjust("20 seconds");
+
+        // The reply is still open (no usage_update yet), so the turn must not have completed early.
+        assert.lengthOf(agy.harness.eventsOf("turn.terminal"), 0);
+
+        yield* agy.send(u.msg("Follow-up reply arrived intact."));
+        yield* agy.send(AGY_USAGE);
+        yield* TestClock.adjust("5 seconds");
+        const terminal = yield* turn.awaitTerminal();
+        assert.equal(terminal.status, "completed");
+        assert.include(agy.harness.assistantText(turn), "Follow-up reply arrived intact.");
+      }).pipe(Effect.provide(layerSession)),
+  );
+
+  it.effect(
+    "does not drop the primary task when a steer arrives and even completes before the first prompt's permission rejection returns",
+    () =>
+      Effect.gen(function* () {
+        const releaseFirstRejection = yield* Deferred.make<void>();
+        const steerReturned = yield* Deferred.make<void>();
+        const sentPrompts: Array<string> = [];
+        let calls = 0;
+
+        const agy = yield* openAgyHarness({
+          agentVersion: "1.5.11",
+          runtime: {
+            onPrompt: Effect.fn("inFlightPrimaryRace.onPrompt")(function* (payload, _o, ctrl) {
+              calls += 1;
+              sentPrompts.push(JSON.stringify(payload.prompt));
+              if (calls === 1) {
+                yield* Deferred.await(releaseFirstRejection);
+                return yield* EffectAcpErrors.AcpRequestError.internalError(
+                  `Can't add this prompt to session ${SESSION_ID}: the running prompt is waiting for a permission or question answer; answer it or send session/cancel, then send this prompt again`,
+                );
+              }
+              yield* ctrl.emitSessionUpdate(u.msg(`Handled call ${calls}.`));
+              yield* ctrl.emitSessionUpdate(AGY_USAGE);
+              if (calls === 2) {
+                yield* Deferred.succeed(steerReturned, undefined);
+              }
+              return END_TURN;
+            }),
+          },
+        });
+
+        const turn = yield* agy.thread.startTurn("PRIMARY_INFLIGHT_TASK");
+        yield* TestClock.adjust("10 millis");
+        yield* turn.steer("Racing steer");
+        // Steer finishes BEFORE primary rejection even arrives!
+        yield* Deferred.await(steerReturned);
+        yield* TestClock.adjust("10 millis");
+        assert.lengthOf(agy.harness.eventsOf("turn.terminal"), 0);
+
+        yield* Deferred.succeed(releaseFirstRejection, undefined);
+        yield* TestClock.adjust("1 second");
+
+        const terminal = yield* turn.awaitTerminal();
+        assert.equal(terminal.status, "completed");
+        assert.isTrue(sentPrompts.slice(1).some((p) => p.includes("PRIMARY_INFLIGHT_TASK")));
+      }).pipe(Effect.provide(layerSession)),
+  );
+
+  it.effect("preserves a continuation run when a steer exhausts permission retries", () =>
+    Effect.gen(function* () {
+      const agy = yield* openRunningCommand(
+        { IsDaemon: true, WaitMsBeforeAsync: 500 },
+        {
+          agentVersion: "1.5.11",
+          onFollowUpPrompt: () =>
+            EffectAcpErrors.AcpRequestError.internalError(
+              `Can't add this prompt to session ${SESSION_ID}: the running prompt is waiting for a permission or question answer; answer it or send session/cancel, then send this prompt again`,
+            ),
+        },
+      );
+      assert.equal((yield* agy.thread.turn("chart")).terminal.status, "completed");
+
+      yield* agy.send(u.cmdDone(agy.command));
+      const followUp = {
+        toolCallId: "call_cont_bg",
+        kind: "execute",
+        title: "node build.mjs",
+        rawInput: { CommandLine: "node build.mjs" },
+      } as const;
+      yield* agy.send({ sessionUpdate: "tool_call", ...followUp, status: "in_progress" });
+      yield* agy.offers[0]!.dispatchIfCurrent!(Effect.void);
+      const cont = yield* agy.thread.startTurn("chart", agy.continuation);
+
+      const steerId = MessageId.make("message-cont-steer-exhaust");
+      yield* cont.steer("Skip the build", { messageId: steerId });
+      yield* TestClock.adjust("20 seconds");
+
+      // Continuation run must stay alive (not failed) and steer must be marked pending.
+      const contTurnId = yield* cont.providerTurnId;
+      assert.lengthOf(
+        agy.harness.eventsOf("turn.terminal").filter((e) => e.providerTurnId === contTurnId),
+        0,
+      );
+      assert.isTrue(
+        agy.harness
+          .eventsOf("steer.updated")
+          .some((e) => e.messageId === steerId && e.status === "pending"),
+      );
+
+      yield* agy.send(u.cmdDone(followUp));
+      yield* agy.send(u.msg("Continuation finished intact."));
+      yield* agy.send(AGY_USAGE);
+      yield* TestClock.adjust("5 seconds");
+      assert.equal((yield* cont.awaitTerminal()).status, "completed");
+      assert.include(agy.harness.assistantText(cont), "Continuation finished intact.");
+    }).pipe(Effect.provide(layerSession)),
+  );
+
+  it.effect(
+    "clears initial appContextOffered after commit so A -> B -> A resends A and A -> B -> B deduplicates B",
+    () =>
+      Effect.gen(function* () {
+        const sentContexts: Array<string> = [];
+        const agy = yield* openRunningCommand(
+          {},
+          {
+            agentVersion: "1.5.11",
+            onFollowUpPrompt: ({ prompt, send }) =>
+              Effect.gen(function* () {
+                const raw = JSON.stringify(prompt);
+                sentContexts.push(
+                  raw.includes("ctx-A") ? "A" : raw.includes("ctx-B") ? "B" : "none",
+                );
+                yield* send(u.msg("ok"));
+                yield* send(AGY_USAGE);
+                return END_TURN;
+              }),
+          },
+        );
+        const turn = yield* agy.thread.startTurn("start", {
+          appContext: [{ key: "mode", text: "ctx-A" }],
+        });
+        yield* Queue.take(agy.promptSettledWithBackgroundWork);
+
+        yield* turn.steer("to B", { appContext: [{ key: "mode", text: "ctx-B" }] });
+        yield* Queue.take(agy.promptSettledWithBackgroundWork);
+        yield* turn.steer("still B", { appContext: [{ key: "mode", text: "ctx-B" }] });
+        yield* Queue.take(agy.promptSettledWithBackgroundWork);
+        yield* turn.steer("back to A", { appContext: [{ key: "mode", text: "ctx-A" }] });
+        yield* Queue.take(agy.promptSettledWithBackgroundWork);
+
+        yield* agy.send(u.cmdDone(agy.command));
+        yield* agy.send(u.msg("Done."));
+        yield* agy.send(AGY_USAGE);
+        yield* TestClock.adjust("5 seconds");
+        assert.equal((yield* turn.awaitTerminal()).status, "completed");
+        assert.deepEqual(sentContexts, ["B", "none", "A"]);
+      }).pipe(Effect.provide(layerSession)),
+  );
+
+  it.effect(
+    "keeps promptWireSettled open for the inactivity watchdog when a steer returns while the primary prompt is still silent",
+    () =>
+      Effect.gen(function* () {
+        const steerReturned = yield* Deferred.make<void>();
+        let calls = 0;
+
+        const agy = yield* openAgyHarness({
+          agentVersion: "1.5.11",
+          runtime: {
+            onPrompt: Effect.fn("watchdogPrimaryUnsettled.onPrompt")(function* (_p, _o, ctrl) {
+              calls += 1;
+              if (calls === 1) {
+                // Primary prompt never resolves on the wire.
+                return yield* Effect.never;
+              }
+              yield* ctrl.emitSessionUpdate(u.msg("Steer returned early."));
+              yield* ctrl.emitSessionUpdate(AGY_USAGE);
+              yield* Deferred.succeed(steerReturned, undefined);
+              return END_TURN;
+            }),
+          },
+        });
+
+        const turn = yield* agy.thread.startTurn("primary silent");
+        yield* TestClock.adjust("10 millis");
+        yield* turn.steer("early steer");
+        yield* Deferred.await(steerReturned);
+
+        // Watchdog must still retire the wedged primary prompt after 15 minutes instead of hanging forever.
+        yield* TestClock.adjust("20 minutes");
+        const terminal = yield* turn.awaitTerminal();
+        assert.equal(terminal.status, "failed");
+      }).pipe(Effect.provide(layerSession)),
+  );
+
+  it.effect(
+    "does not finalize interrupted on late callbacks after a failed cancel until a subsequent cancel succeeds",
+    () =>
+      Effect.gen(function* () {
+        const ready = yield* Deferred.make<void>();
+        const releaseFirstPrompt = yield* Deferred.make<void>();
+        let cancelAttempts = 0;
+        let calls = 0;
+
+        const agy = yield* openAgyHarness({
+          agentVersion: "1.5.11",
+          runtime: {
+            onCancel: () =>
+              Effect.suspend(() => {
+                cancelAttempts += 1;
+                return cancelAttempts === 1
+                  ? Effect.fail(
+                      new EffectAcpErrors.AcpTransportError({
+                        detail: "cancel refused",
+                        cause: new Error("cancel refused"),
+                      }),
+                    )
+                  : Effect.void;
+              }),
+            onPrompt: Effect.fn("unconfirmedCancel.onPrompt")(function* (_p, _o, ctrl) {
+              calls += 1;
+              if (calls === 1) {
+                yield* ctrl.emitSessionUpdate(u.thought("Working..."));
+                yield* Deferred.succeed(ready, undefined);
+                yield* Deferred.await(releaseFirstPrompt);
+                return END_TURN;
+              }
+              return yield* EffectAcpErrors.AcpRequestError.internalError(
+                `Can't add this prompt to session ${SESSION_ID}: the running prompt is waiting for a permission or question answer; answer it or send session/cancel, then send this prompt again`,
+              );
+            }),
+          },
+        });
+
+        const turn = yield* agy.thread.startTurn("start");
+        yield* Deferred.await(ready);
+        yield* turn.steer("Blocked steer");
+        yield* TestClock.adjust("10 millis");
+
+        const firstStopExit = yield* turn
+          .interrupt({ requestRuntimeRestart: true })
+          .pipe(Effect.exit);
+        assert.isTrue(Exit.isFailure(firstStopExit));
+
+        // Even if the primary prompt finishes with end_turn after cancel failed, turn stays unconfirmed.
+        yield* Deferred.succeed(releaseFirstPrompt, undefined);
+        yield* TestClock.adjust("50 millis");
+        assert.lengthOf(agy.harness.eventsOf("turn.terminal"), 0);
+
+        // Second Stop confirms cancel and finalizes interrupted cleanly.
+        yield* turn.interrupt({ requestRuntimeRestart: true });
+        const terminal = yield* turn.awaitTerminal();
+        assert.equal(terminal.status, "interrupted");
+        assert.equal(cancelAttempts, 2);
+      }).pipe(Effect.provide(layerSession)),
+  );
+
+  it.effect(
+    "settles interrupted and allows the next turn when native cancel or runtime termination arrives around a failed cancel",
+    () =>
+      Effect.gen(function* () {
+        for (const scenario of [
+          "cancelled-before-fail",
+          "terminate-before-fail",
+          "end-turn-parked-then-terminate",
+        ] as const) {
+          const ready = yield* Deferred.make<void>();
+          const cancelEntered = yield* Deferred.make<void>();
+          const releaseCancelFail = yield* Deferred.make<void>();
+          const releaseFirstPrompt = yield* Deferred.make<void>();
+          let runtimeIndex = 0;
+
+          const agy = yield* openAgyHarness({
+            agentVersion: "1.5.11",
+            runtime: () => {
+              const currentRuntime = ++runtimeIndex;
+              let calls = 0;
+              return {
+                onCancel: () =>
+                  Deferred.succeed(cancelEntered, undefined).pipe(
+                    Effect.andThen(Deferred.await(releaseCancelFail)),
+                    Effect.andThen(
+                      Effect.fail(
+                        new EffectAcpErrors.AcpTransportError({
+                          detail: "cancel failed",
+                          cause: new Error("cancel failed"),
+                        }),
+                      ),
+                    ),
+                  ),
+                onPrompt: Effect.fn(`cancelFailOrder.${scenario}`)(function* (payload, _o, ctrl) {
+                  calls += 1;
+                  if (currentRuntime > 1 || JSON.stringify(payload.prompt).includes("next turn")) {
+                    yield* ctrl.emitSessionUpdate(u.msg("Next turn succeeded."));
+                    yield* ctrl.emitSessionUpdate(AGY_USAGE);
+                    return END_TURN;
+                  }
+                  if (calls === 1) {
+                    yield* ctrl.emitSessionUpdate(u.thought("Working..."));
+                    yield* Deferred.succeed(ready, undefined);
+                    yield* Deferred.await(releaseFirstPrompt);
+                    return scenario === "cancelled-before-fail"
+                      ? ({ stopReason: "cancelled" } as const)
+                      : END_TURN;
+                  }
+                  return yield* EffectAcpErrors.AcpRequestError.internalError(
+                    `Can't add this prompt to session ${SESSION_ID}: the running prompt is waiting for a permission or question answer; answer it or send session/cancel, then send this prompt again`,
+                  );
+                }),
+              };
+            },
+          });
+
+          const turn = yield* agy.thread.startTurn("start");
+          yield* Deferred.await(ready);
+          yield* turn.steer("Blocked steer");
+          yield* TestClock.adjust("10 millis");
+
+          const stopFiber = yield* turn
+            .interrupt({ requestRuntimeRestart: true })
+            .pipe(Effect.exit, Effect.forkScoped);
+          yield* Deferred.await(cancelEntered);
+
+          if (scenario === "cancelled-before-fail") {
+            yield* Deferred.succeed(releaseFirstPrompt, undefined);
+            yield* TestClock.adjust("10 millis");
+            yield* Deferred.succeed(releaseCancelFail, undefined);
+          } else if (scenario === "terminate-before-fail") {
+            yield* agy
+              .controller()
+              .terminate(new EffectAcpErrors.AcpProcessExitedError({ code: 1 }));
+            yield* TestClock.adjust("10 millis");
+            yield* Deferred.succeed(releaseCancelFail, undefined);
+          } else {
+            yield* Deferred.succeed(releaseCancelFail, undefined);
+            yield* Fiber.join(stopFiber);
+            yield* Deferred.succeed(releaseFirstPrompt, undefined);
+            yield* TestClock.adjust("10 millis");
+            assert.lengthOf(agy.harness.eventsOf("turn.terminal"), 0);
+            yield* agy
+              .controller()
+              .terminate(new EffectAcpErrors.AcpProcessExitedError({ code: 1 }));
+          }
+
+          if (scenario !== "end-turn-parked-then-terminate") {
+            const stopExit = yield* Fiber.join(stopFiber);
+            assert.isTrue(Exit.isFailure(stopExit));
+          }
+          const terminal = yield* turn.awaitTerminal();
+          assert.equal(terminal.status, "interrupted");
+
+          // Verify activeTurn was cleanly released so the next turn starts and completes.
+          const next = yield* agy.thread.turn("next turn");
+          assert.equal(next.terminal.status, "completed");
+          assert.include(agy.harness.assistantText(next.turn), "Next turn succeeded.");
+        }
+      }).pipe(Effect.provide(layerSession)),
+  );
+
+  it.effect(
+    "clears initial appContextOffered even when a newer steer commits before the initial prompt resolves",
+    () =>
+      Effect.gen(function* () {
+        const releaseFirst = yield* Deferred.make<void>();
+        const sentContexts: Array<string> = [];
+        let calls = 0;
+
+        const agy = yield* openAgyHarness({
+          agentVersion: "1.5.11",
+          runtime: {
+            onPrompt: Effect.fn("outOfOrderAppContext.onPrompt")(function* (payload, _o, ctrl) {
+              calls += 1;
+              const raw = JSON.stringify(payload.prompt);
+              sentContexts.push(raw.includes("ctx-A") ? "A" : raw.includes("ctx-B") ? "B" : "none");
+              if (calls === 1) {
+                yield* ctrl.emitSessionUpdate({
+                  sessionUpdate: "tool_call",
+                  toolCallId: "call_bg",
+                  kind: "execute",
+                  title: "node bg.mjs",
+                  rawInput: { CommandLine: "node bg.mjs" },
+                  status: "in_progress",
+                } as EffectAcpSchema.SessionUpdate);
+                yield* Deferred.await(releaseFirst);
+                return END_TURN;
+              }
+              yield* ctrl.emitSessionUpdate(u.msg(`ok ${calls}`));
+              yield* ctrl.emitSessionUpdate(AGY_USAGE);
+              return END_TURN;
+            }),
+          },
+        });
+
+        const turn = yield* agy.thread.startTurn("start", {
+          appContext: [{ key: "mode", text: "ctx-A" }],
+        });
+        yield* agy.harness.awaitEventOf(
+          "turn_item.updated",
+          (e) => e.turnItem.nativeItemRef?.nativeId === "call_bg",
+        );
+
+        // Steer B finishes BEFORE primary A resolves.
+        yield* turn.steer("to B", { appContext: [{ key: "mode", text: "ctx-B" }] });
+        yield* TestClock.adjust("10 millis");
+        yield* Deferred.succeed(releaseFirst, undefined);
+        yield* Queue.take(agy.promptSettledWithBackgroundWork);
+
+        yield* turn.steer("still B", { appContext: [{ key: "mode", text: "ctx-B" }] });
+        yield* Queue.take(agy.promptSettledWithBackgroundWork);
+        yield* turn.steer("back to A", { appContext: [{ key: "mode", text: "ctx-A" }] });
+        yield* Queue.take(agy.promptSettledWithBackgroundWork);
+
+        yield* agy.send(
+          u.cmdDone({
+            toolCallId: "call_bg",
+            kind: "execute",
+            title: "node bg.mjs",
+            rawInput: { CommandLine: "node bg.mjs" },
+          }),
+        );
+        yield* agy.send(u.msg("All done."));
+        yield* agy.send(AGY_USAGE);
+        yield* TestClock.adjust("5 seconds");
+        assert.equal((yield* turn.awaitTerminal()).status, "completed");
+        assert.deepEqual(sentContexts, ["A", "B", "none", "A"]);
+      }).pipe(Effect.provide(layerSession)),
+  );
+
+  it.effect(
+    "waits for remote cancel confirmation even when prior prompt already settled or parked before Stop",
+    () =>
+      Effect.gen(function* () {
+        for (const mode of ["parked", "settled"] as const) {
+          const ready = yield* Deferred.make<void>();
+          const finishFirst = yield* Deferred.make<void>();
+          const cancelEntered = yield* Deferred.make<void>();
+          const releaseCancel = yield* Deferred.make<void>();
+          let calls = 0;
+
+          const agy = yield* openAgyHarness({
+            agentVersion: "1.5.11",
+            runtime: {
+              onCancel: () =>
+                Deferred.succeed(cancelEntered, undefined).pipe(
+                  Effect.andThen(Deferred.await(releaseCancel)),
+                ),
+              onPrompt: Effect.fn(`stopCancelOrder.${mode}`)(function* (_p, _o, ctrl) {
+                calls += 1;
+                if (calls > 1) {
+                  return yield* EffectAcpErrors.AcpRequestError.internalError(
+                    `Can't add this prompt to session ${SESSION_ID}: the running prompt is waiting for a permission or question answer; answer it or send session/cancel, then send this prompt again`,
+                  );
+                }
+                yield* ctrl.emitSessionUpdate({
+                  sessionUpdate: "tool_call",
+                  toolCallId: "call_fetch",
+                  kind: "execute",
+                  title: "node fetch_throughput.mjs",
+                  rawInput: { CommandLine: "node fetch_throughput.mjs" },
+                  status: "in_progress",
+                } as EffectAcpSchema.SessionUpdate);
+                yield* ctrl.emitSessionUpdate(AGY_USAGE);
+                yield* Deferred.succeed(ready, undefined);
+                if (mode === "parked") {
+                  yield* Deferred.await(finishFirst);
+                }
+                return END_TURN;
+              }),
+            },
+          });
+
+          const turn = yield* agy.thread.startTurn("start");
+          yield* Deferred.await(ready);
+          if (mode === "settled") {
+            yield* Queue.take(agy.promptSettledWithBackgroundWork);
+          }
+          yield* turn.steer("Blocked steer");
+          if (mode === "parked") {
+            yield* Deferred.succeed(finishFirst, undefined);
+          }
+          yield* TestClock.adjust("10 millis");
+
+          const stopFiber = yield* turn
+            .interrupt({ requestRuntimeRestart: true })
+            .pipe(Effect.forkScoped);
+          yield* Deferred.await(cancelEntered);
+          yield* TestClock.adjust("50 millis");
+          // Cancel RPC is still pending, so interrupted must not be published yet.
+          assert.lengthOf(agy.harness.eventsOf("turn.terminal"), 0);
+
+          yield* Deferred.succeed(releaseCancel, undefined);
+          yield* Fiber.join(stopFiber);
+          const terminal = yield* turn.awaitTerminal();
+          assert.equal(terminal.status, "interrupted");
+        }
+      }).pipe(Effect.provide(layerSession)),
+  );
 });
