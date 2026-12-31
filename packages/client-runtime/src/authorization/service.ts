@@ -198,6 +198,14 @@ const makeWithOptions = Effect.fn("RemoteEnvironmentAuthorization.make")(functio
   const httpClient = yield* HttpClient.HttpClient;
   const tokenLock = yield* Semaphore.make(1);
   const directTokenLocks = yield* KeyedLock.make<string>();
+  const directRenewalRateLimits = new Map<
+    string,
+    {
+      readonly accessToken: string;
+      readonly retryAfterUntilMs: number;
+      readonly windowMs: number;
+    }
+  >();
   const tokenOwners = new Map<
     EnvironmentId,
     { readonly accessToken: string; readonly identity: ClientCapabilities.CloudSessionIdentity }
@@ -598,6 +606,30 @@ const makeWithOptions = Effect.fn("RemoteEnvironmentAuthorization.make")(functio
         ) {
           return current;
         }
+        const existingCooldown = directRenewalRateLimits.get(connection.connectionId);
+        if (existingCooldown !== undefined) {
+          if (existingCooldown.accessToken !== current.accessToken) {
+            directRenewalRateLimits.delete(connection.connectionId);
+          } else if (existingCooldown.retryAfterUntilMs > now) {
+            const remainingMs = Math.min(
+              existingCooldown.windowMs,
+              existingCooldown.retryAfterUntilMs - now,
+            );
+            const remainingSeconds = Math.max(1, Math.ceil(remainingMs / 1_000));
+            return yield* new ConnectionTransientError({
+              reason: "remote-unavailable",
+              ...translatableDetail(
+                msg`Too many authentication attempts. Try again in ${{ seconds: String(remainingSeconds) }}s.`,
+              ),
+              httpStatus: 429,
+              retryAfterSeconds: remainingSeconds,
+              hop: "server",
+              via: "direct",
+            });
+          } else {
+            directRenewalRateLimits.delete(connection.connectionId);
+          }
+        }
         const proof = yield* signer
           .createProof({
             method: "POST",
@@ -615,9 +647,24 @@ const makeWithOptions = Effect.fn("RemoteEnvironmentAuthorization.make")(functio
           dpopProof: proof,
         }).pipe(
           Effect.mapError((error) => mapRemoteDpopEnvironmentError(error, "direct")),
+          Effect.tapError((error) =>
+            error._tag === "ConnectionTransientError" && error.httpStatus === 429
+              ? Clock.currentTimeMillis.pipe(
+                  Effect.map((failedAtMs) => {
+                    const waitMs = Math.max(1, error.retryAfterSeconds ?? 60) * 1_000;
+                    directRenewalRateLimits.set(connection.connectionId, {
+                      accessToken: current.accessToken,
+                      retryAfterUntilMs: failedAtMs + waitMs,
+                      windowMs: waitMs,
+                    });
+                  }),
+                )
+              : Effect.void,
+          ),
           Effect.provideService(HttpClient.HttpClient, httpClient),
           Effect.withSpan("environment.authorization.directRenewal"),
         );
+        directRenewalRateLimits.delete(connection.connectionId);
         const renewed = new DpopConnectionCredential({
           accessToken: access.access_token,
           expiresAtEpochMs: (yield* Clock.currentTimeMillis) + access.expires_in * 1_000,
@@ -835,6 +882,7 @@ const makeWithOptions = Effect.fn("RemoteEnvironmentAuthorization.make")(functio
       const direct = input.directConnection;
       let expiresAtEpochMs = input.expiresAtEpochMs;
       let now = yield* Clock.currentTimeMillis;
+      let retryAfterMs = 0;
       // Past expiry the server has closed a T3 Connect socket. A direct socket stays open for
       // its session's whole renewal window, so it keeps retrying until a blocked credential.
       while (direct !== undefined || now < expiresAtEpochMs) {
@@ -842,8 +890,9 @@ const makeWithOptions = Effect.fn("RemoteEnvironmentAuthorization.make")(functio
         // The floor spaces out retries and keeps a wall-clock jump from spinning.
         const floor = now < expiresAtEpochMs ? 5_000 : DPOP_ACCESS_TOKEN_REFRESH_SKEW_MS;
         yield* Effect.sleep(
-          Math.max(floor, expiresAtEpochMs - DPOP_ACCESS_TOKEN_REFRESH_SKEW_MS - now),
+          Math.max(floor, retryAfterMs, expiresAtEpochMs - DPOP_ACCESS_TOKEN_REFRESH_SKEW_MS - now),
         );
+        retryAfterMs = 0;
         const renewed = yield* (
           direct === undefined
             ? getDpopToken({ expectedEnvironmentId: input.expectedEnvironmentId }).pipe(
@@ -854,7 +903,14 @@ const makeWithOptions = Effect.fn("RemoteEnvironmentAuthorization.make")(functio
           Effect.withSpan("environment.authorization.renewSocket"),
           withRelayClientTracing,
           // A relay blip retries until expiry; a blocked credential ends the loop.
-          Effect.catchTags({ ConnectionTransientError: () => Effect.succeed(expiresAtEpochMs) }),
+          Effect.catchTags({
+            ConnectionTransientError: (error) => {
+              if (error.retryAfterSeconds !== undefined && error.retryAfterSeconds > 0) {
+                retryAfterMs = error.retryAfterSeconds * 1_000;
+              }
+              return Effect.succeed(expiresAtEpochMs);
+            },
+          }),
         );
         expiresAtEpochMs = Math.max(expiresAtEpochMs, renewed);
         now = yield* Clock.currentTimeMillis;

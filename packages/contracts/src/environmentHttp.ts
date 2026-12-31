@@ -351,12 +351,36 @@ export class EnvironmentResourceNotFoundError extends Schema.TaggedError<Environ
   }
 }
 
+export class EnvironmentRateLimitedError extends Schema.TaggedError<EnvironmentRateLimitedError>()(
+  "EnvironmentRateLimitedError",
+  {
+    code: Schema.Literal("rate_limited"),
+    retryAfterSeconds: Schema.Int,
+    traceId: TrimmedNonEmptyString,
+  },
+  { httpApiStatus: 429 },
+) {
+  [HttpServerRespondable.symbol]() {
+    return HttpServerResponse.schemaJson(EnvironmentRateLimitedError)(this, {
+      status: 429,
+      headers: {
+        "retry-after": String(this.retryAfterSeconds),
+      },
+    });
+  }
+
+  override get message(): string {
+    return `Too many authentication attempts. Try again in ${this.retryAfterSeconds}s.`;
+  }
+}
+
 export const EnvironmentHttpCommonError = Schema.Union([
   EnvironmentRequestInvalidError,
   EnvironmentAuthInvalidError,
   EnvironmentScopeRequiredError,
   EnvironmentOperationForbiddenError,
   EnvironmentResourceNotFoundError,
+  EnvironmentRateLimitedError,
   EnvironmentInternalError,
   EnvironmentConnectApprovalPendingError,
 ]);
@@ -441,14 +465,17 @@ export class EnvironmentCloudEndpointUnavailableError extends Schema.TaggedError
     });
   }
 }
+
 const EnvironmentSessionCreationErrors = [
   EnvironmentAuthInvalidError,
+  EnvironmentRateLimitedError,
   EnvironmentInternalError,
 ] as const;
 const EnvironmentTokenExchangeErrors = [
   EnvironmentRequestInvalidError,
   EnvironmentAuthInvalidError,
   EnvironmentConnectApprovalPendingError,
+  EnvironmentRateLimitedError,
   EnvironmentInternalError,
 ] as const;
 const EnvironmentScopedOperationErrors = [

@@ -250,6 +250,7 @@ describe("DesktopSettings", () => {
         });
 
         assert.deepEqual(yield* settings.load, {
+          customEndpointUrls: [],
           customFrontend: null,
           linuxPasswordStore: "auto",
           localEnvironmentEnabled: true,
@@ -280,6 +281,7 @@ describe("DesktopSettings", () => {
         });
 
         assert.deepEqual(yield* settings.load, {
+          customEndpointUrls: [],
           customFrontend: null,
           linuxPasswordStore: "auto",
           localEnvironmentEnabled: true,

@@ -139,6 +139,7 @@ import {
   sortDesktopClientSessions,
   toDesktopPairingLinkRecord,
   toDesktopClientSessionRecord,
+  selectVisibleDesktopNetworkEndpoints,
   selectPairingEndpoint,
   isServerNetworkAccessible,
   isTailscaleHttpsEndpoint,
@@ -150,6 +151,7 @@ import {
   NetworkAccessDescription,
   PairingClientsList,
 } from "./AuthorizedClientsSettings";
+import { CustomRemoteEndpointsRow } from "./CustomRemoteEndpointsRow";
 import { ITEM_ROW_CLASSNAME } from "./itemRows";
 import {
   CloudLinkRow,
@@ -859,9 +861,10 @@ This forgets its pairing, credentials, and cached threads here. Switch it off in
     }
   };
   const tailscaleHttpsEndpoint = desktopAdvertisedEndpoints.find(isTailscaleHttpsEndpoint) ?? null;
-  const visibleDesktopNetworkAdvertisedEndpoints = isLocalBackendNetworkAccessible
-    ? desktopAdvertisedEndpoints.filter((endpoint) => !isTailscaleHttpsEndpoint(endpoint))
-    : [];
+  const visibleDesktopNetworkAdvertisedEndpoints = selectVisibleDesktopNetworkEndpoints(
+    desktopAdvertisedEndpoints,
+    isLocalBackendNetworkAccessible,
+  );
   const visibleDesktopAdvertisedEndpoints = tailscaleHttpsEndpoint
     ? [...visibleDesktopNetworkAdvertisedEndpoints, tailscaleHttpsEndpoint]
     : visibleDesktopNetworkAdvertisedEndpoints;
@@ -869,12 +872,10 @@ This forgets its pairing, credentials, and cached threads here. Switch it off in
     visibleDesktopNetworkAdvertisedEndpoints,
     defaultAdvertisedEndpointKey,
   );
-  const defaultDesktopAdvertisedEndpoint =
-    defaultDesktopNetworkAdvertisedEndpoint ??
-    selectPairingEndpoint(
-      tailscaleHttpsEndpoint ? [tailscaleHttpsEndpoint] : [],
-      defaultAdvertisedEndpointKey,
-    );
+  const defaultDesktopAdvertisedEndpoint = selectPairingEndpoint(
+    visibleDesktopAdvertisedEndpoints,
+    defaultAdvertisedEndpointKey,
+  );
   const defaultDesktopAdvertisedEndpointKey = defaultDesktopAdvertisedEndpoint
     ? endpointDefaultPreferenceKey(defaultDesktopAdvertisedEndpoint)
     : null;
@@ -1431,6 +1432,13 @@ This forgets its pairing, credentials, and cached threads here. Switch it off in
               <>
                 {renderNetworkAccessRow()}
                 {renderEndpointRows()}
+                {desktopBridge.setCustomEndpointUrls ? (
+                  <CustomRemoteEndpointsRow
+                    savedUrls={desktopServerExposureState?.customEndpointUrls ?? []}
+                    managed={remoteClientsDenial}
+                    onSave={(urls) => desktopBridge.setCustomEndpointUrls!(urls)}
+                  />
+                ) : null}
                 {renderTailscaleRow()}
                 {renderWslRow()}
               </>

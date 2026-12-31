@@ -7331,6 +7331,7 @@
   "b554ce38015db36b": "The environment rejected the authentication request.",
   "db50d2b507e02eee": "The environment endpoint could not be found.",
   "4ae4eca99dafb0dc": "This device is waiting for approval on the host.",
+  "429714ed0827da0c": ["Too many authentication attempts. Try again in ", ["seconds"], "s."],
   "c168c9fffdde7ad8": "The environment could not authorize the connection.",
   "306dc7a7b3d1ea18": [["host"], " froze for ", ["seconds"], "s"],
   "3fefb8cc98706b0e": [

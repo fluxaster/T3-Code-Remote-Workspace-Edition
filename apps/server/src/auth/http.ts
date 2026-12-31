@@ -14,6 +14,7 @@ import {
   EnvironmentInternalError,
   type EnvironmentInternalErrorReason,
   EnvironmentOperationForbiddenError,
+  EnvironmentRateLimitedError,
   EnvironmentRequestInvalidError,
   type EnvironmentRequestInvalidReason,
   EnvironmentResourceNotFoundError,
@@ -41,7 +42,8 @@ import * as HttpApiBuilder from "effect/http-api/HttpApiBuilder";
 import * as EnvironmentAuth from "./EnvironmentAuth.ts";
 import * as SessionStore from "./SessionStore.ts";
 import { traceAuthenticatedRelayRequest, traceRelayRequest } from "../cloud/traceRelayRequest.ts";
-import { deriveAuthClientMetadata } from "./utils.ts";
+import { deriveAuthClientMetadata, resolveClientIpAddress } from "./utils.ts";
+import { makeAuthRateLimiter } from "./authRateLimit.ts";
 import { checkRequestDpopProof } from "./dpop.ts";
 import { requestUrl } from "../requestUrl.ts";
 
@@ -139,6 +141,20 @@ export function failEnvironmentInvalidRequest(
             commitState: failure.commitState,
             retryable: failure.retryable,
           }),
+        }),
+      ),
+    ),
+  );
+}
+
+export function failEnvironmentRateLimited(retryAfterSeconds: number) {
+  return currentEnvironmentTraceId.pipe(
+    Effect.flatMap((traceId) =>
+      Effect.fail(
+        new EnvironmentRateLimitedError({
+          code: "rate_limited",
+          retryAfterSeconds,
+          traceId,
         }),
       ),
     ),
@@ -312,6 +328,28 @@ export const layer = HttpApiBuilder.group(
   Effect.fnUntraced(function* (handlers) {
     const serverAuth = yield* EnvironmentAuth.EnvironmentAuth;
     const sessions = yield* SessionStore.SessionStore;
+    const exchangeRateLimiter = makeAuthRateLimiter();
+
+    const enforceExchangeRateLimit = Effect.fn("environment.auth.rateLimit")(function* (
+      request: HttpServerRequest.HttpServerRequest,
+    ) {
+      const nowNanos = yield* Clock.monotonicTimeNanos;
+      const nowMs = Number(nowNanos / 1_000_000n);
+      const clientKey = resolveClientIpAddress(request) ?? "unknown";
+      const decision = exchangeRateLimiter.checkAndConsume(clientKey, nowMs);
+      if (!decision.allowed) {
+        yield* HttpEffect.appendPreResponseHandler((_request, response) =>
+          Effect.succeed(
+            HttpServerResponse.setHeader(
+              response,
+              "retry-after",
+              String(decision.retryAfterSeconds),
+            ),
+          ),
+        );
+        return yield* failEnvironmentRateLimited(decision.retryAfterSeconds);
+      }
+    });
 
     return handlers
       .handle(
@@ -353,6 +391,7 @@ export const layer = HttpApiBuilder.group(
           function* (args) {
             yield* annotateEnvironmentRequest(args.endpoint.identifier);
             const request = yield* HttpServerRequest.HttpServerRequest;
+            yield* enforceExchangeRateLimit(request);
             const previousCredential = EnvironmentAuth.selectRequestCredential(
               request,
               sessions.cookieName,
@@ -407,6 +446,7 @@ export const layer = HttpApiBuilder.group(
           function* (args) {
             yield* annotateEnvironmentRequest(args.endpoint.identifier);
             const request = yield* HttpServerRequest.HttpServerRequest;
+            yield* enforceExchangeRateLimit(request);
             const requestedScopes =
               args.payload.scope === undefined
                 ? undefined

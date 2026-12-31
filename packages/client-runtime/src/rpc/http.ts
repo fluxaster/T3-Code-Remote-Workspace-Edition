@@ -7,11 +7,13 @@ import {
   type EnvironmentConnectApprovalPendingError,
   type EnvironmentInternalError,
   type EnvironmentOperationForbiddenError,
+  type EnvironmentRateLimitedError,
   type EnvironmentRequestInvalidError,
   type EnvironmentResourceNotFoundError,
   type EnvironmentScopeRequiredError,
 } from "@t3tools/contracts";
 import * as HttpObservability from "@t3tools/shared/httpObservability";
+import * as Clock from "effect/Clock";
 import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
 import * as Fiber from "effect/Fiber";
@@ -41,11 +43,30 @@ class RemoteEnvironmentAuthInvalidJsonError extends Schema.TaggedError<RemoteEnv
   },
 ) {}
 
+export function parseRetryAfterSeconds(
+  headerValue: string | undefined,
+  nowMs: number,
+): number | undefined {
+  if (headerValue === undefined) return undefined;
+  const trimmed = headerValue.trim();
+  if (trimmed.length === 0) return undefined;
+  if (/^\d+$/u.test(trimmed)) {
+    const parsed = Number.parseInt(trimmed, 10);
+    return Number.isSafeInteger(parsed) && parsed > 0 ? parsed : 1;
+  }
+  const timestampMs = Date.parse(trimmed);
+  if (!Number.isNaN(timestampMs)) {
+    return Math.max(1, Math.ceil((timestampMs - nowMs) / 1_000));
+  }
+  return undefined;
+}
+
 export class RemoteEnvironmentAuthUndeclaredStatusError extends Schema.TaggedError<RemoteEnvironmentAuthUndeclaredStatusError>()(
   "RemoteEnvironmentAuthUndeclaredStatusError",
   {
     status: Schema.Number,
     requestUrl: Schema.String,
+    retryAfterSeconds: Schema.optionalKey(Schema.Number),
   },
 ) {
   override get message(): string {
@@ -85,6 +106,7 @@ export type RemoteEnvironmentRequestError =
   | EnvironmentScopeRequiredError
   | EnvironmentOperationForbiddenError
   | EnvironmentResourceNotFoundError
+  | EnvironmentRateLimitedError
   | EnvironmentInternalError
   | EnvironmentConnectApprovalPendingError
   | RemoteEnvironmentAuthFetchError
@@ -184,8 +206,28 @@ const failRemoteRequest = (
   if (HttpClientError.isHttpClientError(cause) && cause.response !== undefined) {
     const response = cause.response;
     if (response.status < 200 || response.status >= 300) {
+      if (response.status === 429) {
+        return Clock.currentTimeMillis.pipe(
+          Effect.flatMap((nowMs) => {
+            const retryAfterSeconds = parseRetryAfterSeconds(
+              response.headers["retry-after"],
+              nowMs,
+            );
+            return Effect.fail(
+              new RemoteEnvironmentAuthUndeclaredStatusError({
+                requestUrl,
+                status: response.status,
+                ...(retryAfterSeconds === undefined ? {} : { retryAfterSeconds }),
+              }),
+            );
+          }),
+        );
+      }
       return Effect.fail(
-        new RemoteEnvironmentAuthUndeclaredStatusError({ requestUrl, status: response.status }),
+        new RemoteEnvironmentAuthUndeclaredStatusError({
+          requestUrl,
+          status: response.status,
+        }),
       );
     }
     return Effect.fail(

@@ -401,6 +401,17 @@ export function toDesktopClientSessionRecord(
   };
 }
 
+export function selectVisibleDesktopNetworkEndpoints(
+  endpoints: ReadonlyArray<AdvertisedEndpoint>,
+  isNetworkAccessible: boolean,
+): ReadonlyArray<AdvertisedEndpoint> {
+  return endpoints.filter(
+    (endpoint) =>
+      !isTailscaleHttpsEndpoint(endpoint) &&
+      (isNetworkAccessible || endpoint.provider.id === "manual"),
+  );
+}
+
 export function selectPairingEndpoint(
   endpoints: ReadonlyArray<AdvertisedEndpoint>,
   defaultEndpointKey?: string | null,
@@ -415,6 +426,7 @@ export function selectPairingEndpoint(
     }
   }
   return (
+    availableEndpoints.find((endpoint) => endpoint.provider.id === "manual") ??
     availableEndpoints.find((endpoint) => endpoint.isDefault) ??
     availableEndpoints.find((endpoint) => endpoint.reachability !== "loopback") ??
     availableEndpoints.find((endpoint) => endpoint.compatibility.hostedHttpsApp === "compatible") ??
@@ -448,6 +460,9 @@ export function endpointDefaultPreferenceKey(endpoint: AdvertisedEndpoint): stri
   if (endpoint.id.startsWith("vpn-ip:")) {
     return endpoint.id;
   }
+  if (endpoint.id.startsWith("manual:")) {
+    return endpoint.id;
+  }
   if (isTailscaleHttpsEndpoint(endpoint)) {
     return "tailscale:magicdns:https";
   }
@@ -464,6 +479,11 @@ export function resolveAdvertisedEndpointPairingUrl(
   endpoint: AdvertisedEndpoint,
   credential: string,
 ): string {
+  // User-configured self-hosted relay endpoints open their own `/pair#token=...` URL directly
+  // so both the self-hosted mobile Web PWA and native mobile apps pair without `app.t3.codes`.
+  if (endpoint.provider.id === "manual") {
+    return resolveDesktopPairingUrl(endpoint.httpBaseUrl, credential);
+  }
   if (endpoint.compatibility.hostedHttpsApp === "compatible") {
     return (
       resolveHostedPairingUrl(endpoint.httpBaseUrl, credential) ??

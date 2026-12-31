@@ -5,6 +5,7 @@ import {
   type DesktopUpdateChannel,
 } from "@t3tools/contracts";
 import { fromLenientJson } from "@t3tools/shared/schemaJson";
+import { normalizeCustomRemoteEndpointUrls } from "@t3tools/shared/customRemoteEndpoints";
 import { resolveSymlinkTarget } from "@t3tools/shared/symlink";
 import * as Context from "effect/Context";
 import * as SecureRandom from "effect/crypto/SecureRandom";
@@ -34,6 +35,7 @@ const CustomFrontend = Schema.Union([
 export type CustomFrontend = typeof CustomFrontend.Type;
 
 export interface DesktopSettings {
+  readonly customEndpointUrls: readonly string[];
   readonly customFrontend: CustomFrontend | null;
   readonly localEnvironmentEnabled: boolean;
   readonly linuxPasswordStore: LinuxPasswordStorePreference;
@@ -76,6 +78,7 @@ export const DEFAULT_MAIN_WINDOW_SIZE = {
 } as const;
 
 export const DEFAULT_DESKTOP_SETTINGS: DesktopSettings = {
+  customEndpointUrls: [],
   customFrontend: null,
   localEnvironmentEnabled: true,
   linuxPasswordStore: DEFAULT_LINUX_PASSWORD_STORE,
@@ -104,6 +107,7 @@ const optionalReadableKey = <S extends Schema.Top>(schema: S) =>
   Schema.optionalKey(schema.pipe(Schema.catchDecoding(() => Effect.succeedNone)));
 
 const DesktopSettingsDocument = Schema.Struct({
+  customEndpointUrls: optionalReadableKey(Schema.Array(Schema.String)),
   customFrontend: optionalReadableKey(CustomFrontend),
   localEnvironmentEnabled: optionalReadableKey(Schema.Boolean),
   linuxPasswordStore: optionalReadableKey(Schema.Unknown),
@@ -179,6 +183,9 @@ export class DesktopAppSettings extends Context.Service<
       readonly enabled: boolean;
       readonly port: Option.Option<number>;
     }) => Effect.Effect<DesktopSettingsChange, DesktopSettingsWriteError>;
+    readonly setCustomEndpointUrls: (
+      urls: readonly string[],
+    ) => Effect.Effect<DesktopSettingsChange, DesktopSettingsWriteError>;
     readonly setUpdateChannel: (
       channel: DesktopUpdateChannel,
     ) => Effect.Effect<DesktopSettingsChange, DesktopSettingsWriteError>;
@@ -237,6 +244,9 @@ function normalizeDesktopSettingsDocument(
     (parsed.wslBackendEnabled === undefined && parsed.wslMode === "wsl");
 
   return {
+    customEndpointUrls: normalizeCustomRemoteEndpointUrls(parsed.customEndpointUrls ?? [], {
+      requireHttps: true,
+    }),
     customFrontend: parsed.customFrontend ?? null,
     localEnvironmentEnabled: parsed.localEnvironmentEnabled !== false,
     linuxPasswordStore: normalizeLinuxPasswordStorePreference(parsed.linuxPasswordStore),
@@ -262,6 +272,9 @@ function toDesktopSettingsDocument(
 ): DesktopSettingsDocument {
   const document: Mutable<DesktopSettingsDocument> = {};
 
+  if (settings.customEndpointUrls.length > 0) {
+    document.customEndpointUrls = [...settings.customEndpointUrls];
+  }
   if (settings.customFrontend) document.customFrontend = settings.customFrontend;
   if (settings.localEnvironmentEnabled !== defaults.localEnvironmentEnabled) {
     document.localEnvironmentEnabled = settings.localEnvironmentEnabled;
@@ -349,6 +362,23 @@ function setTailscaleServe(
         tailscaleServeEnabled: input.enabled,
         tailscaleServePort: port,
       };
+}
+
+function setCustomEndpointUrls(
+  settings: DesktopSettings,
+  urls: readonly string[],
+): DesktopSettings {
+  const normalized = normalizeCustomRemoteEndpointUrls(urls, { requireHttps: true });
+  if (
+    normalized.length === settings.customEndpointUrls.length &&
+    normalized.every((url, index) => url === settings.customEndpointUrls[index])
+  ) {
+    return settings;
+  }
+  return {
+    ...settings,
+    customEndpointUrls: normalized,
+  };
 }
 
 function setUpdateChannel(
@@ -588,6 +618,11 @@ export const make = Effect.gen(function* () {
 
       return yield* persist((settings) => setTailscaleServe(settings, input));
     }),
+    setCustomEndpointUrls: Effect.fn("desktop.settings.setCustomEndpointUrls")(function* (urls) {
+      yield* Effect.annotateCurrentSpan({ count: urls.length });
+
+      return yield* persist((settings) => setCustomEndpointUrls(settings, urls));
+    }),
     setUpdateChannel: Effect.fn("desktop.settings.setUpdateChannel")(function* (channel) {
       yield* Effect.annotateCurrentSpan({ channel });
 
@@ -662,6 +697,11 @@ export const layerTest = (initialSettings: DesktopSettings = DEFAULT_DESKTOP_SET
         setTailscaleServe: Effect.fn("DesktopAppSettings.setTailscaleServe")(function (input) {
           return update((settings) => setTailscaleServe(settings, input));
         }),
+        setCustomEndpointUrls: Effect.fn("DesktopAppSettings.setCustomEndpointUrls")(
+          function (urls) {
+            return update((settings) => setCustomEndpointUrls(settings, urls));
+          },
+        ),
         setUpdateChannel: Effect.fn("DesktopAppSettings.setUpdateChannel")(function (channel) {
           return update((settings) => setUpdateChannel(settings, channel));
         }),

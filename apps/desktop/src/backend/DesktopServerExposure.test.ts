@@ -454,4 +454,96 @@ describe("DesktopServerExposure", () => {
       );
     },
   );
+
+  it.effect(
+    "persists custom self-hosted remote endpoints, merges env endpoints, and advertises them immediately",
+    () =>
+      withHarness(
+        emptyNetworkInterfaces,
+        Effect.gen(function* () {
+          const serverExposure = yield* DesktopServerExposure.DesktopServerExposure;
+          const settings = yield* DesktopAppSettings.DesktopAppSettings;
+          yield* serverExposure.configureFromSettings({ port: 3773 });
+
+          const updated = yield* serverExposure.setCustomEndpointUrls([
+            "https://203.0.113.10:52010/pair",
+            "http://203.0.113.10:8080",
+            "https://127.0.0.1:3773",
+            "https://203.0.113.10:52010/",
+          ]);
+          assert.equal(updated.requiresRelaunch, false);
+          assert.deepEqual(updated.state.customEndpointUrls, ["https://203.0.113.10:52010"]);
+          assert.deepEqual((yield* settings.get).customEndpointUrls, [
+            "https://203.0.113.10:52010",
+          ]);
+
+          const endpoints = yield* serverExposure.getAdvertisedEndpoints;
+          assert.deepEqual(
+            endpoints.map((endpoint) => ({
+              id: endpoint.id,
+              httpBaseUrl: endpoint.httpBaseUrl,
+              status: endpoint.status,
+              providerId: endpoint.provider.id,
+            })),
+            [
+              {
+                id: "desktop-loopback:3773",
+                httpBaseUrl: "http://127.0.0.1:3773/",
+                status: "available",
+                providerId: "desktop-core",
+              },
+              {
+                id: "manual:https://203.0.113.10:52010",
+                httpBaseUrl: "https://203.0.113.10:52010/",
+                status: "unknown",
+                providerId: "manual",
+              },
+              {
+                id: "manual:https://t3.example.com",
+                httpBaseUrl: "https://t3.example.com/",
+                status: "unknown",
+                providerId: "manual",
+              },
+            ],
+          );
+        }),
+        {
+          T3CODE_DESKTOP_HTTPS_ENDPOINTS: "https://t3.example.com,http://203.0.113.10:8080",
+        },
+      ),
+  );
+
+  it.effect(
+    "rejects custom remote endpoint writes without persisting when managed policy forbids remote clients",
+    () =>
+      withHarness(
+        emptyNetworkInterfaces,
+        Effect.gen(function* () {
+          const serverExposure = yield* DesktopServerExposure.DesktopServerExposure;
+          const settings = yield* DesktopAppSettings.DesktopAppSettings;
+          yield* serverExposure.configureFromSettings({ port: 3773 });
+
+          const error = yield* Effect.flip(
+            serverExposure.setCustomEndpointUrls(["https://203.0.113.10:52010"]),
+          );
+          assert.equal(error._tag, "DesktopCustomEndpointsPolicyForbiddenError");
+          assert.deepEqual((yield* settings.get).customEndpointUrls, []);
+          assert.equal((yield* serverExposure.getState).customEndpointUrls, undefined);
+          assert.deepEqual(
+            (yield* serverExposure.getAdvertisedEndpoints).map((endpoint) => endpoint.id),
+            ["desktop-loopback:3773"],
+          );
+        }),
+        {
+          T3CODE_DESKTOP_HTTPS_ENDPOINTS: "https://t3.example.com,http://203.0.113.10:8080",
+        },
+        undefined,
+        undefined,
+        DesktopManagedPolicy.layerTest({
+          schemaVersion: 1,
+          organization: "Example",
+          limits: { clients: ["desktop"] },
+        }),
+      ),
+  );
 });

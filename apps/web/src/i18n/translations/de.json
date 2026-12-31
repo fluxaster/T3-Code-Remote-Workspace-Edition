@@ -2891,6 +2891,11 @@
   "b554ce38015db36b": "Die Umgebung hat die Authentifizierungsanfrage abgelehnt.",
   "db50d2b507e02eee": "Der Endpunkt der Umgebung wurde nicht gefunden.",
   "4ae4eca99dafb0dc": "Dieses Gerät wartet auf die Genehmigung auf dem Host.",
+  "429714ed0827da0c": [
+    "Zu viele Authentifizierungsversuche. Versuche es in ",
+    ["seconds"],
+    " s erneut."
+  ],
   "c168c9fffdde7ad8": "Die Umgebung konnte die Verbindung nicht autorisieren.",
   "306dc7a7b3d1ea18": [["host"], " war ", ["seconds"], " s lang eingefroren"],
   "3fefb8cc98706b0e": [
@@ -16947,6 +16952,21 @@
   "b1137657751dd7f0": "Kopieren von…",
   "5bcce79726ce6ad8": "Keine benutzerdefinierten Optionen. Das Eingabefeld verwendet die Standardoptionen des Anbieters.",
   "b584f8e39d1179c7": "Benutzerdefinierte Option",
+  "f076b22e4885b4ce": "Remote-Relay-URL gespeichert",
+  "3e29c816f906254d": "Remote-Relay-URL gelöscht",
+  "bb3b2a0c4663210e": "Kopplungslinks und QR-Codes verwenden diese Adresse jetzt direkt.",
+  "3738ddff4a5c2d47": "Selbstgehostete Remote-Relay-Endpunkte wurden entfernt.",
+  "381f5cc40d1d483c": "Remote-Relay-URL konnte nicht gespeichert werden.",
+  "d38fea77b4e2d06e": [
+    "Ungültige URL: ",
+    ["entries"],
+    ". Verwende eine öffentliche https://-IP oder -Domain."
+  ],
+  "a92912b552e558e0": ["Es werden höchstens ", ["count"], " Remote-Relay-URLs unterstützt."],
+  "2a6090768e02c090": "Selbstgehostetes Remote-Relay",
+  "bd3422e9c5d9ac99": "Öffentliche HTTPS-URL (IP oder Domain) deines Reverse-Proxys oder frp-Tunnels. Kopplungslinks und QR-Codes öffnen diese Adresse direkt für mobile Browser und Apps.",
+  "f7db0a95edbabc03": "URL des selbstgehosteten Remote-Relays",
+  "4f113bb0bc732b3d": "Leeren",
   "eb7bc66b7b9b37bf": "Datenbank",
   "42753134eeeb6c33": "Freigegebenen Datenbankspeicher zurückgewinnen",
   "28a7fc63df8afd24": "Diese Datenbanken belegen noch Speicher, der durch die Verlaufsbereinigung frei wurde.",

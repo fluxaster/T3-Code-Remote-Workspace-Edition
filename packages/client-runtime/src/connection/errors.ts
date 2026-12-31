@@ -358,6 +358,18 @@ export function mapRemoteEnvironmentError(
         via,
         failureCause: "approval_pending",
       });
+    case "EnvironmentRateLimitedError":
+      return new ConnectionTransientError({
+        reason: "remote-unavailable",
+        ...translatableDetail(
+          msg`Too many authentication attempts. Try again in ${{ seconds: String(error.retryAfterSeconds) }}s.`,
+        ),
+        traceId: error.traceId,
+        httpStatus: 429,
+        retryAfterSeconds: error.retryAfterSeconds,
+        hop: "server",
+        via,
+      });
     case "EnvironmentInternalError":
       return new ConnectionTransientError({
         reason: "remote-unavailable",
@@ -366,8 +378,31 @@ export function mapRemoteEnvironmentError(
         hop: "server",
         via,
       });
-    case "RemoteEnvironmentAuthInvalidJsonError":
     case "RemoteEnvironmentAuthUndeclaredStatusError":
+      if (error.status === 429) {
+        return new ConnectionTransientError({
+          reason: "remote-unavailable",
+          ...(error.retryAfterSeconds !== undefined
+            ? translatableDetail(
+                msg`Too many authentication attempts. Try again in ${{ seconds: String(error.retryAfterSeconds) }}s.`,
+              )
+            : detailFromError(error)),
+          httpStatus: 429,
+          ...(error.retryAfterSeconds !== undefined
+            ? { retryAfterSeconds: error.retryAfterSeconds }
+            : {}),
+          hop: "server",
+          via,
+        });
+      }
+      return new ConnectionTransientError({
+        reason: "remote-unavailable",
+        ...detailFromError(error),
+        httpStatus: error.status,
+        hop: "server",
+        via,
+      });
+    case "RemoteEnvironmentAuthInvalidJsonError":
       return new ConnectionTransientError({
         reason: "remote-unavailable",
         ...detailFromError(error),

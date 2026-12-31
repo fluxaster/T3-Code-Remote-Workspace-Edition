@@ -2,6 +2,7 @@ import {
   createAdvertisedEndpoint,
   type CreateAdvertisedEndpointInput,
 } from "@t3tools/shared/advertisedEndpoint";
+import { normalizeCustomRemoteEndpointUrls } from "@t3tools/shared/customRemoteEndpoints";
 import { isBenchmarkingAddressHost } from "@t3tools/shared/hostClassification";
 import {
   DesktopServerExposureModeSchema,
@@ -250,6 +251,27 @@ export class DesktopTailscaleServePersistenceError extends Schema.TaggedError<De
   }
 }
 
+export class DesktopCustomEndpointsPolicyForbiddenError extends Schema.TaggedError<DesktopCustomEndpointsPolicyForbiddenError>()(
+  "DesktopCustomEndpointsPolicyForbiddenError",
+  {},
+) {
+  override get message(): string {
+    return "Managed policy does not allow configuring remote access endpoints.";
+  }
+}
+
+export class DesktopCustomEndpointsPersistenceError extends Schema.TaggedError<DesktopCustomEndpointsPersistenceError>()(
+  "DesktopCustomEndpointsPersistenceError",
+  {
+    urls: Schema.Array(Schema.String),
+    cause: Schema.instanceOf(DesktopAppSettings.DesktopSettingsWriteError),
+  },
+) {
+  override get message(): string {
+    return "Failed to persist desktop custom remote endpoint URLs.";
+  }
+}
+
 export const DesktopServerExposureSetModeError = Schema.Union([
   DesktopServerExposureNoNetworkAddressError,
   DesktopServerExposureModePersistenceError,
@@ -260,6 +282,8 @@ export const DesktopServerExposureError = Schema.Union([
   DesktopServerExposureNoNetworkAddressError,
   DesktopServerExposureModePersistenceError,
   DesktopTailscaleServePersistenceError,
+  DesktopCustomEndpointsPolicyForbiddenError,
+  DesktopCustomEndpointsPersistenceError,
 ]);
 export type DesktopServerExposureError = typeof DesktopServerExposureError.Type;
 
@@ -291,6 +315,12 @@ export class DesktopServerExposure extends Context.Service<
       readonly enabled: boolean;
       readonly port?: number;
     }) => Effect.Effect<DesktopServerExposureChange, DesktopTailscaleServePersistenceError>;
+    readonly setCustomEndpointUrls: (
+      urls: readonly string[],
+    ) => Effect.Effect<
+      DesktopServerExposureChange,
+      DesktopCustomEndpointsPolicyForbiddenError | DesktopCustomEndpointsPersistenceError
+    >;
     readonly getAdvertisedEndpoints: Effect.Effect<readonly AdvertisedEndpoint[]>;
   }
 >()("@t3tools/desktop/backend/DesktopServerExposure") {}
@@ -307,6 +337,7 @@ interface RuntimeState {
   readonly advertisedHost: Option.Option<string>;
   readonly tailscaleServeEnabled: boolean;
   readonly tailscaleServePort: number;
+  readonly customEndpointUrls: readonly string[];
 }
 
 interface ResolvedRuntimeState {
@@ -332,6 +363,7 @@ const toContractState = (state: RuntimeState): DesktopServerExposureState => ({
   advertisedHost: Option.getOrNull(state.advertisedHost),
   tailscaleServeEnabled: state.tailscaleServeEnabled,
   tailscaleServePort: state.tailscaleServePort,
+  ...(state.customEndpointUrls.length > 0 ? { customEndpointUrls: state.customEndpointUrls } : {}),
 });
 
 const toBackendConfig = (state: RuntimeState): DesktopServerExposureBackendConfig => ({
@@ -369,6 +401,7 @@ function runtimeStateFromResolvedExposure(input: {
     advertisedHost: Option.fromNullishOr(input.exposure.advertisedHost),
     tailscaleServeEnabled: input.settings.tailscaleServeEnabled,
     tailscaleServePort: input.settings.tailscaleServePort,
+    customEndpointUrls: input.settings.customEndpointUrls,
   };
 }
 
@@ -498,7 +531,12 @@ export const make = Effect.gen(function* () {
   const withinPolicy = (settings: DesktopAppSettings.DesktopSettings) =>
     remoteAllowed
       ? settings
-      : { ...settings, serverExposureMode: "local-only" as const, tailscaleServeEnabled: false };
+      : {
+          ...settings,
+          serverExposureMode: "local-only" as const,
+          tailscaleServeEnabled: false,
+          customEndpointUrls: [],
+        };
 
   const readCurrentState = (currentNetworkInterfaces: DesktopNetworkInterfaces.NetworkInterfaces) =>
     Ref.get(stateRef).pipe(
@@ -528,6 +566,7 @@ export const make = Effect.gen(function* () {
       yield* Ref.set(stateRef, resolved.state);
       return toContractState(resolved.state);
     },
+    changePermit.withPermit,
   );
 
   const setMode = Effect.fn("desktop.serverExposure.setMode")(function* (
@@ -607,13 +646,52 @@ export const make = Effect.gen(function* () {
     changePermit.withPermit,
   );
 
+  const setCustomEndpointUrls = Effect.fn("desktop.serverExposure.setCustomEndpointUrls")(
+    function* (urls: readonly string[]) {
+      if (!remoteAllowed) {
+        return yield* new DesktopCustomEndpointsPolicyForbiddenError();
+      }
+      const normalized = normalizeCustomRemoteEndpointUrls(urls, { requireHttps: true });
+      yield* Effect.annotateCurrentSpan({ count: normalized.length });
+      const result = yield* desktopSettings.setCustomEndpointUrls(normalized).pipe(
+        Effect.mapError(
+          (cause) =>
+            new DesktopCustomEndpointsPersistenceError({
+              urls: [...normalized],
+              cause,
+            }),
+        ),
+      );
+
+      const nextState = yield* Ref.updateAndGet(stateRef, (current) => ({
+        ...current,
+        customEndpointUrls: withinPolicy(result.settings).customEndpointUrls,
+      }));
+
+      return {
+        state: toContractState(nextState),
+        requiresRelaunch: false,
+      };
+    },
+    changePermit.withPermit,
+  );
+
   const getAdvertisedEndpoints = Effect.gen(function* () {
     const currentNetworkInterfaces = yield* readNetworkInterfaces;
     const state = yield* readCurrentState(currentNetworkInterfaces);
+    const mergedCustomEndpoints = remoteAllowed
+      ? normalizeCustomRemoteEndpointUrls(
+          [
+            ...normalizeCustomRemoteEndpointUrls(state.customEndpointUrls, { requireHttps: true }),
+            ...config.desktopHttpsEndpointUrls,
+          ],
+          { requireHttps: true, maxCount: Number.MAX_SAFE_INTEGER },
+        )
+      : [];
     const coreEndpoints = resolveDesktopCoreAdvertisedEndpoints({
       port: state.port,
       exposure: toResolvedExposure(state),
-      customHttpsEndpointUrls: config.desktopHttpsEndpointUrls,
+      customHttpsEndpointUrls: mergedCustomEndpoints,
     });
 
     // Spawning Mac App Store Tailscale can prompt for TCC access even when exposure is disabled.
@@ -643,6 +721,7 @@ export const make = Effect.gen(function* () {
     configureFromSettings,
     setMode,
     setTailscaleServeEnabled,
+    setCustomEndpointUrls,
     getAdvertisedEndpoints,
   });
 });

@@ -1,0 +1,45 @@
+# Stateless TLS/WSS edge for T3 Code Remote Control
+# Supports both direct IP certificates (e.g. Let's Encrypt short-lived IP cert) and domain certificates.
+# Replace :52010 and /opt/t3-remote-control/public.pem as needed.
+
+global
+    maxconn 512
+    ssl-default-bind-options ssl-min-ver TLSv1.2
+
+defaults
+    mode http
+    option http-keep-alive
+    option http-no-delay
+    timeout connect 10s
+    timeout http-request 120s
+    timeout http-keep-alive 60s
+    timeout client 2h
+    timeout server 2h
+    timeout tunnel 24h
+
+backend auth_rate_limits
+    stick-table type ip size 20k expire 5m store http_req_rate(60s)
+
+frontend t3_remote_control_https
+    bind :52010 ssl crt /opt/t3-remote-control/public.pem alpn http/1.1
+    stick-table type ip size 20k expire 2m store http_req_rate(10s),conn_cur
+    http-request track-sc0 src
+    http-request return status 429 hdr Retry-After 10 content-type text/plain string "Too Many Requests" if { sc_http_req_rate(0) gt 400 }
+    http-request return status 429 hdr Retry-After 10 content-type text/plain string "Too Many Requests" if { sc_conn_cur(0) gt 80 }
+
+    # Tight rate limit on pairing/token exchange endpoints
+    acl is_auth_exchange path /api/auth/browser-session /oauth/token
+    http-request track-sc1 src table auth_rate_limits if is_auth_exchange
+    http-request return status 429 hdr Retry-After 60 content-type text/plain string "Too Many Requests" if is_auth_exchange { sc_http_req_rate(1,auth_rate_limits) gt 20 }
+
+    # Overwrite client-supplied forwarding headers; preserve Host for Origin & DPoP htu verification.
+    # T3 Server sets HttpOnly; SameSite=Lax; Secure cookies automatically when X-Forwarded-Proto is https.
+    http-request set-header X-Forwarded-For %[src]
+    http-request set-header X-Real-IP %[src]
+    http-request set-header X-Forwarded-Proto https
+    http-request set-header X-Forwarded-Host %[req.hdr(Host)]
+
+    default_backend t3_remote_control_pc
+
+backend t3_remote_control_pc
+    server pc_tunnel 127.0.0.1:18799

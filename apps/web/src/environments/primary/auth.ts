@@ -45,6 +45,7 @@ export class PrimaryEnvironmentRequestError extends Schema.TaggedError<PrimaryEn
   {
     operation: PrimaryEnvironmentRequestOperation,
     status: Schema.Number,
+    retryAfterSeconds: Schema.optional(Schema.Number),
     pairingLinkId: Schema.optional(Schema.String),
     sessionId: Schema.optional(Schema.String),
     cause: Schema.Defect(),
@@ -57,9 +58,11 @@ export class PrimaryEnvironmentRequestError extends Schema.TaggedError<PrimaryEn
     readonly sessionId?: string;
   }): PrimaryEnvironmentRequestError {
     const status = readHttpApiStatus(input.cause) ?? 500;
+    const retryAfterSeconds = readHttpApiRetryAfterSeconds(input.cause);
     return new PrimaryEnvironmentRequestError({
       operation: input.operation,
       status,
+      ...(retryAfterSeconds !== undefined ? { retryAfterSeconds } : {}),
       ...(input.pairingLinkId !== undefined ? { pairingLinkId: input.pairingLinkId } : {}),
       ...(input.sessionId !== undefined ? { sessionId: input.sessionId } : {}),
       cause: input.cause,
@@ -71,6 +74,11 @@ export class PrimaryEnvironmentRequestError extends Schema.TaggedError<PrimaryEn
   }
 
   get i18nMessage(): MarkedText {
+    if (this.status === 429 && this.retryAfterSeconds !== undefined) {
+      return [
+        msg`Too many authentication attempts. Try again in ${{ seconds: String(this.retryAfterSeconds) }}s.`,
+      ];
+    }
     return [
       msg`Primary environment request failed during ${{ operation: this.operation }} (HTTP ${{ status: this.status }}).`,
     ];
@@ -213,6 +221,26 @@ export async function fetchSessionState(): Promise<AuthSessionState> {
   });
 }
 
+function readHttpApiRetryAfterSeconds(error: unknown): number | undefined {
+  if (isEnvironmentHttpCommonError(error) && error._tag === "EnvironmentRateLimitedError") {
+    return error.retryAfterSeconds;
+  }
+  if (HttpClientError.isHttpClientError(error) && error.response?.status === 429) {
+    const header = error.response.headers["retry-after"]?.trim();
+    if (header && /^\d+$/u.test(header)) {
+      const parsed = Number.parseInt(header, 10);
+      return Number.isSafeInteger(parsed) && parsed > 0 ? parsed : 1;
+    }
+    if (header) {
+      const ts = Date.parse(header);
+      if (!Number.isNaN(ts)) {
+        return Math.max(1, Math.ceil((ts - Date.now()) / 1_000));
+      }
+    }
+  }
+  return undefined;
+}
+
 function readHttpApiStatus(error: unknown): number | null {
   if (isEnvironmentHttpCommonError(error)) {
     return readEnvironmentHttpErrorStatus(error);
@@ -234,6 +262,8 @@ function readEnvironmentHttpErrorStatus(error: EnvironmentHttpCommonErrorType): 
       return 403;
     case "EnvironmentResourceNotFoundError":
       return 404;
+    case "EnvironmentRateLimitedError":
+      return 429;
     case "EnvironmentInternalError":
       return 500;
   }

@@ -1,0 +1,17 @@
+# Relay-side frpc STCP visitor (binds strictly to 127.0.0.1, behind HAProxy/Nginx TLS)
+# Copy to /opt/t3-remote-control/frpc.toml (chmod 600) and replace placeholders.
+
+serverAddr = "127.0.0.1"
+serverPort = 7000
+auth.method = "token"
+auth.token = "CHANGE_ME_FRPS_AUTH_TOKEN"
+loginFailExit = false
+log.level = "info"
+
+[[visitors]]
+name = "t3-remote-control-pc-visitor"
+type = "stcp"
+serverName = "t3-remote-control-pc"
+secretKey = "CHANGE_ME_STCP_SECRET_KEY"
+bindAddr = "127.0.0.1"
+bindPort = 18799

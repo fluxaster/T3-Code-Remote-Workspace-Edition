@@ -58,6 +58,17 @@ export const setTailscaleServeEnabled = DesktopIpc.makeIpcMethod({
   }),
 });
 
+export const setCustomEndpointUrls = DesktopIpc.makeIpcMethod({
+  channel: IpcChannels.SET_CUSTOM_ENDPOINT_URLS_CHANNEL,
+  payload: Schema.Array(Schema.String),
+  result: DesktopServerExposureStateSchema,
+  handler: Effect.fn("desktop.ipc.serverExposure.setCustomEndpointUrls")(function* (urls) {
+    const serverExposure = yield* DesktopServerExposure.DesktopServerExposure;
+    const change = yield* serverExposure.setCustomEndpointUrls(urls);
+    return change.state;
+  }),
+});
+
 export const getAdvertisedEndpoints = DesktopIpc.makeIpcMethod({
   channel: IpcChannels.GET_ADVERTISED_ENDPOINTS_CHANNEL,
   payload: Schema.Void,

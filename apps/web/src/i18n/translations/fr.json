@@ -2885,6 +2885,11 @@
   "b554ce38015db36b": "L’environnement a rejeté la demande d’authentification.",
   "db50d2b507e02eee": "Le point de terminaison de l’environnement est introuvable.",
   "4ae4eca99dafb0dc": "Cet appareil attend une approbation sur l’hôte.",
+  "429714ed0827da0c": [
+    "Trop de tentatives d'authentification. Réessayez dans ",
+    ["seconds"],
+    " s."
+  ],
   "c168c9fffdde7ad8": "L’environnement n’a pas pu autoriser la connexion.",
   "306dc7a7b3d1ea18": [["host"], " a été figé pendant ", ["seconds"], " s"],
   "3fefb8cc98706b0e": [
@@ -16957,6 +16962,21 @@
   "b1137657751dd7f0": "Copier depuis…",
   "5bcce79726ce6ad8": "Aucune option personnalisée. La zone de saisie utilise les options par défaut du fournisseur.",
   "b584f8e39d1179c7": "Option personnalisée",
+  "f076b22e4885b4ce": "URL du relais distant enregistrée",
+  "3e29c816f906254d": "URL du relais distant effacée",
+  "bb3b2a0c4663210e": "Les liens d'appairage et codes QR utilisent désormais directement cette adresse.",
+  "3738ddff4a5c2d47": "Les points de terminaison du relais distant auto-hébergé ont été supprimés.",
+  "381f5cc40d1d483c": "Impossible d'enregistrer l'URL du relais distant.",
+  "d38fea77b4e2d06e": [
+    "URL invalide : ",
+    ["entries"],
+    ". Utilisez une IP publique ou un domaine https://."
+  ],
+  "a92912b552e558e0": ["Au maximum ", ["count"], " URLs de relais distant sont prises en charge."],
+  "2a6090768e02c090": "Relais distant auto-hébergé",
+  "bd3422e9c5d9ac99": "URL HTTPS publique (IP ou domaine) de votre proxy inverse ou tunnel frp. Les liens d'appairage et codes QR ouvrent directement cette adresse pour les navigateurs mobiles et les applications.",
+  "f7db0a95edbabc03": "URL du relais distant auto-hébergé",
+  "4f113bb0bc732b3d": "Effacer",
   "eb7bc66b7b9b37bf": "Base de données",
   "42753134eeeb6c33": "Récupérer l’espace libéré de la base de données",
   "28a7fc63df8afd24": "Ces bases de données occupent encore l’espace libéré par le nettoyage de l’historique.",

@@ -8170,6 +8170,11 @@
   "b554ce38015db36b": "Środowisko odrzuciło żądanie uwierzytelnienia.",
   "db50d2b507e02eee": "Nie udało się znaleźć punktu końcowego środowiska.",
   "4ae4eca99dafb0dc": "To urządzenie czeka na zatwierdzenie na hoście.",
+  "429714ed0827da0c": [
+    "Zbyt wiele prób uwierzytelniania. Spróbuj ponownie za ",
+    ["seconds"],
+    " s."
+  ],
   "c168c9fffdde7ad8": "Środowisko nie mogło autoryzować połączenia.",
   "306dc7a7b3d1ea18": [["host"], " zawiśł na ", ["seconds"], " s"],
   "3fefb8cc98706b0e": [

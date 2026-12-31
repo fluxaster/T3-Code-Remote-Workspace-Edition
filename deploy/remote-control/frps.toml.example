@@ -1,0 +1,14 @@
+# Relay server frps configuration (STCP-capable)
+# Copy to /etc/frp/frps.toml and replace auth.token with a strong random value.
+
+bindAddr = "0.0.0.0"
+bindPort = 7000
+
+auth.method = "token"
+auth.token = "CHANGE_ME_FRPS_AUTH_TOKEN"
+
+log.to = "/var/log/frps.log"
+log.level = "info"
+log.maxDays = 7
+log.disablePrintColor = true
+detailedErrorsToClient = false

@@ -7443,6 +7443,11 @@
   "b554ce38015db36b": "El entorno rechazó la solicitud de autenticación.",
   "db50d2b507e02eee": "No se encontró el endpoint del entorno.",
   "4ae4eca99dafb0dc": "Este dispositivo está esperando aprobación en el host.",
+  "429714ed0827da0c": [
+    "Demasiados intentos de autenticación. Inténtalo de nuevo en ",
+    ["seconds"],
+    " s."
+  ],
   "c168c9fffdde7ad8": "El entorno no pudo autorizar la conexión.",
   "306dc7a7b3d1ea18": [["host"], " se bloqueó durante ", ["seconds"], " s"],
   "3fefb8cc98706b0e": [

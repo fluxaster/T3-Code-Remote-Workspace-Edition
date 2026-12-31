@@ -1,0 +1,24 @@
+# PC-side frpc STCP client -> connects outbound to your relay VPS and exposes local T3 Desktop (127.0.0.1:3773)
+# Copy to ~/.t3-remote-control/frpc.toml and replace placeholders.
+
+serverAddr = "203.0.113.10"
+serverPort = 7000
+auth.method = "token"
+auth.token = "CHANGE_ME_FRPS_AUTH_TOKEN"
+loginFailExit = false
+
+transport.poolCount = 2
+transport.heartbeatInterval = 30
+transport.heartbeatTimeout = 90
+
+log.level = "info"
+log.maxDays = 7
+
+[[proxies]]
+name = "t3-remote-control-pc"
+type = "stcp"
+secretKey = "CHANGE_ME_STCP_SECRET_KEY"
+localIP = "127.0.0.1"
+localPort = 3773
+transport.useEncryption = true
+transport.useCompression = true

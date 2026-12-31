@@ -119,6 +119,8 @@ export class ConnectionTransientError extends Schema.TaggedError<ConnectionTrans
     traceId: Schema.optionalKey(Schema.String),
     /** The code this device shows while the host decides whether to trust it. */
     verificationCode: Schema.optionalKey(Schema.String),
+    /** Server- or proxy-suggested wait duration in seconds before retrying (e.g. HTTP 429). */
+    retryAfterSeconds: Schema.optionalKey(Schema.Number),
     ...ConnectionFailureFields,
   },
 ) {

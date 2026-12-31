@@ -1,0 +1,57 @@
+# Nginx alternative TLS/WSS edge for T3 Code Remote Control
+# Replace listen port (443 or high port), server_name (domain or IP), and certificate paths.
+
+limit_req_zone $binary_remote_addr zone=t3_auth_limit:10m rate=20r/m;
+
+map $http_upgrade $t3_connection_upgrade {
+    default upgrade;
+    ''      close;
+}
+
+server {
+    listen 443 ssl http2;
+    server_name t3.example.com;
+
+    ssl_certificate     /etc/letsencrypt/live/t3.example.com/fullchain.pem;
+    ssl_certificate_key /etc/letsencrypt/live/t3.example.com/privkey.pem;
+    ssl_protocols       TLSv1.2 TLSv1.3;
+
+    client_max_body_size 52m;
+
+    # Preserve Host (including non-default port via $http_host) for Origin & DPoP htu checks
+    proxy_http_version 1.1;
+    proxy_set_header Host $http_host;
+    proxy_set_header X-Forwarded-Host $http_host;
+    proxy_set_header X-Forwarded-Proto https;
+    proxy_set_header X-Forwarded-For $remote_addr;
+    proxy_set_header X-Real-IP $remote_addr;
+    proxy_set_header Upgrade $http_upgrade;
+    proxy_set_header Connection $t3_connection_upgrade;
+    proxy_read_timeout 86400s;
+    proxy_send_timeout 86400s;
+    proxy_buffering off;
+
+    error_page 429 = @t3_rate_limited;
+
+    location @t3_rate_limited {
+        add_header Retry-After 60 always;
+        default_type text/plain;
+        return 429 "Too Many Requests\n";
+    }
+
+    location = /api/auth/browser-session {
+        limit_req zone=t3_auth_limit burst=10 nodelay;
+        limit_req_status 429;
+        proxy_pass http://127.0.0.1:18799;
+    }
+
+    location = /oauth/token {
+        limit_req zone=t3_auth_limit burst=10 nodelay;
+        limit_req_status 429;
+        proxy_pass http://127.0.0.1:18799;
+    }
+
+    location / {
+        proxy_pass http://127.0.0.1:18799;
+    }
+}

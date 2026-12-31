@@ -1,0 +1,26 @@
+# Never commit live relay/tunnel credentials, certificates, or runtime logs
+*.toml
+!*.toml.example
+*.toml.new
+*.cfg
+!*.cfg.example
+*.cfg.new
+*.cfg.tmp.*
+*.conf
+!*.conf.example
+*.pem
+*.pem.new
+*.pem.bak
+*.pem.bak.*
+*.pem.tmp.*
+*.key
+*.crt
+*.env
+*.log
+*.pid
+*.lstart
+*.instance.json
+frpc
+frpc.exe
+frps
+frps.exe
