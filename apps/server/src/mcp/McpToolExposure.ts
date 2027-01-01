@@ -6,6 +6,7 @@ import * as Option from "effect/Option";
 import {
   canDelegate,
   McpInvocationContext,
+  SUBAGENT_BLOCKED_SPAWN_TOOLS,
   type McpInvocationScope,
 } from "./McpInvocationContext.ts";
 
@@ -46,7 +47,7 @@ export interface SearchableTool {
 export class McpToolExposure extends Context.Service<
   McpToolExposure,
   {
-    readonly listsDelegation: (scope?: McpInvocationScope) => Effect.Effect<boolean>;
+    readonly listsThreadSpawning: (scope?: McpInvocationScope) => Effect.Effect<boolean>;
     /** Finds tools for the query and, in dynamic mode, lists them to the session from now on. */
     readonly search: (
       providerSessionId: string,
@@ -101,15 +102,16 @@ export const make = (
     }
   };
   // A stale call still reaches the runtime refusal. A native worker can outlive its main run.
-  const listsDelegation = Effect.fnUntraced(function* (scope?: McpInvocationScope) {
-    if (!scope) return true;
-    if (!scope.thread || !canDelegate(scope.thread)) return false;
+  // Outside clients (`scope.thread === undefined`) are not subagents; thread-only tools rely on `EnabledWhen`.
+  const listsThreadSpawning = Effect.fnUntraced(function* (scope?: McpInvocationScope) {
+    if (!scope?.thread) return true;
+    if (!canDelegate(scope.thread)) return false;
     if (!readShell) return true;
     const shell = yield* readShell(scope.thread.threadId);
     return shell !== null && canDelegate(scope.thread, shell);
   });
   return McpToolExposure.of({
-    listsDelegation,
+    listsThreadSpawning,
     search: Effect.fn("McpToolExposure.search")(function* (providerSessionId, query, options) {
       const terms = query
         .toLowerCase()
@@ -131,16 +133,14 @@ export const make = (
         .map((tool) => ({ tool, score: score(tool, terms) }))
         .filter((match) => match.score > 0)
         .sort((a, b) => b.score - a.score);
-      const offered = ranked
-        .slice(0, MAX_RESULTS)
-        .some(({ tool }) => tool.name === "delegate_task");
-      const includeDelegation =
-        offered &&
-        (yield* listsDelegation(
+      const hasSpawnTool = ranked.some(({ tool }) => SUBAGENT_BLOCKED_SPAWN_TOOLS.has(tool.name));
+      const includeSpawning =
+        !hasSpawnTool ||
+        (yield* listsThreadSpawning(
           Option.getOrUndefined(yield* Effect.serviceOption(McpInvocationContext)),
         ));
       const found = ranked
-        .filter(({ tool }) => tool.name !== "delegate_task" || includeDelegation)
+        .filter(({ tool }) => includeSpawning || !SUBAGENT_BLOCKED_SPAWN_TOOLS.has(tool.name))
         .slice(0, MAX_RESULTS)
         .map((match) => match.tool);
       if (options?.mode === "deferred-proxy") {

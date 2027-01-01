@@ -2007,7 +2007,12 @@ const layerDeferredListing = McpServer.visibility(
       if (method !== "tools/list") return true;
       const scope = yield* Effect.serviceOption(McpInvocationContext.McpInvocationContext);
       const caller = Option.getOrUndefined(scope);
-      if (target === "delegate_task" && !(yield* exposure.listsDelegation(caller))) return false;
+      if (
+        McpInvocationContext.SUBAGENT_BLOCKED_SPAWN_TOOLS.has(target) &&
+        !(yield* exposure.listsThreadSpawning(caller))
+      ) {
+        return false;
+      }
       const providerSessionId = caller?.thread?.providerSessionId;
       if (
         providerSessionId !== undefined &&

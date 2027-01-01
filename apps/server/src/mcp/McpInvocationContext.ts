@@ -43,6 +43,17 @@ export interface McpThreadCaller {
   readonly subagent?: boolean;
 }
 
+/**
+ * Tools whose sole purpose is spawning new threads or delegated tasks.
+ * Hidden from delegated/background subagents during discovery (`tools/list`, `tool_search`)
+ * and refused at runtime with `NESTED_SUBAGENT_NOT_ALLOWED`.
+ */
+export const SUBAGENT_BLOCKED_SPAWN_TOOLS: ReadonlySet<string> = new Set([
+  "delegate_task",
+  "create_threads",
+  "t3_thread_launch",
+]);
+
 type DelegatingThread = Pick<OrchestrationV2AppThread, "lineage" | "delegatedFrom"> &
   Partial<Pick<OrchestrationV2ThreadShell, "activeRunId" | "pendingBackgroundTasks">>;
 

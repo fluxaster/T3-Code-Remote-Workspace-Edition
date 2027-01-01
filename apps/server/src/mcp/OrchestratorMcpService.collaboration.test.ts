@@ -314,10 +314,51 @@ it.effect(
         runId: sent.runId,
       });
       const childCaller = scope(first.childThreadId!);
-      expect((yield* service.capabilities(childCaller)).features.appOwnedSubagents).toBe(false);
+      const childCapabilities = yield* service.capabilities(childCaller);
+      expect(childCapabilities.features.appOwnedSubagents).toBe(false);
+      expect(childCapabilities.features.batchThreadCreation).toBe(false);
+      expect(childCapabilities.features.scheduledTasks).toBe(false);
       expect(
         (yield* service.delegateTask(childCaller, { task: "nested" }).pipe(Effect.flip)).reasonCode,
       ).toBe("NESTED_SUBAGENT_NOT_ALLOWED");
+      expect(
+        (yield* service
+          .createThreads(childCaller, {
+            threads: [{ title: "Bypass via create_threads", prompt: "Do nested review" }],
+          })
+          .pipe(Effect.flip)).reasonCode,
+      ).toBe("NESTED_SUBAGENT_NOT_ALLOWED");
+      const childFork = yield* call(
+        "t3_thread_transfer",
+        { threadId: first.childThreadId!, action: "fork", title: "Bypass via fork" },
+        "session-1",
+        first.childThreadId!,
+      );
+      expect(childFork.isError).toBe(true);
+      expect(childFork.structuredContent).toMatchObject({
+        code: "capability_denied",
+        reasonCode: "NESTED_SUBAGENT_NOT_ALLOWED",
+        parentThreadId: parent,
+      });
+      const childTransferStatus = yield* call(
+        "t3_thread_transfer",
+        { threadId: first.childThreadId!, action: "status" },
+        "session-1",
+        first.childThreadId!,
+      );
+      expect(childTransferStatus.isError).toBe(false);
+      const childRunScheduled = yield* call(
+        "run_scheduled_task_now",
+        { taskId: "sched-1" },
+        "session-1",
+        first.childThreadId!,
+      );
+      expect(childRunScheduled.isError).toBe(true);
+      expect(childRunScheduled.structuredContent).toMatchObject({
+        code: "capability_denied",
+        reasonCode: "NESTED_SUBAGENT_NOT_ALLOWED",
+        parentThreadId: parent,
+      });
     }).pipe(
       Effect.provide(
         Http.layerThreadToolkit.pipe(

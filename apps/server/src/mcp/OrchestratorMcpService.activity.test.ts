@@ -1306,11 +1306,10 @@ it.layer(layerBase)("OrchestratorMcpService activity", (it) => {
           ...liveThreadShell(parentThreadId, { activeRunId: null }),
           pendingBackgroundTasks: backgroundTasks,
         };
-        const capabilities = yield* service.capabilities({
-          ...makeScope(),
-          capabilities: new Set(["orchestration", "background-wait"]),
-        });
+        const capabilities = yield* service.capabilities(makeScope());
         expect(capabilities.features.appOwnedSubagents).toBe(false);
+        expect(capabilities.features.batchThreadCreation).toBe(false);
+        expect(capabilities.features.scheduledTasks).toBe(false);
         const backgroundSent = yield* service.sendToThread(makeScope(), {
           threadId: foreignThreadId,
           message: "background",
@@ -1324,7 +1323,8 @@ it.layer(layerBase)("OrchestratorMcpService activity", (it) => {
         const create = yield* service
           .createThreads(makeScope(), { threads: [{ prompt: "requires a run" }] })
           .pipe(Effect.flip);
-        expect(create.code).toBe("parent_not_active");
+        expect(create.reasonCode).toBe("NESTED_SUBAGENT_NOT_ALLOWED");
+        expect(create.message).toContain(parentThreadId);
         const secret = yield* service
           .requestSecret(makeScope(), { label: "Secret", reason: "requires a run" })
           .pipe(Effect.flip);

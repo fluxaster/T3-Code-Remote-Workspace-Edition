@@ -138,10 +138,19 @@ const refuseReadOnlyClient = McpInvocationContext.McpInvocationContext.pipe(
   ),
 );
 
+const assertCanSpawnThread = ({ scope, caller }: Pick<Caller, "scope" | "caller">) =>
+  scope.thread !== undefined &&
+  caller !== undefined &&
+  !McpInvocationContext.canDelegate(scope.thread, caller)
+    ? Effect.fail(McpInvocationContext.nestedDelegation(scope.thread, caller))
+    : Effect.void;
+
 const writingCaller = refuseReadOnlyClient.pipe(
   Effect.andThen(loadCaller()),
   Effect.tap(assertLiveCaller),
 );
+
+const spawningCaller = writingCaller.pipe(Effect.tap(assertCanSpawnThread));
 
 const orchestratingCaller = refuseReadOnlyClient.pipe(
   Effect.andThen(readCaller()),
@@ -173,12 +182,10 @@ export const delegates = <P, A, E, R>(handle: (params: P) => Effect.Effect<A, E,
   declare(
     (params: P) =>
       Effect.gen(function* () {
-        const scope = yield* requireThreadCaller;
+        yield* requireThreadCaller;
         const context = yield* readCaller();
-        if (context.caller && !McpInvocationContext.canDelegate(scope.thread, context.caller)) {
-          return yield* McpInvocationContext.nestedDelegation(scope.thread, context.caller);
-        }
         yield* assertLiveCaller(context);
+        yield* assertCanSpawnThread(context);
         return yield* handle(params);
       }),
     undefined,
@@ -256,11 +263,13 @@ export const writesWithCapability = <P, A, E, R>(handle: (params: P) => Effect.E
 export const writesThreads = <P, A, E, R>(
   threads: (params: P) => ReadonlyArray<ThreadId | undefined>,
   handle: (params: P) => Effect.Effect<A, E, R>,
-) =>
-  declare(
+  options?: { readonly subagentSpawning?: "refused" },
+) => {
+  const callerCheck = options?.subagentSpawning === "refused" ? spawningCaller : writingCaller;
+  return declare(
     (params: P) =>
       Effect.gen(function* () {
-        const caller = yield* writingCaller;
+        const caller = yield* callerCheck;
         for (const threadId of threads(params)) {
           if (threadId === undefined || threadId === caller.scope.thread?.threadId) continue;
           const target = yield* caller.threads
@@ -284,8 +293,9 @@ export const writesThreads = <P, A, E, R>(
           ),
         );
       }),
-    () => writingCaller,
+    () => callerCheck,
   );
+};
 
 const escalationDenied = (refusal: DispatchModeRefusal, limits: Caller["limits"]) =>
   new OrchestratorMcpFailure({
@@ -331,11 +341,11 @@ export const startsThreads = <P, A, E, R>(
   return declare(
     (params: P) =>
       Effect.gen(function* () {
-        const caller = yield* writingCaller;
+        const caller = yield* spawningCaller;
         if (linked !== "stamped") yield* assertNotLinked(caller, linked.refused);
         return yield* handle(params, yield* started(caller, params));
       }),
-    (params: P) => Effect.flatMap(writingCaller, (caller) => started(caller, params)),
+    (params: P) => Effect.flatMap(spawningCaller, (caller) => started(caller, params)),
   );
 };
 
@@ -396,9 +406,15 @@ export const writesEnvironment = <P, A, E, R>(
      * everything already here as it was.
      */
     readonly linkedCallers?: "allowed";
+    /** Refuses delegated/background subagents both locally and before peer forwarding. */
+    readonly subagentSpawning?: "refused";
   },
 ) => {
-  const check = orchestratingCaller.pipe(
+  const callerCheck =
+    options?.subagentSpawning === "refused"
+      ? orchestratingCaller.pipe(Effect.tap(assertCanSpawnThread))
+      : orchestratingCaller;
+  const check = callerCheck.pipe(
     Effect.tap((caller) =>
       options?.linkedCallers === "allowed"
         ? Effect.void
@@ -411,10 +427,7 @@ export const writesEnvironment = <P, A, E, R>(
   return declare(
     (params: P) => check.pipe(Effect.flatMap(() => handle(params, check))),
     // Linked work never reaches a link at all; that is checked as the call goes.
-    () =>
-      orchestratingCaller.pipe(
-        Effect.tap((caller) => assertFullAccess(caller, fullAccessRequired)),
-      ),
+    () => callerCheck.pipe(Effect.tap((caller) => assertFullAccess(caller, fullAccessRequired))),
   );
 };
 

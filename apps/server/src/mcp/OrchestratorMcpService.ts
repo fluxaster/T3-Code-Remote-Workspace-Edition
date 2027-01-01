@@ -2488,9 +2488,7 @@ const make = Effect.gen(function* () {
     capabilities: Effect.fn("OrchestratorMcpService.capabilities")(function* (scope, input = {}) {
       const { parent, limits } = yield* loadCaller(scope, []);
       const caller =
-        parent &&
-        scope.capabilities.has("background-wait") &&
-        canDelegate(scope.thread, parent.thread)
+        parent && canDelegate(scope.thread, parent.thread)
           ? yield* threadManagement
               .getThreadShell(parent.thread.id)
               .pipe(Effect.mapError(threadManagementFailure))
@@ -2655,16 +2653,19 @@ const make = Effect.gen(function* () {
             constraints: [...constraints],
           };
         }),
-        features: {
-          appOwnedSubagents: canDelegate(scope.thread, caller ?? parent?.thread),
-          asyncPolling: true,
-          cancellation: true,
-          batchThreadCreation: true,
-          threadManagement: true,
-          incrementalThreadRead: true,
-          scheduledTasks: true,
-          maxBatchThreads: 20,
-        },
+        features: (() => {
+          const canSpawn = canDelegate(scope.thread, caller ?? parent?.thread);
+          return {
+            appOwnedSubagents: canSpawn,
+            asyncPolling: true,
+            cancellation: true,
+            batchThreadCreation: canSpawn,
+            threadManagement: true,
+            incrementalThreadRead: true,
+            scheduledTasks: scope.thread === undefined || canSpawn,
+            maxBatchThreads: 20,
+          };
+        })(),
       };
     }),
     delegateTask: Effect.fn("OrchestratorMcpService.delegateTask")(function* (callerScope, input) {
@@ -3195,7 +3196,17 @@ const make = Effect.gen(function* () {
     createThreads: Effect.fn("OrchestratorMcpService.createThreads")(
       function* (callerScope, input) {
         const { scope, parent } = yield* loadThreadCaller(callerScope, "create_threads");
+        if (!canDelegate(scope.thread, parent.thread)) {
+          return yield* nestedDelegation(scope.thread, parent.thread);
+        }
         const parentRun = ThreadManagementService.latestActiveRun(parent);
+        if (parentRun === undefined) {
+          const shell = yield* threadManagement
+            .getThreadShell(parent.thread.id)
+            .pipe(Effect.mapError(threadManagementFailure));
+          if (shell && !canDelegate(scope.thread, shell))
+            return yield* nestedDelegation(scope.thread, shell);
+        }
         if (
           parentRun === undefined ||
           parentRun.rootNodeId === null ||

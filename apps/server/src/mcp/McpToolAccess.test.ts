@@ -45,6 +45,7 @@ const claudeInstanceId = ProviderInstanceId.make("claude");
 const supervisedThreadId = ThreadId.make("thread:supervised");
 const planThreadId = ThreadId.make("thread:plan");
 const fullAccessThreadId = ThreadId.make("thread:full-access");
+const subagentThreadId = ThreadId.make("thread:subagent");
 const endedThreadId = ThreadId.make("thread:ended");
 const backgroundThreadId = ThreadId.make("thread:background");
 const oldProviderThreadId = ThreadId.make("thread:old-provider-background");
@@ -205,6 +206,9 @@ const makeSeededThreadsLayer = () => {
       yield* seedThread(projections, fullAccessThreadId);
       yield* seedRun(projections, fullAccessThreadId, "running");
 
+      yield* seedThread(projections, subagentThreadId);
+      yield* seedRun(projections, subagentThreadId, "running");
+
       yield* seedThread(projections, endedThreadId);
 
       yield* seedThread(projections, backgroundThreadId);
@@ -285,6 +289,10 @@ const ProbeToolkit = Toolkit.make(
     ...probe,
     parameters: Schema.Struct({ threadId: Schema.optional(ThreadId) }),
   }),
+  Tool.make("no_subagent_writes_threads", {
+    ...probe,
+    parameters: Schema.Struct({ threadId: Schema.optional(ThreadId) }),
+  }),
   Tool.make("starts_threads", {
     ...probe,
     parameters: Schema.Struct({
@@ -293,6 +301,7 @@ const ProbeToolkit = Toolkit.make(
     }),
   }),
   Tool.make("writes_environment", probe),
+  Tool.make("no_subagent_writes_environment", probe),
   Tool.make("writes_owner_work", probe),
 );
 const ran = Effect.succeed({ ran: "ran" });
@@ -306,12 +315,20 @@ const probeHandlers: McpToolAccess.Handlers<typeof ProbeToolkit.tools> = {
     (input) => [input.threadId],
     () => ran,
   ),
+  no_subagent_writes_threads: McpToolAccess.writesThreads(
+    (input) => [input.threadId],
+    () => ran,
+    { subagentSpawning: "refused" },
+  ),
   starts_threads: McpToolAccess.startsThreads(
     (input) => input,
     (_, modes) => Effect.succeed({ ran: `${modes.runtimeMode}/${modes.interactionMode}` }),
     "stamped",
   ),
   writes_environment: McpToolAccess.writesEnvironment(() => ran),
+  no_subagent_writes_environment: McpToolAccess.writesEnvironment(() => ran, {
+    subagentSpawning: "refused",
+  }),
   writes_owner_work: McpToolAccess.writesOwnerWork("drive owner work", () => ran),
 };
 const layerProbeHandlers = McpToolAccess.toLayer(ProbeToolkit, probeHandlers);
@@ -350,8 +367,10 @@ export const refusedAtCompileTime = () => {
       writes: unchecked,
       writes_with_capability: unchecked,
       writes_threads: unchecked,
+      no_subagent_writes_threads: unchecked,
       starts_threads: unchecked,
       writes_environment: unchecked,
+      no_subagent_writes_environment: unchecked,
       writes_owner_work: unchecked,
     }),
   );
@@ -387,6 +406,10 @@ const call = (
 const supervised = threadCaller(supervisedThreadId);
 const plan = threadCaller(planThreadId);
 const fullAccess = threadCaller(fullAccessThreadId);
+const subagent: McpInvocationContext.McpInvocationScope = {
+  ...threadCaller(subagentThreadId),
+  thread: { ...threadCaller(subagentThreadId).thread!, subagent: true },
+};
 const ended = threadCaller(endedThreadId);
 const background = threadCaller(backgroundThreadId);
 const oldProviderBackground = threadCaller(oldProviderThreadId);
@@ -486,6 +509,35 @@ it.layer(probeServer())("local tool access", (it) => {
     ["starts_threads", plan, { interactionMode: "default" }, "interaction_mode_escalation_denied"],
     ["starts_threads", fullAccess, { runtimeMode: "auto", interactionMode: "plan" }, "auto/plan"],
     ["starts_threads", ended, {}, "parent_not_active"],
+    ["starts_threads", archivedBackground, {}, "parent_not_active"],
+    ["starts_threads", oldProviderBackground, {}, "parent_not_active"],
+    ["starts_threads", mismatchedProvider, {}, "parent_not_active"],
+    ["starts_threads", subagent, {}, "capability_denied"],
+    ["starts_threads", background, {}, "capability_denied"],
+    ["starts_threads", fullAccessClient, {}, "full-access/default"],
+    ["starts_threads", fullAccessLinkedClient, {}, "full-access/default"],
+
+    ["no_subagent_writes_threads", fullAccess, { threadId: supervisedThreadId }, "ran"],
+    ["no_subagent_writes_threads", fullAccessClient, { threadId: supervisedThreadId }, "ran"],
+    [
+      "no_subagent_writes_threads",
+      archivedBackground,
+      { threadId: supervisedThreadId },
+      "parent_not_active",
+    ],
+    ["no_subagent_writes_threads", subagent, { threadId: supervisedThreadId }, "capability_denied"],
+    [
+      "no_subagent_writes_threads",
+      background,
+      { threadId: supervisedThreadId },
+      "capability_denied",
+    ],
+    ["no_subagent_writes_environment", fullAccess, {}, "ran"],
+    ["no_subagent_writes_environment", fullAccessClient, {}, "ran"],
+    ["no_subagent_writes_environment", previewOnly, {}, "capability_denied"],
+    ["no_subagent_writes_environment", archivedBackground, {}, "parent_not_active"],
+    ["no_subagent_writes_environment", subagent, {}, "capability_denied"],
+    ["no_subagent_writes_environment", background, {}, "capability_denied"],
 
     ["writes_environment", fullAccess, {}, "ran"],
     ["writes_environment", supervised, {}, "capability_denied"],
@@ -610,8 +662,10 @@ const LinkedProbeToolkit = Toolkit.make(
   Tool.make("writes", linkedProbe),
   Tool.make("writes_with_capability", linkedProbe),
   Tool.make("writes_threads", linkedProbe),
+  Tool.make("no_subagent_writes_threads", linkedProbe),
   Tool.make("starts_threads", linkedProbe),
   Tool.make("writes_environment", linkedProbe),
+  Tool.make("no_subagent_writes_environment", linkedProbe),
 );
 /** Runs here, and tells whether `environmentId` reached the handler. */
 const ranHere = <P extends object>(params: P) =>
@@ -641,8 +695,16 @@ const makeLinkedProbeServer = () => {
       writes: McpToolAccess.writes(ranHere),
       writes_with_capability: McpToolAccess.writesWithCapability(ranHere),
       writes_threads: McpToolAccess.writesThreads((input) => [input.threadId], ranHere),
+      no_subagent_writes_threads: McpToolAccess.writesThreads(
+        (input) => [input.threadId],
+        ranHere,
+        { subagentSpawning: "refused" },
+      ),
       starts_threads: McpToolAccess.startsThreads((input) => input, ranHere, "stamped"),
       writes_environment: McpToolAccess.writesEnvironment(ranHere),
+      no_subagent_writes_environment: McpToolAccess.writesEnvironment(ranHere, {
+        subagentSpawning: "refused",
+      }),
     }),
   ).pipe(
     Layer.provideMerge(McpHttpServer.layerInProcessMcpServer),
@@ -668,6 +730,27 @@ it.layer(makeLinkedProbeServer())("linked tool access", (it) => {
       "interaction_mode_escalation_denied",
     ],
     ["starts_threads", plan, { environmentId: box }, "starts_threads in environment-box"],
+    ["starts_threads", subagent, { environmentId: box }, "capability_denied"],
+    ["starts_threads", background, { environmentId: box }, "capability_denied"],
+    [
+      "no_subagent_writes_threads",
+      subagent,
+      { environmentId: box, threadId: fullAccessThreadId },
+      "capability_denied",
+    ],
+    [
+      "no_subagent_writes_threads",
+      fullAccess,
+      { environmentId: box, threadId: fullAccessThreadId },
+      "no_subagent_writes_threads in environment-box",
+    ],
+    ["no_subagent_writes_environment", subagent, { environmentId: box }, "capability_denied"],
+    [
+      "no_subagent_writes_environment",
+      fullAccess,
+      { environmentId: box },
+      "no_subagent_writes_environment in environment-box",
+    ],
     ["writes_environment", supervised, { environmentId: box }, "capability_denied"],
     [
       "writes_environment",

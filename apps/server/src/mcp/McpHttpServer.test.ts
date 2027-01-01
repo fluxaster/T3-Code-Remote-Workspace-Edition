@@ -1880,6 +1880,11 @@ it.effect("lists optional tools to a deferring client only after tool_search loa
           McpSchema.EnabledWhen,
           McpInvocationContext.hiddenFromOutsideClients,
         ),
+        tool("create_threads", "Creates parallel threads.").annotate(
+          McpSchema.EnabledWhen,
+          McpInvocationContext.hiddenFromOutsideClients,
+        ),
+        tool("t3_thread_launch", "Launches a top-level thread."),
         tool("preview_open", "Opens a browser preview."),
         tool("schedule_task", "Schedules a task."),
         oversizedTool,
@@ -1928,6 +1933,12 @@ it.effect("lists optional tools to a deferring client only after tool_search loa
             OptionalToolkit,
             McpToolAccess.toLayer(OptionalToolkit, {
               delegate_task: McpToolAccess.delegates(() => Effect.succeed({ ok: true })),
+              create_threads: McpToolAccess.delegates(() => Effect.succeed({ ok: true })),
+              t3_thread_launch: McpToolAccess.startsThreads(
+                () => ({}),
+                () => Effect.succeed({ ok: true }),
+                "stamped",
+              ),
               preview_open: reads,
               schedule_task: reads,
               oversized_budget_tool: reads,
@@ -1944,9 +1955,35 @@ it.effect("lists optional tools to a deferring client only after tool_search loa
         Layer.provide(makeLayerMcpSupport("t3-mcp-proxy-test-")),
         Layer.provide(Layer.succeedContext(registryContext)),
       );
-      yield* HttpRouter.serve(serverLayer, { disableListenLog: true, disableLogger: true }).pipe(
-        Layer.build,
+      const outsideClientToken = "outside-client-token";
+      const outsideClientScope: McpInvocationContext.McpInvocationScope = {
+        environmentId: EnvironmentId.make("environment"),
+        capabilities: new Set(["orchestration", "device"]),
+        issuedAt: 0,
+        requestNamespace: "client:outside",
+        thread: undefined,
+        client: {
+          sessionId: "outside-session",
+          label: "Outside CLI",
+          access: "full-access",
+        },
+      };
+      const serverLayerWithOutsideClient = serverLayer.pipe(
+        Layer.provide(
+          Layer.succeed(McpHttpServer.McpClientAuthenticator, {
+            authenticate: (request) =>
+              Effect.succeed(
+                request.headers.authorization === `Bearer ${outsideClientToken}`
+                  ? outsideClientScope
+                  : undefined,
+              ),
+          }),
+        ),
       );
+      yield* HttpRouter.serve(serverLayerWithOutsideClient, {
+        disableListenLog: true,
+        disableLogger: true,
+      }).pipe(Layer.build);
       const httpClient = yield* HttpClient.HttpClient;
       const session = (token: string, exposure?: "deferred" | "deferred-proxy") =>
         Effect.gen(function* () {
@@ -2022,28 +2059,42 @@ it.effect("lists optional tools to a deferring client only after tool_search loa
       const proxying = yield* session(proxyToken, "deferred-proxy");
       const other = yield* session(otherToken);
       const child = yield* session(childToken, "deferred-proxy");
+      const outsideClient = yield* session(outsideClientToken);
       expect(yield* child.listed).toEqual(["tool_call", "tool_search"]);
-      expect(
-        (yield* child.call("tool_search", { query: "delegate_task" })).result?.structuredContent,
-      ).toEqual({ tools: [] });
-      for (const response of [
-        yield* child.call("delegate_task", {}),
-        yield* child.call("tool_call", { name: "delegate_task", arguments: {} }),
-      ]) {
-        expect(response.result, response.error?.message).toMatchObject({
-          isError: true,
-          structuredContent: {
-            code: "capability_denied",
-            reasonCode: "NESTED_SUBAGENT_NOT_ALLOWED",
-            parentThreadId: "thread-childToken",
-            commitState: "not_submitted",
-            nextActions: expect.any(Array),
-          },
+      for (const query of ["delegate_task", "create_threads", "t3_thread_launch"]) {
+        expect((yield* child.call("tool_search", { query })).result?.structuredContent).toEqual({
+          tools: [],
         });
       }
+      for (const blockedTool of ["delegate_task", "create_threads", "t3_thread_launch"] as const) {
+        for (const response of [
+          yield* child.call(blockedTool, {}),
+          yield* child.call("tool_call", { name: blockedTool, arguments: {} }),
+        ]) {
+          expect(response.result, response.error?.message).toMatchObject({
+            isError: true,
+            structuredContent: {
+              code: "capability_denied",
+              reasonCode: "NESTED_SUBAGENT_NOT_ALLOWED",
+              parentThreadId: "thread-childToken",
+              commitState: "not_submitted",
+              nextActions: expect.any(Array),
+            },
+          });
+        }
+      }
+      // Outside clients are not subagents: thread-only tools stay hidden, but t3_thread_launch stays visible and callable.
+      const outsideListed = yield* outsideClient.listed;
+      expect(outsideListed).toContain("t3_thread_launch");
+      expect(outsideListed).not.toContain("delegate_task");
+      expect(outsideListed).not.toContain("create_threads");
+      expect((yield* outsideClient.call("t3_thread_launch", {})).result?.structuredContent).toEqual(
+        { ok: true },
+      );
       expect(yield* deferring.listed).toEqual(["delegate_task", "tool_search"]);
       expect(yield* proxying.listed).toEqual(["delegate_task", "tool_call", "tool_search"]);
       expect(yield* other.listed).toEqual([
+        "create_threads",
         "delegate_task",
         "device_close",
         "device_list",
@@ -2053,6 +2104,7 @@ it.effect("lists optional tools to a deferring client only after tool_search loa
         "preview_open",
         "schedule_task",
         "small_budget_tool",
+        "t3_thread_launch",
       ]);
       // Unlisted tools stay callable.
       expect((yield* deferring.call("schedule_task", {})).result?.structuredContent).toEqual({
@@ -2154,6 +2206,7 @@ it.effect("lists optional tools to a deferring client only after tool_search loa
       expect(badArgs.result?.content?.[0]?.text).toContain("url");
       expect(badArgs.result?.content?.[0]?.text).not.toContain("inputSchema");
       expect(yield* other.listed).toEqual([
+        "create_threads",
         "delegate_task",
         "device_close",
         "device_list",
@@ -2163,6 +2216,7 @@ it.effect("lists optional tools to a deferring client only after tool_search loa
         "preview_open",
         "schedule_task",
         "small_budget_tool",
+        "t3_thread_launch",
       ]);
     }),
   ).pipe(Effect.provide(NodeHttpServer.layerTest)),
