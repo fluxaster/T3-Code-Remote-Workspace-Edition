@@ -55,6 +55,7 @@ import {
   resolveRuntimeMode,
 } from "../../delegatedTaskModes.ts";
 import * as McpInvocationContext from "../../McpInvocationContext.ts";
+import * as AttachedParentNotifier from "../../AttachedParentNotifier.ts";
 import * as McpToolAccess from "../../McpToolAccess.ts";
 import * as ModelCatalog from "../../McpModelCatalog.ts";
 import { firstLineTitle } from "../../firstLineTitle.ts";
@@ -296,6 +297,19 @@ const notifyWhenLaunchEnds = Effect.fn("mcp.notifyWhenLaunchEnds")(
     // An archived or deleted caller is not woken; loadCaller refuses a deleted one.
     const { caller } = yield* loadCaller();
     if (status === undefined || caller === undefined || caller.archivedAt !== null) return;
+    if (environmentId === undefined) {
+      const notifier = yield* Effect.serviceOption(AttachedParentNotifier.AttachedParentNotifier);
+      if (
+        Option.isSome(notifier) &&
+        (yield* notifier.value.waitForRichDelivery({
+          parentThreadId: launched.callerId,
+          childThreadId: launched.threadId,
+          runId: launched.runId,
+        }))
+      ) {
+        return;
+      }
+    }
     const key = `${environmentId ?? "here"}:${launched.threadId}:${launched.runId}`;
     const where = environmentId === undefined ? "" : ` environmentId ${environmentId}`;
     yield* threads.dispatch({
@@ -656,10 +670,18 @@ const launchesThread = McpToolAccess.startsThreads(
           )?.supportedRuntimeModes,
         });
       }
+      const standalone =
+        input.standalone === true ||
+        input.scratch === true ||
+        input.delegatedFrom !== undefined ||
+        input.workflowRun !== undefined;
       const result = yield* ThreadMessageIntake.launchThread({
         commandId,
         threadId,
         projectId,
+        ...(caller !== undefined && !standalone
+          ? { defaultAttachedParentFromThreadId: caller.id }
+          : {}),
         ...(reviewPullRequest === undefined ? {} : { reviewPullRequest }),
         title: firstLineTitle(input.title) ?? input.title,
         ...(input.generateTitle === undefined ? {} : { generateTitle: input.generateTitle }),
@@ -734,6 +756,9 @@ const launchesThread = McpToolAccess.startsThreads(
       return {
         threadId: thread.id,
         link,
+        ...(thread.attachedParentThreadId == null
+          ? {}
+          : { attachedParentThreadId: thread.attachedParentThreadId }),
         projectId: thread.projectId,
         modelSelection: thread.modelSelection,
         runId: run?.id ?? null,

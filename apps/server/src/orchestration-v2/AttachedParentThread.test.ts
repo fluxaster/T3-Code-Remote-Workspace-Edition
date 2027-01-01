@@ -182,6 +182,77 @@ describe("AttachedParentThread (attachedParentThreadId)", () => {
         assert.equal(byId.get(level1Id)?.attachedParentThreadId, rootId);
         assert.equal(byId.get(level2Id)?.attachedParentThreadId, level1Id);
         assert.equal(byId.get(level3Id)?.attachedParentThreadId, level2Id);
+
+        // defaultAttachedParentFromThreadId resolves atomically under lock:
+        // depth-3 caller clamps to its depth-2 parent; cross-project stays standalone; promoting updates target.
+        const clampedChildId = ThreadId.make("thread:default-clamped");
+        yield* orchestrator.dispatch({
+          type: "thread.create",
+          commandId: CommandId.make("cmd:default-clamped"),
+          threadId: clampedChildId,
+          projectId,
+          title: "Clamped Child",
+          modelSelection,
+          runtimeMode: "full-access",
+          interactionMode: "default",
+          branch: null,
+          worktreePath: null,
+          defaultAttachedParentFromThreadId: level3Id,
+          createdBy: "agent",
+          creationSource: "mcp",
+        });
+        assert.equal(
+          (yield* projections.getThread(clampedChildId)).attachedParentThreadId,
+          level2Id,
+        );
+
+        const crossProjectChildId = ThreadId.make("thread:default-cross-project");
+        yield* orchestrator.dispatch({
+          type: "thread.create",
+          commandId: CommandId.make("cmd:default-cross-project"),
+          threadId: crossProjectChildId,
+          projectId: ProjectId.make("project:other"),
+          title: "Cross-Project Child",
+          modelSelection,
+          runtimeMode: "full-access",
+          interactionMode: "default",
+          branch: null,
+          worktreePath: null,
+          defaultAttachedParentFromThreadId: rootId,
+          createdBy: "agent",
+          creationSource: "mcp",
+        });
+        assert.isUndefined(
+          (yield* projections.getThread(crossProjectChildId)).attachedParentThreadId,
+        );
+
+        // Promote level3Id to top-level, then default-attach from it -> attaches directly under level3Id.
+        yield* orchestrator.dispatch({
+          type: "thread.attached-parent.set",
+          commandId: CommandId.make("cmd:promote-level3"),
+          threadId: level3Id,
+          parentThreadId: null,
+        });
+        const afterPromoteChildId = ThreadId.make("thread:default-after-promote");
+        yield* orchestrator.dispatch({
+          type: "thread.create",
+          commandId: CommandId.make("cmd:default-after-promote"),
+          threadId: afterPromoteChildId,
+          projectId,
+          title: "After Promote Child",
+          modelSelection,
+          runtimeMode: "full-access",
+          interactionMode: "default",
+          branch: null,
+          worktreePath: null,
+          defaultAttachedParentFromThreadId: level3Id,
+          createdBy: "agent",
+          creationSource: "mcp",
+        });
+        assert.equal(
+          (yield* projections.getThread(afterPromoteChildId)).attachedParentThreadId,
+          level3Id,
+        );
         assert.isUndefined(byId.get(level4Id));
       }).pipe(Effect.provide(makeTestLayer("attached-create"))),
   );
@@ -779,9 +850,21 @@ describe("AttachedParentThread (attachedParentThreadId)", () => {
     assert.include(childContext, 'parentThreadId="thread:main"');
     assert.include(childContext, 'parentTitle="Main Architecture"');
     assert.include(childContext, 'parentModel="claude-opus-4-6"');
-    assert.include(childContext, 't3_thread_read({ threadId: "thread:main" })');
-    assert.include(childContext, 't3_thread_send({ threadId: "thread:main", message })');
+    assert.include(childContext, "t3_thread_read");
+    assert.include(childContext, "t3_notify_parent");
+    assert.include(childContext, "t3_thread_send");
     assert.isBelow(Buffer.byteLength(childContext, "utf8"), 400);
+
+    // Even with a full 36-char UUID parentThreadId and an 80-char CJK title, context stays < 400 UTF-8 bytes.
+    const uuidChildContext = formatAttachedSessionContext({
+      parent: {
+        id: ThreadId.make("36cd1799-2747-456b-a975-4ae3ae8758ca"),
+        title: "论文图表多面板切图与共享坐标轴修复验收".repeat(5),
+        modelSelection: { instanceId, model: "claude-opus-4-6" },
+      },
+      children: [],
+    });
+    assert.isBelow(Buffer.byteLength(uuidChildContext, "utf8"), 400);
 
     // Parent with >8 attached children -> capped at 8 entries with threadId, title, model, status.
     const children = Array.from({ length: 10 }, (_, idx) => ({
@@ -959,6 +1042,7 @@ describe("AttachedParentThread (attachedParentThreadId)", () => {
           assert.include(childDelivered, 'role="attached_child"');
           assert.include(childDelivered, `parentThreadId="${parentId}"`);
           assert.include(childDelivered, "t3_thread_read");
+          assert.include(childDelivered, "t3_notify_parent");
           assert.include(childDelivered, "t3_thread_send");
           assert.isTrue(childDelivered.endsWith("Child prompt"));
 

@@ -155,12 +155,22 @@ const NON_COMPLETING_TERMINAL_RUN_STATUSES: ReadonlySet<OrchestrationV2Run["stat
 ]);
 
 const ATTACHED_SESSION_MAX_CHILDREN = 8;
-const ATTACHED_SESSION_TITLE_MAX_CHARS = 80;
+const ATTACHED_SESSION_TITLE_MAX_BYTES = 96;
 
 const compactAttachedTitle = (title: string): string => {
   const normalized = title.replace(/\s+/gu, " ").trim();
-  if (normalized.length <= ATTACHED_SESSION_TITLE_MAX_CHARS) return normalized;
-  return `${normalized.slice(0, ATTACHED_SESSION_TITLE_MAX_CHARS - 1)}…`;
+  if (Buffer.byteLength(normalized, "utf8") <= ATTACHED_SESSION_TITLE_MAX_BYTES) return normalized;
+  const ellipsisBytes = Buffer.byteLength("…", "utf8");
+  const budget = ATTACHED_SESSION_TITLE_MAX_BYTES - ellipsisBytes;
+  let used = 0;
+  let out = "";
+  for (const ch of normalized) {
+    const bytes = Buffer.byteLength(ch, "utf8");
+    if (used + bytes > budget) break;
+    out += ch;
+    used += bytes;
+  }
+  return `${out}…`;
 };
 
 /**
@@ -180,7 +190,7 @@ export function formatAttachedSessionContext(input: {
       `role="attached_child" parentThreadId=${parentIdJson} parentTitle=${JSON.stringify(compactAttachedTitle(input.parent.title))} parentModel=${JSON.stringify(input.parent.modelSelection.model)}`,
     );
     lines.push(
-      `For parent context call t3_thread_read({ threadId: ${parentIdJson} }); when asked to report back to the parent call t3_thread_send({ threadId: ${parentIdJson}, message }).`,
+      "Parent tools: t3_thread_read, t3_notify_parent({ enabled: true }) (auto-push completed reply), t3_thread_send.",
     );
   }
   if (input.children.length > 0) {

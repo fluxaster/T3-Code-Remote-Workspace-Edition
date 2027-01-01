@@ -3300,6 +3300,9 @@ const make = Effect.gen(function* () {
                   interactionMode,
                   branch: parent.thread.branch,
                   worktreePath: parent.thread.worktreePath,
+                  ...(request.standalone === true
+                    ? {}
+                    : { defaultAttachedParentFromThreadId: scope.thread.threadId }),
                   ...(parent.thread.toolOverrides === undefined
                     ? {}
                     : { toolOverrides: parent.thread.toolOverrides }),
@@ -3413,6 +3416,9 @@ const make = Effect.gen(function* () {
                   { environmentId: scope.environmentId, threadId },
                   projection.thread.title,
                 ),
+                ...(projection.thread.attachedParentThreadId == null
+                  ? {}
+                  : { attachedParentThreadId: projection.thread.attachedParentThreadId }),
                 runId: run?.id ?? null,
                 status: run?.status ?? "idle",
                 title: projection.thread.title,

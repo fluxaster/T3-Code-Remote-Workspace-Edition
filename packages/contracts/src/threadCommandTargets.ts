@@ -8,6 +8,9 @@ import {
   TrimmedNonEmptyString,
 } from "./baseSchemas.ts";
 
+/** Maximum nesting depth for attached child sessions under a listed thread. */
+export const MAX_ATTACHED_PARENT_DEPTH = 3;
+
 export const OrchestrationV2DispatchExpectations = Schema.Struct({
   requireIdle: Schema.optional(Schema.Literal(true)),
   turnRecovery: Schema.optionalKey(TurnRecoveryTarget),

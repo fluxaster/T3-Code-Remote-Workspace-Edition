@@ -20,7 +20,12 @@ import {
   usageLimitContinuationChain,
   usageLimitRecoveryResetAt,
 } from "@t3tools/shared/orchestrationV2ThreadError";
-import { isListedThreadLineage, sameThreadGroup, threadIssueKeysEqual } from "@t3tools/contracts";
+import {
+  isListedThreadLineage,
+  MAX_ATTACHED_PARENT_DEPTH,
+  sameThreadGroup,
+  threadIssueKeysEqual,
+} from "@t3tools/contracts";
 import { canonicalizeGitCafePullRequestUrl } from "@t3tools/source-control-definitions/registry";
 import { threadPullRequestsOf } from "../sourceControl/threadPullRequests.ts";
 import {
@@ -2266,7 +2271,50 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
     idAllocator,
     sql,
   );
-  const MAX_ATTACHED_PARENT_DEPTH = 3;
+
+  const resolveDefaultAttachedParent = Effect.fn("Orchestrator.resolveDefaultAttachedParent")(
+    function* (input: {
+      readonly callerThreadId: ThreadId;
+      readonly targetProjectId: ProjectId;
+      readonly newThreadId: ThreadId;
+    }) {
+      const { callerThreadId, targetProjectId, newThreadId } = input;
+      if (callerThreadId === newThreadId) return undefined;
+      const caller = yield* findThread(callerThreadId);
+      if (
+        caller === null ||
+        caller.deletedAt !== null ||
+        caller.projectId !== targetProjectId ||
+        !isListedThreadLineage(caller.lineage)
+      ) {
+        return undefined;
+      }
+      const ancestors: Array<{ readonly id: ThreadId; readonly valid: boolean }> = [];
+      const visited = new Set<ThreadId>([newThreadId, caller.id]);
+      let cursorParentId = caller.attachedParentThreadId ?? null;
+      while (cursorParentId !== null) {
+        if (visited.has(cursorParentId)) {
+          return undefined;
+        }
+        visited.add(cursorParentId);
+        const ancestor = yield* findThread(cursorParentId);
+        if (ancestor === null || ancestor.deletedAt !== null) {
+          break;
+        }
+        ancestors.push({
+          id: ancestor.id,
+          valid: ancestor.projectId === targetProjectId && isListedThreadLineage(ancestor.lineage),
+        });
+        cursorParentId = ancestor.attachedParentThreadId ?? null;
+      }
+      if (ancestors.length < MAX_ATTACHED_PARENT_DEPTH) {
+        return caller.id;
+      }
+      const clampIndex = ancestors.length - MAX_ATTACHED_PARENT_DEPTH;
+      const clamped = ancestors[clampIndex];
+      return clamped?.valid ? clamped.id : undefined;
+    },
+  );
 
   const validateAttachedParent = Effect.fn("Orchestrator.validateAttachedParent")(
     function* (input: {
@@ -4926,12 +4974,22 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       rootThreadId: command.threadId,
       ...(command.workflowRun === undefined ? {} : { workflowStep: true }),
     };
-    if (command.attachedParentThreadId !== undefined) {
+    const resolvedAttachedParentThreadId =
+      command.attachedParentThreadId !== undefined
+        ? command.attachedParentThreadId
+        : command.defaultAttachedParentFromThreadId !== undefined && isListedThreadLineage(lineage)
+          ? yield* resolveDefaultAttachedParent({
+              callerThreadId: command.defaultAttachedParentFromThreadId,
+              targetProjectId: command.projectId,
+              newThreadId: command.threadId,
+            })
+          : undefined;
+    if (resolvedAttachedParentThreadId !== undefined) {
       yield* validateAttachedParent({
         command,
         threadId: command.threadId,
         lineage,
-        parentThreadId: command.attachedParentThreadId,
+        parentThreadId: resolvedAttachedParentThreadId,
         isNewThread: true,
       });
     }
@@ -4950,9 +5008,9 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       worktreePath: command.worktreePath,
       ...(command.toolOverrides === undefined ? {} : { toolOverrides: command.toolOverrides }),
       ...(group === undefined ? {} : { group }),
-      ...(command.attachedParentThreadId === undefined
+      ...(resolvedAttachedParentThreadId === undefined
         ? {}
-        : { attachedParentThreadId: command.attachedParentThreadId }),
+        : { attachedParentThreadId: resolvedAttachedParentThreadId }),
       activeProviderThreadId: null,
       pullRequests:
         command.reviewPullRequest === undefined
@@ -19350,9 +19408,10 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       ),
       Effect.catch((cause) =>
         Effect.gen(function* () {
-          // Refusals depend on modes or an open question the user can change; a recorded rejection
-          // would block the retry.
+          // Transient projection/storage errors and policy/mode/question refusals must not be
+          // persisted as permanent command rejections that block subsequent retries.
           if (
+            cause._tag === "OrchestratorProjectionError" ||
             cause._tag === "TaskPolicyError" ||
             cause._tag === "OrchestratorThreadAboveModeLimitError" ||
             cause._tag === "OrchestratorRuntimeModeAboveCeilingError" ||

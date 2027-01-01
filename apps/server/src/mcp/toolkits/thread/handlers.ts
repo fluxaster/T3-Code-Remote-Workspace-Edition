@@ -19,6 +19,7 @@ import type { Tool } from "effect/ai";
 import { modelSelectionCommandType } from "@t3tools/shared/model";
 import { topOfPinnedRunOrderKey } from "@t3tools/shared/pinOrderKey";
 
+import * as AttachedParentNotifier from "../../AttachedParentNotifier.ts";
 import * as McpInvocationContext from "../../McpInvocationContext.ts";
 import * as McpToolAccess from "../../McpToolAccess.ts";
 import {
@@ -653,6 +654,14 @@ export const layer = McpToolAccess.toLayer(ThreadToolkit, {
         )
         .pipe(Effect.mapError(dispatchFailure));
       return { sequence: result.sequence };
+    }),
+  ),
+  t3_notify_parent: McpToolAccess.actsAsCaller((input, activeRunId) =>
+    Effect.gen(function* () {
+      const scope = yield* McpInvocationContext.McpInvocationContext;
+      const threadScope = yield* McpInvocationContext.requireThreadScope(scope, "t3_notify_parent");
+      const notifier = yield* AttachedParentNotifier.AttachedParentNotifier;
+      return yield* notifier.configure(threadScope, input, activeRunId);
     }),
   ),
 });

@@ -556,8 +556,22 @@ it.effect("a worker launched by a thread starts with that thread's tool override
         },
       });
       yield* call("t3_thread_launch", { projectId, title: "Worker", modelSelection });
+      yield* call("t3_thread_launch", {
+        projectId,
+        title: "Standalone Worker",
+        modelSelection,
+        standalone: true,
+      });
+      yield* call("t3_thread_launch", {
+        title: "Scratch Worker",
+        modelSelection,
+        scratch: true,
+      });
 
       expect(launched[0]?.toolOverrides).toEqual(toolOverrides);
+      expect(launched[0]?.defaultAttachedParentFromThreadId).toBe(ThreadId.make("thread:bot"));
+      expect(launched[1]?.defaultAttachedParentFromThreadId).toBeUndefined();
+      expect(launched[2]?.defaultAttachedParentFromThreadId).toBeUndefined();
     }),
   ),
 );

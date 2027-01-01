@@ -222,7 +222,8 @@ const RequestSecretTool = Tool.make("request_secret", {
   .annotate(McpSchema.EnabledWhen, McpInvocationContext.hiddenFromOutsideClients);
 
 const CreateThreadsTool = Tool.make("create_threads", {
-  description: "Create top-level threads in this checkout with the current project and branch.",
+  description:
+    "Create threads in this checkout with the current project and branch (attached under the calling thread by default; set standalone:true for an independent top-level thread).",
   parameters: OrchestratorMcpCreateThreadsInput,
   success: OrchestratorMcpCreateThreadsResult,
   failure: OrchestratorMcpFailure,

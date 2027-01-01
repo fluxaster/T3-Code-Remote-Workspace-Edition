@@ -128,6 +128,8 @@ export interface ThreadLaunchInput {
   readonly group?: ThreadGroup;
   /** Optional parent thread to attach a newly created thread under as a nested session. */
   readonly attachedParentThreadId?: ThreadId;
+  /** Optional caller thread whose live topology determines the default attached parent under lock. */
+  readonly defaultAttachedParentFromThreadId?: ThreadId;
   readonly workspaceStrategy: ThreadLaunchWorkspaceStrategy;
   readonly initialMessage?: ThreadLaunchInitialMessage;
   readonly importedNativeThread?: {
@@ -1711,6 +1713,11 @@ const make = Effect.gen(function* () {
               ...(input.attachedParentThreadId === undefined
                 ? {}
                 : { attachedParentThreadId: input.attachedParentThreadId }),
+              ...(input.defaultAttachedParentFromThreadId === undefined
+                ? {}
+                : {
+                    defaultAttachedParentFromThreadId: input.defaultAttachedParentFromThreadId,
+                  }),
               ...(input.importedNativeThread === undefined
                 ? {}
                 : { importedNativeThread: input.importedNativeThread }),

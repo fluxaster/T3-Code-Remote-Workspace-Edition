@@ -60,6 +60,7 @@ import {
 import { advertisedJsonSchema } from "./advertisedJsonSchema.ts";
 import * as McpClientInput from "./McpClientInput.ts";
 import * as McpInvocationContext from "./McpInvocationContext.ts";
+import * as AttachedParentNotifier from "./AttachedParentNotifier.ts";
 import * as McpToolAccess from "./McpToolAccess.ts";
 import * as McpToolExposure from "./McpToolExposure.ts";
 import * as ToolFailures from "./ToolFailures.ts";
@@ -1131,6 +1132,7 @@ const HANDOFF_TOOLS: ReadonlySet<string> = new Set([
   "t3_thread_launch",
   "t3_thread_send",
   "t3_thread_send_attachments",
+  "t3_notify_parent",
   "schedule_task",
   "run_scheduled_task_now",
 ]);
@@ -1157,7 +1159,13 @@ const hasAction = (
 const isInputTargetHandoff = (tool: string, args: unknown) =>
   hasAction(INPUT_TARGET_ACTIONS, tool, args);
 
-const resultThreadKeys = ["childThreadId", "targetThreadId", "boundThreadId", "threadId"] as const;
+const resultThreadKeys = [
+  "childThreadId",
+  "targetThreadId",
+  "parentThreadId",
+  "boundThreadId",
+  "threadId",
+] as const;
 
 /** Thread ids a handoff tool result names: the thread that received the work. */
 const resultThreadIds = (content: unknown): ReadonlyArray<string> => {
@@ -1648,7 +1656,10 @@ export const layerOrchestratorToolkit = servedToolkitRegistration(
   Layer.provide(PendingUploadOwners.layer),
 );
 
-export const layerThreadToolkit = servedToolkitRegistration(ThreadToolkit, ThreadHandlers.layer);
+export const layerThreadToolkit = servedToolkitRegistration(
+  ThreadToolkit,
+  ThreadHandlers.layer,
+).pipe(Layer.provide(AttachedParentNotifier.layer));
 const layerWorkflowToolkit = servedToolkitRegistration(WorkflowToolkit, WorkflowHandlers.layer);
 
 export const layerMessageToolkit = servedToolkitRegistration(MessageToolkit, MessageHandlers.layer);
@@ -1684,7 +1695,7 @@ const layerHomeWidgetToolkit = Layer.unwrap(
 export const layerProjectRegistration = servedToolkitRegistration(
   ProjectToolkit,
   ProjectHandlers.layer,
-).pipe(Layer.provide(PendingUploadOwners.layer));
+).pipe(Layer.provide(PendingUploadOwners.layer), Layer.provide(AttachedParentNotifier.layer));
 
 // Reports may name any tool this server advertises, read when a report arrives.
 const layerFeedbackToolkit = servedToolkitRegistration(

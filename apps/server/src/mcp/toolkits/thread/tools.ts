@@ -21,6 +21,7 @@ import {
   NonNegativeInt,
   PositiveInt,
   ProjectId,
+  TrimmedNonEmptyString,
   clampedPositiveInt,
 } from "@t3tools/contracts";
 import * as SecureRandom from "effect/crypto/SecureRandom";
@@ -31,6 +32,7 @@ import * as ThreadSearch from "../../../orchestration-v2/ThreadSearch.ts";
 import * as ProviderRegistry from "../../../provider/ProviderRegistry.ts";
 import * as ScheduledTaskService from "../../../scheduledTasks/ScheduledTaskService.ts";
 import * as ThreadManagementService from "../../../orchestration-v2/ThreadManagementService.ts";
+import * as AttachedParentNotifier from "../../AttachedParentNotifier.ts";
 import * as McpInvocationContext from "../../McpInvocationContext.ts";
 
 const ThreadOrganizeTool = Tool.make("t3_thread_organize", {
@@ -277,6 +279,27 @@ const SubmitOutputTool = Tool.make("t3_submit_output", {
   .annotate(Tool.Destructive, false)
   .annotate(McpSchema.EnabledWhen, McpInvocationContext.hiddenFromOutsideClients);
 
+const NotifyParentTool = Tool.make("t3_notify_parent", {
+  ...commandTool,
+  description:
+    "Opt this attached session's current turn in or out of automatically pushing its completed reply to its attached parent session to wake it. Set `enabled:false` to cancel before the turn ends.",
+  parameters: Schema.Struct({
+    enabled: Schema.optional(Schema.Boolean),
+    summary: Schema.optional(TrimmedNonEmptyString.check(Schema.isMaxLength(4_000))),
+  }),
+  success: Schema.Struct({
+    armed: Schema.Boolean,
+    parentThreadId: ThreadId,
+    runId: RunId,
+  }),
+  dependencies: [...commandTool.dependencies, AttachedParentNotifier.AttachedParentNotifier],
+})
+  .annotate(Tool.Title, "Notify parent session on completion")
+  .annotate(Tool.Readonly, false)
+  .annotate(Tool.Destructive, false)
+  .annotate(Tool.Idempotent, true)
+  .annotate(McpSchema.EnabledWhen, McpInvocationContext.hiddenFromOutsideClients);
+
 export const ThreadToolkit = Toolkit.make(
   ScheduledTaskRunTool,
   ThreadSearchTool,
@@ -287,4 +310,5 @@ export const ThreadToolkit = Toolkit.make(
   PendingRequestTool,
   QueueTool,
   SubmitOutputTool,
+  NotifyParentTool,
 );

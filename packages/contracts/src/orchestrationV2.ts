@@ -20,6 +20,7 @@ import {
   ThreadWorkspaceMove,
 } from "./threadCommandTargets.ts";
 export {
+  MAX_ATTACHED_PARENT_DEPTH,
   OrchestrationV2DispatchExpectations,
   dispatchTargetSnapshot,
 } from "./threadCommandTargets.ts";
@@ -3582,6 +3583,8 @@ export const OrchestrationV2Command = Schema.Union([
     group: Schema.optional(ThreadGroup),
     /** Parent thread this thread starts attached under (orthogonal to lineage). */
     attachedParentThreadId: Schema.optional(ThreadId),
+    /** Only the server sets this: resolves default attached parent atomically under Orchestrator's topology lock. */
+    defaultAttachedParentFromThreadId: Schema.optional(ThreadId),
     /** Only the server sets this; a client's thread.create never carries one. */
     linkOrigin: Schema.optional(OrchestrationV2LinkOrigin),
     /** Only the server sets this, with `linkOrigin`, for a linked environment's delegated task. */

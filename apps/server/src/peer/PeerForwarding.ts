@@ -344,9 +344,13 @@ const make = Effect.gen(function* () {
             threadId: caller.id,
             title: caller.title,
           };
-    if (toolName === "t3_thread_launch" && args.delegatedFrom !== undefined) {
-      if (sender === undefined) return yield* nestedDelegationDenied;
-      args.delegatedFrom = sender;
+    if (toolName === "t3_thread_launch") {
+      // Remote peer has no local calling thread; strip `standalone` so older peers don't reject it.
+      delete args.standalone;
+      if (args.delegatedFrom !== undefined) {
+        if (sender === undefined) return yield* nestedDelegationDenied;
+        args.delegatedFrom = sender;
+      }
     }
     const request = peers.call({
       environmentId,

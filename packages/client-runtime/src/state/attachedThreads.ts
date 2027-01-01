@@ -1,5 +1,6 @@
 import {
   isListedThreadLineage,
+  MAX_ATTACHED_PARENT_DEPTH,
   type EnvironmentId,
   type ScopedThreadRef,
   type ThreadId,
@@ -10,7 +11,7 @@ import type { EnvironmentThreadShell } from "./models.ts";
 import { hasUnseenRunFailure } from "./threadSettled.ts";
 import { hasUnseenCompletion, resolveThreadActivityStatus } from "./threadStatus.ts";
 
-export const MAX_ATTACHED_PARENT_DEPTH = 3;
+export { MAX_ATTACHED_PARENT_DEPTH };
 
 export type AttachedThreadLink = {
   readonly environmentId: EnvironmentId;

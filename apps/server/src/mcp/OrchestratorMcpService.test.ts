@@ -3206,7 +3206,21 @@ it.layer(layerMcpSupportBase)("OrchestratorMcpService provider resolution", (it)
           assert.equal(first.threads.length, 1);
           assert.equal(child.providerInstanceId, selection.instanceId);
           assert.equal(child.model, selection.model);
+          assert.equal(child.attachedParentThreadId, scope.thread!.threadId);
+          assert.equal(
+            (yield* orchestrator.getThreadProjection(child.threadId)).thread.attachedParentThreadId,
+            scope.thread!.threadId,
+          );
           assert.deepEqual(yield* service.createThreads(scope, request), first);
+          const standalone = yield* service.createThreads(scope, {
+            threads: [{ target: { driverKind: driver, model }, standalone: true }],
+            clientRequestId: "create-standalone",
+          });
+          assert.isUndefined(standalone.threads[0]?.attachedParentThreadId);
+          assert.isUndefined(
+            (yield* orchestrator.getThreadProjection(standalone.threads[0]!.threadId)).thread
+              .attachedParentThreadId,
+          );
 
           // The creation receipt exists, but this prompt has not been accepted yet.
           const withPrompt = {
